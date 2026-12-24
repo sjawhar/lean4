@@ -7,6 +7,31 @@ if(NOT DEFINED STAGE)
 endif()
 include(ExternalProject)
 project(LEAN CXX C)
+
+# The toolchain's files are stamped (`lean --verify-toolchain`, doc/dev/usage-trace.md C3), and a build admits the
+# toolchain only while every stamp holds. `file(COPY)` and `configure_file` set an unchanged output's mode again at every
+# configure, which moves its status-change time, so a file of the toolchain that configure writes is written only when
+# its bytes change: `lean_toolchain_copy` copies `src` (with its mode) to `dest`, of the same file name, only then.
+function(lean_toolchain_copy src dest)
+  file(SHA256 "${src}" new)
+  if(EXISTS "${dest}")
+    file(SHA256 "${dest}" old)
+    if(new STREQUAL old)
+      return()
+    endif()
+    file(REMOVE "${dest}")
+  endif()
+  get_filename_component(dir "${dest}" DIRECTORY)
+  file(COPY "${src}" DESTINATION "${dir}")
+endfunction()
+
+# `configure_file(in dest ARGN)` for a file of the toolchain: configured outside it, then copied (`lean_toolchain_copy`).
+function(lean_toolchain_configure in dest)
+  file(RELATIVE_PATH rel "${CMAKE_BINARY_DIR}" "${dest}")
+  configure_file("${in}" "${CMAKE_BINARY_DIR}/configured/${rel}" ${ARGN})
+  lean_toolchain_copy("${CMAKE_BINARY_DIR}/configured/${rel}" "${dest}")
+endfunction()
+
 set(LEAN_VERSION_MAJOR 4)
 set(LEAN_VERSION_MINOR 36)
 set(LEAN_VERSION_PATCH 0)
@@ -761,21 +786,21 @@ endif()
 string(APPEND LEAN_EXTRA_MAKE_OPTS " ${LEAN_EXTRA_OPTS}")
 
 # Version
-configure_file("${LEAN_SOURCE_DIR}/version.h.in" "${LEAN_BINARY_DIR}/include/lean/version.h")
+lean_toolchain_configure("${LEAN_SOURCE_DIR}/version.h.in" "${LEAN_BINARY_DIR}/include/lean/version.h")
 if(STAGE EQUAL 0)
   set(LEAN_IS_STAGE0 "#define LEAN_IS_STAGE0 1")
 else()
   set(LEAN_IS_STAGE0 "#define LEAN_IS_STAGE0 0")
 endif()
-configure_file("${LEAN_SOURCE_DIR}/config.h.in" "${LEAN_BINARY_DIR}/include/lean/config.h")
+lean_toolchain_configure("${LEAN_SOURCE_DIR}/config.h.in" "${LEAN_BINARY_DIR}/include/lean/config.h")
 if(USE_MIMALLOC)
-  file(
-    COPY "${LEAN_BINARY_DIR}/../mimalloc/src/mimalloc/include/mimalloc.h"
-    DESTINATION "${LEAN_BINARY_DIR}/include/lean"
+  lean_toolchain_copy(
+    "${LEAN_BINARY_DIR}/../mimalloc/src/mimalloc/include/mimalloc.h"
+    "${LEAN_BINARY_DIR}/include/lean/mimalloc.h"
   )
 endif()
 install(DIRECTORY ${LEAN_BINARY_DIR}/include/ DESTINATION include)
-configure_file(${LEAN_SOURCE_DIR}/lean.mk.in ${LEAN_BINARY_DIR}/share/lean/lean.mk)
+lean_toolchain_configure(${LEAN_SOURCE_DIR}/lean.mk.in ${LEAN_BINARY_DIR}/share/lean/lean.mk)
 install(DIRECTORY ${LEAN_BINARY_DIR}/share/ DESTINATION share)
 
 include_directories(${LEAN_SOURCE_DIR})
@@ -1204,7 +1229,7 @@ if(STAGE GREATER 0 AND NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
   endif()
 endif()
 
-file(COPY ${LEAN_SOURCE_DIR}/bin/leanmake DESTINATION ${CMAKE_BINARY_DIR}/bin)
+lean_toolchain_copy(${LEAN_SOURCE_DIR}/bin/leanmake ${CMAKE_BINARY_DIR}/bin/leanmake)
 
 install(DIRECTORY "${CMAKE_BINARY_DIR}/bin/" USE_SOURCE_PERMISSIONS DESTINATION bin)
 
