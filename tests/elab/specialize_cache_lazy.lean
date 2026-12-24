@@ -26,7 +26,7 @@ a local entry shadows an imported one: true
 #eval show IO Unit from do
   unsafe enableInitializersExecution
   let env ← importModules #[{ module := `Init }] {} (loadExts := true)
-  let perModule := (Array.range env.header.moduleNames.size).map (specCacheExt.getModuleEntries env ·)
+  let perModule := env.header.moduleIdxs.map (specCacheExt.getModuleEntries env ·)
   let entries := perModule.flatten
   let distinctKeys := (entries.foldl (init := (∅ : Std.HashSet Expr)) (·.insert ·.key)).size
   let lastFor (key : Expr) := (entries.filter (·.key == key)).back?.map (·.declName)

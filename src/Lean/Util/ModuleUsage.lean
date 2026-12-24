@@ -11,6 +11,7 @@ public import Lean.Util.UsedByChecks
 public import Lean.Util.ModuleUsage.Basic
 import all Lean.Util.ModuleUsage.Basic  -- for `objDigest` and `objDigests`
 public import Lean.Util.ModuleUsage.Compiled
+public import Lean.Util.ModuleUsage.Contrib
 import Lean.ExtraModUses
 import Lean.Compiler.ImplementedByAttr
 import Lean.Compiler.ExternAttr
@@ -248,7 +249,7 @@ instance : Inhabited State := ⟨{}⟩
 
 /-- The digest of node `c` if module `i` (the module defining `c`) wrote one. -/
 def State.findAt? (s : State) (i : ModuleIdx) (c : Name) : Option Digest := do
-  let es ← s.importedModuleEntries[i.toNat]?
+  let es ← s.importedModuleEntries[i.idx]?
   (·.2) <$> es.binSearch (c, default) (fun a b => Name.quickLt a.1 b.1) (lo := Markers.count)
 
 /-- The digest a compile depends on for the imported name `c`: the resolver's module's; when `c` has kernel declarers
@@ -263,7 +264,7 @@ def State.digestOf (s : State) (env : Environment) (c : Name) : Option Digest :=
 
 /-- Whether module `i`'s `.olean` carries digests (it has the marker entries). -/
 def State.hasEntries (s : State) (i : ModuleIdx) : Bool :=
-  !(s.importedModuleEntries[i.toNat]?.getD #[]).isEmpty
+  !(s.importedModuleEntries[i.idx]?.getD #[]).isEmpty
 
 /-- A module's `moduleDigest`: a digest of its digests (`own`, sorted by name), as its `.usage` records it. -/
 def moduleDigestOf (own : Array (Name × Digest)) : Digest :=
@@ -272,13 +273,13 @@ def moduleDigestOf (own : Array (Name × Digest)) : Digest :=
 /-- Module `i`'s `moduleDigest` as the current module imported it, from its `.olean`, or `none` if it carries no
 digests. -/
 def State.importedModuleDigest? (s : State) (i : ModuleIdx) : Option Digest := do
-  let es ← s.importedModuleEntries[i.toNat]?
+  let es ← s.importedModuleEntries[i.idx]?
   _ ← Markers.ofPayload? es
   return moduleDigestOf (es.extract Markers.count es.size)
 
 /-- Module `i`'s provides digest (`providesDigestOf`), from its `.olean`, or `none` if it carries no digests. -/
 def State.importedProvides? (s : State) (i : ModuleIdx) : Option Digest := do
-  (·.provides) <$> Markers.ofPayload? (← s.importedModuleEntries[i.toNat]?)
+  (·.provides) <$> Markers.ofPayload? (← s.importedModuleEntries[i.idx]?)
 
 /-- The node of the imported name `x`, found in the digests of module `i?`, the resolver's answer for `x`: a module's
 nodes are its kernel constants and the compiler-only names that fold into none (`ownNodes`), so the first of `x`'s
@@ -523,14 +524,14 @@ private def moduleUsed (env : Environment) (extra : NameSet) (nodes := ownNodes 
   -- Grouped by module index; distinct indices are distinct modules.
   let push (m : Array (Array (Name × Digest))) (i : ModuleIdx) (c : Name) :=
     match s.findAt? i c with
-    | some d => m.modify i.toNat (·.push (c, d))
+    | some d => m.modify i.idx (·.push (c, d))
     | none => m
-  let byMod := (used : Std.HashSet Name).fold (init := Array.replicate env.header.modules.size #[]) fun m c =>
+  let byMod := (used : Std.HashSet Name).fold (init := Array.replicate env.header.modulesRaw.size #[]) fun m c =>
     let r? := env.getModuleIdxFor? c
     let m := r?.elim m (push m · c)
     (env.getKernelDeclarersIfOther? c r?).elim m (·.foldl (fun m k => if r? == some k then m else push m k c) m)
   byMod.zipIdx.filterMap (fun (v, i) =>
-      if v.isEmpty then none else some (env.header.modules[i]!.module, v.qsort fun a b => Name.quickLt a.1 b.1))
+      if v.isEmpty then none else some (env.header.modulesRaw[i]!.module, v.qsort fun a b => Name.quickLt a.1 b.1))
     |>.qsort fun a b => Name.quickLt a.1 b.1
 
 private opaque ConstWalkerPointed : NonemptyType
@@ -948,7 +949,7 @@ private def exportedTables (env : Environment) : Array (Array (Name × Digest)) 
   let s := state env
   let es := (extE.getStateRaw (asyncMode := .mainOnly) env).importedModuleEntries
   let moduleData := env.header.moduleDataSealed.get
-  env.header.modules.mapIdx fun i imp =>
+  env.header.modulesRaw.mapIdx fun i imp =>
     if !(moduleData[i]?.any (·.isModule)) then #[]
     else if imp.importAll then es[i]?.getD #[]
     else s.importedModuleEntries[i]?.getD #[]
@@ -979,7 +980,7 @@ def importedPrivate? (env : Environment) (mod : Name) : Option (Array (Name × D
 loaded at): its defining module's, and with each other kernel declarer's when it has others. -/
 private def exportedDigestOf (env : Environment) (tables : Array (Array (Name × Digest))) (c : Name) :
     Option Digest :=
-  let find (i : ModuleIdx) := findIn? (tables[i.toNat]?.getD #[]) c
+  let find (i : ModuleIdx) := findIn? (tables[i.idx]?.getD #[]) c
   let r? := env.getModuleIdxFor? c
   let d? := r?.bind find
   match env.getKernelDeclarersIfOther? c r? with
@@ -991,7 +992,7 @@ private def exportedUsedNodes (env : Environment) (tables : Array (Array (Name �
   let r? := env.getModuleIdxFor? x
   let o := match r? with
     | some i =>
-      let t := tables[i.toNat]?.getD #[]
+      let t := tables[i.idx]?.getD #[]
       if t.size ≤ Markers.count then x else ModuleUsage.ownerOf (fun c => (findIn? t c).isSome) x
     | none => x
   if o != x && (env.getKernelDeclarersIfOther? x r?).isSome then #[o, x] else #[o]
@@ -1230,10 +1231,10 @@ private def importClosures (env : Environment) (digestOf : Name → Option Diges
   -- once, unrecorded: the imported modules' own headers
   let moduleData := env.header.moduleDataSealed.get
   let mut tables : Std.HashMap Name Digest := {}
-  for (m, i) in env.header.moduleNames.zipIdx do
-    if s.hasEntries i then tables := tables.insert m (importedTableDigest env i digestOf)
+  for i in env.header.moduleIdxsRaw do
+    if s.hasEntries i then tables := tables.insert i.module (importedTableDigest env i digestOf)
   let importsOf (m : Name) : Array Name :=
-    match (env.getModuleIdx? m).bind (moduleData[·.toNat]?) with
+    match env.header.moduleName2Idx[m]?.bind (moduleData[·]?) with
     | some d => d.imports.map (·.module)
     | none => #[]
   let mut direct : Std.HashMap Name Digest := {}
@@ -1241,8 +1242,8 @@ private def importClosures (env : Environment) (digestOf : Name → Option Diges
     for imp in env.header.imports do
       let m := imp.module
       let some table := tables[m]? | continue
-      let some i := env.getModuleIdx? m | continue
-      if (moduleData[i.toNat]?).any (·.isModule) || direct.contains m then continue
+      let some i := env.header.moduleName2Idx[m]? | continue
+      if (moduleData[i]?).any (·.isModule) || direct.contains m then continue
       direct := direct.insert m (closureOf (closureOrder (importsOf m) importsOf) (tables[·]?) table)
   return { tables, direct }
 
@@ -1257,13 +1258,13 @@ in the tables of modules it did not read. A direct import's closure digest as `i
 module's own `.usage` records when the `.olean` files are the ones it compiled against, unless the two resolvers
 answer a question of a table apart. -/
 private def closureDigest (env : Environment) (closures : ImportClosures) (table : Digest) : Digest :=
-  closureOf env.header.moduleNames (closures.tables[·]?) table
+  closureOf env.header.moduleNamesRaw (closures.tables[·]?) table
 
 /-- The imported modules whose `.olean` carries digests (`State.hasEntries`), sorted, each with the digest of the
 names it provides (`State.importedProvides?`). -/
 private def digestedModules (env : Environment) : Array (Name × Digest) :=
   let s := state env
-  env.header.moduleNames.zipIdx.filterMap (fun (m, i) => (m, ·) <$> s.importedProvides? i)
+  env.header.moduleIdxsRaw.filterMap (fun i => (i.module, ·) <$> s.importedProvides? i)
     |>.qsort (Name.quickLt ·.1 ·.1)
 
 /-- A name's identity in a module's `.resolved` sidecar (`encodeResolved`): the digest of its canonical encoding,
@@ -1313,16 +1314,16 @@ holds them in. -/
 private def resolvedGroups (env : Environment) (names : NameHashSet) : Array (Option Name × Array ResolvedEntry) := Id.run do
   -- Index 0 holds the `none` group, index `i + 1` module `i`'s.
   let byMod := (names : Std.HashSet Name).fold
-    (init := Array.replicate (env.header.moduleNames.size + 1) (#[] : Array Name))
-    fun g n => g.modify ((env.getModuleIdxFor? n).elim 0 (·.toNat + 1)) (·.push n)
+    (init := Array.replicate (env.header.moduleIdxsRaw.size + 1) (#[] : Array Name))
+    fun g n => g.modify ((env.getModuleIdxFor? n).elim 0 (·.idx + 1)) (·.push n)
   let mut mods := #[]
   for k in [1:byMod.size] do
     let ns := byMod[k]!
     unless ns.isEmpty do
-      let (kernel, extra) := importedOwnProvides env (k - 1 : Nat)
+      let (kernel, extra) := importedOwnProvides env (env.header.moduleIdxAt! (k - 1))
       let es := if kernel.isEmpty && extra.isEmpty then ns.map (ResolvedEntry.ofName · 0) else
         ns.map fun n => ResolvedEntry.ofName n (kindsIn kernel extra n)
-      mods := mods.push (env.header.moduleNames[k - 1]!, es.qsort ResolvedEntry.lt)
+      mods := mods.push (env.header.moduleNamesRaw[k - 1]!, es.qsort ResolvedEntry.lt)
   let groups := (mods.qsort (Name.quickLt ·.1 ·.1)).map fun (m, es) => (some m, es)
   let own := byMod[0]!
   return if own.isEmpty then groups else
@@ -1535,8 +1536,8 @@ private def specLookups (env : Environment) (lookups : Array Expr) : Array (Dige
   let keys := (lookups.foldl (·.insert <| specKeyDigest ·) ({} : Std.HashSet Digest)).toArray.qsort Digest.lt
   if keys.isEmpty then #[] else
   let s := state env
-  specProviders keys <| env.header.moduleNames.zipIdx.filterMap fun (m, i) =>
-    if s.hasEntries i then some (m, specKeysOf (specCacheEntries env (some i))) else none
+  specProviders keys <| env.header.moduleIdxsRaw.filterMap fun i =>
+    if s.hasEntries i then some (i.module, specKeysOf (specCacheEntries env (some i))) else none
 
 /-- The format version of the `.usage` sidecar and of its `.resolved` sidecar; Lake reads a sidecar of any other
 version as absent. 21 adds `sealedReads` and `sealedReadsComplete` (`writeUsage`): the readers past the seal that
@@ -1660,13 +1661,13 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
   let s := state env
   let exts ← persistentEnvExtensionsRef.get
   let mut out : ReadDigests := {}
-  let modules := env.header.moduleNames.zipIdx.filter fun (_, i) => s.hasEntries i
+  let modules := env.header.moduleIdxsRaw.filter fun i => s.hasEntries i
   -- module `i` carries digests (`s.hasEntries i`) at each call
   let importedAt? (i : ModuleIdx) : Option ImportReadDigests := (extDigestsExt.getModuleEntriesRaw env i)[0]?
   let mut imported : Array (Name × ImportReadDigests) := #[]
-  for (m, i) in modules do
+  for i in modules do
     match importedAt? i with
-    | some d => imported := imported.push (m, d)
+    | some d => imported := imported.push (i.module, d)
     | none => out := { out with complete := false }
   let usedNames := used.foldl (fun ns (_, cs) => cs.foldl (fun ns (n, _) => ns.insert n) ns)
     ({} : NameSet)
@@ -1678,7 +1679,7 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
       let indices := r?.toArray ++ (env.getKernelDeclarersIfOther? owner r?).getD #[]
       for i in indices do
         if let some d := s.findAt? i owner then
-          let m := env.header.moduleNames[i]!
+          let m := i.module
           -- `ownTheorems` is written sorted by name, each name once
           let exact := (importedAt? i).bind fun ds =>
             (ds.ownTheorems.binSearch (owner, default) nameDigestLt).map (·.2)
@@ -1693,8 +1694,8 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
   let covered ← profileitIO "usage reference closure" opts
     (reachedByRefs env s usedNames targets (usage.referenceWalkBudget.get opts) : IO NameHashSet)
   let moduleData := env.header.moduleDataSealed.get
-  let moduleFiles : NameSet := env.header.moduleNames.zipIdx.foldl (init := {}) fun ms (m, i) =>
-    if moduleData[i]?.any (·.isModule) then ms.insert m else ms
+  let moduleFiles : NameSet := env.header.moduleIdxsRaw.foldl (init := {}) fun ms i =>
+    if moduleData[i.idx]?.any (·.isModule) then ms.insert i.module else ms
   let row (m n : Name) (d : Digest) (exact : Option Digest) : Option (Name × Name × Digest) :=
     if (usedNames.contains n || covered.contains n) && !moduleFiles.contains m then
       exact.map fun e => (m, n, exactReadDigest e)
@@ -1702,7 +1703,7 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
   out := { out with found := found.toArray.flatMap fun (m, cs) => cs.toArray.filterMap fun (n, d, e) => row m n d e }
   if reads.foundAll then
     out := { out with foundAll := some <| readClosureDigest <| imported.filterMap fun (m, ds) => do
-      let i ← env.getModuleIdx? m
+      let i ← env.header.moduleIdxRaw? m
       let d ← s.importedModuleDigest? i
       return (m, kernelModuleReadDigest d ds.ownTheorems) }
   let mut entryIndexes : Std.HashMap (Name × ModuleIdx) (NameMap Nat × Array (Array EnvExtensionEntry)) := {}
@@ -1718,7 +1719,7 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
       let some ext := exts.find? (·.name == extName) | out := { out with complete := false }; continue
       unless ext.usagePolicy.declKeyed do
         if ext.usagePolicy.moduleEntries then
-          declModules := declModules.push (extName, env.header.moduleNames[i]!)
+          declModules := declModules.push (extName, i.module)
         else
           out := { out with complete := false }
         continue
@@ -1728,14 +1729,14 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
       entryIndexes := entryIndexes.insert (extName, i) index
     let entries := entryIndexes[(extName, i)]?.bind fun (indices, groups) => (indices.find? n).map (groups[·]!)
     let d := entries.elim absentEntryDigest (fun es => entryDigest (keyedEntriesValue es))
-    out := { out with readDecls := out.readDecls.push (extName, env.header.moduleNames[i]!, n, d) }
+    out := { out with readDecls := out.readDecls.push (extName, i.module, n, d) }
   -- No module row describes the usage writer's own tables, which it fills after `ownReadDigestsAt`; `ModuleData.entries`
   -- does not record them, as the module data `EnvironmentHeader.moduleData` records covers them. A read of one through a
   -- generic accessor (`getModuleEntries`, `EnvExtension.getState`) records the table alone, so it is unvouched.
   let ownTables := #[ext.name, extE.name, providesExt.name, tableExt.name, extDigestsExt.name, extDigestsExtE.name]
   let moduleReads := declModules.foldl (init := reads.modules) fun acc r => if acc.contains r then acc else acc.push r
   for (extName, m) in moduleReads do
-    let some i := env.getModuleIdx? m | continue
+    let some i := env.header.moduleIdxRaw? m | continue
     unless s.hasEntries i do continue
     let some d := importedAt? i | out := { out with complete := false }; continue
     let digest := if ownTables.contains extName then unvouchedDigest else
@@ -1756,7 +1757,7 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
     out := { out with readInstances := out.readInstances.push (cls,
       readClosureDigest (instRows.getD cls #[])) }
   for m in reads.headers do
-    let some i := env.getModuleIdx? m | continue
+    let some i := env.header.moduleIdxRaw? m | continue
     unless s.hasEntries i do continue
     let some ds := importedAt? i | out := { out with complete := false }; continue
     out := { out with readHeaders := out.readHeaders.push (m, ds.headerDigest) }
@@ -2044,14 +2045,14 @@ private def bodyReadDigests (env : Environment) (names : Array Name) : Array (Na
   let s := state env
   let push (m : Array (Array (Name × Digest))) (i : ModuleIdx) (c : Name) :=
     match s.findAt? i c with
-    | some d => m.modify i.toNat (·.push (c, d))
+    | some d => m.modify i.idx (·.push (c, d))
     | none => m
-  let byMod := names.foldl (init := Array.replicate env.header.modules.size #[]) fun m c =>
+  let byMod := names.foldl (init := Array.replicate env.header.modulesRaw.size #[]) fun m c =>
     let r? := env.getModuleIdxFor? c
     let m := r?.elim m (push m · c)
     (env.getKernelDeclarersIfOther? c r?).elim m (·.foldl (fun m k => if r? == some k then m else push m k c) m)
   byMod.zipIdx.filterMap (fun (v, i) =>
-      if v.isEmpty then none else some (env.header.modules[i]!.module, v.qsort fun a b => Name.quickLt a.1 b.1))
+      if v.isEmpty then none else some (env.header.modulesRaw[i]!.module, v.qsort fun a b => Name.quickLt a.1 b.1))
     |>.qsort fun a b => Name.quickLt a.1 b.1
 /-- The reads of the `module` files that the current `module` file loaded with their private part (`import all`),
 again against their exported digests (E): the exported digest of each used node and by-name read that has one, and the
@@ -2075,11 +2076,13 @@ private def exportedReads (env : Environment) (usedMods : Array (Name × Array (
     (reads : ReadDigests) : ExportedReads := Id.run do
   unless env.header.isModule do return {}
   let moduleData := env.header.moduleDataSealed.get
-  let dual : NameMap ModuleIdx := env.header.moduleNames.zipIdx.foldl (init := {}) fun m (n, i) =>
-    if moduleData[i]?.any (·.isModule) && env.header.modules[i]?.any (·.importAll) then m.insert n i else m
+  let dual : NameMap ModuleIdx := env.header.moduleIdxsRaw.foldl (init := {}) fun m i =>
+    if moduleData[i.idx]?.any (·.isModule) && env.header.modulesRaw[i.idx]?.any (·.importAll) then
+      m.insert i.module i
+    else m
   if dual.isEmpty then return {}
   let es := (extE.getStateRaw (asyncMode := .mainOnly) env).importedModuleEntries
-  let tableOf (i : ModuleIdx) := es[i.toNat]?.getD #[]
+  let tableOf (i : ModuleIdx) := es[i.idx]?.getD #[]
   let rdOf (i : ModuleIdx) : Option OwnReadDigests := (extDigestsExtE.getModuleEntriesRaw env i)[0]?
   let used := usedMods.filterMap fun (m, cs) => do
     let i ← dual.find? m
@@ -2340,14 +2343,14 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     let r? := env.getModuleIdxFor? n
     r?.any s.hasEntries || (env.getKernelDeclarersIfOther? n r?).any (·.any s.hasEntries)
   let allExtra := if compilerCode || importedHint then
-      env.header.moduleNames.foldl (·.insert { module := ·, isExported := false, isMeta := false }) allExtra
+      env.header.moduleNamesRaw.foldl (·.insert { module := ·, isExported := false, isMeta := false }) allExtra
     else allExtra
-  let extraMods := allExtra.toArray.filter (fun u => (env.getModuleIdx? u.module).any s.hasEntries)
+  let extraMods := allExtra.toArray.filter (fun u => (env.header.moduleIdxRaw? u.module).any s.hasEntries)
     |>.qsort fun a b => let k (u : ExtraModUse) := 2 * u.isExported.toNat + u.isMeta.toNat
       Name.quickLt a.module b.module || (a.module == b.module && k a < k b)
   let imported (ms : Array Name) (digest? : ModuleIdx → Option Digest) : Array (Name × Digest) :=
     (ms.qsort Name.quickLt).eraseReps.filterMap fun m => do
-      return (m, ← digest? (← env.getModuleIdx? m))
+      return (m, ← digest? (← env.header.moduleIdxRaw? m))
   -- the module's own table records, as `setLocalDigests` stored them, whose private digest the closure digest takes
   let (record, recordE?) := match tableExt.getStateRaw env with
     | some rs => rs
@@ -2407,7 +2410,8 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   -- Only such a closure has rows: Lake checks any other one through its imports' closures, and a row per module would
   -- cost every record its closure's size.
   let moduleData := env.header.moduleDataSealed.get
-  let loadedRows := env.header.moduleNames.zipIdx.filter fun (m, i) => s.hasEntries i || workspace.contains m
+  let loadedRows := env.header.moduleIdxsRaw.filterMap fun i =>
+    if s.hasEntries i || workspace.contains i.module then some (i.module, i.idx) else none
   let flatRows := if env.header.isModule || loadedRows.any (fun (_, i) => moduleData[i]?.any (·.isModule)) then
       loadedRows else #[]
   -- A planted defect for the key's row check (`tests/lake/tests/usekeyPart`), never set in a real build:
@@ -2418,7 +2422,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     closures.tables[m]?.map fun d => if rowsPlant == "table" then ⟨d.hi ^^^ 1, d.lo⟩ else d
   let flatRow (acc : String) (mi : Name × Nat) : String :=
     let (m, i) := mi
-    let imp := env.header.modules[i]!
+    let imp := env.header.modulesRaw[i]!
     let acc := nameJsonInto (acc.push '[') m ++
       s!",{imp.isExported},{imp.importAll},{imp.hasData},{irPhasesCode imp.irPhases},{imp.hasIR},"
     let acc := match moduleData[i]? with
@@ -2525,7 +2529,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   if let some part := part? then
     -- the fields of each row of `closureFlat` (`flatRow`) that the part's flags and digests take
     let rows := flatRows.map fun (m, i) =>
-      let imp := env.header.modules[i]!
+      let imp := env.header.modulesRaw[i]!
       { module := m, hasData := imp.hasData, hasIR := imp.hasIR, importAll := imp.importAll
         imports? := moduleData[i]?.map fun d => importsDigest d.isModule d.imports
         table? := tableOf m : UsekeyPartRow }

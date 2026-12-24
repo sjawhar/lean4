@@ -23,11 +23,9 @@ Environment extension for tracking all `namespace` declared by users.
 -/
 builtin_initialize namespacesExt : PersistentEnvExtension Name Name State ←
   -- The exporter reads only SMap.map₂, which addImportedFn leaves empty. The import callback is pure: besides its
-  -- entries it reads only each effective import's `isExported`, which the headers of the importer's closure decide
-  -- (`importModulesCore`): `false` for every import of a non-`module` file (the `private` level starts from
-  -- `isExported := false` and only conjoins), and for a `module` file the usage cutoff checks every header of its
-  -- closure against the compile's record (`Lake.UsageSidecar.flatClosureMismatch?`), so nothing an import can change
-  -- without failing that check reaches it.
+  -- entries it reads only each effective import's `isExported`, which decides only a namespace's visibility, the
+  -- answer of the `ns` question that every read of a namespace records (`noteNamespaceRead`); so its walk of the
+  -- module list records nothing.
   registerPersistentEnvExtensionWithPolicy (exportStateImports := false)
     (usagePolicy := { namespaceKeyed := true, pureImport := some true }) (entryKey? := some id) {
     mkInitial       := pure {}
@@ -40,7 +38,7 @@ builtin_initialize namespacesExt : PersistentEnvExtension Name Name State ←
       -/
       let capacity := as.foldl (init := 0) fun r e => r + e.size
       let mut map : Std.HashMap Name Environment.Visibility := Std.HashMap.emptyWithCapacity capacity
-      for mod in env.header.modules, modEntries in as do
+      for mod in env.header.modulesRaw, modEntries in as do
         let vis := if mod.isExported then .public else .private
         for e in modEntries do
           map := map.alter e fun
@@ -61,6 +59,7 @@ namespace Environment
 
 /-- Records a read of namespace `n` alone, rather than of the whole imported state. -/
 def noteNamespaceRead (env : Environment) (n : Name) : Environment :=
+  -- usage selector: loaded
   if usageReadsEnabled () then noteUsageScope namespacesExt.name n env else env
 
 /-- Register a new namespace in the environment. -/

@@ -332,7 +332,7 @@ def isInaccessiblePrivateName [Monad m] [MonadEnv m] [MonadOptions m] (n : Name)
   match env.getModuleIdxFor? n with
   | some modIdx =>
     -- ... allow access through `import all`
-    return !env.header.isModule || !env.header.modules[modIdx]?.any (·.importAll)
+    return !env.header.isModule || !(env.header.importOf modIdx).importAll
   | none =>
     -- ... allow all accesses in the current module
     return false

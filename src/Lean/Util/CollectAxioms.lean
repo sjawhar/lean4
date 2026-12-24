@@ -132,8 +132,8 @@ def ExportedAxiomsState.find? (s : ExportedAxiomsState) (env : Environment)
     (c : Name) : Option (Array Name) :=
   match noteFound c (env.getModuleIdxFor? c) with
   | some modIdx =>
-    if h : modIdx.toNat < s.importedModuleEntries.size then
-      match s.importedModuleEntries[modIdx].binSearch (c, #[]) (fun a b => Name.quickLt a.1 b.1) with
+    if h : modIdx.idx < s.importedModuleEntries.size then
+      match s.importedModuleEntries[modIdx.idx].binSearch (c, #[]) (fun a b => Name.quickLt a.1 b.1) with
       | some entry => some entry.2
       | none       => none
     else none

@@ -465,6 +465,9 @@ def allowed : List (Name × String) := [
     with `part?` the module's part of its usage key and the compact record of its `.usage` (writeUsekeyPart), after \
     it snapshots the recorded reads (ReadSnapshot.take, :1571). Reading such a file back at elaboration is outside the \
     cutoff's guarantee, as `include_str` or reading an `.olean` directly is"),
+  (`Lean.ModuleUsage.writeTrace, "the trace writer: it returns `IO Unit` and its only output is the `.qtrace` file \
+    (Writer.lean:550-553); the trace and its answers stay inside it (traceOf is private), and the frontend calls it \
+    after it takes the recorded reads (ReadSnapshot.take, Frontend.lean:587-588)"),
   -- the toolchain mark (LINUX-2693): the mint, the mark's eliminators, and the helpers that pass their module's mark
   (`Lean.mintToolchainMark, "builds a mark only while the process initializes and no plugin loads, which is the \
     toolchain's own builtin_initialize; any other caller gets none, Environment.lean:1786-1787"),
@@ -667,6 +670,13 @@ def stateExplained : List (Name × Name × String) := [
     extension it reads with that extension's entries as writeModule exports them (collectExports, ModuleUsage.lean): \
     it holds the extension's handle, which holds no state of its own (the state lives in the environment, read through \
     the extension API, whose accessors record)"),
+  (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.contribDigestExt, "an extension: code reads it through the \
+    extension API, whose accessors record (EnvExtension.getState, PersistentEnvExtension.getState, getModuleEntries); \
+    its raw accessors are members of S; it imports no state and has no module rows (moduleEntries false), so the trace \
+    writer flags a read of its entries (ContribWriter.lean:32-42, Writer.lean:121-126)"),
+  (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.ExtInfo.ext, "the field of ExtInfo, the trace writer's record of \
+    an extension it reads (Writer.lean:89-90): it holds the extension's handle, which holds no state of its own (the \
+    state lives in the environment, read through the extension API, whose accessors record)"),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.extE, "an extension: code reads it through the extension API, whose \
     accessors record (EnvExtension.getState, Environment.lean:2127-2130; PersistentEnvExtension.getState, \
     :2545-2548; getModuleEntries, :2450-2453); its raw accessors are members of S; a read of the usage writer's own \
