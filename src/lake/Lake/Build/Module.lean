@@ -3308,15 +3308,18 @@ def Module.buildLean
 section RemoteExec
 
 /--
-The outputs of the compile that just ran (`Module.buildLean`), saved to Lake's cache (`cacheOutputArtifacts`) only if
-its read record is known, as in the cache step's check: a compile with no key publishes nothing to Lake's cache, not
-even its outputs' bytes, which no build could find by its key.
+The outputs of the compile that just ran (`Module.buildLean`), or that an archive restored, saved to Lake's cache
+(`cacheOutputArtifacts`) only if its read record is known, as in the cache step's check: a compile with no key
+publishes nothing to Lake's cache, not even its outputs' bytes, which no build could find by its key. The saved outputs
+keep `contribSha?`, the module's contribution record SHA-256, which the cache mapping carries (`qcs`) so that a restore
+by input hash brings the record back from the store (`restoreContrib`), as `publishKept` does for a keep.
 -/
-def Module.cacheCompiledArtifacts (mod : Module) (presetup : ModulePreSetup) (useLocalFile : Bool) :
-    JobM ModuleOutputArtifacts := do
+def Module.cacheCompiledArtifacts (mod : Module) (presetup : ModulePreSetup) (contribSha? : Option String)
+    (useLocalFile : Bool) : JobM ModuleOutputArtifacts := do
   let saved ← ModuleReads.load mod.readsFile (fresh := false)
   if saved.known then
-    mod.cacheOutputArtifacts presetup.isModule useLocalFile presetup.postponeCompile
+    let cached ← mod.cacheOutputArtifacts presetup.isModule useLocalFile presetup.postponeCompile
+    return {cached with contribSha256? := contribSha?}
   else
     mod.computeArtifacts presetup.isModule presetup.postponeCompile
 
@@ -3336,6 +3339,7 @@ def Module.cacheRemoteOutputs (mod : Module) (presetup : ModulePreSetup) (inputH
     let restore ← mod.pkg.restoreAllArtifacts
     let cached ← withBuildSlot do
       mod.cacheOutputArtifacts presetup.isModule restore presetup.postponeCompile
+    let cached := {cached with contribSha256? := arts.contribSha256?}
     unless cached.cacheSkipped do
       (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash cached.descrs
         (log := (← readTraceFile mod.traceFile).log) (remote? := some record)
@@ -4560,15 +4564,17 @@ where
           withLock fun _ ltar? => withClaim none do
             -- Restoring from the archive stamps the trace with the current input hash, so only
             -- missing outputs after a verified hash match are restored
-            if !exist && status == .hashUpToDate then
-              unless (← unpackLocalLtar depTrace.hash) do
-                discard <| mod.buildLean presetup
+            let contribSha? ← if !exist && status == .hashUpToDate then
+              if (← unpackLocalLtar depTrace.hash) then
+                -- the archive restores the outputs its trace records, the contribution record's SHA-256 among them
+                pure ((← readTraceFile mod.traceFile).moduleOutputDescrs? >>= (·.contribSha256?))
+              else (·.contribSha256?) <$> mod.buildLean presetup
             else
               -- Rebuilds outputs that exist, which `keepOutputs?` rejected, and missing ones after
               -- an mtime-only match, which leaves the hash unconfirmed
-              discard <| mod.buildLean presetup
+              (·.contribSha256?) <$> mod.buildLean presetup
             if status.isCacheable then
-              cacheOutputs (← mod.cacheCompiledArtifacts presetup restore) ltar? none
+              cacheOutputs (← mod.cacheCompiledArtifacts presetup contribSha? restore) ltar? none
             else
               uncacheable ltar?
     else .done <$> do
@@ -4621,7 +4627,7 @@ where
       JobM ModuleOutputArtifacts := do
     let arts ← mod.buildLean presetup (spec? := spec?)
     match cacheWith? with
-    | some useLocalFile => mod.cacheCompiledArtifacts presetup useLocalFile
+    | some useLocalFile => mod.cacheCompiledArtifacts presetup arts.contribSha256? useLocalFile
     | none => return arts
   /- A stale module outside the artifact cache: kept by the decision, or compiled. -/
   decideOrBuildLocal (presetup : ModulePreSetup) (depTrace : BuildTrace) (line? : Option ModuleLine) :
