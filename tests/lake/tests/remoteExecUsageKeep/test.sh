@@ -76,13 +76,17 @@ test_cmd_eq $'local-cache T.A\nlocal-cache T.B' remote_results replay
 test_cmd cmp "$W/kept-B.trace" "$W/service/$OUT/B.trace"
 test_cmd usage_undecided "$(decisions replay)" T.B
 
-# The importer needs a compile, but it takes the kept .olean without a promotion: the request hands the kept file's
-# bytes.
+# The importer needs a compile. The kept B has no service record, so the importer's request first promotes it (runs
+# B's own action on the service), as it does every input of a service action with none ("Promotion of the inputs of
+# service actions", Lake.Build.RemoteExec): one service run per kept import. The request then hands B's file, whose
+# bytes the promotion leaves as they were.
 cp -r "$W/service" "$W/importer"
 printf '\ndef cEdit : Nat := c + 1\n' >> "$W/importer/T/C.lean"
+cp "$W/importer/$OUT/B.olean" "$W/importer-kept-B.olean"
 remote_build importer "$W/importer" T.C
-test_cmd_eq T.C run_targets importer
+test_cmd_eq $'T.B\nT.C' run_targets importer
 match_text 'executed T.C' <(remote_results importer)
+test_cmd cmp "$W/importer-kept-B.olean" "$W/importer/$OUT/B.olean"
 "$PYTHON" - "$W/importer.requests" "$W/importer" "$OUT" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
@@ -609,8 +613,8 @@ keys() {
 
 # A service outage costs B nothing: its decision reads only the local usage store, so B is kept during the outage, and
 # the build after it, with the service back, sends nothing (the fallback's A and the kept B have no service record,
-# which nothing asks for). The build after the next unused edit keeps B again, and an importer's request takes the
-# kept B with no request of B's action.
+# which nothing asks for). The build after the next unused edit keeps B again, and an importer's request promotes the
+# kept B first, as it does every input of a service action with no service record (one run of B's action).
 make_chain "$W/accept-fallback"
 export LAKE_CACHE_DIR="$W/accept-fallback.cache"
 remote_build accept-seed "$W/accept-fallback" T.B
@@ -630,7 +634,7 @@ test_cmd_eq $'executed T.A\nkept T.B' remote_results accept-keep
 assert_kept accept-keep "$W/accept-fallback" T.B "$W/accept-seed-B.olean"
 clean_compare accept "$W/accept-fallback" T.B
 remote_build accept-importer "$W/accept-fallback" T.C
-test_cmd_eq T.C run_targets accept-importer
+test_cmd_eq $'T.B\nT.C' run_targets accept-importer
 
 # An unverified service runs nothing: B, stale after an unused edit of A, keeps from the local usage store, and C,
 # whose own source changed, needs a compile that the refused service cannot run.
