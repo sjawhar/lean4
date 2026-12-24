@@ -1570,8 +1570,8 @@ blocking on realizations, which should always be brought into scope by running `
 does its own, optimized existence check.
 -/
 def contains (env : Environment) (n : Name) (skipRealize := true) : Bool :=
-  -- usage selector: publicConst, privateConst
-  noteResolved n <| (env.base.get env).constants.map₁.containsResolved n ||
+  -- `containsResolved` records the lookup with the selector of the base it reads (`noteResolvedIn`)
+  (env.base.get env).constants.map₁.containsResolved n ||
     (env.findAsyncCore? n (skipRealize := skipRealize)).isSome
 
 /--

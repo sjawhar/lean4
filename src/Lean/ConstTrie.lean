@@ -588,7 +588,7 @@ public def contains (t : ImportedConsts α) (n : Name) : Bool :=
 def containsResolvedImpl (t : @& ImportedConsts α) (n : @& Name) : Bool :=
   let path := prefixesOf n
   -- usage selector: publicConst, privateConst
-  noteResolved n (findModIdxAux t.node path path.size).isSome
+  noteResolvedIn t n (findModIdxAux t.node path path.size).isSome
 
 -- borrowed, as `lean_imported_consts_contains` takes them: an owned argument would leak a reference per call
 @[extern "lean_imported_consts_contains"]

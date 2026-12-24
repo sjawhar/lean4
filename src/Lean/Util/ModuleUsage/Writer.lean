@@ -113,8 +113,8 @@ def selectorsOf : UInt8 → Array Selector
   | 1 => #[.publicConst, .privateConst, .provider]
   | 9 => #[.publicConst, .privateConst]
   | 10 => #[.publicConst, .privateConst, .provider, .loaded]
-  | 18 => #[.publicConst]
-  | 19 => #[.privateConst]
+  | 18 | 21 => #[.publicConst]
+  | 19 | 22 => #[.privateConst]
   | 2 | 11 | 20 => #[.provider]
   | 4 | 6 => #[.loaded, .ir]
   | 3 | 5 | 7 | 8 => #[.loaded]
@@ -133,7 +133,7 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo) (r : Attrib
       | none => some { acc with io := acc.io.push s!"unknown extension:{extName}" }
   match r.kind with
   | 1 | 18 | 19 | 20 => each acc fun s => { kind := .const, names := #[r.a], selector := s, field := .exact }
-  | 2 => each acc fun s => { kind := .resolve, names := #[r.a], selector := s }
+  | 2 | 21 | 22 => each acc fun s => { kind := .resolve, names := #[r.a], selector := s }
   | 3 =>
     match exts.find? r.a with
     | none => { acc with io := acc.io.push s!"unknown extension:{r.a}" }
@@ -237,13 +237,18 @@ private def Closure.constAnswer (c : Closure) (n : Name) (s : Selector) (f : Fie
       | .semantic | .value => sem | .exact => exact | _ => Digest.absent)
   return (Answer.first rows, io)
 
-private def Closure.resolveAnswer (c : Closure) (n : Name) : Answered := Id.run do
+/-- `resolve` of `n` through selector `s`: each declarer that serves `s` (R6) with its kinds in that view, which the
+compile's environment holds only for the loaded view (the `io` flag names a declarer whose view it lacks). -/
+private def Closure.resolveAnswer (c : Closure) (n : Name) (s : Selector) : Answered := Id.run do
   let mut rows := #[]
+  let mut io := #[]
   for i in c.declarers n do
+    let some v := c.view? s i | continue
+    unless v == c.loaded i do io := io.push s!"no provides:{c.name i}:{v.label}"; continue
     let (kernel, extra) := importedOwnProvides c.env (c.idx i)
     let k := kindsIn kernel extra n
     if k != 0 then rows := rows.push (c.name i, Answer.resolve (c.name i) k)
-  return (Answer.first rows, #[])
+  return (Answer.first rows, io)
 
 /-- An extension by name, with its entries of module `i` in the view `v` serves (the `ir` view's arrays come from the
 IR part when the module has one, else from its main data). -/
@@ -312,7 +317,7 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
   let n := q.names[0]?.getD .anonymous
   match q.kind with
   | .const => c.constAnswer n s q.field
-  | .resolve => c.resolveAnswer n
+  | .resolve => c.resolveAnswer n s
   | .ns =>
     match (namespacesExt.getStateRaw c.env).map₁.get? n with
     | some .public => (Answer.visibility .public, #[])
