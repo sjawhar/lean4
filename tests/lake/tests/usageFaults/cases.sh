@@ -1256,8 +1256,27 @@ cl_files() {
   uf_w T.lean 'import T.C'
 }
 cl_parser_s0() { cl_files; }
-cl_parser_s1() { cl_a 2; }
-cl_parser_check() { uf_expect T.B keep; uf_expect T.C keep; }
+cl_probe_snap() {
+  "$LAKE" usage dump .lake/build/lib/lean/T/A.qcontrib > "$UF_OUT.A$1.contrib.txt" 2>&1 || echo "PROBE dump rc=$?"
+  "$LAKE" env lean -Dtrace.compiler.ir.result=true T/A.lean > "$UF_OUT.A$1.ir.txt" 2>&1 || echo "PROBE ir rc=$?"
+  "$LAKE" env lean -Dtrace.Compiler.result=true T/A.lean > "$UF_OUT.A$1.lcnf.txt" 2>&1 || echo "PROBE lcnf rc=$?"
+  "$LAKE" usage dump .lake/build/lib/lean/T/B.qtrace > "$UF_OUT.B$1.qtrace.txt" 2>&1 || echo "PROBE dumpB rc=$?"
+}
+cl_parser_s1() { cl_probe_snap 0; cl_a 2; }
+cl_parser_check() {
+  uf_expect T.B keep; uf_expect T.C keep
+  cl_probe_snap 1
+  echo "PROBE B state-0 questions on T.A names (aUsedP, tokStr, aOther, _closed):"
+  grep -nE 'aUsedP|tokStr|aOther|_closed|T\.A' "$UF_OUT.B0.qtrace.txt" | grep -vE '^[0-9]+:question [0-9]+: (modEntries|module) ' || true
+  echo "PROBE A.qcontrib diff state 0 -> 1:"
+  diff "$UF_OUT.A0.contrib.txt" "$UF_OUT.A1.contrib.txt" || true
+  echo "PROBE A IR diff state 0 -> 1:"
+  diff "$UF_OUT.A0.ir.txt" "$UF_OUT.A1.ir.txt" || true
+  echo "PROBE A LCNF diff state 0 -> 1:"
+  diff "$UF_OUT.A0.lcnf.txt" "$UF_OUT.A1.lcnf.txt" || true
+  echo "PROBE A IR state 0 (aUsedP and closed terms):"
+  grep -nE -A6 'aUsedP|_closed' "$UF_OUT.A0.ir.txt" | head -n 120 || true
+}
 # Twin: the parser's precedence changes, which its compiled descriptor holds, so B compiles on a question about it.
 cl_parser_twin_s0() { cl_files; }
 cl_parser_twin_s1() { cl_a '' 1000; }
