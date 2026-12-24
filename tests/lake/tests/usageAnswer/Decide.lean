@@ -216,10 +216,10 @@ def main : IO UInt32 := do
     let bytes ← IO.FS.readBinFile (w.store.casPath e.trace)
     IO.FS.writeBinFile (w.store.casPath e.trace) (bytes.extract 0 (bytes.size - 3))
     return w
-  expectRule failures "a trace of version 2" "version" fun dir => do
+  expectRule failures "a trace of version 3" "version" fun dir => do
     let w ← mkWorld dir
     let bytes := w.trace.encode
-    discard <| w.addEntry w.trace (traceBytes? := some (bytes.set! 4 2))
+    discard <| w.addEntry w.trace (traceBytes? := some (bytes.set! 4 3))
     return w
   expectRule failures "an entry of version 2" "version" fun dir => do
     let w ← mkWorld dir
