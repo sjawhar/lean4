@@ -2883,10 +2883,10 @@ def Module.publishKept (mod : Module) (presetup : ModulePreSetup) (depTrace : Bu
     logVerbose s!"{mod.name}: kept; no cache mapping: Lake's cache cannot hold its outputs"
     return cached
   let current ← readTraceFile mod.traceFile
+  let _ := generation
   queueCompiledOutputs none mod.pkg depTrace.hash mod.name.toString (some presetup.srcHash)
-    (toJson {cached.descrs with ltar? := none}) current.log (usageKeep? := some generation)
+    (toJson {cached.descrs with ltar? := none}) current.log
   (← getLakeCache).writeOutputs mod.pkg.cacheScope depTrace.hash cached.descrs (log := current.log)
-    (usageKeep? := some generation)
   return cached
 
 /--
