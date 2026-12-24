@@ -81,7 +81,7 @@ structure TraceInputs where
   sealedReaders : Array Name := #[]
   /-- Per command, the constants its info tree names (`usedFromInfoTrees`). -/
   cmdUsed : Array NameSet := #[]
-  /-- Per command, the environment it started from. -/
+  /-- Per command, the environment it started from, over which its local parts are computed (C1 R4). -/
   cmdEnvs : Array Environment := #[]
   /-- The imported names the module's outputs depend on beside its commands' reads: the references of its digest
   nodes and the names its table record asked about. -/
@@ -470,32 +470,50 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
   | .index | .code => (.absent, #[s!"unrecorded kind:{q.kind.label}"])
   | _ => ((q.closureAnswer c.entries).getD .absent, #[])
 
-/-- The local part (C1 R4) of `q`'s answer for command `k`, which started from `env`, in the current module's own data;
-`none` where it is absent or not computed. Computed for constants, their providers, namespaces and declaration
-entries. -/
-private def localPart (final env : Environment) (k : Nat) (q : Question)
+private unsafe def sameObjectImpl {α : Type} (a b : α) : Bool := ptrAddrUnsafe a == ptrAddrUnsafe b
+
+/-- Whether `a` and `b` are the same object; `false` is always a correct answer. -/
+@[implemented_by sameObjectImpl] private opaque sameObject {α : Type} (a b : α) : Bool
+
+/-- The module's own digests over the declarations of `env`, an environment a command started from, computed as
+`setLocalDigests` computes them from the final environment for the `.olean`: the digests by node name, the exact rows,
+the provides, and a `module` file's exported digests and exact rows. A later command, which can add a declaration's
+derived constants or own-table entries, changes none of them (C1 R4). -/
+private structure PrefixDigests where
+  own : Array (Name × Digest)
+  theorems : Array (Name × Digest)
+  provides : Array Name × Array Name
+  exported? : Option (Array (Name × Digest) × Array (Name × Digest))
+
+private def prefixDigests (env : Environment) : IO PrefixDigests := do
+  let exports ← collectExports env
+  let own := localDigests env
+  let consts := env.checked.get.constants.foldStage2 (fun cs n ci => cs.push (n, ci)) (#[] : Array (Name × ConstantInfo))
+  let reads := ownReadDigestsAt env exports .private (own.foldl (·.insert ·.1) {}) consts (ownHeaderDigest env)
+  let exported? := if env.header.isModule then
+      let x := exportedLocal env exports
+      some (x.own, x.reads.ownTheorems)
+    else none
+  return { own, theorems := reads.ownTheorems, provides := ownProvides env, exported? }
+
+/-- The local part (C1 R4) of `q`'s answer for command `k`, computed over `env`, the environment the command started
+from: the module's own data that the earlier commands made; `none` where it is absent or not computed. Computed for
+constants, their providers, namespaces and declaration entries. `digests` gives `prefixDigests env`. -/
+private def localPart (env : Environment) (k : Nat) (q : Question) (digests : IO PrefixDigests)
     (entriesCache : IO.Ref (Std.HashMap (Name × Nat) (Array EnvExtensionEntry))) (exts : NameMap ExtInfo) :
-    BaseIO (Option Digest) := do
+    IO (Option Digest) := do
   let n := q.names[0]?.getD .anonymous
-  let st := ext.getStateRaw (asyncMode := .mainOnly) final
-  let ownDigests? : Option (Array (Name × Digest)) :=
-    if q.selector == .publicConst && final.header.isModule then st.localExported?.map (·.1)
-    else st.localDigests?.map (·.1)
-  let theorems : Array (Name × Digest) :=
-    match extDigestsExt.getStateRaw final with
-    | some (r, rE?) => if q.selector == .publicConst && final.header.isModule then (rE?.getD {}).ownTheorems
-      else r.ownTheorems
-    | none => #[]
   let findRow (rows : Array (Name × Digest)) (x : Name) := (rows.binSearch (x, default) nameDigestLt).map (·.2)
   match q.kind with
   | .const | .resolve =>
-    if (final.getModuleIdxFor? n).isSome then return none
+    if (env.getModuleIdxFor? n).isSome then return none
     unless env.checked.get.constants.contains (ownerOf env.checked.get.constants.contains n) do return none
-    let some own := ownDigests? | return none
+    let d ← digests
     if q.kind == .resolve then
-      let some (kernel, extra) := providesExt.getStateRaw final |>.map (·.1) | return none
-      let kinds := kindsIn kernel extra n
-      return if kinds == 0 then none else some (Answer.resolve final.mainModule kinds)
+      let kinds := kindsIn d.provides.1 d.provides.2 n
+      return if kinds == 0 then none else some (Answer.resolve env.mainModule kinds)
+    let some (own, theorems) := if q.selector == .publicConst && env.header.isModule then d.exported?
+      else some (d.own, d.theorems) | return none
     let some (sem, ex) := constItem (findRow own) (findRow theorems) n | return none
     return some (match q.field with | .semantic | .value => sem | .exact => ex | _ => .absent)
   | .ns =>
@@ -639,16 +657,27 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   let mut byAttribution : Std.HashMap Attribution (Array Nat) := {}
   for (q, as) in byQuestion.toArray do
     for a in as do byAttribution := byAttribution.alter a fun is? => some ((is?.getD #[]).push ids[q]!)
-  -- per command, the questions it asked and their local parts
+  -- per command, the questions it asked and their local parts, over the environment it started from; a command whose
+  -- environment holds the same constants and extension states as the previous one's shares its digests
   let entriesCache ← IO.mkRef {}
+  let mut last? : Option (Environment × PrefixDigests) := none
   let mut commands := #[]
   for cmd in cmds do
     let qs := ((byAttribution[cmd.idx.toUInt64 + 2]?).getD #[]).qsort (· < ·) |>.eraseReps
     let mut locals : Array (Nat × Digest) := #[]
     if let some cmdEnv := inputs.cmdEnvs[cmd.idx]? then
+      let same (e : Environment) := sameObject e.checked.get cmdEnv.checked.get &&
+        sameObject e.base.private.extensions cmdEnv.base.private.extensions
+      let memo ← IO.mkRef (last?.bind fun (e, d) => if same e then some d else none)
+      let digests : IO PrefixDigests := do
+        if let some d ← memo.get then return d
+        let d ← prefixDigests cmdEnv
+        memo.set (some d)
+        return d
       for i in qs do
-        if let some d ← localPart env cmdEnv cmd.idx questions[i]! entriesCache exts then
+        if let some d ← localPart cmdEnv cmd.idx questions[i]! digests entriesCache exts then
           if d != .absent then locals := locals.push (i, d)
+      if let some d ← memo.get then last? := some (cmdEnv, d)
     commands := commands.push { cmd with questions := qs, localAnswers := locals }
   let commandCount := cmds.size.toUInt64
   let unattributed := questions.filterMap fun q =>
