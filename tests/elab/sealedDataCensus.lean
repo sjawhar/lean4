@@ -316,10 +316,6 @@ def allowed : List (Name × String) := [
     a missed name reaches `.resolved` too, and a module that starts or stops declaring it fails the resolved check. \
     Tests: usageCutoffModules T48 (missed, then declared) and T48b (declared, then missed); removal control \
     module-declares-unrecorded"),
-  (`Lean.ModuleUsage.importedExported?, "records noteUsageHeaders and noteFoundAll through \
-    EnvironmentHeader.moduleData (ModuleUsage.lean)"),
-  (`Lean.ModuleUsage.importedPrivate?, "records noteUsageHeaders and noteFoundAll through \
-    EnvironmentHeader.moduleData (ModuleUsage.lean)"),
   -- builders and transformers: they read nothing out of the seal
   (`Lean.SealedData.mk, "seals a value, ConstTrie.lean:259-260"),
   (`Lean.finalizeImport, "the loader: seals the loaded module data (`moduleDataSealed := .mk moduleData`), Environment.lean:3503"),
@@ -460,11 +456,6 @@ def allowed : List (Name × String) := [
   (`Lean.writeModule, "writes the module's .olean files and returns IO Unit; mkIRData, which it calls, reads the \
     module's own IR entries (exportIREntries, a native alias of IR.exportIREntries), Environment.lean:2897"),
   -- the usage writer itself
-  (`Lean.ModuleUsage.writeUsage, "the usage writer: it returns `IO Unit` (ModuleUsage.lean:1566-1568), and its only \
-    outputs are the files it writes, `.resolved`, `.bodyreads` and `.usage` (ModuleUsage.lean:1624, 1675-1676), and \
-    with `part?` the module's part of its usage key and the compact record of its `.usage` (writeUsekeyPart), after \
-    it snapshots the recorded reads (ReadSnapshot.take, :1571). Reading such a file back at elaboration is outside the \
-    cutoff's guarantee, as `include_str` or reading an `.olean` directly is"),
   (`Lean.ModuleUsage.writeTrace, "the trace writer: it returns `IO Unit` and its only output is the `.qtrace` file \
     (Writer.lean:550-553); the trace and its answers stay inside it (traceOf is private), and the frontend calls it \
     after it takes the recorded reads (ReadSnapshot.take, Frontend.lean:587-588)"),

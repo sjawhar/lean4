@@ -106,3 +106,4 @@ D command 1: def d2 : Nat := C.hid
   const C.hid._unsafe_rec exact
 D command 2: 
 C.hid (a private body's lookup) through publicConst: false; C.pub (a public signature's lookup) through publicConst: true
+a constant a later command realizes has no local answer for an earlier command: true

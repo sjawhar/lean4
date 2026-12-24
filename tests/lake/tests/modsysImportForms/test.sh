@@ -29,9 +29,8 @@
 source ../common.sh
 
 ./clean.sh
-unset LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
-# Lake's own keys only: the usage cutoff off
-export LAKE_USAGE_CUTOFF=false LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
+# Lake's own keys, and the decision: each case's value comparison catches a stale keep
+export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 PYTHON=${PYTHON:-python3}
 mkdir work
 d=work/forms

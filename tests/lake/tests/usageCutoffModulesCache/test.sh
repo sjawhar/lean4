@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 source ../common.sh
-# The usage cutoff for `module` files with the artifact cache and with outputs rewritten behind Lake's back (the design's
+# The decision for `module` files with the artifact cache and with outputs rewritten behind Lake's back (the design's
 # T21 and T22). Each case runs in its own directory under `work/` and ends with one line `CASE NAME: PASS|FAIL`.
 # `./test.sh CASE...` runs only the cases listed.
 ./clean.sh
 mkdir -p work && cd work
-export LAKE_USAGE_CUTOFF=1 LAKE_USAGE_CUTOFF_TRACE=1
 OUT=.lake/build/lib/lean/T
 
 # joblog MOD [FILE] -- what a build's output (FILE, default `produced.out`) prints for MOD's job: its caption line
@@ -26,18 +25,20 @@ mkpkg() {
   printf 'module\npublic import T.M\npublic def n : Nat := u\n' > "$1/T/N.lean"
 }
 
-# T21. A miss by input hash restores a module file's compile from the usage index: tree f compiles N against M with
-# `t1 : 1 = 1`; tree t, with an empty build directory and `t1 : 2 = 2`, misses N's input hash, and the index offers f's
-# compile of N, whose check passes, since N does not read `t1`.
+# T21. A miss by input hash keeps a module file's compile from the usage store: tree f compiles N against M with
+# `t1 : 1 = 1`; tree t, with an empty build directory, `t1 : 2 = 2` and the same cache root, misses N's input hash, and
+# the store holds f's compile of N under N's compile identity (which holds no path), whose questions all hold, since N
+# does not read `t1`.
 case_t21_index() {
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true LAKE_CACHE_DIR="$PWD/t21.cache"
   mkpkg t21f '1 = 1'
   test_run -d t21f build
   mkpkg t21t '2 = 2'
-  lake_out -d t21t build -v
+  LAKE_USAGE_DECISIONS="$PWD/t21t.dec" lake_out -d t21t build -v
   match_text "Built T.M" produced.out
   no_match_text "Built T.N" produced.out
-  jobhas T.N "usage index: restored"
+  jobhas T.N "Kept T.N ("
+  usage_kept t21t.dec T.N
   test_cmd cmp t21f/$OUT/N.olean t21t/$OUT/N.olean
 }
 

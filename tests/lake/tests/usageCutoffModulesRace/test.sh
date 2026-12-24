@@ -1,22 +1,20 @@
 #!/usr/bin/env bash
 source ../common.sh
 
-# A composed closure with a `module` file below a row-checked plain intermediate (design R5.7). `P` and `X` are plain
-# files of workspace `a`; `X` imports `K`, a `module` file of the shared dependency `dep`, so `X`'s closure is checked
-# row by row and `P`'s is composed from `X`'s recorded closure. `X` records no closure edge to `K`, a `module` file.
-# While `a`'s build holds after deciding `X` (in `Hold`, whose closure has no `K`, so its own key is unaffected),
-# workspace `b` rebuilds `K` with an instance attribute on `l`, a declaration of `L`: an entry of a cross-module table
-# for another module's name (`Lean.ModuleUsage.digestedCrossTables`), no new code, so `K`'s table digest changes, `K`
-# has a valid new key, and `X`'s recorded closure still has `K`'s old tables. `P`, stale for an edit to `Slow` it does not read, must not be
-# kept on `X`'s stale closure: its own row of `K` pins `K`'s tables.
+# A `module` file of a shared dependency rewritten by another workspace's build while this build holds. `P` and `X` are
+# plain files of workspace `a`; `X` imports `K`, a `module` file of the shared dependency `dep`, so `K` is in `P`'s
+# closure. While `a`'s build holds (in `Hold`, which does not import `K`), workspace `b` rebuilds `K` with an instance
+# attribute on `l`, a declaration of `L`: an entry of a cross-module table for another module's name, no new code. `P`,
+# stale for an edit to `Slow` it does not read, is decided after that, and must not be kept on what this build's job for
+# `K` bound: `K`'s contribution record is no longer the one that job recorded (C5 step 3), so `P` compiles with rule
+# `binding`, naming `K`, against the `K` on disk.
 ./clean.sh
 mkdir work
 cd work
 
+# Each workspace's store in its own `.lake/cache`
 export LAKE_CACHE_DIR=
-export LAKE_ARTIFACT_CACHE=false LAKE_USAGE_CUTOFF=1
-# The `usage cutoff: decision ...` lines that the test matches (with `-v`)
-export LAKE_USAGE_CUTOFF_TRACE=1
+export LAKE_ARTIFACT_CACHE=false
 
 mkdir -p dep a/T b
 printf 'name = "shared"\n[[lean_lib]]\nname = "K"\n[[lean_lib]]\nname = "L"\n' > dep/lakefile.toml
@@ -32,8 +30,8 @@ printf 'import T.X\nimport T.Slow\nimport T.Hold\ndef p : Nat := x\n' > a/T/P.le
 
 # A line that holds the compile of the module it is in until the test creates `release`; the held compile writes
 # `release.waiting`. The runtime holds it (`hold_eval`), outside the compile's own observations, so that `Hold` keeps
-# its key and `P` compiles for `K`'s pins alone: a gate file that the compile polled or created itself would leave it
-# with none (`Lake.ModuleReads`)
+# its store entry and `P` compiles for `K`'s rewrite alone: a gate file that the compile polled or created itself would
+# leave it with none (`Lake.ModuleReads`)
 sync=$(mktemp -d /tmp/lake-modules-race.XXXXXX)
 export LAKE_TEST_HOLD_AFTER="lake-test-hold-release=$sync/release"
 waiter() { hold_eval release; }
@@ -46,12 +44,13 @@ write_slow 0
 touch "$sync/release"
 (cd a && test_run build T.P)
 (cd b && test_run build K)
-test_cmd usepack_has a/.lake/build/lib/lean/T/P.usepack k
+# `P` has an entry, so that only the rewrite below can make it compile
+usage_has_entry "$(usage_store a)" T.P
 
 # The race: an edit to `Slow` that `P` does not read makes `P` stale; while `Slow` holds the build, `b` rebuilds `K`.
 rm -f "$sync/release.waiting" "$sync/release"
 write_slow 1
-(cd a && "$LAKE" build -v T.P) > race.log 2>&1 &
+(cd a && LAKE_USAGE_DECISIONS="$PWD/../race.dec" "$LAKE" build -v T.P) > race.log 2>&1 &
 pid=$!
 for _ in $(seq 600); do
   test -f "$sync/release.waiting" && break
@@ -66,5 +65,6 @@ cat race.log
 test_exp $rc = 0
 no_match_text "Replayed T.P" race.log
 match_text "Built T.P" race.log
-match_text "usage cutoff: decision T.P: compile: a \`module\` file of its closure changed" race.log
+usage_compiled race.dec T.P binding
+test_exp "$(usage_decision race.dec T.P provider)" = K
 rm -rf "$sync"

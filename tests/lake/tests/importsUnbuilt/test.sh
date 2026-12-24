@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 # An import that the header resolves through `LEAN_PATH` from a directory Lake does not build is not a file the
-# importer's key holds, so it leaves the importer with no key, with the usage cutoff on or off (LINUX-2693, layer 1):
-# the build warns, naming a file of that directory, and the importer compiles on every build, so it never replays a
-# stale value. The toolchain is keyed as a whole, by its identity: an import of it keeps the importer's key.
+# importer's key holds, so it leaves the importer with no key (LINUX-2693, layer 1): the build warns, naming a file of
+# that directory, and the importer compiles on every build, so it never replays a stale value. The toolchain is keyed
+# as a whole, by its identity: an import of it keeps the importer's key.
 #
 # Workspace `ws` requires the path package `vendor`, which declares no library: Lake adds its library directory to
 # `LEAN_PATH` but builds nothing there. `vendor/.lake/build/lib/lean/Vend.olean` is compiled by hand from
 # `def Vend.v : Nat := V` (a prebuilt library, as a vendored `.olean` directory is). `T.N` imports `Vend` and prints
 # `Vend.v`. State 0 has V = 1, state 1 V = 2 (only the prebuilt `.olean` changes). Cases:
-#   plain     usage cutoff off
-#   cutoff    usage cutoff on
+#   vendor    `T.N` imports `Vend`
 #   toolchain (control) `T.N` imports `Lean` and nothing else: its second build compiles nothing, and its read record
 #             names no file (`"files":[]`)
 # Each read case builds states 0 and 1 from scratch in trees of their own (the fresh values), then state 0 and state 1
@@ -22,7 +21,7 @@ source ../common.sh
 
 ./clean.sh
 mkdir -p work && cd work
-unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE
+unset LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
 
 # vend DIR V: the package `vendor` in DIR/vendor, with `Vend.olean` compiled by hand from `Vend.v := V`
@@ -46,21 +45,20 @@ ws() {
 }
 # (`common.sh` runs this script with `set -euo pipefail`: each lookup and build is guarded)
 value() { grep -oE 'value of N: [^ ]+' "$1" | tail -n 1 || true; }
-build() {  # build DIR OUT CUTOFF: prints the exit code of `lake build -v T.N` in DIR/ws
+build() {  # build DIR OUT: prints the exit code of `lake build -v T.N` in DIR/ws
   local rc=0
-  (cd "$1/ws" && LAKE_USAGE_CUTOFF=$3 "$LAKE" build -v T.N) > "$2" 2>&1 || rc=$?
+  (cd "$1/ws" && "$LAKE" build -v T.N) > "$2" 2>&1 || rc=$?
   echo "$rc"
 }
 
 results=()
-for c in plain cutoff; do
-  co=false; [ "$c" = cutoff ] && co=true
+for c in vendor; do
   rm -rf "$c-f0" "$c-f1" "$c"
-  vend "$c-f0" 1; ws "$c-f0" "$c"; rcf0=$(build "$c-f0" "$c-f0.out" false)
-  vend "$c-f1" 2; ws "$c-f1" "$c"; rcf1=$(build "$c-f1" "$c-f1.out" false)
-  vend "$c" 1; ws "$c" "$c"; rc0=$(build "$c" "$c-s0.out" "$co")
+  vend "$c-f0" 1; ws "$c-f0" "$c"; rcf0=$(build "$c-f0" "$c-f0.out")
+  vend "$c-f1" 2; ws "$c-f1" "$c"; rcf1=$(build "$c-f1" "$c-f1.out")
+  vend "$c" 1; ws "$c" "$c"; rc0=$(build "$c" "$c-s0.out")
   vend "$c" 2
-  rc1=$(build "$c" "$c-s1.out" "$co")
+  rc1=$(build "$c" "$c-s1.out")
   cat "$c-s1.out"
   f0=$(value "$c-f0.out"); f1=$(value "$c-f1.out"); s1=$(value "$c-s1.out"); rebuilt=no
   if grep -qE 'Built T\.N\b' "$c-s1.out"; then rebuilt=yes; fi
@@ -85,8 +83,8 @@ done
 
 c=toolchain
 rm -rf "$c"; vend "$c" 1; ws "$c" "$c"
-rc0=$(build "$c" "$c-s0.out" false)
-rc1=$(build "$c" "$c-s1.out" false)
+rc0=$(build "$c" "$c-s0.out")
+rc1=$(build "$c" "$c-s1.out")
 cat "$c-s0.out" "$c-s1.out"
 record="$c/ws/.lake/build/lib/lean/T/N.reads.json"
 # Every compile writes its verdict; the control's is known, with no first observation

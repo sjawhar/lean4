@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# IdentityRedTeam's external-writer import identity matrix (LINUX-2693, Verification v44's c-seal): 366 cases, each a
+# IdentityRedTeam's external-writer import identity matrix (LINUX-2693, Verification v44's c-seal): 183 cases, each a
 # writer that changes an import artifact or a module's own output at one point of a build (`harness.py`), with the
-# artifact cache off, restoring and direct, and the usage cutoff off and on. `judge.py` judges the results against the
+# artifact cache off, restoring and direct; every build decides through the usage store. `judge.py` judges the results against the
 # class report v3 gave each case at f5b06938e65e (`expected.tsv`): every `Defect` and `NO GAP` case must be NO GAP,
 # a GAP is allowed only in a `Boundary 2` case (an in-place edit while a compile reads the file), and none may be
 # INVALID (each case's own control, a fresh build, must behave as the harness requires). Before judging, the judge's
@@ -22,16 +22,12 @@ if [ -n "${CASES:-}" ]; then
 fi
 pids=()
 for cache in off restore direct; do
-  for cutoff in 0 1; do
-    IDENTITY_SHARD=$cache-$cutoff python3 harness.py > work/$cache-$cutoff.log 2>&1 &
-    pids+=("$!")
-  done
+  IDENTITY_SHARD=$cache python3 harness.py > work/$cache.log 2>&1 &
+  pids+=("$!")
 done
 # Each shard exits 1 when one of its cases is not NO GAP, which a Boundary 2 case may be: the judge decides
 for pid in "${pids[@]}"; do wait "$pid" || true; done
-for cache in off restore direct; do
-  for cutoff in 0 1; do cat work/$cache-$cutoff.log; done
-done > work/all.log
+for cache in off restore direct; do cat work/$cache.log; done > work/all.log
 cat work/all.log
 python3 judge.py --self-test work/all.log
 python3 judge.py work/all.log

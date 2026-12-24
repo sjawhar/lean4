@@ -78,6 +78,14 @@ uf_expect_field() {
   if [ "$got" = "$3" ]; then echo "EXPECT ok: $1@$uf_cur $2=$3"; else uf_fail "EXPECT $1@$uf_cur $2=$3: got $got"; fi
 }
 
+# uf_expect_log LABEL ERE: the log of build LABEL holds a line that matches the POSIX ERE, such as the error a build
+# that must fail fails with.
+uf_expect_log() {
+  local line
+  if line=$(grep -m1 -E -- "$2" "$UF_OUT.$1.log"); then echo "EXPECT ok: log $1 /$2/: $line"
+  else uf_fail "EXPECT log $1 /$2/: no line matches"; fi
+}
+
 # uf_ctl ENABLED GENERATION: the local store's `ctl/cutoff`.
 uf_ctl() {
   local out
@@ -255,12 +263,13 @@ uf_obs_check() {
   done
 }
 
-# Runs case `$1`. Returns 0 when every check passes, 2 when state 0 does not build and 1 otherwise.
+# Runs case `$1`. Returns 0 when every check passes, 2 when state 0 does not build (or, with `CASE_s0fails=1`, builds)
+# and 1 otherwise.
 run_case() {
   local c=$1 rc last=1 lastrc
   export UF_CASE=$c UF_DIR=$uf_work/$c UF_OUT=$uf_work/$c UF_CACHE=$uf_work/$c.cache
   export UF_STORE=$UF_CACHE/usage/v1
-  local obs_var="${c}_obs" fails_var="${c}_buildfails"
+  local obs_var="${c}_obs" fails_var="${c}_buildfails" s0fails_var="${c}_s0fails"
   UF_OBS=${!obs_var:-}
   echo "=== $c"
   mkdir -p "$UF_DIR"
@@ -269,9 +278,18 @@ run_case() {
   if [[ " $s5a_keep_cases " == *" $c "* ]]; then
     echo "TAG s5a-keep: this case's keep needs index precision (S5a); S1 requires the compile it checks"
   fi
+  if ! (cd "$UF_DIR" && "${c}_s0"); then
+    echo "FAILURE: $c: state 0's files could not be written"
+    return 2
+  fi
   rc=0
-  (cd "$UF_DIR" && "${c}_s0" && uf_lake 0) || rc=$?
-  if [ $rc != 0 ]; then
+  (cd "$UF_DIR" && uf_lake 0) || rc=$?
+  if [ "${!s0fails_var:-}" = 1 ]; then
+    if [ $rc = 0 ]; then
+      echo "FAILURE: $c: state 0 builds; the case requires its build to fail"
+      return 2
+    fi
+  elif [ $rc != 0 ]; then
     cat "$UF_OUT.0.log"
     echo "FAILURE: $c: state 0 does not build"
     return 2
@@ -353,13 +371,16 @@ run_case() {
   if [ -s "$UF_OUT.fails" ]; then
     echo "-- the builds of $c:"
     for l in $(seq 0 $last) clean; do
-      grep -E '(Built|Replayed|Kept|Compiling|error)' "$UF_OUT.$l.log" | sed "s/^/[$l] /" || true
+      grep -E '(Built|Replayed|Kept|Compiling|error|warning)' "$UF_OUT.$l.log" | sed "s/^/[$l] /" || true
     done
     return 1
   fi
 }
 
+# CASES: the cases to run, separated by spaces or commas (a value that `TEST_ENV` carries has no space); unset, this
+# slice's share of `all_cases`
 cases=${CASES:-}
+cases=${cases//,/ }
 if [ -z "$cases" ]; then
   i=0
   for c in $all_cases; do

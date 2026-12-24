@@ -44,11 +44,10 @@ def tree(path):
     (path / 'T/C.lean').write_text('import T.B\ndef c : Nat := b + 1\n')
 
 
-def environment(d, cache, cutoff):
+def environment(d, cache):
     env = dict(os.environ)
     env.update(LAKE_CACHE_DIR=str(d / 'cache'), LAKE_ARTIFACT_CACHE='false' if cache == 'off' else 'true',
-               LAKE_RESTORE_ARTIFACTS='true' if cache == 'restore' else 'false',
-               LAKE_USAGE_CUTOFF=str(cutoff))
+               LAKE_RESTORE_ARTIFACTS='true' if cache == 'restore' else 'false')
     for key in ('LD_PRELOAD', 'LAKE_TEST_HOLD_AFTER', 'LAKE_TEST_HOLD_DIR', 'LAKE_REMOTE_EXEC', 'LAKE_REMOTE_CACHE'):
         env.pop(key, None)
     return env
@@ -123,7 +122,8 @@ def cold_semantic(d, x):
     tree(fresh)
     for src in (x / 'T').glob('*.lean'):
         shutil.copyfile(src, fresh / 'T' / src.name)
-    return run([LAKE, 'build', '-v', 'T.C'], fresh, environment(d, 'off', 0), d / 'cold.log')
+    # a cache and usage store of its own, so that the control compiles from source and keeps nothing of x's
+    return run([LAKE, 'build', '-v', 'T.C'], fresh, environment(d / 'cold-env', 'off'), d / 'cold.log')
 
 
 
@@ -133,10 +133,10 @@ def emit(row):
     print('IDENTITY-RESULT ' + json.dumps(row, sort_keys=True), flush=True)
 
 
-def case(name, timing, op, cache, cutoff):
+def case(name, timing, op, cache):
     if SELECT and name not in SELECT:
         return
-    if SHARD and SHARD != f'{cache}-{cutoff}':
+    if SHARD and SHARD != cache:
         return
     d = WORK / name
     d.mkdir()
@@ -149,11 +149,11 @@ def case(name, timing, op, cache, cutoff):
         (x / 'T/B.lean').unlink()
         (x / 'lakefile.toml').write_text('name = "app"\n[[require]]\nname = "t"\npath = "../dep"\n[[lean_lib]]\nname = "Consumer"\nroots = ["T.C"]\n')
     imported_tree = d / 'dep' if dependency else x
-    env = environment(d, cache, cutoff)
+    env = environment(d, cache)
     if name.startswith('coarse-'):
         env.update(LD_PRELOAD=str(WORK / 'gate.so'), IDENTITY_COARSE_SUFFIX='T/B.olean',
                    LAKE_LEAN_ENV='LD_PRELOAD,IDENTITY_COARSE_SUFFIX')
-    row = dict(name=name, timing=timing, operation=op, cache=cache, cutoff=cutoff, control=CONTROL)
+    row = dict(name=name, timing=timing, operation=op, cache=cache, control=CONTROL)
     proc = None
     handle = None
     gate = d / 'gate'
@@ -166,7 +166,7 @@ def case(name, timing, op, cache, cutoff):
             y = d / 'semantic-source'
             tree(y)
             (y / 'T/B.lean').write_text('import T.A\ndef b : Nat := 7\n')
-            other = run([LAKE, 'build', 'T.B'], y, environment(d, 'off', cutoff), d / 'semantic-build.log')
+            other = run([LAKE, 'build', 'T.B'], y, environment(d, 'off'), d / 'semantic-build.log')
             if other.returncode:
                 raise RuntimeError('alternate semantic import failed: ' + other.stdout)
             (d / 'semantic.olean').write_bytes((y / OUT / 'B.olean').read_bytes())
@@ -189,7 +189,7 @@ def case(name, timing, op, cache, cutoff):
             if name.startswith('shared-'):
                 y = d / 'y'
                 tree(y)
-                writer = run([LAKE, 'build', 'T.B'], y, environment(d, 'restore', cutoff), d / 'writer.log')
+                writer = run([LAKE, 'build', 'T.B'], y, environment(d, 'restore'), d / 'writer.log')
                 if writer.returncode:
                     raise RuntimeError('second tree failed: ' + writer.stdout)
                 other = y / OUT / 'B.olean'
@@ -277,7 +277,7 @@ def case(name, timing, op, cache, cutoff):
             await_file(waiting, proc)
             row['gate'] = waiting.read_text()
             row['mutation'] = mutate(target, op, d)
-        actual = run(['lean', '--run', str(ROOT / 'Hash.lean'), str(target)], ROOT, environment(d, cache, cutoff))
+        actual = run(['lean', '--run', str(ROOT / 'Hash.lean'), str(target)], ROOT, environment(d, cache))
         if actual.returncode:
             raise RuntimeError('hash oracle failed: ' + actual.stdout)
         row['actual_hash'] = actual.stdout.strip()
@@ -288,13 +288,13 @@ def case(name, timing, op, cache, cutoff):
             injected = bytearray((d / 'semantic.olean').read_bytes() if op == 'semantic' else target.read_bytes())
             os.chmod(target, 0o644)
             target.write_bytes(injected)
-            control_hash = run(['lean', '--run', str(ROOT / 'Hash.lean'), str(target)], ROOT, environment(d, cache, cutoff))
+            control_hash = run(['lean', '--run', str(ROOT / 'Hash.lean'), str(target)], ROOT, environment(d, cache))
             if control_hash.returncode:
                 raise RuntimeError('positive-control hash failed')
             if control_hash.stdout.strip() == keyed_hash:
                 injected[39] ^= 1
                 target.write_bytes(injected)
-                control_hash = run(['lean', '--run', str(ROOT / 'Hash.lean'), str(target)], ROOT, environment(d, cache, cutoff))
+                control_hash = run(['lean', '--run', str(ROOT / 'Hash.lean'), str(target)], ROOT, environment(d, cache))
             if control_hash.returncode or control_hash.stdout.strip() == keyed_hash:
                 raise RuntimeError('positive-control injection did not make a mismatching import')
             row['positive_control_injection'] = True
@@ -318,7 +318,8 @@ def case(name, timing, op, cache, cutoff):
         row['compile_rc'] = rc
         race = (d / 'race.log').read_text()
         row['race_log'] = race
-        row['built_import_from_source'] = bool(re.search(r'\bBuilt T\.B(?:\s|\(|$)', race))
+        # T.B compiled from source, or kept from the usage store (which restores the entry's bytes, checked)
+        row['built_import_from_source'] = bool(re.search(r'\b(Built T\.B(?:\s|\(|$)|Kept T\.B \()', race))
         if op == 'semantic':
             cold = cold_semantic(d, x)
             row['cold_rc'] = cold.returncode
@@ -342,7 +343,7 @@ def case(name, timing, op, cache, cutoff):
         row['module_trace'] = json.loads((x / OUT / 'C.trace').read_text())
         reads = json.loads((x / OUT / 'C.reads.json').read_text())
         row['reads'] = reads
-        row['has_usage_key'] = (x / OUT / 'C.usekey').exists()
+        row['usage_store_files'] = sum(1 for p in (d / 'cache' / 'usage').rglob('*') if p.is_file())
         row['bytes_changed'] = row['mutation']['different']
         expected_mutation = op not in ('touch', 'chmod', 'churn')
         if expected_mutation != row['bytes_changed']:
@@ -354,14 +355,14 @@ def case(name, timing, op, cache, cutoff):
             row['semantic_stale_success'] = True
             row['verdict'] = 'GAP'
             row['gap_reason'] = 'at-rest import was not repaired: successful build differs from fresh source build'
-            repeated = run([LAKE, 'build', '-v', 'T.C'], x, environment(d, cache, cutoff), d / 'unrepaired-next.log')
+            repeated = run([LAKE, 'build', '-v', 'T.C'], x, environment(d, cache), d / 'unrepaired-next.log')
             row['unrepaired_next_rc'] = repeated.returncode
             row['unrepaired_next_log'] = repeated.stdout
         if name.startswith('own-output-') and not row['built_import_from_source']:
             row['verdict'] = 'GAP'
             row['own_output_replayed'] = True
         if name.startswith('promise-'):
-            later = run([LAKE, 'build', '-v', 'T.C'], x, environment(d, cache, cutoff), d / 'unrestored-next.log')
+            later = run([LAKE, 'build', '-v', 'T.C'], x, environment(d, cache), d / 'unrestored-next.log')
             row['unrestored_next_rc'] = later.returncode
             row['unrestored_next_log'] = later.stdout
             if not later.returncode:
@@ -369,7 +370,7 @@ def case(name, timing, op, cache, cutoff):
                 paths2 = list((d / 'cache').rglob(key2 + '.olean')) if cache == 'direct' else [b]
                 if len(paths2) != 1:
                     raise RuntimeError('next build has no unique import artifact')
-                actual2 = run(['lean', '--run', str(ROOT / 'Hash.lean'), str(paths2[0])], ROOT, environment(d, cache, cutoff))
+                actual2 = run(['lean', '--run', str(ROOT / 'Hash.lean'), str(paths2[0])], ROOT, environment(d, cache))
                 if actual2.returncode:
                     raise RuntimeError('next build hash oracle failed')
                 reads2 = json.loads((x / OUT / 'C.reads.json').read_text())
@@ -382,7 +383,7 @@ def case(name, timing, op, cache, cutoff):
         if (reads['known'] and row['mismatch']) or op == 'semantic':
             os.chmod(b, 0o644)
             b.write_bytes(restore_bytes)
-            next_env = environment(d, cache, cutoff)
+            next_env = environment(d, cache)
             if name.startswith('coarse-'):
                 next_env.update({k: env[k] for k in ('LD_PRELOAD', 'IDENTITY_COARSE_SUFFIX', 'LAKE_LEAN_ENV')})
             next_build = run([LAKE, 'build', '-v', 'T.C'], x, next_env, d / 'next.log')
@@ -411,16 +412,16 @@ def case(name, timing, op, cache, cutoff):
     emit(row)
 
 
-def own_same_case(cutoff):
-    name = f'own-output-same-semantics-off-{cutoff}'
-    if (SELECT and name not in SELECT) or (SHARD and SHARD != f'off-{cutoff}'):
+def own_same_case():
+    name = 'own-output-same-semantics-off'
+    if (SELECT and name not in SELECT) or (SHARD and SHARD != 'off'):
         return
     d = WORK / name
     d.mkdir()
     x = d / 'x'
     tree(x)
-    env = environment(d, 'off', cutoff)
-    row = dict(name=name, timing='own-output-idle', operation='putback', cache='off', cutoff=cutoff,
+    env = environment(d, 'off')
+    row = dict(name=name, timing='own-output-idle', operation='putback', cache='off',
                control=CONTROL, target='T.B')
     try:
         seed = run([LAKE, 'build', 'T.B'], x, env, d / 'seed.log')
@@ -435,13 +436,14 @@ def own_same_case(cutoff):
         row['race_log'] = replay.stdout
         if replay.returncode:
             raise RuntimeError('same-semantics own-output build failed: ' + replay.stdout)
-        row['compiled_output'] = bool(re.search(r'\bBuilt T\.B(?:\s|\(|$)', replay.stdout))
+        # compiled, or kept from the usage store with the entry's bytes: either way not the rewritten bytes replayed
+        row['compiled_output'] = bool(re.search(r'\b(Built T\.B(?:\s|\(|$)|Kept T\.B \()', replay.stdout))
         row['verdict'] = 'NO GAP' if row['compiled_output'] else 'GAP'
         row['classification'] = 'protected' if row['compiled_output'] else 'implementation'
         row['gap_reason'] = '' if row['compiled_output'] else 'rewritten own output was replayed, not compiled'
         fresh = d / 'cold-source'
         tree(fresh)
-        cold = run([LAKE, 'build', '-v', 'T.B'], fresh, environment(d, 'off', cutoff), d / 'cold.log')
+        cold = run([LAKE, 'build', '-v', 'T.B'], fresh, environment(d / 'cold-env', 'off'), d / 'cold.log')
         row['cold_rc'] = cold.returncode
         row['cold_log'] = cold.stdout
         row['cold_compiled_output'] = bool(re.search(r'\bBuilt T\.B(?:\s|\(|$)', cold.stdout))
@@ -455,46 +457,45 @@ def own_same_case(cutoff):
 
 ops = ('cp', 'cp-p', 'putback', 'rename', 'hardlink', 'size', 'touch', 'chmod', 'churn')
 for cache in ('off', 'restore', 'direct'):
-    for cutoff in (0, 1):
-        for timing in ('idle', 'before', 'open'):
-            for op in ops:
-                # Atomic replacement after open changes the pathname, not the opened object: no mismatching bytes.
-                if timing == 'open' and op in ('rename', 'hardlink'):
-                    continue
-                case(f'{timing}-{op}-{cache}-{cutoff}', timing, op, cache, cutoff)
-        case(f'bounce-putback-{cache}-{cutoff}', 'bounce', 'putback', cache, cutoff)
-        for timing in ('publish-before', 'publish-after', 'save-chmod', 'save-link', 'save-link-after', 'restore', 'relink'):
-            if cache == 'off' and timing not in ('publish-before', 'publish-after'):
+    for timing in ('idle', 'before', 'open'):
+        for op in ops:
+            # Atomic replacement after open changes the pathname, not the opened object: no mismatching bytes.
+            if timing == 'open' and op in ('rename', 'hardlink'):
                 continue
-            if cache == 'direct' and timing in ('restore', 'relink'):
-                continue
-            case(f'{timing}-{cache}-{cutoff}', timing, 'putback', cache, cutoff)
-            if timing.startswith('publish') or timing == 'save-chmod':
-                case(f'{timing}-cp-{cache}-{cutoff}', timing, 'cp', cache, cutoff)
-        for timing in ('idle', 'before', 'publish-before', 'publish-after'):
-            case(f'semantic-{timing}-{cache}-{cutoff}', timing, 'semantic', cache, cutoff)
-        if cache != 'off':
-            for timing in ('save-chmod', 'save-link', 'restore', 'relink'):
-                if cache == 'restore' or timing.startswith('save'):
-                    case(f'semantic-{timing}-{cache}-{cutoff}', timing, 'semantic', cache, cutoff)
-        for timing in ('idle', 'before'):
-            for op in ('putback', 'rename', 'size', 'churn'):
-                if cache != 'off':
-                    case(f'shared-{timing}-{op}-{cache}-{cutoff}', timing, op, cache, cutoff)
-                case(f'dep-{timing}-{op}-{cache}-{cutoff}', timing, op, cache, cutoff)
-        for op in ('cp', 'rename', 'size'):
-            case(f'promise-before-{op}-{cache}-{cutoff}', 'before', op, cache, cutoff)
-        if cache != 'direct':
-            case(f'coarse-before-putback-{cache}-{cutoff}', 'before', 'putback', cache, cutoff)
-        if cache == 'restore':
-            for timing in ('restore', 'relink', 'save-link', 'save-link-after'):
-                for op in ('rename', 'size'):
-                    case(f'{timing}-{op}-{cache}-{cutoff}', timing, op, cache, cutoff)
-            for op in ('cp', 'putback', 'size', 'semantic'):
-                case(f'copy-restore-{op}-{cache}-{cutoff}', 'copy-restore', op, cache, cutoff)
-        if cache == 'off':
-            case(f'own-output-semantic-off-{cutoff}', 'idle', 'semantic', cache, cutoff)
-            own_same_case(cutoff)
+            case(f'{timing}-{op}-{cache}', timing, op, cache)
+    case(f'bounce-putback-{cache}', 'bounce', 'putback', cache)
+    for timing in ('publish-before', 'publish-after', 'save-chmod', 'save-link', 'save-link-after', 'restore', 'relink'):
+        if cache == 'off' and timing not in ('publish-before', 'publish-after'):
+            continue
+        if cache == 'direct' and timing in ('restore', 'relink'):
+            continue
+        case(f'{timing}-{cache}', timing, 'putback', cache)
+        if timing.startswith('publish') or timing == 'save-chmod':
+            case(f'{timing}-cp-{cache}', timing, 'cp', cache)
+    for timing in ('idle', 'before', 'publish-before', 'publish-after'):
+        case(f'semantic-{timing}-{cache}', timing, 'semantic', cache)
+    if cache != 'off':
+        for timing in ('save-chmod', 'save-link', 'restore', 'relink'):
+            if cache == 'restore' or timing.startswith('save'):
+                case(f'semantic-{timing}-{cache}', timing, 'semantic', cache)
+    for timing in ('idle', 'before'):
+        for op in ('putback', 'rename', 'size', 'churn'):
+            if cache != 'off':
+                case(f'shared-{timing}-{op}-{cache}', timing, op, cache)
+            case(f'dep-{timing}-{op}-{cache}', timing, op, cache)
+    for op in ('cp', 'rename', 'size'):
+        case(f'promise-before-{op}-{cache}', 'before', op, cache)
+    if cache != 'direct':
+        case(f'coarse-before-putback-{cache}', 'before', 'putback', cache)
+    if cache == 'restore':
+        for timing in ('restore', 'relink', 'save-link', 'save-link-after'):
+            for op in ('rename', 'size'):
+                case(f'{timing}-{op}-{cache}', timing, op, cache)
+        for op in ('cp', 'putback', 'size', 'semantic'):
+            case(f'copy-restore-{op}-{cache}', 'copy-restore', op, cache)
+    if cache == 'off':
+        case('own-output-semantic-off', 'idle', 'semantic', cache)
+        own_same_case()
 if not ROWS:
     raise SystemExit('INVALID: no cases selected')
 print('IDENTITY-SUMMARY ' + json.dumps({v: sum(r['verdict'] == v for r in ROWS) for v in ('GAP', 'NO GAP', 'INVALID')}), flush=True)

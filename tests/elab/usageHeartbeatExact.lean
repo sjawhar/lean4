@@ -3,7 +3,8 @@ import Lean
 /-!
 Usage recording leaves each command's heartbeats as they are (LINUX-2693's heartbeat-equality case, LINUX-4034's
 c-heartbeats). Each file of `files` is compiled with `LEAN_HEARTBEAT_REPORT=1` and `-DElab.async=false`, three times
-with usage recording off and three times with it on (`--usage`). For every command whose `.hbreport` row is the same
+with usage recording off and three times with it on (the question-trace flags `--qtrace`, `--qcontrib`, `--qtimes`).
+For every command whose `.hbreport` row is the same
 in each side's three compiles, the two sides' rows must be the same; a row that differs there is compiled until each
 side has twelve compiles and judged as c-heartbeats judges it (`differing`), so a command with two values in repeated
 compiles cannot fail by landing on one value in each side's first three. Each of these files had commands that made
@@ -33,7 +34,7 @@ open Lean
 
 /-- Elab tests whose commands shifted with recording on, and whose commands are each the same in repeated compiles. -/
 def files : List String :=
-  ["simpAutoUnfold.lean", "unfoldr.lean", "simpSInt.lean", "instantiateMVarsShadow.lean", "moduleUsageResolved.lean"]
+  ["simpAutoUnfold.lean", "unfoldr.lean", "simpSInt.lean", "instantiateMVarsShadow.lean", "grind_11086.lean"]
 
 /-- The `.hbreport` rows of one compile of `file`, by `line:column name`: the heartbeats used at its tightest check;
 `env` adds environment variables. -/
@@ -41,7 +42,8 @@ def rows (file : String) (usage : Bool) (env : Array (String × Option String) :
     IO (Std.HashMap String Nat) := IO.FS.withTempDir fun dir => do
   let args := #["--root=..", "-DprintMessageEndPos=true", "-Dlinter.all=false", "-DElab.inServer=true",
     "-Dcompiler.postponeCompile=false", "-DElab.async=false", "-o", (dir / "M.olean").toString] ++
-    (if usage then #[s!"--usage={dir / "M.usage"}"] else #[]) ++ #[file]
+    (if usage then #[s!"--qtrace={dir / "M.qtrace"}", s!"--qcontrib={dir / "M.qcontrib"}",
+      s!"--qtimes={dir / "M.qtimes"}", s!"--qtrace-identity={String.mk (List.replicate 64 '0')}"] else #[]) ++ #[file]
   let out ← IO.Process.output { cmd := "lean", args, env := #[("LEAN_HEARTBEAT_REPORT", some "1")] ++ env }
   unless out.exitCode == 0 do
     throw <| IO.userError s!"lean {file} failed ({out.exitCode}):\n{out.stdout}\n{out.stderr}"

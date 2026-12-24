@@ -151,13 +151,22 @@ nc_ffi_call_check() { uf_expect M compile; }
 nc_ffi_call_obs=M
 
 # The export alias with its provider in the closure: S's exported body: M compiles. The same alias with its provider
-# only in Q, outside MX's closure: MX's compile-time call fails with an unresolved symbol, as in a clean build, so
-# nothing is kept.
+# only in Q, outside MX's closure: MX's compile-time call fails with an unresolved symbol at both states, as in a clean
+# build, so nothing is kept: state 0 fails, and state 1 edits Q, the provider, and fails again with no entry of MX to
+# keep.
 nc_alias_s_s0() { nc_files; }
 nc_alias_s_s1() { nc_s 3; }
 nc_alias_s_check() { uf_expect M compile; }
 nc_alias_s_obs=M
-nc_alias_outside_s0() { nc_files; }
-nc_alias_outside_s1() { nc_mx '#eval qTriple 3'; }
-nc_alias_outside_check() { uf_expect MX notkeep; }
+nc_alias_outside_s0() { nc_files; nc_mx '#eval qTriple 3'; }
+nc_alias_outside_s1() { nc_q 2 90; }
+nc_alias_outside_check() {
+  local l
+  for l in 0 1; do
+    uf_at $l
+    uf_expect MX compile no-entry
+    uf_expect_log $l 'undefined symbol: q_triple'
+  done
+}
+nc_alias_outside_s0fails=1
 nc_alias_outside_buildfails=1

@@ -3,8 +3,8 @@
 
 Removing the leading `./` from Lake's compiler argument makes the second parent
 of T/Root.lean empty; the compile then tries /data.txt instead of ./data.txt.
-Exercise root and dependency packages, local and service builds, and both cutoff
-settings. Independent local builds also compare keys and output bytes.
+Exercise root and dependency packages, and local and service builds. Independent
+local builds also compare keys and output bytes.
 """
 import json
 import os
@@ -16,7 +16,7 @@ import tempfile
 ROOT = Path(tempfile.mkdtemp(prefix="work-", dir=Path.cwd()))
 LAKE = shlex.split(os.environ.get("LAKE", "lake"))
 ENV = os.environ.copy()
-for name in ("LAKE_REMOTE_EXEC", "LAKE_REMOTE_CACHE", "LAKE_USAGE_CUTOFF_KEEP", "LAKE_LEAN_ENV"):
+for name in ("LAKE_REMOTE_EXEC", "LAKE_REMOTE_CACHE", "LAKE_LEAN_ENV"):
     ENV.pop(name, None)
 ENV.update(LAKE_ARTIFACT_CACHE="false", LAKE_RESTORE_ARTIFACTS="false", LAKE_CACHE_DIR="")
 SOURCE = '''import Lean
@@ -55,8 +55,8 @@ def workspace(path):
         f.write('\n[[require]]\nname = "deppkg"\npath = "dep"\n')
 
 
-def build(path, way, cutoff, label):
-    env = ENV | {"LAKE_USAGE_CUTOFF": str(cutoff).lower()}
+def build(path, way, label):
+    env = dict(ENV)
     if way == "service":
         env.update(LAKE_REMOTE_EXEC="grpc://fake:1",
                    LAKE_REMOTE_EXEC_CLIENT=str(Path("../remoteExec/fake_lean_remote.py").resolve()),
@@ -88,28 +88,28 @@ def build(path, way, cutoff, label):
 
 
 results = []
-for cutoff in (False, True):
-    for way in ("local", "service"):
-        label = f"{way}-{'cutoff' if cutoff else 'plain'}"
-        a = ROOT / label / "a"
-        workspace(a)
-        ok = build(a, way, cutoff, label)
-        results.append(ok)
-        if way != "local" or not ok:
-            continue
-        b = ROOT / label / "deeper" / "b"
-        workspace(b)
-        ok = build(b, way, cutoff, label + "-copy")
-        results.append(ok)
-        if not ok:
-            continue
-        for rel in (Path(".lake/build/lib/lean/T/Root"), Path("dep/.lake/build/lib/lean/D/Root")):
-            ta, tb = (json.loads((p / rel.with_suffix(".trace")).read_text()) for p in (a, b))
-            for key in ("depHash", "localHash"):
-                assert ta.get(key) and ta[key] == tb.get(key), (label, rel, key, ta, tb)
-                print(f"LAYER1-KEY[{label}/{rel}/{key}]: {ta[key]} == {tb[key]}", flush=True)
-            for ext in (".olean", ".ilean"):
-                assert (a / rel.with_suffix(ext)).read_bytes() == (b / rel.with_suffix(ext)).read_bytes(), (label, rel, ext)
-        print(f"LAYER1-LOCATION[{label}]: identical keys, .olean and .ilean at {a} and {b}", flush=True)
+for way in ("local", "service"):
+    label = way
+    a = ROOT / label / "a"
+    workspace(a)
+    ok = build(a, way, label)
+    results.append(ok)
+    if way != "local" or not ok:
+        continue
+    # a second workspace at another depth, with its own usage store (`LAKE_CACHE_DIR` empty), compiles the same files
+    b = ROOT / label / "deeper" / "b"
+    workspace(b)
+    ok = build(b, way, label + "-copy")
+    results.append(ok)
+    if not ok:
+        continue
+    for rel in (Path(".lake/build/lib/lean/T/Root"), Path("dep/.lake/build/lib/lean/D/Root")):
+        ta, tb = (json.loads((p / rel.with_suffix(".trace")).read_text()) for p in (a, b))
+        for key in ("depHash", "localHash"):
+            assert ta.get(key) and ta[key] == tb.get(key), (label, rel, key, ta, tb)
+            print(f"LAYER1-KEY[{label}/{rel}/{key}]: {ta[key]} == {tb[key]}", flush=True)
+        for ext in (".olean", ".ilean"):
+            assert (a / rel.with_suffix(ext)).read_bytes() == (b / rel.with_suffix(ext)).read_bytes(), (label, rel, ext)
+    print(f"LAYER1-LOCATION[{label}]: identical keys, .olean and .ilean at {a} and {b}", flush=True)
 print(f"LAYER1-SUMMARY: compileSourceRoot {sum(results)}/{len(results)} passed", flush=True)
 raise SystemExit(0 if results and all(results) else 1)

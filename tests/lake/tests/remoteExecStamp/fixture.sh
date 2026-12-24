@@ -1,6 +1,6 @@
 # Shared fixture of remoteExecStamp and remoteExecStampSound, which source it from their own directory: service mode
 # against the fake service (../remoteExec/fake_lean_remote.py), with the artifact cache written and every artifact
-# restored, the usage cutoff off unless a case sets it, and the package `T`, whose `T.B` imports `T.A`.
+# restored, and the package `T`, whose `T.B` imports `T.A`.
 HERE=$PWD
 W="$HERE/work"
 OUT=.lake/build/lib/lean/T
@@ -14,15 +14,14 @@ for v in $(compgen -e); do
   case $v in FAKE_*) unset "$v" ;; esac
 done
 unset v
-unset LAKE_REMOTE_EXEC_LOG LAKE_REMOTE_EXEC_SKIP_CACHE
-unset LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
-unset LAKE_REMOTE_CACHE LAKE_REMOTE_CACHE_QUEUE LAKE_REMOTE_CACHE_ALIASES
+unset LAKE_REMOTE_EXEC_LOG LAKE_REMOTE_EXEC_SKIP_CACHE LAKE_USAGE_DECISIONS
+unset LAKE_REMOTE_CACHE LAKE_REMOTE_CACHE_QUEUE
 export LAKE_REMOTE_EXEC=grpc://fake:1
 export LAKE_REMOTE_EXEC_CLIENT="$HERE/../remoteExec/fake_lean_remote.py"
 export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
 LAKE_REMOTE_EXEC_SYSROOT=$(lean --print-prefix)
 export LAKE_REMOTE_EXEC_SYSROOT
-export LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true LAKE_USAGE_CUTOFF=0
+export LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 
 # write_a DIR S: DIR's `T/A.lean`, with `T.A`'s string `s` S
 write_a() {
@@ -39,13 +38,14 @@ make_tree() {
 }
 
 # build LABEL TREE [ARGS...]: `lake build T.B ARGS` in TREE, with the fake's requests in $W/LABEL.requests, Lake's
-# lines in $W/LABEL.jsonl and its output in $W/LABEL.out; returns Lake's exit status
+# lines in $W/LABEL.jsonl, its decision records in $W/LABEL.decisions.jsonl and its output in $W/LABEL.out; returns
+# Lake's exit status
 build() {
   local label=$1 tree=$2 status=0
   shift 2
-  rm -f "$W/$label.requests" "$W/$label.requests.actions" "$W/$label.jsonl"
+  rm -f "$W/$label.requests" "$W/$label.requests.actions" "$W/$label.jsonl" "$W/$label.decisions.jsonl"
   echo '$' lake -d "$tree" build T.B "$@"
-  FAKE_LOG="$W/$label.requests" LAKE_REMOTE_EXEC_LOG="$W/$label.jsonl" \
+  FAKE_LOG="$W/$label.requests" LAKE_REMOTE_EXEC_LOG="$W/$label.jsonl" LAKE_USAGE_DECISIONS="$W/$label.decisions.jsonl" \
     "$LAKE" -d "$tree" build T.B "$@" > "$W/$label.out" 2>&1 || status=$?
   cat "$W/$label.out"
   return "$status"

@@ -575,7 +575,11 @@ endif()
 # flags for user binaries = flags for toolchain binaries + Lake (and deps)
 set(LEANC_STATIC_LINKER_FLAGS " ${TOOLCHAIN_STATIC_LINKER_FLAGS} -lLake -lLeanExport")
 if(CMAKE_SYSTEM_NAME MATCHES "Linux")
-  set(LEANC_SHARED_LINKER_FLAGS " ${TOOLCHAIN_SHARED_LINKER_FLAGS} -Wl,--as-needed -lLake_shared -Wl,--no-as-needed")
+  # `--as-needed` stays on for the libraries `LEAN_EXTRA_LINKER_FLAGS` names after these flags (GMP, libuv, OpenSSL,
+  # libm): a user shared library, such as a module's, gets the Lean runtime from the process that loads it, so it names
+  # one of them only where its own code calls it. Named anyway, a library that `lean` does not load itself (libssl)
+  # would be mapped by loading the module's library, a host file that no compile key binds.
+  set(LEANC_SHARED_LINKER_FLAGS " ${TOOLCHAIN_SHARED_LINKER_FLAGS} -Wl,--as-needed -lLake_shared")
 else()
   set(LEANC_SHARED_LINKER_FLAGS " ${TOOLCHAIN_SHARED_LINKER_FLAGS} -lLake_shared")
 endif()
@@ -1267,7 +1271,6 @@ install(
   PATTERN "*.rsp" EXCLUDE
   PATTERN "*.filelist" EXCLUDE
   PATTERN "*.usage" EXCLUDE
-  PATTERN "*.usekey" EXCLUDE
   PATTERN "compiler-digest.verified" EXCLUDE
 )
 

@@ -164,7 +164,6 @@ static struct option g_long_options[] = {
     {"run",          no_argument,       0, 'r'},
     {"o",            optional_argument, 0, 'o'},
     {"i",            optional_argument, 0, 'i'},
-    {"usage",        required_argument, 0, 'U'},
     {"reads",        required_argument, 0, 'K'},
     {"reads-handed", no_argument,       0, 'X'},
     {"stdin",        no_argument,       0, 'I'},
@@ -201,9 +200,7 @@ static struct option g_long_options[] = {
     {"compiler-digest", no_argument,    0, 'F'},
     {"verify-toolchain", no_argument,   0, 'Q'},
     {"runtime-digest", no_argument,     0, 'G'},
-    {"usekey",       required_argument, 0, 'k'},
-    {"usage-compact", required_argument, 0, 'y'},
-    {"usekey-views", required_argument, 0, 'w'},
+    {"usage-slices", no_argument,       0, 'k'},
     {"qtrace",       required_argument, 0, 'm'},
     {"qcontrib",     required_argument, 0, 'n'},
     {"qtimes",       required_argument, 0, 'z'},
@@ -216,7 +213,7 @@ static struct option g_long_options[] = {
 };
 
 static char const * g_opt_str =
-    "PdD:o:i:U:b:c:C:qgvVht:012j:012rR:M:012T:012ap:eE:Y:Z:H:"
+    "PdD:o:i:b:c:C:qgvVht:012j:012rR:M:012T:012ap:eE:Y:Z:H:"
 #if defined(LEAN_MULTI_THREAD)
     "s:012"
 #endif

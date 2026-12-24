@@ -25,7 +25,7 @@
 #   init        T.In imports T.Ii, whose `initialize` code searches the search path for `Zz.M`: NO KEY, else KEPT
 # r4: a tree of its own, with no `needs` (v5's service stages no declared input), whose artifacts are restored into the
 # build directory (without the restore, v5's service mode sends T.Q again after the change, so that its control shows
-# no stale keep). T.Q, with the usage cutoff on, prints the size of its import T.Qa's `.olean`, which it reads at
+# no stale keep). T.Q prints the size of its import T.Qa's `.olean`, which it reads at
 # compile time (seal-red R4). After the first build only T.Qa changes, by a definition that T.Q does not use, and the
 # next build runs. Rows:
 #   r4          T.Q is sent again and prints the size of T.Qa's new `.olean` (NO KEY); a kept T.Q replays the old
@@ -35,8 +35,8 @@
 # renamed: a tree of its own. T.Rn lists a directory it made with `IO.FS.createTempDir` after a writer outside the
 # compile renamed an entry into it (the runtime holds the compile between the two): NO KEY, else KEPT
 # hook: the hold hook changes a service request only when it is set (SAME, else DIFFERS).
-# A no-key row also requires that the module was sent again, that its warning names its path, that it has no usage key
-# (no `.usekey`, no part `k` in its pack) and that Lake's cache holds nothing of its outputs (else KEYED OR PUBLISHED).
+# A no-key row also requires that the module was sent again, that its warning names its path, that the usage store holds
+# no entry of it, and that Lake's cache holds nothing of its outputs (else KEYED OR PUBLISHED).
 # The script exits 0 when it ran a row, undeclared is NO GAP, the other no-key rows are NO KEY, the controls are KEPT
 # and the hook check is SAME.
 
@@ -49,11 +49,14 @@ export LAKE_ARTIFACT_CACHE=true
 want() { case " $CASES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 results=()
 
-# no_key_published_nothing TREE MOD: MOD has no usage key, and Lake's cache holds no file with the bytes of its `.olean`
+# no_key_published_nothing TREE MOD: the usage store has no entry of T.MOD, and Lake's cache (the store's blobs
+# included) holds no file with the bytes of its `.olean`
 no_key_published_nothing() {
-  local lib="$1/$OUT" f
-  if [ -e "$lib/$2.usekey" ]; then echo "USEKEY: $lib/$2.usekey exists"; return 1; fi
-  if usepack_has "$lib/$2.usepack" k; then echo "USEKEY: $lib/$2.usepack holds a key"; return 1; fi
+  local lib="$1/$OUT" f entries
+  if [ -d "$(usage_store)/idx" ]; then
+    entries=$(usage_entries "$(usage_store)" "T.$2") || { echo "$entries"; return 1; }
+    if [ -n "$entries" ]; then echo "ENTRY: the usage store holds entries of T.$2: $entries"; return 1; fi
+  fi
   [ -d "$LAKE_CACHE_DIR" ] || return 0
   while IFS= read -r -d '' f; do
     if cmp -s "$f" "$lib/$2.olean"; then echo "PUBLISHED: $f has the bytes of $2.olean"; return 1; fi

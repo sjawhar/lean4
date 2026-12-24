@@ -5,7 +5,7 @@
 # `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST` (recording kept on in the compile's arenas after a failed reservation) and
 # `LEAN_USAGE_HEAP_COMPILE_HEAP_TEST` (the recorders as before the heartbeat fix). `LEAN_USAGE_HEAP_RESERVE_TEST` only
 # forces a real reservation failure, whose outcome Lake never keys, and stays out of the key. Each switch gets a tree of
-# its own, built three times, with the usage cutoff off and on:
+# its own, built three times, with a usage store of its own (so that no row keeps from another row's entry):
 #   same-<switch>   built twice with the switch set: the second build compiles nothing (else COST: the switch's key is
 #                   unstable)
 #   unset-<switch>  then built with the switch unset: a keyed switch's build must compile T.A again (else GAP: outputs
@@ -43,8 +43,9 @@ row() {
     else results+=("unset-$name-$mode: NO GAP"); fi
   fi
 }
-for mode in plain cutoff; do
-  if [ $mode = plain ]; then export LAKE_USAGE_CUTOFF=0; else export LAKE_USAGE_CUTOFF=1; fi
+# `LAKE_CACHE_DIR` set and empty: each tree's store is its own (`.lake/cache`)
+export LAKE_CACHE_DIR=
+for mode in build; do
   row sealed keyed "" LEAN_USAGE_SEALED_DROP_TEST=lakeTestNoSuchReader
   row fallback keyed LEAN_USAGE_HEAP_RESERVE_TEST=$REFUSE LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST=1
   row compileheap keyed "" LEAN_USAGE_HEAP_COMPILE_HEAP_TEST=1

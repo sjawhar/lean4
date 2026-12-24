@@ -20,9 +20,9 @@ The identity of a built toolchain (`doc/dev/usage-trace.md`, C3), as the toolcha
   its SHA-256 after normalization if it is in the compiler's identity (else `null`) and its exact SHA-256.
 * `lib/lean/compiler-digest.verified`: this machine's stamp (device, inode, size, modification and status-change
   times) of every listed file and of the manifest, written by `verify` once each file's bytes matched the manifest's
-  exact SHA-256 (for a toolchain this user cannot write, in a directory of the caller's, `admitVerifying`). `admit`
-  compares the stamps: no write through the file system keeps all of them, so a file edited since is found without
-  reading any bytes.
+  exact SHA-256 and the files in the compiler's identity, normalized, gave the manifest's digest again (for a toolchain
+  this user cannot write, in a directory of the caller's, `admitVerifying`). `admit` compares the stamps: no write
+  through the file system keeps all of them, so a file edited since is found without reading any bytes.
 -/
 
 namespace Lean.Toolchain
@@ -49,6 +49,17 @@ opaque oleanStamp : IO String
 read record), as with `IO.FS.readBinFile`. -/
 @[extern "lean_toolchain_file_sha256"]
 opaque fileSha256 (path : @& FilePath) : IO ByteArray
+
+/-- The file's exact SHA-256 and the SHA-256 of its normalized bytes (32 bytes each), from one read observed as
+`fileSha256`'s is. Normalization is `script/usage/compiler-digest.py`'s (`normalized_sha256`): zeros in place of an
+`.olean` header's stamp field, and in a binary of each stamp after its marker, each GNU build-id or `LC_UUID`, and each
+occurrence of `githash` (the build's 40 hex digits; empty for none). -/
+@[extern "lean_toolchain_file_digests"]
+opaque fileDigests (path : @& FilePath) (githash : @& String) : IO (ByteArray × ByteArray)
+
+/-- The SHA-256 of `bytes` (32 bytes). -/
+@[extern "lean_toolchain_bytes_sha256"]
+opaque bytesSha256 (bytes : @& ByteArray) : ByteArray
 
 /-- `bytes` as lowercase hex digits. -/
 def hex (bytes : ByteArray) : String :=
@@ -141,11 +152,25 @@ def stampOf (file : FilePath) : BaseIO (Option String) := do
     return some s!"{m.device}\t{m.inode}\t{m.byteSize}\t{stampTime m.modified}\t{stampTime m.statusChanged}"
   | .error _ => return none
 
+/-- Whether `rel`, a `/`-separated path under the root, is an output of a core module that a compile loads: an
+`.olean`, `.olean.server`, `.olean.private`, `.ir` or `.ir.sig` of `Init`, `Std` or `Lean` or a module under them
+(`CORE_OUTPUT` of `script/usage/compiler-digest.py`), each in the compiler's identity. -/
+def isCoreOutputPath (rel : String) : Bool :=
+  [".olean", ".olean.server", ".olean.private", ".ir", ".ir.sig"].any fun ext =>
+    ["Init", "Std", "Lean"].any fun r =>
+      rel == s!"lib/lean/{r}{ext}" || (rel.startsWith s!"lib/lean/{r}/" && rel.endsWith ext)
+
+/-- The first line of the text whose SHA-256 is `compilerDigest` (`digest_of` of `script/usage/compiler-digest.py`). -/
+def digestHeader : String := "lean-compiler-digest 1"
+
 /--
 The lines of a `.verified` file of the toolchain at `root`: hashes every file its manifest lists and compares it with
-the manifest's exact SHA-256, checks that `digestFile` holds the manifest's digest, and gives the stamp each file had
-while it was read and the manifest's own stamp. The first file that differs, is missing or changed while it was read is
-the error.
+the manifest's exact SHA-256; for each file in the compiler's identity also hashes its normalized bytes (`fileDigests`)
+and compares them with the manifest's normalized SHA-256, a core output (`isCoreOutputPath`) being always in it; then
+derives `compilerDigest` from those (`digest_of`) and requires it to be the manifest's digest, which `digestFile` must
+hold. So the files are the toolchain the identity's `compilerDigest` names, whatever the manifest says. Gives the stamp
+each file had while it was read and the manifest's own stamp. The first file that differs, is missing or changed while
+it was read is the error. Only a full verification runs it; `admit` compares stamps alone.
 -/
 def verifiedLines (root : FilePath) : IO (Except (FilePath × String) (Array String)) := do
   let m ← match ← readManifest root with
@@ -156,15 +181,42 @@ def verifiedLines (root : FilePath) : IO (Except (FilePath × String) (Array Str
   | .ok d => unless d == m.digest do return .error (root / digestFile, "it does not hold the manifest's digest")
   | .error e => return .error (root / digestFile, e)
   let mut lines := #[verifiedHeader, s!"{manifestStamp}\t{manifestFile}"]
+  let mut identity := digestHeader ++ "\n"
   for p in m.paths do
     let file := root / p
     let some before ← stampOf file | return .error (file, "missing")
-    let sha ← match ← (fileSha256 file).toBaseIO with
-      | .ok b => pure (hex b)
-      | .error e => return .error (file, toString e)
-    unless some sha == m.exact? p do return .error (file, "its bytes differ from the manifest's exact SHA-256")
+    match m.normalized? p with
+    | some n =>
+      let (exact, norm) ← match ← (fileDigests file m.githash).toBaseIO with
+        | .ok b => pure b
+        | .error e => return .error (file, toString e)
+      unless some (hex exact) == m.exact? p do return .error (file, "its bytes differ from the manifest's exact SHA-256")
+      unless hex norm == n do
+        return .error (file, "its normalized bytes differ from the manifest's normalized SHA-256")
+      identity := identity ++ s!"{p}\t{n}\n"
+    | none =>
+      if isCoreOutputPath p then return .error (file, "the manifest leaves this core output out of compilerDigest")
+      let sha ← match ← (fileSha256 file).toBaseIO with
+        | .ok b => pure (hex b)
+        | .error e => return .error (file, toString e)
+      unless some sha == m.exact? p do return .error (file, "its bytes differ from the manifest's exact SHA-256")
     unless (← stampOf file) == some before do return .error (file, "it changed while it was read")
     lines := lines.push s!"{before}\t{p}"
+  unless hex (bytesSha256 identity.toUTF8) == m.digest do
+    return .error (root / manifestFile, "its digest is not the compilerDigest of the files' normalized bytes")
+  -- C3's slice manifest: the file must be what the toolchain's own `lean` registers (`lean --usage-slices`), so that a
+  -- copy whose file and manifest line were rewritten together cannot hide or add a slice
+  let slicesFile := root / "lib" / "lean" / "usage-slices.json"
+  let held ← match ← (IO.FS.readFile slicesFile).toBaseIO with
+    | .ok s => pure s
+    | .error e => return .error (slicesFile, s!"it cannot be read: {e}")
+  let leanExe := root / "bin" / (if System.Platform.isWindows then "lean.exe" else "lean")
+  match ← (IO.Process.output { cmd := leanExe.toString, args := #["--usage-slices"] }).toBaseIO with
+  | .error e => return .error (leanExe, s!"`--usage-slices` did not run: {e}")
+  | .ok o =>
+    unless o.exitCode == 0 && o.stdout == held do
+      return .error (slicesFile,
+        s!"it holds {held.trimAscii.toString}, but bin/lean --usage-slices prints {o.stdout.trimAscii.toString}")
   return .ok lines
 
 /-- Writes `lines` (`verifiedLines`) to `out` through a temporary file renamed over it; a failed rename removes it. -/
@@ -206,12 +258,24 @@ def admit (root : FilePath) (verified : FilePath := root / verifiedFile) :
       return .error (file, "its stamp differs from the one verified")
   return .ok ()
 
+/-- Whether the `.verified` file `verified` describes these files: its manifest line names the device and inode the
+toolchain's manifest has now. A copy of a toolchain (`cp -a`, an unpacked archive, a restored image) carries the
+`.verified` file of the files it was copied from, whose inodes it does not have. -/
+def verifiedOfThisCopy (root verified : FilePath) : IO Bool := do
+  let .ok text ← (IO.FS.readFile verified).toBaseIO | return true
+  let some line := (text.splitOn "\n")[1]? | return true
+  let fields := line.splitOn "\t"
+  let .ok m ← (root / manifestFile).metadata.toBaseIO | return true
+  return fields.take 2 == [toString m.device, toString m.inode]
+
 /--
 Admits the toolchain at `root` (`admit`) against its `.verified` file, after verifying it (`verify`) when it has none
-written since its manifest, as a new install has none. That file is the toolchain's own (`verifiedFile`), else, for a
-toolchain whose own cannot be written (a read-only install), the one in the directory `fallback` named by the hash of
-the toolchain's real path. A file written since the manifest whose stamps no longer hold is not verified again: a
-toolchain edited since it was verified stays unverified until `lean --verify-toolchain` runs, as an install does.
+written since its manifest, as a new install has none, or only one that another copy of the toolchain wrote
+(`verifiedOfThisCopy`): a copy is verified as an install is, every file hashed against the manifest. That file is the
+toolchain's own (`verifiedFile`), else, for a toolchain whose own cannot be written (a read-only install), the one in
+the directory `fallback` named by the hash of the toolchain's real path. A file of these files written since the
+manifest whose stamps no longer hold is not verified again: a toolchain edited in place since it was verified (its
+manifest keeps its inode) stays unverified until `lean --verify-toolchain` runs, as an install does.
 -/
 def admitVerifying (root fallback : FilePath) : IO (Except (FilePath × String) Unit) := do
   let own := root / verifiedFile
@@ -223,6 +287,7 @@ def admitVerifying (root fallback : FilePath) : IO (Except (FilePath × String) 
     unless m.type == .file do continue
     if let some t := manifestTime? then
       if compare m.modified t == .lt then continue
+    unless (← verifiedOfThisCopy root file) do continue
     return (← admit root file)
   let lines ← match ← verifiedLines root with
     | .ok lines => pure lines

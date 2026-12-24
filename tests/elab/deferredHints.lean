@@ -8,7 +8,7 @@ Error hints made with `MessageData.deferredHint` keep their text and structured 
 usage recording is on or off. In both modes the producer runs only when the hint's text or
 suggestions are read, and again on each read, so that recording does not change what elaboration
 allocates. This run has recording off; `deferredHints.lean.init.sh` also compiles this file with
-`-o` and `--usage`, which switches recording on. In both modes, moving positions (`PosShift`) moves
+`-o`, `--qtrace` and `--qcontrib`, which switch recording on. In both modes, moving positions (`PosShift`) moves
 the editor ranges of the hint's suggestions without running its producer, and keeps the content of
 an ordinary lazy message as it is.
 -/

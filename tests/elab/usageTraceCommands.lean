@@ -104,3 +104,19 @@ def ofInterest (q : Question) : Bool :=
     t.questions.any fun (q, _) => q.kind == .const && q.names == #[n] && q.selector == s
   IO.println s!"C.hid (a private body's lookup) through publicConst: {through `C.hid .publicConst}; \
     C.pub (a public signature's lookup) through publicConst: {through `C.pub .publicConst}"
+  -- R4 over the commands before the one asking: a command that looks up `fwd.eq_1` before a later command realizes it
+  -- gets no local answer for it (the final environment holds it; the command's start did not)
+  IO.FS.writeFile (dir / "E.lean") "import Lean.Elab.Command
+def fwd (n : Nat) : Nat := n + 1
+run_cmd do Lean.logInfo m!\"{(← Lean.getEnv).contains ``fwd.eq_1}\"
+#check fwd.eq_1
+"
+  compile dir "E" #["--qtrace=E.qtrace", s!"--qtrace-identity={String.mk (List.replicate 64 '0')}"]
+  let t ← IO.ofExcept <| Trace.decode? (← IO.FS.readBinFile (dir / "E.qtrace"))
+  let esrc := (← IO.FS.readFile (dir / "E.lean")).toUTF8
+  let some c := t.commands.find? fun c => (String.fromUTF8! (esrc.extract c.startPos c.stopPos)).startsWith "run_cmd"
+    | throw <| IO.userError "UNKNOWN: E has no run_cmd command in its trace"
+  let asked := c.questions.filter fun i => t.questions[i]!.1.names.contains `fwd.eq_1
+  require (!asked.isEmpty) "UNKNOWN: the run_cmd command asked nothing about fwd.eq_1"
+  IO.println s!"a constant a later command realizes has no local answer for an earlier command: \
+    {asked.all fun i => (c.localAnswers.find? (·.1 == i)).isNone}"

@@ -23,20 +23,22 @@ reservoir
 EOF
 ) cache services
 
-# Verify packages without `enableArtifactCache` do not use the cache by default
+# Verify packages without `enableArtifactCache` do not use the cache by default (the cache root holds the usage store,
+# `usage/v1`, which every build writes; the artifact cache is its `artifacts` and `outputs`)
+no_artifact_cache() { test_exp ! -d "$CACHE_DIR/artifacts"; test_exp ! -d "$CACHE_DIR/outputs"; }
 test_run build -f unset.toml Test:static
-test_exp ! -d "$CACHE_DIR"
+no_artifact_cache
 # Verify they also do not if `LAKE_ARTIFACT_CACHE` is set to `false`
 LAKE_ARTIFACT_CACHE=false test_run build -f unset.toml Test:static
-test_exp ! -d "$CACHE_DIR"
+no_artifact_cache
 # Verify packages with `enableArtifactCache` set to `false``
 # also do not if `LAKE_ARTIFACT_CACHE` is set to `true`
 LAKE_ARTIFACT_CACHE=true test_run build -f disabled.toml Test:static
-test_exp ! -d "$CACHE_DIR"
+no_artifact_cache
 # Verify that packages without `enableArtifactCache` and
 # `LAKE_ARTIFACT_CACHE` is set to `true` do use the cache
 LAKE_ARTIFACT_CACHE=true test_run build -f unset.toml Test:static
-test_exp -d "$CACHE_DIR"
+test_exp -d "$CACHE_DIR/artifacts"
 ./clean.sh
 
 # Ensure a build runs properly with some artifacts cached
@@ -501,33 +503,30 @@ test_cmd_eq 1 grep -c 'declaration uses' .lake/log/rebuild.out
 test_cmd_eq 1 grep -c 'a warning logged by its build' .lake/log/rebuild.out
 
 
-# With usage cutoff, a change to an import that `Log.Lint` does not use lets
-# Lake keep its outputs instead of building it, if they are still the ones its
-# trace records. Here one was changed after the build, so Lake warns about it
-# and builds the module, and the cache keeps the log of that build alone:
-# a copy that restores it prints the module's warning once and not Lake's.
-# Usage cutoff needs the imports' `.usekey` (in their `.usepack`) next to their
-# `.olean`, so the artifacts are restored to the build directory.
+# A change to an import that `Log.Lint` does not use goes to the decision, which keeps `Log.Lint` from the usage store:
+# it restores the entry's parts, so an output changed in the build directory since (its `.ilean`) is replaced by the
+# bytes the store holds, and publishes them to the cache with the entry's log, that of the build alone: a copy that
+# restores it prints the module's warning once and not Lake's.
 CUTOFF_CACHE="$(norm_path "$TEST_DIR")/.lake/cutoff-cache"
 test_cmd cp -r log .lake/log/tree5
 test_cmd cp -r log .lake/log/tree6
 test_cmd chmod -R u+w .lake/log/tree5 .lake/log/tree6
-LAKE_RESTORE_ARTIFACTS=true LAKE_USAGE_CUTOFF=true cache_build "$CUTOFF_CACHE" tree5 Log.Lint
-test_cmd usepack_has .lake/log/tree5/.lake/build/lib/lean/Log/Lint.usepack k
-usepack_alone .lake/log/tree5/.lake/build/lib/lean/Log/Lint
+LAKE_RESTORE_ARTIFACTS=true cache_build "$CUTOFF_CACHE" tree5 Log.Lint
+f=.lake/log/tree5/.lake/build/lib/lean/Log/Lint.ilean
+test_cmd cp "$f" .lake/log/lint-ilean.built
 for tree in tree5 tree6; do
   echo 'theorem notUsedByLint : True := trivial' >> ".lake/log/$tree/Log/Sorry.lean"
 done
 # Change a copy of the output, not the hard link to its cache entry
-f=.lake/log/tree5/.lake/build/lib/lean/Log/Lint.ilean
 test_cmd cp "$f" "$f.new"
 test_cmd chmod u+w "$f.new"
 echo changed >> "$f.new"
 test_cmd mv -f "$f.new" "$f"
 test_cmd rm -f "$f.hash"
-LAKE_RESTORE_ARTIFACTS=true LAKE_USAGE_CUTOFF=true cache_build "$CUTOFF_CACHE" tree5 Log.Lint
-match_text 'does not match its trace' produced.out
-LAKE_RESTORE_ARTIFACTS=true LAKE_USAGE_CUTOFF=true cache_build "$CUTOFF_CACHE" tree6 Log.Lint --no-build
+LAKE_RESTORE_ARTIFACTS=true cache_build "$CUTOFF_CACHE" tree5 Log.Lint -v
+match_text 'Kept Log.Lint (' produced.out
+test_cmd cmp .lake/log/lint-ilean.built "$f"
+LAKE_RESTORE_ARTIFACTS=true cache_build "$CUTOFF_CACHE" tree6 Log.Lint --no-build
 log_msgs .lake/log/cutoff.out
 test_cmd_eq 1 grep -c 'not explicitly referenced' .lake/log/cutoff.out
 no_match_text 'does not match its trace' .lake/log/cutoff.out

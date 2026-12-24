@@ -2,41 +2,30 @@
 source ../common.sh
 ./clean.sh
 source ../remoteExec/usage-cutoff.sh
+source ../remoteExec/usage-keep.sh
 
-# LINUX-2693: the cutoff records of a module that Lake takes from the build service stay with the service until a
-# decision reads them. Its pack (`doc/dev/usepack.md`) names them by the service's digests: always its `.resolved`, and
-# its `.usage` and the key's importer views (`usekey.views`) when the outputs hold the compile's part of the usage key
-# (`usekey.part`), so that Lake makes the key without them (format 6: its importers' keys read their own parts and the
-# heads in its key, `doc/dev/usekey.md`). A record is fetched by its digest when a decision reads it, and one that
-# cannot be fetched makes that module compile.
+# LINUX-2693: the question records of a module that Lake takes from the build service (`.qtrace`, `.qcontrib`, C2)
+# come with its outputs, and its compile's entry goes to the local usage store (C4), so that a decision reads only that
+# store: no decision fetches anything from the service, and a keep needs no service.
 #
 # The package: T.A (no import), T.B (imports T.A, uses `a`), M (a module-system file), T.C (imports M). A seed tree
 # builds every action, so that the service's action cache holds them; the tree `cached` is then built from nothing.
 # Cases (CASES, default all):
-#   a  the all-cached build of `cached` fetched no `.resolved`, and no `.usage` and no importer view once the outputs
-#      hold the key part, also not M's: T.C's key takes M's binding from M's key and its rows from its own part. Each
-#      pack names the records it does not hold by the digests of its trace's service record, and holds the others.
-#   b  an edit of T.A that T.B does not use: T.A compiles and T.B is kept, as when its records were in its pack; T.B's
-#      `.resolved` is fetched, since T.A's provides changed; T.A's views come with its outputs, since it had outputs
-#      from before (its importers are about to be decided), and no other view comes: the views T.B's decision reads,
-#      which a fetch at that decision would also have brought (the control that the count of views in a sees them);
-#      T.C's records are not fetched.
-#   c  the same edit after the service lost T.B's `.resolved`, the same edit while the service is down (fallback
-#      `local`), and the same edit in a build with no service: T.B compiles rather than being kept, and the build
-#      succeeds.
-#   d  a fresh tree that `cached`'s Lake cache restores (packs with digests, through the cache) decides as in b; a pack
-#      of format 1 is refused, with a warning, so its module compiles.
-#   e  the usage index entry that the all-cached build wrote for T.B names T.B's compact usage record by the service's
-#      digest (the line `lake-compact-ref 1 <sha256>/<size>`), the digest of its trace's service record; when the
-#      service declares no `usage.compact` (no compile writes one yet), the entry holds the record Lake made.
-#   f  a fresh tree with the edit of b, built from a copy of `cached`'s Lake cache: T.B is restored from the usage index,
-#      whose pre-filter fetched T.B's compact record by its digest when the index names it so.
-#   g  the same after the service lost T.B's compact record: the lookup cannot read the record, so it is a miss (it does
-#      not read the `.usage` instead), and T.B compiles. It needs a `usage.compact` output, and says so when there is none.
-#   h  remoteExecUsageKeep's outage recovery with the artifact cache on (this test's setting): the same edit during an
-#      outage (fallback `local`) compiles T.B here; once the service is back, a build compiles nothing here, and the
-#      build after another unused edit keeps T.B again.
-: "${CASES=a b c d e f g h}"
+#   a  the all-cached build of `cached` wrote each module's records with its outputs, each fetched by no other request,
+#      and gave each module a store entry that binds them.
+#   b  an edit of T.A that T.B does not use: T.A compiles and T.B is kept, with no record fetched and no request of
+#      T.B; T.C's records are not fetched either.
+#   c  the same edit after T.B's trace blob left the local store (`lost`): T.B compiles with `store-unreadable` and the
+#      build succeeds; the same edit while the service is down (fallback `local`), and in a build with no service: T.B
+#      is kept, as its decision reads only the local store.
+#   d  a fresh tree that `cached`'s Lake cache restores (through the cache) decides as in b.
+#   f  a fresh tree with the edit of b, built from a copy of `cached`'s Lake cache with no restore of T.B: T.B is kept
+#      from the usage store.
+#   h  remoteExecUsageKeep's outage case with the artifact cache on (this test's setting): the same edit during an
+#      outage (fallback `local`) keeps T.B; once the service is back, a build compiles nothing here, and the build after
+#      another unused edit keeps T.B again.
+# Each keep's outputs equal a clean build's.
+: "${CASES=a b c d f h}"
 want() { case " $CASES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 make_lazy() {
@@ -56,17 +45,26 @@ fetches() {
   "$PYTHON" "$RECORD_CHECK" fetches "$W/$1.requests" "$2" "${mods[@]}"
 }
 
-# compact_fetches LABEL TREE MOD...: as fetches, for each module's compact usage record
-compact_fetches() {
+# no_fetches LABEL TREE MOD...: the build LABEL materialized no record of any MOD: no file at a `.qtrace` or `.qcontrib`
+# path of MOD, and none with the bytes of the records MOD has now
+no_fetches() {
   local label=$1 tree=$2
   shift 2
-  "$PYTHON" "$RECORD_CHECK" fetches --ext=usage.compact "$W/$label.requests" "$tree" "$@"
-}
-
-# recorded STEM EXT: the digest of the module's record EXT in its trace's service record
-recorded() {
-  "$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["remote"]["outputs"][sys.argv[2]]["digest"])' \
-    "$1.trace" "$2"
+  test_cmd "$PYTHON" - "$W/$label.requests" "$tree" "$@" <<'PY'
+import hashlib, json, os, sys
+log, tree, mods = sys.argv[1], sys.argv[2], sys.argv[3:]
+files = [f for row in map(json.loads, open(log).read().splitlines()) if row.get('method') == 'materialize'
+         for f in row['params']['files']]
+for mod in mods:
+    stem = os.path.join(tree, '.lake/build/lib/lean', mod.replace('.', '/'))
+    for ext in ('qtrace', 'qcontrib'):
+        data = open(f'{stem}.{ext}', 'rb').read()
+        digest = f'{hashlib.sha256(data).hexdigest()}/{len(data)}'
+        own = os.path.realpath(f'{stem}.{ext}')
+        hits = [f for f in files if f['digest'] == digest or os.path.realpath(f['path']) == own]
+        assert not hits, (mod, ext, hits)
+print('no record of', ' '.join(mods), 'was materialized')
+PY
 }
 
 # compiled LABEL TARGET...: the build LABEL took each TARGET from a service compile, run now (`executed`) or found in the
@@ -87,59 +85,19 @@ LAKE_CACHE_DIR="$W/cached-cache" remote_build cached "$W/cached" "${targets[@]}"
 test_cmd_eq $'cached M\ncached T.A\ncached T.B\ncached T.C' remote_results cached
 cp -r "$W/cached-cache" "$W/restored-cache"
 cp -r "$W/cached-cache" "$W/index-cache"
-cp "$W/cached/$OUT/B.trace" "$W/cached-B.trace"
-# whether the outputs hold the compile's part of the key, so that a plain module's `.usage` stays with the service
-part=$("$PYTHON" "$RECORD_CHECK" key-part "$W/cached.requests")
-if [ "$part" = yes ]; then plain='eager=0 fetched=0'; else plain='eager=1 fetched=0'; fi
-# whether the service record names the compile's compact usage record (`usage.compact`, from `lean --usage-compact`),
-# which the usage index then names by the service's digest (cases e, f, g); without one, the index holds the compact
-# record Lake made of the `.usage` it took
-compact=$("$PYTHON" -c 'import json, sys
-print("yes" if "usage.compact" in json.load(open(sys.argv[1]))["remote"]["outputs"] else "no")' "$W/cached-B.trace")
-echo "the service declares usage.compact: $compact"
+cp "$W/cached/$OUT/B.olean" "$W/cached-B.olean"
 
 if want a; then
-  test_cmd_eq "M usage $plain
-M resolved eager=0 fetched=0
-T.A usage $plain
-T.A resolved eager=0 fetched=0
-T.B usage $plain
-T.B resolved eager=0 fetched=0
-T.C usage $plain
-T.C resolved eager=0 fetched=0" fetches cached "$W/cached"
-  if [ "$part" = yes ]; then
-    # nor any importer view, which only a decision reads
-    test_cmd_eq "M usekey.views eager=0 fetched=0
-T.A usekey.views eager=0 fetched=0
-T.B usekey.views eager=0 fetched=0
-T.C usekey.views eager=0 fetched=0" "$PYTHON" "$RECORD_CHECK" fetches --ext=usekey.views "$W/cached.requests" \
-      "$W/cached" "${mods[@]}"
-    test_cmd_eq 'views files=0 bytes=0' "$PYTHON" "$RECORD_CHECK" view-bytes "$W/cached.requests" "$W/cached" \
-      "${mods[@]}"
-  fi
-  if [ "$compact" = yes ]; then
-    # nor any compact usage record, which only the usage index's pre-filter reads
-    test_cmd_eq "T.A usage.compact eager=0 fetched=0
-T.B usage.compact eager=0 fetched=0
-T.C usage.compact eager=0 fetched=0" compact_fetches cached "$W/cached" T.A T.B T.C
-  fi
+  test_cmd_eq "M qtrace eager=1 fetched=0
+M qcontrib eager=1 fetched=0
+T.A qtrace eager=1 fetched=0
+T.A qcontrib eager=1 fetched=0
+T.B qtrace eager=1 fetched=0
+T.B qcontrib eager=1 fetched=0
+T.C qtrace eager=1 fetched=0
+T.C qcontrib eager=1 fetched=0" fetches cached "$W/cached"
   for mod in "${mods[@]}"; do
-    if [ "$mod" = M ]; then stem="$W/cached/.lake/build/lib/lean/M"; else stem="$W/cached/$OUT/${mod#T.}"; fi
-    usepack_alone "$stem"
-    test_cmd usepack_has "$stem.usepack" k
-    exts='usage resolved'
-    [ "$part" = yes ] && exts="$exts usekey.views"
-    for ext in $exts; do
-      digest=$(recorded "$stem" "$ext")
-      case $ext in usage) tag=u ;; usekey.views) tag=w ;; *) tag=v ;; esac
-      if [ "$ext" != usage ] || [ "$plain" = 'eager=0 fetched=0' ]; then
-        test_cmd_eq "$digest" usepack_ref "$stem.usepack" "$tag"
-      else
-        test_cmd_fails usepack_ref "$stem.usepack" "$tag"
-        FAKE_CAS= usepack_part "$stem.usepack" "$tag" > "$W/part.tmp"
-        test_exp "$digest" = "$(sha256sum < "$W/part.tmp" | cut -c1-64)/$(( $(wc -c < "$W/part.tmp") ))"
-      fi
-    done
+    test_cmd entry_binds "$W/cached-cache/usage/v1" "$W/cached" "$mod"
   done
 fi
 
@@ -148,42 +106,26 @@ if want b; then
   LAKE_CACHE_DIR="$W/cached-cache" remote_build cached-edit "$W/cached" -v "${targets[@]}"
   test_cmd_eq 'executed T.A' remote_results cached-edit executed
   test_cmd_eq 'kept T.B' remote_results cached-edit kept
-  fetches cached-edit "$W/cached" > "$W/cached-edit.fetches"
-  cat "$W/cached-edit.fetches"
-  match_pat '^T\.B resolved eager=0 fetched=[1-9][0-9]*$' "$W/cached-edit.fetches"
-  # T.B's decision reads its `.usage`, fetched when it stayed with the service
-  if [ "$part" = yes ]; then
-    match_pat '^T\.B usage eager=0 fetched=[1-9][0-9]*$' "$W/cached-edit.fetches"
-  else
-    match_pat '^T\.B usage eager=0 fetched=0$' "$W/cached-edit.fetches"
-  fi
-  match_pat '^T\.C usage eager=0 fetched=0$' "$W/cached-edit.fetches"
-  match_pat '^T\.C resolved eager=0 fetched=0$' "$W/cached-edit.fetches"
-  if [ "$part" = yes ]; then
-    # T.A's views came with its outputs, and they are all the build took of views: T.B's decision reads them
-    test_cmd_eq "T.A usekey.views eager=1 fetched=0
-T.B usekey.views eager=0 fetched=0" "$PYTHON" "$RECORD_CHECK" fetches --ext=usekey.views "$W/cached-edit.requests" \
-      "$W/cached" T.A T.B
-    views=$(recorded "$W/cached/$OUT/A" usekey.views)
-    test_cmd_eq "views files=1 bytes=${views#*/}" "$PYTHON" "$RECORD_CHECK" view-bytes "$W/cached-edit.requests" \
-      "$W/cached" "${mods[@]}"
-  fi
+  test_cmd_eq T.A run_targets cached-edit
+  no_fetches cached-edit "$W/cached" T.B T.C M
+  assert_kept cached-edit "$W/cached" T.B "$W/cached-B.olean"
+  clean_compare cached-edit "$W/cached" T.B
 fi
 
 if want c; then
-  # The service lost T.B's `.resolved`
+  # T.B's trace blob left the local usage store
   (
     export FAKE_CAS="$W/lost-cas" LAKE_CACHE_DIR="$W/lost-cache"
     cp -r "$W/cas" "$FAKE_CAS"
     make_lazy "$W/lost"
     remote_build lost-cached "$W/lost" "${targets[@]}"
-    digest=$(recorded "$W/lost/$OUT/B" resolved)
-    test_cmd rm -- "$FAKE_CAS/${digest%%/*}"
+    trace=$(sha256sum < "$W/lost/$OUT/B.qtrace" | cut -c1-64)
+    test_cmd rm -- "$(usage_store)/cas/$trace"
     unused_edit "$W/lost"
     remote_build lost "$W/lost" -v "${targets[@]}"
     compiled lost T.A T.B
     assert_no_keep lost
-    match_text 'B.resolved: not fetched from the build service' "$W/lost.out"
+    test_cmd usage_compiled "$(decisions lost)" T.B store-unreadable
   )
   # The service is down, and the fallback builds here
   (
@@ -191,13 +133,14 @@ if want c; then
     cp -r "$W/cas" "$FAKE_CAS"
     make_lazy "$W/down-tree"
     remote_build down-cached "$W/down-tree" "${targets[@]}"
+    cp "$W/down-tree/$OUT/B.olean" "$W/down-B.olean"
     unused_edit "$W/down-tree"
     touch "$W/down"
     remote_build down "$W/down-tree" -v "${targets[@]}"
-    test_cmd_eq $'local T.A\nlocal T.B' remote_results down local
-    assert_no_keep down
-    # the decision reads the `.usage` first when it stayed with the service (the key part), else the `.resolved`
-    match_pat 'B\.(usage|resolved): not fetched from the build service' "$W/down.out"
+    test_cmd_eq 'local T.A' remote_results down local
+    test_cmd_eq 'kept T.B' remote_results down kept
+    assert_kept down "$W/down-tree" T.B "$W/down-B.olean"
+    clean_compare down "$W/down-tree" T.B
   )
   # No service at all: a local build of a tree the service built
   (
@@ -205,12 +148,13 @@ if want c; then
     cp -r "$W/cas" "$FAKE_CAS"
     make_lazy "$W/none"
     remote_build none-cached "$W/none" "${targets[@]}"
+    cp "$W/none/$OUT/B.olean" "$W/none-B.olean"
     unused_edit "$W/none"
     build_at none "$W/none" -v "${targets[@]}"
-    match_text 'Built T.B' "$W/none.out"
-    no_match_text 'Replayed T.B' "$W/none.out"
-    match_pat 'B\.(usage|resolved): not fetched from the build service \(this build uses no build service\)' \
-      "$W/none.out"
+    match_text 'Replayed T.B' "$W/none.out"
+    no_match_text 'Built T.B' "$W/none.out"
+    assert_kept none "$W/none" T.B "$W/none-B.olean"
+    clean_compare none "$W/none" T.B
   )
 fi
 
@@ -219,42 +163,13 @@ if want d; then
   make_lazy "$W/restored"
   LAKE_CACHE_DIR="$W/restored-cache" remote_build restored "$W/restored" "${targets[@]}"
   test_cmd_eq $'local-cache M\nlocal-cache T.A\nlocal-cache T.B\nlocal-cache T.C' remote_results restored
-  test_cmd_eq "$(recorded "$W/restored/$OUT/B" resolved)" usepack_ref "$W/restored/$OUT/B.usepack" v
   unused_edit "$W/restored"
   LAKE_CACHE_DIR="$W/restored-cache" remote_build restored-edit "$W/restored" -v "${targets[@]}"
   compiled restored-edit T.A
   test_cmd_eq 'kept T.B' remote_results restored-edit kept
-  fetches restored-edit "$W/restored" > "$W/restored-edit.fetches"
-  cat "$W/restored-edit.fetches"
-  match_pat '^T\.B resolved eager=0 fetched=[1-9][0-9]*$' "$W/restored-edit.fetches"
-  # A pack of format 1 (the usage index is off, so that it cannot restore T.B's earlier compile instead)
-  (
-    export LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR="$W/old-cache"
-    make_lazy "$W/old"
-    remote_build old-cached "$W/old" "${targets[@]}"
-    pack="$W/old/$OUT/B.usepack"
-    sed '1s/^lake-usepack 3 /lake-usepack 1 /' "$pack" > "$pack.tmp"
-    test_cmd mv -f "$pack.tmp" "$pack"
-    test_cmd_out 'lake-usepack 1 ' head -n 1 "$pack"
-    unused_edit "$W/old"
-    remote_build old "$W/old" -v "${targets[@]}"
-    compiled old T.A T.B
-    assert_no_keep old
-    match_text 'B.usepack: not a usage-cutoff pack this Lake can read' "$W/old.out"
-  )
-fi
-
-if want e; then
-  lh=$("$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["localHash"])' "$W/cached-B.trace")
-  pres=("$W/index-cache/usage-index/cutoff/$lh/"*.pre)
-  test_exp "${#pres[@]}" = 1
-  test_exp -f "${pres[0]}"
-  if [ "$compact" = yes ]; then
-    test_exp "$(cat "${pres[0]}")" = "lake-compact-ref 1 $(recorded "$W/cached-B" usage.compact)"
-  else
-    # the compact record Lake made of the `.usage` it took, held in the index
-    test_cmd_out 'LKUP' head -c 4 "${pres[0]}"
-  fi
+  no_fetches restored-edit "$W/restored" T.B T.C M
+  assert_kept restored-edit "$W/restored" T.B "$W/cached-B.olean"
+  clean_compare restored-edit "$W/restored" T.B
 fi
 
 if want f; then
@@ -262,32 +177,9 @@ if want f; then
   make_lazy "$W/index-f"
   unused_edit "$W/index-f"
   LAKE_CACHE_DIR="$W/index-f-cache" remote_build index-f "$W/index-f" -v "${targets[@]}"
-  match_text 'usage index: restored' "$W/index-f.out"
   test_cmd_eq 'kept T.B' remote_results index-f kept
-  if [ "$compact" = yes ]; then
-    compact_fetches index-f "$W/index-f" T.B > "$W/index-f.fetches"
-    cat "$W/index-f.fetches"
-    match_pat '^T\.B usage\.compact eager=0 fetched=[1-9][0-9]*$' "$W/index-f.fetches"
-  fi
-fi
-
-if want g && [ "$compact" != yes ]; then
-  echo "g: not run: the service declares no usage.compact, so no index entry names a compact record by digest"
-elif want g; then
-  (
-    export FAKE_CAS="$W/nocompact-cas"
-    cp -r "$W/cas" "$FAKE_CAS"
-    cp -r "$W/index-cache" "$W/nocompact-cache"
-    digest=$(recorded "$W/cached-B" usage.compact)
-    test_cmd rm -- "$FAKE_CAS/${digest%%/*}"
-    make_lazy "$W/nocompact"
-    unused_edit "$W/nocompact"
-    LAKE_CACHE_DIR="$W/nocompact-cache" remote_build nocompact "$W/nocompact" -v "${targets[@]}"
-    no_match_text 'usage index: restored' "$W/nocompact.out"
-    match_pat '\.pre: not fetched from the build service' "$W/nocompact.out"
-    compiled nocompact T.B
-    assert_no_keep nocompact
-  )
+  assert_kept index-f "$W/index-f" T.B "$W/cached-B.olean"
+  clean_compare index-f "$W/index-f" T.B
 fi
 
 if want h; then
@@ -296,19 +188,20 @@ if want h; then
     cp -r "$W/cas" "$FAKE_CAS"
     make_lazy "$W/recover"
     remote_build recover-cached "$W/recover" "${targets[@]}"
+    cp "$W/recover/$OUT/B.olean" "$W/recover-B.olean"
     unused_edit "$W/recover"
     LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNREACHABLE=1 remote_build recover-outage "$W/recover" -v "${targets[@]}"
-    test_cmd_eq $'local T.A\nlocal T.B' remote_results recover-outage local
-    assert_no_keep recover-outage
-    match_pat 'B\.(usage|resolved): not fetched from the build service' "$W/recover-outage.out"
-    # the service is back: nothing compiles here (A and B, which the fallback built, go to the service or come from the
-    # Lake cache)
+    test_cmd_eq 'local T.A' remote_results recover-outage local
+    test_cmd_eq 'kept T.B' remote_results recover-outage kept
+    assert_kept recover-outage "$W/recover" T.B "$W/recover-B.olean"
+    # the service is back: nothing compiles here (A, which the fallback built, replays: no record is asked for)
     remote_build recover-back "$W/recover" "${targets[@]}"
     test_cmd_eq '' remote_results recover-back local
     printf '\ndef unusedAgain : Nat := 0\n' >> "$W/recover/T/A.lean"
     remote_build recover-keep "$W/recover" -v "${targets[@]}"
     test_cmd_eq 'kept T.B' remote_results recover-keep kept
     test_cmd_eq '' remote_results recover-keep local
+    clean_compare recover "$W/recover" T.B
   )
 fi
 rm -f produced.out

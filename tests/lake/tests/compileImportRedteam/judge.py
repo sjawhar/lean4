@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """judge.py LOG: judges IdentityRedTeam's replay (`harness.py`'s `IDENTITY-RESULT` lines in LOG) against the classes
-of `expected.tsv` (report v3's class of each case at f5b06938e65e). Accepted when every expected case ran and no
-other did, none is INVALID, every `Defect` and `NO GAP` case is NO GAP, and a GAP is only in a `Boundary 2` case.
-A case is GAP when the harness says GAP, or, for a `promise-*` case, when its next build is GAP; and for the
-own-output cases of Verification v44's fourth import-state case (a module's own output rewritten at rest, the
-artifact cache off, must be compiled, not replayed) unless `T.B` is Built in the build that judges it (its next build,
-for `promise-*`). Prints a line per class and a line per case that breaks the rule, then `JUDGE: ACCEPTED` or
-`JUDGE: REJECTED`; exit 0 only when accepted.
+of `expected.tsv` (report v3's class of each case at f5b06938e65e, the usage cutoff dimension collapsed: the classes
+were the same with it off and on). Accepted when every expected case ran and no other did, none is INVALID, every
+`Defect` and `NO GAP` case is NO GAP, and a GAP is only in a `Boundary 2` case. A case is GAP when the harness says
+GAP, or, for a `promise-*` case, when its next build is GAP; and for the own-output cases of Verification v44's fourth
+import-state case (a module's own output rewritten at rest, the artifact cache off, must be compiled, not replayed)
+unless `T.B` is Built, or Kept from the usage store (which restores the entry's bytes), in the build that judges it
+(its next build, for `promise-*`). Prints a line per class and a line per case that breaks the rule, then
+`JUDGE: ACCEPTED` or `JUDGE: REJECTED`; exit 0 only when accepted.
 
 judge.py --self-test LOG: the controls. Runs the judge on copies of LOG with one fault planted each (a Defect case
 made GAP; a NO GAP case made INVALID; an own-output case's `T.B` made Replayed; a case dropped; every case dropped)
@@ -18,9 +19,9 @@ import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OWN = [f'idle-{op}-off-{c}' for op in ('cp', 'cp-p', 'putback', 'rename', 'hardlink', 'size') for c in (0, 1)]
-OWN += [f'dep-idle-{op}-off-{c}' for op in ('putback', 'rename', 'size') for c in (0, 1)]
-NEXT = [f'promise-before-{op}-off-{c}' for op in ('cp', 'rename', 'size') for c in (0, 1)]
+OWN = [f'idle-{op}-off' for op in ('cp', 'cp-p', 'putback', 'rename', 'hardlink', 'size')]
+OWN += [f'dep-idle-{op}-off' for op in ('putback', 'rename', 'size')]
+NEXT = [f'promise-before-{op}-off' for op in ('cp', 'rename', 'size')]
 
 
 def expected():
@@ -43,7 +44,7 @@ def rows_of(lines):
 
 
 def b_status(text):
-    s = re.findall(r'\] (Built|Replayed|Restored|Unpacked) T\.B\b', text or '')
+    s = re.findall(r'\] (Built|Kept|Replayed|Restored|Unpacked) T\.B\b', text or '')
     return s[-1] if s else 'absent'
 
 
@@ -57,8 +58,8 @@ def result(name, r):
     if name in OWN or name in NEXT:
         field = 'unrestored_next_log' if name in NEXT else 'race_log'
         st = b_status(r.get(field))
-        if st != 'Built':
-            return 'GAP', f'own output: T.B {st}, not Built'
+        if st not in ('Built', 'Kept'):
+            return 'GAP', f'own output: T.B {st}, not Built or Kept'
     return 'NO GAP', ''
 
 
@@ -105,7 +106,7 @@ def plant(lines, name, edit):
 
 
 def replayed(r):
-    return {**r, 'race_log': re.sub(r'\] Built T\.B\b', '] Replayed T.B', r.get('race_log', ''))}
+    return {**r, 'race_log': re.sub(r'\] (Built|Kept) T\.B\b', '] Replayed T.B', r.get('race_log', ''))}
 
 
 def self_test(lines):

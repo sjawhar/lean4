@@ -6,7 +6,8 @@
 # decision records and compares the final tree with a clean build. A case names its states `CASE_s0`, `CASE_s1` (and
 # `CASE_s2` for a third build), its expectations `CASE_check`, its observed modules `CASE_obs` (each must build other
 # parts or messages after the change than before it, so that the clean comparison can see a wrong keep of it) and, with
-# `CASE_buildfails=1`, a final build that must fail as the clean build does.
+# `CASE_buildfails=1`, a final build that must fail as the clean build does; with `CASE_s0fails=1`, state 0's build must
+# fail too.
 
 # Cases whose keep needs index precision (simp, simprocs, grind and instance trees are read as `whole` until S5a): in S1
 # each requires the compile on the `whole` question, and S5a turns each back into a required keep.
@@ -379,11 +380,16 @@ ic_scoped_twin_s0() { ic_scoped_s0; }
 ic_scoped_twin_s1() { jr_a 'def aPlain : Nat := 5'; }
 ic_scoped_twin_check() { uf_keep_bc; }
 
-# `include_str` of a changed file. B holds `T/data.txt`. `ic_incstr`: J joins and the file changes: B compiles on its
-# `io` check. Twin: J joins and another file, `T/other.txt`, changes. `ic_incstr_alone`: only the file changes: B must
-# not be kept (its build trace or its `io` check sees the change).
+# `include_str` of a changed file. B holds `T/data.txt`, which the library declares through `needs` (an `input_file`;
+# a read of an undeclared file leaves the compile with no key, so no entry). `ic_incstr`: J joins and the file changes:
+# B compiles on its `io` check. Twin: J joins and another declared file, `T/other.txt`, changes. `ic_incstr_alone`: only
+# the file changes: B must not be kept (its build trace or its `io` check sees the change).
 ic_incstr_s0() {
   jr_package; jr_a; jr_x ''; jr_b $'def b0 : Nat := x0\ndef s : String := include_str "data.txt"'; jr_c
+  uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["T"]' \
+    '[[input_file]]' 'name = "data"' 'path = "T/data.txt"' 'text = true' \
+    '[[input_file]]' 'name = "other"' 'path = "T/other.txt"' 'text = true' \
+    '[[lean_lib]]' 'name = "T"' 'needs = ["data", "other"]'
   uf_w T/data.txt one; uf_w T/other.txt x
 }
 ic_incstr_s1() { jr_join 'def jPlain : Nat := 1'; uf_w T/data.txt two; }
@@ -765,7 +771,8 @@ vw_public_import_s0() {
 vw_public_import_s1() { uf_save lib/lean/T/P.olean; vw_k1 'public '; }
 vw_public_import_check() {
   uf_expect_saved same lib/lean/T/P.olean
-  uf_expect T.R compile question '^const pf .*@publicConst$'
+  # the first failing question is `R`'s lookup of `pf` while exporting: its `resolve`, or its `const` items
+  uf_expect T.R compile question '^(resolve|const) pf .*@publicConst$'
 }
 vw_public_import_obs=T.R
 
@@ -1128,6 +1135,110 @@ cg_raise_check() {
   uf_expect T.J none
 }
 
+# An extension entry that holds an `IO.Ref` (inside an `Option`, whose default `none` gives `find?` its `Inhabited`;
+# `IO.Ref` has none): `objDigest` cannot see into the referenced value, so the entry's item is
+# the unvouched marker, and every answer computed from it is too, which never holds. A's entry's referenced value
+# changes from 23 to 24 and B prints it: B compiles. Twin: B reads nothing of the extension (a toolchain-built
+# `MapDeclarationExtension`, whose import reads nothing): kept.
+ref_files() {
+  uf_lib
+  uf_w T/E.lean 'import Lean' \
+    'initialize refMap : Lean.MapDeclarationExtension (Option (IO.Ref Nat)) ← Lean.mkMapDeclarationExtension `refMap'
+  ref_a 23
+  uf_w T/B.lean 'import T.A' "$1"
+  uf_w T/C.lean 'import T.B' '#check (b0 : Nat)'
+  uf_w T.lean 'import T.C'
+}
+ref_a() {
+  uf_w T/A.lean 'import T.E' 'def aRef : Nat := 0' 'run_cmd do' "  let r ← IO.mkRef ($1 : Nat)" \
+    "  Lean.modifyEnv (refMap.insert · \`aRef (some r))"
+}
+ref_b_reads=$'def b0 : Nat := 0\nrun_cmd do\n  match refMap.find? (← Lean.getEnv) `aRef with\n  | some (some r) => Lean.logInfo m!"ref: {← r.get}"\n  | _ => Lean.logInfo "no ref"'
+# ref_unvouched M: M's decision names the unvouched marker as the answer its compile recorded (`old`). With the
+# harness's self-check count (0 misses at every build), it shows that the compile and Lake both gave the marker and the
+# self-check counted no miss for that agreement (it compares digests exactly), while the decision still compiles.
+ref_unvouched() {
+  local o
+  o=$(usage_decision "$UF_OUT.$uf_cur.dec" "$1" old) || :
+  if [ "$o" = ffffffffffffffffffffffffffffffff ]; then echo "EXPECT ok: $1@$uf_cur recorded the unvouched marker"
+  else uf_fail "EXPECT $1@$uf_cur recorded the unvouched marker: old=$o"; fi
+}
+ref_entry_s0() { ref_files "$ref_b_reads"; }
+ref_entry_s1() { ref_a 24; }
+ref_entry_check() { uf_expect T.B compile question; ref_unvouched T.B; }
+ref_entry_obs=T.B
+ref_entry_twin_s0() { ref_files 'def b0 : Nat := 0'; }
+ref_entry_twin_s1() { ref_a 24; }
+ref_entry_twin_check() { uf_expect T.B keep; uf_expect T.C keep; }
+# The same entry behind A's default `extra` item (its view's `moduleDigest`, C1 row 17): B reads nothing of the
+# extension but records A as an extra module use, its one dependency on A beyond the import; A's view has an unvouched
+# row, so its `moduleDigest` is the unvouched marker and B's `extra` answer never holds: B compiles when the referenced
+# value changes. Twin: B records no extra use (its extra answer about A is never asked): kept.
+ref_b_extra=$'def b0 : Nat := 0\nrun_cmd Lean.recordExtraModUse `T.A false'
+ref_extra_s0() { ref_files "$ref_b_extra"; }
+ref_extra_s1() { ref_a 24; }
+ref_extra_check() { uf_expect T.B compile question '^extra T\.A'; ref_unvouched T.B; }
+ref_extra_twin_s0() { ref_files 'def b0 : Nat := 0'; }
+ref_extra_twin_s1() { ref_a 24; }
+ref_extra_twin_check() { uf_expect T.B keep; uf_expect T.C keep; }
+# A non-`module` importer of a `module` file (usageCutoffFacts' T9 row): B loads `Q` with its private part and its IR.
+# `mf_unused`: `Q` gains a public definition B does not use, which changes `Q`'s parts (its IR among them) but no
+# answer B's compile asked: kept (at 764f1d7a it compiled, since its key pinned `Q`'s IR). Twin: the body of the `q` B
+# unfolds changes (the theorem still holds): B compiles on that question.
+mf_files() {
+  uf_lib
+  uf_w T/P.lean 'module' 'public def p : Nat := 1'
+  uf_w T/Q.lean 'module' 'public import T.P' "$@"
+  uf_w T/B.lean 'import T.Q' 'theorem t : q = 1 := rfl'
+  uf_w T/C.lean 'import T.B' '#check t'
+  uf_w T.lean 'import T.C'
+}
+mf_unused_s0() { mf_files 'public def q : Nat := p'; }
+mf_unused_s1() { uf_w T/Q.lean 'module' 'public import T.P' 'public def q : Nat := p' 'public def qUnused : Nat := 0'; }
+mf_unused_check() { uf_expect T.B keep; uf_expect T.C keep; }
+mf_unused_twin_s0() { mf_files 'public def q : Nat := p'; }
+mf_unused_twin_s1() { uf_w T/Q.lean 'module' 'public import T.P' 'public def q : Nat := p + 0'; }
+mf_unused_twin_check() { uf_expect T.B compile question; }
+mf_unused_twin_obs=T.B
+# CacheBase e4 (usageCutoffCacheBase, S1PortsUC): a non-`module` B that only elaborates against `q`'s type (no
+# unfolding) keeps after an unused definition joins `Q`, and compiles on `const q semantic` when `q`'s type changes.
+mf_type_files() {
+  uf_lib
+  uf_w T/P.lean 'module' 'public def p : Nat := 1'
+  uf_w T/Q.lean 'module' 'public import T.P' "$@"
+  uf_w T/B.lean 'import T.Q' 'def b := q + 2'
+  uf_w T/C.lean 'import T.B' '#check b'
+  uf_w T.lean 'import T.C'
+}
+mf_type_s0() { mf_type_files 'public def q : Nat := 1'; }
+mf_type_s1() { uf_w T/Q.lean 'module' 'public import T.P' 'public def q : Nat := 1' 'public def qUnused : Nat := 0'; }
+mf_type_check() { uf_expect T.B keep; uf_expect T.C keep; }
+mf_type_twin_s0() { mf_type_files 'public def q : Nat := 1'; }
+mf_type_twin_s1() { uf_w T/Q.lean 'module' 'public import T.P' 'public def q : Int := 1'; }
+mf_type_twin_check() { uf_expect T.B compile question '^const q '; }
+mf_type_twin_obs=T.B
+
+# An indirect extra use that joins the closure (S5Lead's `xd_attr_join`, found by S5k's red pairs; LINUX-2693): B uses
+# `aUsed` (a quoted name); X gains `import T.G`, where G gives `aUsed` a non-local attribute (`simp`). A fresh compile of
+# B records G as an indirect extra use of `aUsed`, which B's `.olean` holds, so B must compile, never keep.
+ia_a() { uf_w T/A.lean 'namespace T' 'def aUsed (n : Nat) : Nat := n + 1' 'def aOther (n : Nat) : Nat := n + 2' 'end T'; }
+ia_files() {
+  uf_lib
+  ia_a
+  uf_w T/B.lean 'import T.A' 'import T.X' 'def b0 : Lean.Name := ``T.aUsed'
+  uf_w T/C.lean 'import T.B' '#check b0'
+  uf_w T.lean 'import T.C'
+}
+ia_x() { printf 'import T.A\n%s\ndef x0 : Nat := 0\n' "$1" > T/X.lean; }
+ia_attr_join_s0() { ia_files; ia_x ''; }
+ia_attr_join_s1() { uf_w T/G.lean 'import T.A' 'def gOther : Nat := 1' 'attribute [simp] T.aUsed'; ia_x 'import T.G'; }
+ia_attr_join_check() { uf_expect T.B compile; }
+ia_attr_join_obs=T.B
+# Twin: G gives the attribute to `aOther`, which B does not use; B's `.olean` records no use of G, so B keeps.
+ia_attr_join_twin_s0() { ia_files; ia_x ''; }
+ia_attr_join_twin_s1() { uf_w T/G.lean 'import T.A' 'def gOther : Nat := 1' 'attribute [simp] T.aOther'; ia_x 'import T.G'; }
+ia_attr_join_twin_check() { uf_expect T.B keep; }
+
 all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
   jr_depart_keep jr_depart_keep_off jr_depart_used jr_reorder jr_reorder_macro jr_csimp jr_tc_new jr_tc_same jr_scoped
   lk_entry lk_entry_twin lk_spec lk_spec_gain lk_spec_twin lk_derived lk_derived_twin lk_kdup lk_kdup_twin
@@ -1144,4 +1255,6 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   fk_impure fk_impure_twin fk_replay fk_replay_twin fk_ns_vis fk_ns_vis_twin
   dp_deleted dp_deleted_twin sh_swap sh_swap_twin uj_empty uj_csimp
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
-  seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise"
+  seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
+  ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
+  ia_attr_join ia_attr_join_twin"

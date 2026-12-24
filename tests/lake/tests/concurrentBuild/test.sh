@@ -45,9 +45,9 @@ printf 'import Test.X\nexample : X.v = 1 := rfl\n' > Test/Check.lean
 echo 'import Test.Check' >> Test.lean
 test_run build
 
-# Usage cutoff still operates while the workspace lock is active.
+# The decision still operates while the workspace lock is active.
 cd ..
-export LAKE_ARTIFACT_CACHE=false LAKE_USAGE_CUTOFF=1
+export LAKE_ARTIFACT_CACHE=false
 printf 'import Test.Slow\ndef U.u : Nat := slow + 1\n' > Test/U.lean
 printf 'import Test.U\ndef V.v : Nat := U.u\n' > Test/V.lean
 test_run build Test.V

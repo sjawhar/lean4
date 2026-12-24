@@ -23,22 +23,33 @@ def read_decisions(path):
     return [json.loads(l) for l in lines]
 
 
+def rule_label(r):
+    """The record's rule as people read it: `uncacheable:<flag>` when its `flag` is set."""
+    if r.get("rule") is not None and r.get("flag") is not None:
+        return f"{r['rule']}:{r['flag']}"
+    return r.get("rule")
+
+
 def cmd_decisions(path):
-    """One line per decision record, for the log."""
+    """One line per record, for the log: `DECISION` for a decision, `SELFCHECK` for a self-check's diagnostic."""
     records = read_decisions(path)
     if not records:
         unknown(f"{path} holds no decision record")
     for r in records:
-        parts = [f"DECISION {r.get('module')} {r.get('verdict')}"]
-        for k in ("rule", "question", "old", "new", "provider", "generation"):
+        head = "SELFCHECK" if r.get("record") == "selfCheck" else "DECISION"
+        parts = [f"{head} {r.get('module')}" + (f" {r.get('verdict')}" if head == "DECISION" else "")]
+        if rule_label(r) is not None:
+            parts.append(f"rule={rule_label(r)}")
+        for k in ("question", "old", "new", "provider", "generation"):
             if r.get(k) is not None:
                 parts.append(f"{k}={r[k]}")
         print(" ".join(parts))
 
 
 def cmd_verdicts(path):
-    """`lines=N keep=K compile=C`: the clean build's own control (it must keep nothing and decide something)."""
-    records = read_decisions(path)
+    """`lines=N keep=K compile=C`: the clean build's own control (it must keep nothing and decide something). N counts
+    the decisions, not the self-check's diagnostics."""
+    records = [r for r in read_decisions(path) if r.get("record") == "decision"]
     if not records:
         unknown(f"{path} holds no decision record")
     keep = sum(1 for r in records if r.get("verdict") == "keep")
@@ -50,7 +61,7 @@ def cmd_has_v1(path):
     """Exits 0 when the file holds a DECISION.json record of version 1, so that "no record for a module" is read from
     a file the build wrote in that format, not from one of another format or none."""
     records = read_decisions(path)
-    if not any(r.get("v") == 1 and "verdict" in r for r in records):
+    if not any(r.get("v") == 1 and r.get("record") in ("decision", "selfCheck") for r in records):
         unknown(f"{path} holds no DECISION.json version 1 record among its {len(records)} records")
     print(f"{path}: version 1 records")
 
@@ -180,13 +191,16 @@ def cmd_mask_identity(src, identity, dst):
 
 
 def cmd_misses(path):
-    """`misses=N of M records`, then each record of rule `selfCheckMiss` (a compile whose recorded answers its closure's
-    records do not give), among the file's DECISION.json version 1 records."""
-    records = [r for r in read_decisions(path) if r.get("v") == 1 and "verdict" in r]
-    if not records:
-        unknown(f"{path} holds no DECISION.json version 1 record")
-    misses = [r for r in records if r.get("rule") == "selfCheckMiss"]
-    print(f"misses={len(misses)} of {len(records)} records" + "".join(
+    """`misses=N of M records`: the file's `selfCheck` records (each a compile whose recorded answers its closure's
+    records do not give, rule `selfCheckMiss`) against its decisions, then each miss."""
+    records = [r for r in read_decisions(path) if r.get("v") == 1 and r.get("record") in ("decision", "selfCheck")]
+    decisions = [r for r in records if r["record"] == "decision"]
+    if not decisions:
+        unknown(f"{path} holds no DECISION.json version 1 decision")
+    misses = [r for r in records if r["record"] == "selfCheck"]
+    if any(r.get("rule") != "selfCheckMiss" or r.get("verdict") is not None for r in misses):
+        unknown(f"{path}: a selfCheck record without rule selfCheckMiss or with a verdict")
+    print(f"misses={len(misses)} of {len(decisions)} records" + "".join(
         f"; {r.get('module')}: {r.get('question')} recorded {r.get('old')}, computed {r.get('new')}" for r in misses))
 
 

@@ -430,16 +430,16 @@ def mkDecisionSink? : BaseIO (Option DecisionSink) := do
     discard <| (IO.eprintln s!"LAKE_USAGE_DECISIONS: cannot open {path}: {e}").toBaseIO
     return none
 
-/-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, read through to
-the shared store Lake's configuration names (`Lake.Usage.sharedStore?`; none under `offline`), which reads nothing until
-a decision or a kept module's trace needs it, and the directory beside the store where the toolchain's verification goes
-when the toolchain's own directory is not writable. The local store's daily collection runs first
-(`Lake.Usage.dailyLocalCollection`). -/
+/-- The decision's per-build state (`BuildContext.usage`): the local store in the cache root every toolchain shares
+(`usageStoreCache`), read through to the shared store Lake's configuration names (`Lake.Usage.sharedStore?`; none under
+`offline`), which reads nothing until a decision or a kept module's trace needs it, and the directory beside the store
+where the toolchain's verification goes when the toolchain's own directory is not writable. The local store's daily
+collection runs first (`Lake.Usage.dailyLocalCollection`). -/
 def mkUsageContext (ws : Workspace) (offline : Bool) : BaseIO UsageContext := do
   let (shared?, sharedError?) := match Lake.Usage.sharedStore? ws.lakeEnv ws.lakeConfig (offline := offline) with
     | .ok shared? => (shared?, none)
     | .error e => (none, some e)
-  let store ← Lake.Usage.Store.local ws.lakeCache ws.root.dir shared? sharedError?
+  let store ← Lake.Usage.Store.local (usageStoreCache ws.lakeEnv ws.lakeCache) ws.root.dir shared? sharedError?
   Lake.Usage.dailyLocalCollection store.root
   return {
     store, admission := ← Std.Mutex.new none, toolchain := ← Std.Mutex.new none
@@ -478,7 +478,7 @@ def mkBuildContext
   remoteStats := ← IO.mkRef {}
   leanTrace := .ofHash (pureHash ws.lakeEnv.toolchainStamp)
     s!"Lean {Lean.versionStringCore}, compiler {ws.lakeEnv.toolchainStamp}"
-  toolchainModulesTrace := ← toolchainModulesTrace ws.lakeEnv.lean
+  toolchainTraces := ← toolchainTraces ws.lakeEnv.lean
   cancelTk?
   leanIncludeDirs := ← ws.packages.mapM fun pkg => do
     unless pkg.bootstrap do
