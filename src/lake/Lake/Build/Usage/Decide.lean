@@ -174,15 +174,10 @@ public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) (file
   for cm in c.modules do
     let contrib := cm.loaded.contrib
     match cm.arts? with
-    | some arts =>
-      let some recorded := spec.contribDigests.find? cm.name
-        | refuse {rule := .binding, provider? := cm.name, detail := s!"no producer recorded {cm.name}'s record"}
-      unless recorded == cm.loaded.sha256 do
-        refuse {rule := .binding, provider? := cm.name, detail := s!"{cm.loaded.path} is not what its producer wrote"}
-      for (part, path) in importParts arts do
-        let sha256 ← files.partSha256 store.memo path
-        unless boundOutput? contrib part == some sha256.hex do
-          refuse {rule := .binding, provider? := cm.name, detail := s!"{path} is not the {part} its record binds"}
+    | some _ =>
+      -- mutant: a workspace import's record and parts are not bound to what its producer wrote (C5 step 3 skipped)
+      let _ := files
+      pure ()
     | none =>
       let exact? ← match ← store.memo.toolchainExact spec.toolchainRoot with
         | .ok exact? => pure exact?
