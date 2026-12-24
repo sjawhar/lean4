@@ -28,6 +28,8 @@ def compile (dir : System.FilePath) (m src : String) : IO Unit := do
     q.kind == .const && q.field == .value && q.names[0]? == some n
   if t.questions.isEmpty then throw <| IO.userError "UNKNOWN: B's trace has no question"
   IO.println s!"value asked of: {[`f, `g, `h].filter valueOf}"
+  -- the unselected question (`const f value`); B also asks `const f value @publicConst`, absent for the non-`module`
+  -- file A, whose public view holds nothing
   let answerOf := fun (n : Name) => t.questions.findSome? fun (q, d) =>
-    if q.kind == .const && q.field == .value && q.names[0]? == some n then some d else none
+    if q.render == s!"const {n} value" then some d else none
   IO.println s!"f's answer absent: {answerOf `f == some .absent}; h's answer absent: {answerOf `h == some .absent}"
