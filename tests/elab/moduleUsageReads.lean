@@ -35,16 +35,43 @@ def Rec.answer? (r : Rec) (k : QKind) (names : Array Name) (f? : Option Field :=
 /-- Whether a recorded answer is the unvouched marker: it never holds, so the module is never kept. -/
 def Rec.unvouched (r : Rec) : Bool := r.trace.questions.any (·.2 == unvouchedDigest)
 
+/-- The files of module `m` under `root` that exist, as `importArts` names them: the `.olean` parts, then the IR parts if
+it has any (`ImportArtifacts.toArrays`). -/
+def artsUnder (root : System.FilePath) (m : Name) : IO (Array (Array System.FilePath)) := do
+  let present (ext : String) : IO (Option System.FilePath) := do
+    let p := modToFilePath root m ext
+    return if ← p.pathExists then some p else none
+  let data := #[← present "olean", ← present "olean.server", ← present "olean.private"].filterMap id
+  let ir := #[← present "ir.sig", ← present "ir"].filterMap id
+  return if ir.isEmpty then #[data] else #[data, ir]
+
 /-- Lake's self-check of the compile (D8): every recorded answer equals the one computed from the closure's
-contribution records (the workspace's in `dir`, the toolchain's beside its `.olean` files). -/
+contribution records (the workspace's in `dir`, the toolchain's beside its `.olean` files). The closure is handed as a
+build hands it: an `importArts` entry with its origin for every module the compile loads (`importArtsComplete`), found
+by walking the records' imports. -/
 def Rec.clean (r : Rec) (label : String) : IO Unit := do
   let lib ← getLibDir (← getBuildDir)
-  let contrib : Lake.Usage.ContribSource := fun m => do
+  let recordOf (m : Name) : IO (System.FilePath × Bool) := do
     let here := modToFilePath r.dir m "qcontrib"
-    let path := if (← here.pathExists) then here else modToFilePath lib m "qcontrib"
+    return if (← here.pathExists) then (here, true) else (modToFilePath lib m "qcontrib", false)
+  let contrib : Lake.Usage.ContribSource := fun m => do
+    let (path, _) ← recordOf m
     let bytes ← IO.FS.readBinFile path
     return { contrib := ← IO.ofExcept (Contrib.decode? bytes), sha256 := Lake.sha256Bytes bytes, path }
-  let closure ← Lake.Usage.Closure.ofSetup { name := r.trace.module } contrib r.imports false
+  let mut importArts : NameMap ImportArtifacts := {}
+  let mut todo := r.imports.map (·.module)
+  while h : todo.size > 0 do
+    let m := todo[todo.size - 1]
+    todo := todo.pop
+    if importArts.contains m then continue
+    let (path, workspace) ← recordOf m
+    let c ← IO.ofExcept (Contrib.decode? (← IO.FS.readBinFile path))
+    let arts ← artsUnder (if workspace then r.dir else lib) m
+    importArts := importArts.insert m
+      {toArrays := arts, contrib? := some path, origin? := some (if workspace then .workspace else .toolchain)}
+    todo := todo ++ c.imports.map (·.module)
+  let closure ← Lake.Usage.Closure.ofSetup
+    { name := r.trace.module, importArts, importArtsComplete := true } contrib r.imports false
   let answerer ← Lake.Usage.Answerer.ofClosure closure Lean.githash (← Lake.Usage.Memo.new) fun _ => none
   let s ← Lake.Usage.SelfCheck.compare r.trace answerer
   require (s.checked > 0) s!"{label}: the self-check compared nothing"
@@ -329,14 +356,16 @@ def noCoarse (r : Rec) : IO Unit := do
       require ((eoiStates ++ importStates.toList).contains q.names[0]!) s!"trivial importer reads state {q.names[0]!}"
   for n in importStates do
     require (trivial.asks .whole #[n]) s!"the import does not record the import callback of {n}"
-  -- The imported-module deprecation check reads Trivial's entries; the interpreter, resolving whether each declaration
-  -- it calls has native code, reads that declaration's module's package (`getSymbolStem`, ModPkgExt.lean:81-86, from
-  -- `lookup_symbol`, ir_interpreter.cpp:899-917), so a module whose code the end of input runs is asked its package.
+  -- The imported-module deprecation check reads each direct import's entries (Trivial's and the implicit Init's); the
+  -- interpreter, resolving whether each declaration it calls has native code, reads that declaration's module's package
+  -- (`getSymbolStem`, ModPkgExt.lean:81-86, from `lookup_symbol`, ir_interpreter.cpp:899-917), so a module whose code
+  -- the end of input runs is asked its package.
   let modPkgExt := mkPrivateNameCore `Lean.Compiler.ModPkgExt `Lean.modPkgExt
+  let directDeprecation := [#[`Lean.deprecatedModuleExt, `Trivial], #[`Lean.deprecatedModuleExt, `Init]]
   let modReads := trivial.trace.questions.filter (·.1.kind == .modEntries) |>.map (·.1.names)
   require (modReads.contains #[`Lean.deprecatedModuleExt, `Trivial])
     s!"the imported-module deprecation check does not read Trivial's entries: {modReads}"
-  require (modReads.all fun ns => ns == #[`Lean.deprecatedModuleExt, `Trivial] || ns[0]! == modPkgExt)
+  require (modReads.all fun ns => directDeprecation.contains ns || ns[0]! == modPkgExt)
     s!"a trivial importer reads imported data other than the deprecation check's and modules' packages: {modReads}"
   trivial.clean "trivial importer"
 
