@@ -26,13 +26,14 @@ Usage:
 
 The toolchain build's order, which has no cycle: (1) build the toolchain; (2) compute the digest over the normalized
 bytes and write `lib/lean/compiler-digest`; (3) stamp its first 40 hex digits into every `.olean` header and every
-binary's stamp; (4) with `--sources`, write each toolchain module's `reconstructed` `.qcontrib` (each `lib/lean/**.olean`,
-its source the first `DIR/<module path>.lean` among the `--sources` directories): `lean --qcontrib-readback` reads the
-module's stamped parts and its source header back into the record, whose output binding is the SHA-256 of each stamped
-part (the core libraries are compiled by the previous stage's `lean`, which writes no record); a module with no source
-fails the build; (5) write the manifest over the final tree, then check that the digest recomputed from the stamped tree
-is unchanged, that every stamp is the digest's, that every `.qcontrib` holds the SHA-256 of each of its module's parts,
-and, with `--run-lean`, that `lean --compiler-digest` prints the digest and `lean --verify-toolchain` passes.
+binary's stamp, each file written anew and renamed over its name (`write_atomic`); (4) with `--sources`, write each
+toolchain module's `reconstructed` `.qcontrib` (each `lib/lean/**.olean`, its source the first `DIR/<module path>.lean`
+among the `--sources` directories): `lean --qcontrib-readback` reads the module's stamped parts and its source header
+back into the record, whose output binding is the SHA-256 of each stamped part (the core libraries are compiled by the
+previous stage's `lean`, which writes no record); a module with no source fails the build; (5) write the manifest over
+the final tree, then check that the digest recomputed from the stamped tree is unchanged, that every stamp is the
+digest's, that every `.qcontrib` holds the SHA-256 of each of its module's parts, and, with `--run-lean`, that
+`lean --compiler-digest` prints the digest and `lean --verify-toolchain` passes.
 
 `build` writes `compiler-digest.state` beside the tree (outside `bin/`, `lib/`, `include/` and `share/`, so in no
 install): its inputs (`build_inputs`) once steps 2 to 5 passed. A `build` whose inputs are those skips the steps, so a
@@ -75,6 +76,11 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 NOT_MANIFESTED = {MANIFEST_FILE, VERIFIED_FILE}
 STATE_FILE = "compiler-digest.state"
 STATE_HEADER = "lean-compiler-digest-state 1"
+# `write_atomic`'s temporary files: `.NAME.XXXXXXXX.stamp-tmp` beside NAME (`mkstemp`'s random part)
+TEMP_NAME = re.compile(r"^\..+\.[a-z0-9_]{8}\.stamp-tmp$")
+# The mode a new file gets from `open` (the process's umask applied to 0o666), read once while one thread runs
+UMASK = os.umask(0)
+os.umask(UMASK)
 
 
 class DigestError(Exception):
@@ -115,7 +121,7 @@ def toolchain_files(root):
                 if top == "lib" and LIB_EXCLUDED.match(f):
                     continue
                 rel = f"{rel_dir}/{f}"
-                if rel in NOT_MANIFESTED or ".stamp-tmp." in f:
+                if rel in NOT_MANIFESTED:
                     continue
                 if any(c in rel for c in "\t\n\r\\"):
                     raise DigestError(f"a toolchain path holds a tab, newline or backslash: {rel!r}")
@@ -380,20 +386,56 @@ def check_githash(githash):
         raise DigestError(f"not a 40-hex githash: {githash!r}")
 
 
-def write_atomic(path, data, like=None):
-    """Writes `data` to `path` through a new file renamed over it (a hard link to the old file, which a cache can hold,
-    keeps its bytes), with the mode and times of `like` if given."""
-    tmp = f"{path}.stamp-tmp.{os.getpid()}"
-    with open(tmp, "wb") as f:
-        f.write(data)
-    if like is not None:
-        os.chmod(tmp, like.st_mode & 0o7777)
-        os.utime(tmp, ns=(like.st_atime_ns, like.st_mtime_ns))
-    os.replace(tmp, path)
+def write_atomic(path, data, like=None, finish=None):
+    """Writes `data` to `path` as a new file, never in place: into a temporary file that `mkstemp` creates exclusively
+    beside the name (`O_CREAT|O_EXCL`, a random name), which `finish` may change, then renames it over the name. So an
+    inode that held the old bytes (a hard link that a cache or a running compile holds) keeps them, and a reader of the
+    name sees the old file or the new one, never a partial write. The new file gets the mode and times of `like` if
+    given, else the mode `open` gives a new file. A failed write removes the temporary; one that a killed run left is
+    removed by the next `build` (`remove_temporaries`)."""
+    d, name = os.path.split(path)
+    fd, tmp = tempfile.mkstemp(dir=d or ".", prefix=f".{name}.", suffix=".stamp-tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if finish is not None:
+            finish(tmp)
+        if like is not None:
+            os.chmod(tmp, like.st_mode & 0o7777)
+            os.utime(tmp, ns=(like.st_atime_ns, like.st_mtime_ns))
+        else:
+            os.chmod(tmp, 0o666 & ~UMASK)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def remove_temporaries(root):
+    """Removes the temporary files (`TEMP_NAME`) that a killed `build` left beside the toolchain's files (the directories
+    `toolchain_files` walks) and beside its state file; the number removed."""
+    found = [os.path.join(root, f) for f in os.listdir(root) if TEMP_NAME.match(f)]
+    seen_dirs = set()
+    for top in TOP_DIRS:
+        for d, dirs, files in os.walk(os.path.join(root, top), followlinks=True):
+            real = os.path.realpath(d)
+            if real in seen_dirs:
+                dirs[:] = []
+                continue
+            seen_dirs.add(real)
+            if top == "lib":
+                dirs[:] = [x for x in dirs if not LIB_EXCLUDED.match(x)]
+            found += [os.path.join(d, f) for f in files if TEMP_NAME.match(f)]
+    for p in found:
+        os.unlink(p)
+    return len(found)
 
 
 def stamp_file(path, stamp):
-    """Writes `stamp` into every stamp range of the file; whether it changed the file."""
+    """Writes `stamp` into every stamp range of the file, as a new file (`write_atomic`); whether it changed the file."""
     data = read_map(path)
     try:
         ranges = stamp_ranges(data)
@@ -405,12 +447,12 @@ def stamp_file(path, stamp):
             data.close()
     for a, b in ranges:
         new[a:b] = stamp
-    st = os.stat(path)
-    write_atomic(path, bytes(new), like=st)
+    finish = None
     if sys.platform == "darwin" and bytes(new[:4]) in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
         # A Mach-O binary's signature covers its bytes; arm64 macOS refuses to run one whose signature no longer holds
-        subprocess.run(["codesign", "--force", "--sign", "-", path], check=True)
-        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        def finish(tmp):
+            subprocess.run(["codesign", "--force", "--sign", "-", tmp], check=True)
+    write_atomic(path, bytes(new), like=os.stat(path), finish=finish)
     return True
 
 
@@ -562,6 +604,9 @@ def cmd_build(args):
     check_githash(githash)
     start = time.monotonic()
     state = os.path.join(root, STATE_FILE)
+    removed = remove_temporaries(root)
+    if removed:
+        print(f"removed {removed} temporary files that an interrupted build left")
     inputs = build_inputs(root, args)
     try:
         with open(state, encoding="utf-8") as f:
