@@ -246,8 +246,8 @@ KEY_NAMES = {"const": 1, "resolve": 1, "ns": 1, "entry": 2, "scope": 2, "modEntr
              "extra": 1, "closureLoads": 0, "module": 1, "modules": 0, "moduleIdx": 1, "moduleOrder": 2,
              "toolchainInfo": 0, "modulesUnder": 1}
 FIELD = {"none": 0, "semantic": 1, "exact": 2, "value": 3, "sig": 4, "anyRuntimeIR": 5, "list": 6, "importAll": 7,
-         "decl": 8}
-FIELDS = {"const": {1, 2, 3, 4}, "modulesUnder": {5, 6}, "modules": {0, 7}}
+         "decl": 8, "isModule": 11}
+FIELDS = {"const": {1, 2, 3, 4}, "modulesUnder": {5, 6}, "modules": {0, 7}, "module": {0, 11}}
 SEL = {"closure": 0, "publicConst": 1, "privateConst": 2, "provider": 3, "loaded": 4, "ir": 5}
 CLOSURE_KINDS = {"closureLoads", "module", "modules", "moduleIdx", "moduleOrder", "toolchainInfo", "modulesUnder"}
 VIEW = {"plain": 0, "exported": 1, "private": 2, "ir": 3}

@@ -1,0 +1,12 @@
+KI.qtrace header=d678e576a8e13037 questions=ab30fe6539ce1673 answers=1fd65397faedc5b3 commands=979e34337447232e unattributed=4f53cda18c2baa0c 14522 questions, 301 commands
+KI.qcontrib 137fcab27d15dab9 619 rows
+A.qtrace header=9c95d0dd512624b9 questions=12555eb99f1c2aed answers=e177557e1021adbc commands=c064abbf6a6fa44f unattributed=4f53cda18c2baa0c 14529 questions, 7 commands
+A.qcontrib 07b48b19f6deb47c 54 rows
+B.qtrace header=e58a80a0657e56e7 questions=a9417dbfdb673554 answers=8b4527a2cc9da092 commands=8fe6590d4f1550d3 unattributed=4f53cda18c2baa0c 15182 questions, 9 commands
+B.qcontrib 027011f6dcf7077a 32 rows
+C.qtrace header=6225875c08c64808 questions=b2c79ba99bd36225 answers=c579a8a1589c6ae9 commands=760a33ad63787b4f unattributed=4f53cda18c2baa0c 10151 questions, 3 commands
+C.qcontrib 211a9f7dd5e490ff 56 rows
+D.qtrace header=cc1497a3c5a0bce0 questions=36f5d924e626f0df answers=d789b34eec8ee27b commands=b5577b7866ee190c unattributed=4f53cda18c2baa0c 10160 questions, 3 commands
+D.qcontrib 3379d9b515682552 51 rows
+E.qtrace header=81f1cd4a437b2b98 questions=44f56dcc03479cb2 answers=c91aae1176a50546 commands=048a486a0f5d49cd unattributed=5d0f35cd2bbdebc9 11578 questions, 4 commands
+E.qcontrib bc273af5e295e463 24 rows
