@@ -300,7 +300,9 @@ EOF
 planted_name=${planted%% *}
 c_olean=${planted#* }
 edit_a "$c"
-build c2 "$c" || fail "c2: the build failed (work/c2.out)"
+# The build may fail: a module importing B that compiles loads B's wrong .olean (the planted entry's, C's). Its
+# premise is only that B was kept from the planted entry.
+build c2 "$c" || echo "c2: the build failed, as an importer of the wrong B may: $(grep -m 3 'error' "$work/c2.out")"
 usage_kept "$work/c2.dec" B || fail "c2: B not kept (premise)"
 [ "$(usage_decision "$work/c2.dec" B entry)" = "$planted_name" ] && ok "c2: B was kept from the planted entry (premise)" ||
   fail "c2: B was kept from $(usage_decision "$work/c2.dec" B entry), not the planted $planted_name"
