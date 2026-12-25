@@ -11,6 +11,7 @@ public import Lean.Language.Lean
 public import Lean.Server.References
 public import Lean.Util.Profiler
 import Lean.Compiler.Options
+import all Lean.Environment  -- for `EnvironmentHeader.regions`, which `--incr-save` compacts the snapshot against
 import all Lean.Compiler.InitAttr  -- for `getRegularInitAttrModIdxsRaw` on snapshot save
 import Lean.Linter.PersistentLintLog
 import Lean.Util.ProfilerServer
@@ -21,6 +22,7 @@ import all Lean.Util.ModuleUsage.ContribWriter  -- for `Contrib.ofEnvironment`, 
 import Lean.Util.UsedByChecks
 import Lean.Util.RuntimeDigest
 import Lean.Util.ReadRecord
+import Lean.Util.ModuleUsage.Strict
 
 public section
 
@@ -410,11 +412,15 @@ def runFrontend
     (qtraceIdentity? : Option ByteArray := none)
     (codegen : Environment → IO Unit := fun _ => pure ())
     : IO (Option Environment) := do
-  let startTime := (← IO.monoNanosNow).toFloat / 1000000000
+  let startTime := (← IO.monoNanosNowUnobserved).toFloat / 1000000000
   -- Without a recorder heap (`usageHeapUsable`), no recorder runs inside any command: its allocations would move the
   -- compile's own objects and change its heartbeats. The usage record then says why it is incomplete.
   let records := oleanFileName?.isSome && (qtraceFileName?.isSome || qcontribFileName?.isSome)
-  let recording := records
+  -- Strict mode (`usage.strict`) is the compile's option, from its command line or Lake's setup; it judges the reads
+  -- recorded for each command, so it turns recording on
+  let strictOpts := setup?.elim opts fun s => opts.mergeBy (fun _ _ hOpt => hOpt) s.options.toOptions
+  let strict := ModuleUsage.Strict.enabled strictOpts
+  let recording := records || strict
   -- queried with recording on or off alike, so that both compiles do the same work before their commands
   let heapFailure ← usageHeapFailure
   let heapUsable ← usageHeapUsable
@@ -423,6 +429,7 @@ def runFrontend
   if recording && heapUsable then
     enableUsageRecording
     ModuleUsage.prepareReadRecording
+  if strict then ModuleUsage.Strict.startObserving
   let inputCtx := Parser.mkInputContext input fileName
   -- default `cmdlineSnapshots` to true (not done as default value for API back-compat reasons)
   -- except when full-snapshotting so that enough information for resumption is available
@@ -536,6 +543,15 @@ def runFrontend
   let trees := snaps.getAll.flatMap (match ·.infoTree? with | some t => #[t] | _ => #[])
   let writeIR := !Compiler.compiler.postponeCompile.get finalOpts
   let cmdRecords := (← Language.Lean.usageCommandRecords.get).qsort (·.idx < ·.idx)
+  -- Strict mode's verdict, before any output is written: `runAndReport` waited on the whole snapshot tree, so every
+  -- task a command spawned has ended and every read it made is recorded
+  let strictErrors ← ModuleUsage.Strict.check {
+    opts := strictOpts, finalOpts, fileName, fileMap := inputCtx.fileMap, records := cmdRecords, env
+    unrecorded? := if heapUsable then none else some s!"recorder heap not reserved: {heapFailure}" }
+  if strictErrors.hasErrors then
+    let snap : Language.Snapshot := { diagnostics := ← Language.Snapshot.Diagnostics.ofMessageLog strictErrors }
+    discard <| (Language.SnapshotTree.mk snap #[]).runAndReport opts jsonOutput severityOverrides
+    return none
   let (written, usage?, contrib?) ← match oleanFileName? with
     | none => pure (env, none, none)
     | some oleanFileName => do

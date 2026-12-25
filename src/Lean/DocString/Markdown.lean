@@ -578,7 +578,7 @@ Runs an element renderer with a fresh `mdRendererHeartbeats` budget.
 The budget applies to each renderer separately.
 -/
 public def withMdRendererBudget (x : MarkdownM α) : MarkdownM α := do
-  let now ← IO.getNumHeartbeats
+  let now ← IO.getNumHeartbeatsUnobserved
   withTheReader Core.Context
     ({ · with maxHeartbeats := mdRendererHeartbeats, initHeartbeats := now }) x
 

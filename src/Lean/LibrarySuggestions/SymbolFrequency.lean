@@ -38,7 +38,7 @@ builtin_initialize symbolFrequencyMapRef : SharedCache (NameMap Nat) ← IO.mkRe
 /-- Exclude index preparation from heartbeat accounting, while retaining cancellation. -/
 def withUncountedHeartbeats (x : CoreM α) : CoreM α := do
   Core.checkSystem "library suggestion initialization"
-  let heartbeats ← IO.getNumHeartbeats
+  let heartbeats ← IO.getNumHeartbeatsUnobserved
   try
     withReader (fun ctx => { ctx with maxHeartbeats := 0 }) x
   finally

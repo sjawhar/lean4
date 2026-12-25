@@ -421,6 +421,12 @@ to wall clock time.
 @[extern "lean_io_mono_nanos_now"] opaque monoNanosNow : BaseIO Nat
 
 /--
+`monoNanosNow` for the toolchain's own measurements (the profiler's): strict mode (`usage.strict`) does not judge it
+as a clock read of the command that runs it, as it judges a call of `monoNanosNow`.
+-/
+@[extern "lean_io_mono_nanos_now_unobserved"] opaque monoNanosNowUnobserved : BaseIO Nat
+
+/--
 CPU time consumed by the current thread in nanoseconds. Returns `0` where the platform has no current-thread CPU
 clock.
 -/
@@ -600,6 +606,13 @@ Heartbeats used to implement timeouts that are more deterministic across differe
 @[extern "lean_io_get_num_heartbeats"] opaque getNumHeartbeats : BaseIO Nat
 
 /--
+`getNumHeartbeats` for the toolchain's own heartbeat accounting (limits, the counts it saves and restores, the
+profiler): strict mode (`usage.strict`) does not judge it as a heartbeat read of the command that runs it, as it judges
+a call of `getNumHeartbeats`, whose value can steer what a command elaborates.
+-/
+@[extern "lean_io_get_num_heartbeats_unobserved"] opaque getNumHeartbeatsUnobserved : BaseIO Nat
+
+/--
 Sets the heartbeat counter of the current thread to the given amount. This can be used to avoid
 counting heartbeats of code whose execution time is non-deterministic.
 -/
@@ -614,8 +627,28 @@ Heartbeats are a means of implementing “deterministic” timeouts. The heartbe
 of “small” memory allocations performed on the current execution thread.
 -/
 def addHeartbeats (count : Nat) : BaseIO Unit := do
-  let n ← getNumHeartbeats
+  let n ← getNumHeartbeatsUnobserved
   setNumHeartbeats (n + count)
+
+/--
+Reports a read of kind `kind` with its detail to strict mode (`usage.strict`), which attributes it to the command that
+runs: for a read of a value that no runtime primitive observes, such as the generator state `IO.rand` keeps. Does
+nothing unless the compile is strict.
+-/
+@[extern "lean_io_observe_boundary"] opaque observeBoundary (kind detail : @& String) : BaseIO Unit
+
+/-- Begins an exemption from strict mode's observation on the calling thread (`withoutBoundaryObservation`). -/
+@[extern "lean_io_boundary_exempt_begin"] opaque beginBoundaryExemption : BaseIO Unit
+/-- Ends an exemption that `beginBoundaryExemption` began. -/
+@[extern "lean_io_boundary_exempt_end"] opaque endBoundaryExemption : BaseIO Unit
+
+/--
+Runs `x` with none of the calling thread's reads reported to strict mode (`usage.strict`): for the toolchain's own reads
+on a command's behalf that strict mode judges another way, as `include_str` judges the path it reads.
+-/
+@[inline] def withoutBoundaryObservation [Monad m] [MonadFinally m] [MonadLiftT BaseIO m] (x : m α) : m α := do
+  beginBoundaryExemption
+  try x finally endBoundaryExemption
 
 /--
 Whether a file should be opened for reading, writing, creation and writing, or appending.
