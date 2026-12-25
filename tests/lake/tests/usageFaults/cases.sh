@@ -12,6 +12,14 @@
 # each requires the compile on the `whole` question, and S5a turns each back into a required keep.
 s5a_keep_cases="jr_simp_other"
 
+# Cases outside the model's trust boundary (plan task 3.3): a module that is not strict and breaks type abstraction to
+# read Environment internals (an `unsafeCast` to a mirror of `EnvironmentHeader`) reads past every recorder, and its
+# keep is wrong by design of the model. Each such case documents that its keep happens: the harness reports its
+# differences from the clean build instead of failing, and fails it if the final build equals the clean one (the keep is
+# no longer wrong). Strict mode refuses the cast (`unsafe`, tests/elab/usageStrict.lean); machcsl-riscv's CI scans its
+# pinned libraries for such casts (a regression check, not a proof).
+out_of_model_cases="oom_mirror"
+
 uf_w() {
   local f=$1
   shift
@@ -1397,6 +1405,21 @@ tc_evalprim_twin_s0() {
 tc_evalprim_twin_s1() { tc_evalprim_s1; }
 tc_evalprim_twin_check() { uf_expect T.B keep; }
 
+# Out of the model (`out_of_model_cases`; S3Accept's acc_mirror, S3Lead's ruling 19): `B`, not strict, reads the
+# header's module list through a structure laid out as `EnvironmentHeader` and an `unsafeCast`, which no recorder sees.
+# A join of an unrelated module changes what `B` prints, and `B` is kept: the wrong keep this case documents. The
+# strict variant fails `unsafe` (tests/elab/usageStrict.lean, S3Accept's s3AcceptEscapes Mirror).
+oom_mirror_b=$'import Lean\nstructure FakeHeader where\n  trustLevel : UInt32\n  mainModule : Lean.Name\n  isModule : Bool
+  imports : Array Lean.Import\n  regions : Array USize\n  modulesRaw : Array Lean.EffectiveImport
+  moduleNamesRaw : Array Lean.Name
+unsafe def peekModsImpl (h : Lean.EnvironmentHeader) : Nat := (unsafeCast h : FakeHeader).moduleNamesRaw.size
+@[implemented_by peekModsImpl] opaque peekMods (h : Lean.EnvironmentHeader) : Nat\ndef b0 : Nat := x0
+#eval show Lean.CoreM Unit from do Lean.logInfo m!"mods: {peekMods (← Lean.getEnv).header}"'
+oom_mirror_s0() { jr_files "$oom_mirror_b"; }
+oom_mirror_s1() { jr_join 'namespace JNew' 'def jUnrelated : Nat := 7' 'end JNew'; }
+oom_mirror_check() { uf_expect T.B keep; }
+oom_mirror_obs=T.B
+
 all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
   jr_depart_keep jr_depart_keep_off jr_depart_used jr_reorder jr_reorder_macro jr_csimp jr_tc_new jr_tc_same jr_scoped
   lk_entry lk_entry_twin lk_spec lk_spec_gain lk_spec_twin lk_derived lk_derived_twin lk_kdup lk_kdup_twin
@@ -1416,4 +1439,4 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
   hd_constnames hd_constnames_twin ke_join ke_join_twin ke_throw ke_key ke_allimp ke_irimp ke_getstate
-  tc_evalprim tc_evalprim_twin"
+  tc_evalprim tc_evalprim_twin oom_mirror"
