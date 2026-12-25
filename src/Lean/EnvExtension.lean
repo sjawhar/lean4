@@ -405,7 +405,7 @@ def findEntries {α : Type} (ext : KeyedEntriesExtension α) (env : Environment)
   if ext.ext.refused then EnvExtension.refuseDescriptor ext.ext.name #[] else
   -- usage precision: exact
   -- usage selector: loaded
-  noteUsageDeclProviders ext.ext.name key <| Id.run do
+  noteUsageDecl ext.ext.name key <| Id.run do
     let mut out := #[]
     for i in env.header.moduleIdxsRaw do
       for (k, a) in ext.ext.getModuleEntriesRaw env i do
