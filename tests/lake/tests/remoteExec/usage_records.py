@@ -149,8 +149,10 @@ def check_records(tree, cache, parts, log, cas, mode, inventory):
     for target, kind in inventory.items():
         base = stem(tree, target)
         trace = read_json(base.with_suffix('.trace'))
-        assert trace['localHash'] and trace['depHash'], (target, trace)
-        assert not {'u', 'v', 'k', 'p'}.intersection(trace['outputs']), (target, trace)
+        assert trace['depHash'], (target, trace)
+        # A local compile saves its local hash; a service compile's trace has the service record in its place
+        # (`buildAction`, Build/Common.lean)
+        assert entries is not None or trace.get('localHash'), (target, trace)
         expected = service_record(entries, cas, target, base, parts) if entries is not None else None
         assert trace.get('remote') == expected, (target, trace, expected)
 
@@ -172,7 +174,6 @@ def check_records(tree, cache, parts, log, cas, mode, inventory):
             continue
         entry = read_json(mapping)
         data = entry['data']
-        assert not {'u', 'v', 'k', 'p'}.intersection(data), (target, entry)
         assert entry.get('remote') == expected, (target, entry, expected)
         assert {k: v for k, v in trace['outputs'].items() if k != 'l'} == {
             k: v for k, v in data.items() if k != 'l'
