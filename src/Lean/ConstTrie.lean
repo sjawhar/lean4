@@ -923,6 +923,23 @@ public def toList (m : ConstMap) : List (Name × ConstantInfo) :=
 end ConstMap
 
 /--
+The primitives only the toolchain's own code may run, each `(module, name, kind)` (a private name when `module` is
+not anonymous): each reads what its observed twin reads, or hides reads, without a record or a strict-mode report. A
+strict module's own declaration that names one is a strict-mode error of `kind` (`Lean.addDecl`), and a compile whose
+terms or interpreted code name or run one (`evalConst` by name included) writes it in its usage record
+(`sealedReads`, as `toolchainOnly.<name>`), so that Lake keeps neither it nor any importer (LINUX-2693).
+-/
+public def toolchainOnlyPrimitives : Array (Name × Name × String) := #[
+  (.anonymous, `IO.monoNanosNowUnobserved, "clock"),
+  (.anonymous, `IO.getNumHeartbeatsUnobserved, "heartbeats"),
+  (`Lean.Elab.BuiltinTerm, `Lean.Elab.Term.currentDirUnobserved, "file"),
+  (.anonymous, `IO.beginBoundaryExemption, "unsafe"),
+  (.anonymous, `IO.withoutBoundaryObservation, "unsafe"),
+  (.anonymous, `Lean.usageSetCommand, "unsafe"),
+  (.anonymous, `Lean.withUsageCommand, "unsafe"),
+  (`Lean.Util.UsedByChecks, `Lean.usageSetCommandNative, "unsafe")]
+
+/--
 The private definitions through which code gets import data without a record (V2 requires a record for every read code
 makes of an import), each `(module, name)`: the census's set S (`tests/elab/sealedDataCensus.lean`), which equals this
 list. Constructors and theorems are not members: a constructor builds a value and reads none, and a theorem has no code.
