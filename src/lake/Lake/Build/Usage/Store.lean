@@ -155,6 +155,18 @@ public def Memo.new : BaseIO Memo := do
     declarers := ← IO.mkRef {}, duplicated := ← IO.mkRef {}, toolchain := ← IO.mkRef none
     toolchainModules := ← IO.mkRef {}, indexLock := ← Std.Mutex.new (), contribLock := ← Std.Mutex.new () }
 
+/-- measure (never merged): the monotonic clock now, in nanoseconds. -/
+public def lpMark : BaseIO Nat := IO.monoNanosNow
+
+/-- measure (never merged): appends `LAKEPHASE <module> <label> <ms> t0 <ns> t1 <ns> <extra>` to `LAKEPHASE_FILE`. -/
+public def lpEmit (mod : Name) (label : String) (t0 : Nat) (extra : String := "") : BaseIO Unit := do
+  let t1 ← IO.monoNanosNow
+  let some f ← IO.getEnv "LAKEPHASE_FILE" | return
+  let line := s!"LAKEPHASE {mod} {label} {(t1 - t0) / 1000000} t0 {t0} t1 {t1} {extra}"
+  (do
+    let h ← IO.FS.Handle.mk f .append
+    h.putStrLn line).catchExceptions fun _ => pure ()
+
 /-- The path of `mod`'s file with extension `ext` relative to a toolchain's `lib/lean`, `/`-separated. -/
 public def libRelPath (mod : Name) (ext : String) : FilePath :=
   "/".intercalate (mod.components.map (·.toString (escape := false))) ++ "." ++ ext

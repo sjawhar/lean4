@@ -495,28 +495,35 @@ public def decide (admission : Except (FilePath × String) Admission) (spec : Co
       return ← finish (.compile {rule := .cutoffDisabled, detail := c.reason.getD "the cutoff is off"})
   if spec.precompile then
     return ← finish (.compile {rule := .ineligible, detail := "the module is precompiled"})
+  let lpL ← lpMark
   let names ← match entries? with
     | some names => pure names
     | none =>
       match ← store.lookup identity with
       | .ok names => pure names
       | .error e => return ← finish (.compile {rule := .storeUnreadable, detail := e})
+  lpEmit spec.module "d.lookup" lpL s!"entries {names.size}"
   if names.isEmpty then
     if spec.runtimeDigest.isNone then
       return ← finish (.compile {rule := .uncacheable .runtime, detail := "a mapping of the runtime was not matched"})
     return ← finish (.compile {rule := .noEntry, detail := "no entry has this identity"})
   let failure ← IO.mkRef none
+  let lpC ← lpMark
   let closure ← match ← (Closure.ofSetup spec.setup (contribSource spec store failure) spec.imports
       spec.isModule).toBaseIO with
     | .ok c => pure c
     | .error e =>
       return ← finish (.compile ((← failure.get).getD {rule := .binding, detail := toString e}))
+  lpEmit spec.module "d.closure" lpC s!"modules {closure.modules.size}"
+  let lpK ← lpMark
   -- whether this compile may be strict, which decides whether a read of the two clock primitives is excused
   let consumerStrict ← mayBeStrict spec
   if let .error r ← (checkClosure spec store adm closure files consumerStrict).run then
     return ← finish (.compile r)
   if spec.runtimeDigest.isNone then
     return ← finish (.compile {rule := .uncacheable .runtime, detail := "a mapping of the runtime was not matched"})
+  lpEmit spec.module "d.checkClosure" lpK
+  let lpR ← lpMark
   -- each candidate, newest first, read and bound, or the reason it cannot be
   let mut cands : Array (Option Candidate × Option Reason) := #[]
   for name in names do
@@ -525,15 +532,20 @@ public def decide (admission : Except (FilePath × String) Admission) (spec : Co
     | .error r => cands := cands.push (none, some r)
   -- the answers of the readable candidates' questions; with none, no question needs an answer (and the closure
   -- needs no index); the outside projection is the admission's manifest's
+  lpEmit spec.module "d.candidates" lpR s!"cands {names.size}"
   let t0 ← IO.monoNanosNow
   let mut answers : Std.HashMap Question Answer := {}
   if cands.any (·.1.isSome) then
+    let lpI ← lpMark
     let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo adm.exact?
+    lpEmit spec.module "d.index" lpI
     for (cand?, _) in cands do
       let some cand := cand? | continue
       for (q, _) in cand.trace.questions do
         unless answers.contains q do answers := answers.insert q (← answerer.answer q)
   let answerNs := (← IO.monoNanosNow) - t0
+  lpEmit spec.module "d.answers" t0 s!"questions {answers.size}"
+  let lpO ← lpMark
   -- every question of every candidate is in the table; a lookup that misses holds nothing
   let answer (q : Question) : Answer := answers.getD q (Answer.unanswered "not computed")
   -- a candidate's files are observed only when nothing before them refuses it (`candidateFailure`'s order)
@@ -545,6 +557,7 @@ public def decide (admission : Except (FilePath × String) Admission) (spec : Co
         (firstChanged cand.trace answer).isNone then
       ios := ios.insert cand.name.hex (← observe files roots cand)
   let io : IoCheck := fun n => ios.getD n.hex (.changed n.hex "not observed")
+  lpEmit spec.module "d.observe" lpO
   let valid := cands.filterMap (·.1) |>.map fun c => (c.name, c.entry, c.trace)
   -- a candidate that could not be read is reported when it is newer than every candidate that was
   let (verdict, reported?) : Verdict × Option (EntryName × Entry × Trace) :=

@@ -3284,10 +3284,15 @@ and `lake build -v` prints `Kept <M> (<N> questions hold)` or `Compiling <M>: <r
 restored compiles, recorded as `store-unreadable`.
 -/
 def Module.decideModule (mod : Module) (presetup : ModulePreSetup) (depTrace : BuildTrace) : JobM DecideOutcome := do
+  let lpD ← (Lake.Usage.lpMark : BaseIO _)
   let (spec?, verdict, record) ← mod.usageDecision presetup
+  (Lake.Usage.lpEmit mod.name "m.decision" lpD s!"{record.verdict.getD "?"} q={record.questions}" : BaseIO _)
   match verdict with
   | .keep name =>
-    if let some (arts, parts) ← mod.keepFromStore presetup depTrace name record.generation then
+    let lpK ← (Lake.Usage.lpMark : BaseIO _)
+    let kept? ← mod.keepFromStore presetup depTrace name record.generation
+    (Lake.Usage.lpEmit mod.name "m.restore" lpK : BaseIO _)
+    if let some (arts, parts) := kept? then
       appendDecision record
       logVerbose s!"Kept {mod.name} ({record.questions} questions hold)"
       return .kept arts record.generation parts
@@ -3362,13 +3367,18 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
     return
   let ctx ← getBuildContext
   let store := ctx.usage.store
+  let lpT ← (Lake.Usage.lpMark : BaseIO _)
   let bytes ← IO.FS.readBinFile qtrace
   let trace ← match Lean.ModuleUsage.Trace.decode? bytes with
     | .ok t => pure t
     | .error e =>
       logWarning s!"{mod.name}: its compile wrote a question trace that does not decode ({e}), so it gets no store entry"
       return
-  match ← Lake.Usage.SelfCheck.run (← usageAdmitted) spec store trace with
+  (Lake.Usage.lpEmit mod.name "r.traceDecode" lpT s!"bytes {bytes.size}" : BaseIO _)
+  let lpS ← (Lake.Usage.lpMark : BaseIO _)
+  let checked ← Lake.Usage.SelfCheck.run (← usageAdmitted) spec store trace
+  (Lake.Usage.lpEmit mod.name "r.selfCheck" lpS : BaseIO _)
+  match checked with
   | .error reason =>
     if let some record := Lake.Usage.SelfCheck.closureRecord? spec reason then appendDecision record
     logVerbose s!"{mod.name}: no store entry: {reason.render}"
@@ -3406,7 +3416,10 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
       outputs, toolchain := tc.githash, compiler := tc.compilerDigest, writer := "lake", commit := none
       createdAt := ← utcNowText
     }
-  match ← put.toBaseIO with
+  let lpP ← (Lake.Usage.lpMark : BaseIO _)
+  let put? ← put.toBaseIO
+  (Lake.Usage.lpEmit mod.name "r.storePut" lpP : BaseIO _)
+  match put? with
   | .ok entry => (ctx.usage.entries.atomically (modify (·.push entry)) : BaseIO Unit)
   | .error e =>
     (ctx.usage.storeUnwritable.atomically (modify (· <|> some s!"{store.root}: {e}")) : BaseIO Unit)
@@ -3543,6 +3556,7 @@ def Module.buildLean
       -- the compile's environment is `compileEnv`'s.
       let holdDir? := (← IO.getEnv "LAKE_TEST_HOLD_DIR").map FilePath.mk
       let holdAfter := (← IO.getEnv "LAKE_TEST_HOLD_AFTER").map (fun v => #[("LEAN_TEST_HOLD_AFTER", v)]) |>.getD #[]
+      let lpC ← (Lake.Usage.lpMark : BaseIO _)
       withJobBuildSlot do
         if let some dir := holdDir? then
           if ← (dir / s!"{mod.name}.hold").pathExists then
@@ -3553,6 +3567,7 @@ def Module.buildLean
         compileLeanModule relSrcFile relSrcFile setup mod.setupFile outputPaths args
           (← getLeanPath) (← getLean) (takeSlot := false) (cwd? := some mod.pkg.dir)
           (leanEnv := (← compileEnv) ++ holdAfter)
+      (Lake.Usage.lpEmit mod.name "b.compile" lpC : BaseIO _)
       mod.checkSourceUnchanged presetup
       -- A compile whose observations its key does not all determine (`ModuleReads.ofLeanRecord`), or one that reached
       -- a keyed file other than the one its key holds, or a keyed file whose bytes changed while it ran, gets no key:
@@ -4681,7 +4696,10 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
     runWithClaimWaits fun sawDone => do
       let before := (← getThe JobState).buildTime
       let compiled ← trackBuilds
-      match ← fetchCore presetup sawDone line? with
+      let lpJ ← (Lake.Usage.lpMark : BaseIO _)
+      let fetched ← fetchCore presetup sawDone line?
+      (Lake.Usage.lpEmit mod.name "j.fetchCore" lpJ : BaseIO _)
+      match fetched with
       | .done arts =>
         if let some mt := moduleTimes? then
           -- Only a compile (a `.build` action) records its time: a skip and a cache restore record nothing.
@@ -4939,7 +4957,9 @@ where
         return .done arts
       | .incomplete savedTrace ltar? =>
         let logPos ← getLogPos
+        let lpR ← (Lake.Usage.lpMark : BaseIO _)
         let status ← savedTrace.replayIfUpToDate' (oldTrace := presetup.srcMTime) mod depTrace
+        (Lake.Usage.lpEmit mod.name "j.replay" lpR : BaseIO _)
         let replayEnd ← getLogPos
         -- The input lock while `withLock` holds it
         let held ← IO.mkRef (none : Option InputLock)

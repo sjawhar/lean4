@@ -450,10 +450,12 @@ def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
   -- The manifest's stamp across the admission's read of it, which the read checks' cache of its files takes
   let manifestFile := lean.sysroot / Lean.Toolchain.manifestFile
   let before ← Lean.Toolchain.stampOf manifestFile
+  let lpA ← Lake.Usage.lpMark
   let start ← if lean.compilerDigest.isEmpty then pure none else
     match ← (Lean.Toolchain.admitPinned lean.sysroot verifiedFallback outputProc).toBaseIO with
     | .ok r => pure (some r)
     | .error e => pure (some (.error (lean.sysroot, toString e)))
+  Lake.Usage.lpEmit `build "start.admit" lpA
   -- The build's one read of the manifest is its admission's: the toolchain traces, the stored index's key, the
   -- toolchain facts (`usageToolchain`) and the read checks' listed files take it; a failed admission, or none, gives
   -- `.error`, and each of them its fallback
@@ -465,7 +467,9 @@ def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
     if (← Lean.Toolchain.stampOf manifestFile) == some stamp then
       discard <| (primeListedFiles lean.sysroot stamp m).toBaseIO
   -- The stored index's key needs the admitted manifest
+  let lpI ← Lake.Usage.lpMark
   let toolchainIndex ← Lake.Usage.ToolchainIndex.load store.root lean.sysroot manifest store.memo
+  Lake.Usage.lpEmit `build "start.indexLoad" lpI toolchainIndex.note
   return {
     store, control, start, toolchain := ← Std.Mutex.new none, verifiedFallback
     contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[], pending := ← Std.Mutex.new #[]

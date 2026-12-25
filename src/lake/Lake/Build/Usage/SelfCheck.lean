@@ -68,13 +68,22 @@ public def SelfCheck.run (admission : Except (FilePath × String) Admission) (sp
     let detail := s!"the compile's toolchain {spec.toolchainRoot} is not the admitted toolchain {adm.root}"
     return .error {rule := .toolchainUnverified, path? := some spec.toolchainRoot.toString, detail}
   let failure ← IO.mkRef none
+  let lpC ← lpMark
   let closure ← match ← (Closure.ofSetup spec.setup (contribSource spec store failure) spec.imports
       spec.isModule).toBaseIO with
     | .ok c => pure c
     | .error e => return .error ((← failure.get).getD {rule := .binding, detail := toString e})
+  lpEmit spec.module "s.closure" lpC s!"modules {closure.modules.size}"
+  let lpK ← lpMark
   if let .error r ← (checkClosure spec store adm closure files (← mayBeStrict spec)).run then return .error r
+  lpEmit spec.module "s.checkClosure" lpK
+  let lpI ← lpMark
   let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo adm.exact?
-  return .ok (← SelfCheck.compare trace answerer)
+  lpEmit spec.module "s.index" lpI
+  let lpQ ← lpMark
+  let r ← SelfCheck.compare trace answerer
+  lpEmit spec.module "s.compare" lpQ s!"questions {trace.questions.size}"
+  return .ok r
 
 /-- The record of a self-check that found a difference, a diagnostic and no decision (`record: selfCheck`, no verdict):
 rule `selfCheckMiss`, its first question with the recorded (`old`) and the computed (`new`) answer, or, for a compile
