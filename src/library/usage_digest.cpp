@@ -1413,7 +1413,8 @@ enum attributed_kind : uint8_t {
     read_found = 1, read_resolved, read_decl, read_module, read_scope, read_state, read_instance, read_header,
     read_body, read_found_all, read_all_resolved, read_module_member, read_module_list, read_module_idx,
     read_module_order, read_toolchain_info, read_modules_under_ir, read_found_public, read_found_private,
-    read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules
+    read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules,
+    read_private_in = 32, read_private = 37
 };
 
 void note_attributed(uint8_t kind, object * a, object * b) {
@@ -1933,10 +1934,16 @@ static resolved_set * g_module_idxs = new resolved_set();
 static read_pairs * g_module_orders = new read_pairs();
 // The prefixes whose `modulesUnder` question (C1 row 24) with field `anyRuntimeIR` a compile asked.
 static resolved_set * g_modules_under_ir = new resolved_set();
+// The names whose `private` question (C1 row 30) and the (module, suffix) pairs whose `privateIn` question (row 32) a
+// compile asked.
+static resolved_set * g_privates = new resolved_set();
+static read_pairs * g_privates_in = new read_pairs();
 MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_module_members_cmd);
 MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_module_idxs_cmd);
 MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_module_orders_cmd);
 MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_modules_under_ir_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_privates_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_privates_in_cmd);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_module_member(b_obj_arg mod, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
@@ -1979,6 +1986,21 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_modules_under_any_runtime_ir(b_ob
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
         note_single(read_modules_under_ir, get_seen_modules_under_ir_cmd().get(), *g_modules_under_ir, pfx);
         compile_heap_keep(pfx);
+        compile_heap_keep(x);
+    }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_private(b_obj_arg n, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        note_single(read_private, get_seen_privates_cmd().get(), *g_privates, n);
+        compile_heap_keep(n);
+        compile_heap_keep(x);
+    }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_private_in(b_obj_arg mod, b_obj_arg sfx, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        note_pair(read_private_in, get_seen_privates_in_cmd().get(), *g_privates_in, mod, sfx);
         compile_heap_keep(x);
     }
     return x;

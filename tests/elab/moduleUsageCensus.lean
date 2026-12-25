@@ -1424,12 +1424,16 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Compiler.LCNF.Irrelevant.hasTrivialStructure?, `Lean.ParametricAttribute.getParam?]),
   (.recordsK1, "imported kernel constant found by name, recorded per declaration by \
       ImportedConsts.findConstCached? (lean_usage_record_found in src/library/const_cache.cpp); \
-      findImportedRaw? keeps a pre-cutover raw name but records through ImportedConsts.findEntryCached?; \
-      moduleDeclares records the name it asks one module's tree for (noteFound)", [
+      findImportedRaw? keeps a pre-cutover raw name but records through ImportedConsts.findEntryCached?", [
     `Lean.Environment.find?, `Lean.Environment.findAsync?, `Lean.Environment.findConstVal?,
-    `Lean.Environment.findTask, `Lean.Environment.findImportedRaw?, `Lean.Environment.moduleDeclares]),
+    `Lean.Environment.findTask, `Lean.Environment.findImportedRaw?]),
   (.recordsK2, "presence/provider checks record resolution without kernel content", [
     `Lean.Environment.getModuleIdxFor?, `Lean.Environment.getKernelDeclarersIfOther?]),
+  (.recordsK2, "imported modules' own private names, without kernel content: privateDeclarers records the `private` \
+      question of the name whose privateKeys it asks each `import all` module's tree for (notePrivate), and \
+      privateNamesIn the `privateIn` question of the module and suffix whose names it lists (notePrivateIn), then \
+      the provider of each name (getModuleIdxFor?)", [
+    `Lean.Environment.privateDeclarers, `Lean.Environment.privateNamesIn]),
   (.recordsK2, "records the declaration as resolved (noteResolved) before it reads indirectModUseIdxs: the modules it \
       returns are those whose provides digest gives the name an indirect use (ModuleUsage.ownIndirect), which Lake \
       checks against resolved", [

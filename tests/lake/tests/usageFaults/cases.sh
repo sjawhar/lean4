@@ -565,11 +565,12 @@ mu_lean_join_twin_s0() { mu_s0; }
 mu_lean_join_twin_s1() { jr_x 'import Leanx.Mine'; }
 mu_lean_join_twin_check() { uf_keep_bc; }
 
-# Private resolution across prefixes (`modules`, which `resolvePrivateName` reads whole: a module of any prefix can
-# declare a private name in any namespace). The `module` file `T.M` `import all`s `T.K`, whose `import all`s of
-# `Foreign.*` modules forward private access, and M's `v` is the private `Ns.foo` that a module so reached declares (0
-# when none resolves). `pr_join`: `Foreign.Provider`, which declares `private Ns.foo`, joins: M compiles. `pr_leave`: of
-# two such providers, `Foreign.Other` leaves: M compiles. Twins: a provider already reached gains a public declaration.
+# Private resolution across prefixes (`private Ns.foo`, whose answer names the `import all` modules that declare the
+# private name `Ns.foo` or one under a prefix of it: a module of any prefix can declare a private name in any
+# namespace). The `module` file `T.M` `import all`s `T.K`, whose `import all`s of `Foreign.*` modules forward private
+# access, and M's `v` is the private `Ns.foo` that a module so reached declares (0 when none resolves). `pr_join`:
+# `Foreign.Provider`, which declares `private Ns.foo`, joins: M compiles. `pr_leave`: of two such providers,
+# `Foreign.Other` leaves: M compiles. Twins: a provider already reached gains a public declaration.
 pr_k() { { echo module; for m in "$@"; do echo "import all Foreign.$m"; done; echo 'public def k0 : Nat := 0'; } > T/K.lean; }
 pr_files() {
   uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["T"]' '[[lean_lib]]' 'name = "T"' \
@@ -584,7 +585,7 @@ pr_files() {
 }
 pr_join_s0() { pr_files Plain; }
 pr_join_s1() { pr_k Plain Provider; }
-pr_join_check() { uf_expect T.M compile question '^modules( |$)'; }
+pr_join_check() { uf_expect T.M compile question '^private Ns\.foo$'; }
 pr_join_obs=T.M
 pr_join_twin_s0() { pr_files Plain Zed; }
 pr_join_twin_s1() { uf_w Foreign/Zed.lean 'module' 'namespace Ns' 'private def zed : Nat := 9' 'end Ns' 'public def zedPlus : Nat := 1'; }

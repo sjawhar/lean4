@@ -29,7 +29,7 @@ pv_files() {
   pv_k "$@"
 }
 pv_body_value=$'def v : Nat := Ns.foo 0\n#reduce v'
-pv_body_reserved=$'def useCongr := @Ns.foo.congr_simp\n#check @useCongr'
+pv_body_reserved='def useCongr : Nat := (fun _ => 3) @Ns.foo.congr_simp'
 
 # Planted: `Foreign.Second`, which also declares `private def Ns.foo`, joins M's `import all` closure before the
 # provider M resolves `Ns.foo` through: M now takes Second's (`v` is 7, not 5), so M compiles on `private Ns.foo`.
@@ -47,9 +47,10 @@ pv_plain_join_s1() { PV_PLAIN=Plain pv_k Provider; }
 pv_plain_join_check() { uf_expect T.M keep; }
 
 # M names `Ns.foo.congr_simp`, a reserved name that the provider's `private def Ns.foo` makes (no module declares
-# `_private.Foreign.Provider.0.Ns.foo.congr_simp` when M first names it). `Foreign.Second` joins before the provider:
-# the reserved name now comes from Second's `Ns.foo`, so M compiles on `private Ns.foo.congr_simp`, whose answer holds
-# the modules that declare a prefix of the name. Twin: `Foreign.Bar` joins: M is kept.
+# `_private.Foreign.Provider.0.Ns.foo.congr_simp` when M first names it), and never `Ns.foo` itself, which no message
+# prints either. `Foreign.Second` joins before the provider: the reserved name now comes from Second's `Ns.foo`, so M
+# compiles on `private Ns.foo.congr_simp`, whose answer holds the modules that declare a prefix of the name. Twin:
+# `Foreign.Bar` joins: M is kept.
 pv_reserved_join_s0() { PV_BODY=$pv_body_reserved pv_files Provider; }
 pv_reserved_join_s1() { pv_k Second Provider; }
 pv_reserved_join_check() { uf_expect T.M compile question '^private Ns\.foo\.congr_simp$'; }

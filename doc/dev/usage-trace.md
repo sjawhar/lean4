@@ -119,6 +119,8 @@ A read of `getModuleEntriesRaw` at any other level (the server's arrays) is not 
 | 22 | `moduleOrder` | two module names | which of the two comes first in the import order | the import order |
 | 23 | `toolchainInfo` | none | the build githash | COMPILE.json's `toolchain_githash` |
 | 24 | `modulesUnder` | name prefix P | field `anyRuntimeIR`: whether some closure module under P (by `Name.isPrefixOf`, quoted components included) has `irPhases` other than `comptime`; field `list`: ordered digest (R3) of (module, whole effective import) over the closure modules under P, absent when none (R2) | closure membership and `irPhases`, from `importArts` |
+| 30 | `private` | name D: a private declaration's name without its private prefix | ordered digest (R3) over the closure modules whose effective import has `importAll` and whose loaded view declares, with the kernel bit, their own private name of D or of a prefix of D (selector `provider`); each holder with the names it declares of D and its prefixes, longest first; absent when none (R1, R2) | own private names in `consts` |
+| 32 | `privateIn` | module M, name S (anonymous for all) | digest of the private names M's loaded view lists (any kind bit) with the suffix S, in `Name.quickLt` order; absent when none or when M is not in the closure (selector `provider`) | `consts` names of M |
 
 The recorder asks every kind but `sig`, `index` and `code`: an index retrieval records a `whole` question of its
 extension, and a read of interpreted code records an `extra` question of each closure module.
@@ -127,9 +129,14 @@ Where the module-list kinds are recorded: `getModuleIdx?` records `module`. `Mod
 `Repr` and `ToString` record `moduleIdx` for the module at that index, and its `compare` and `<` record `moduleOrder`.
 Comparing two `ModuleIdx` handles for equality, or using them as map keys, records nothing: `Hashable ModuleIdx`
 hashes the module's name, so a map keyed by handles iterates in an order that does not depend on positions.
-`allImportedModuleNames` and the accessors that replace the private `EnvironmentHeader` fields `modules`,
-`moduleNames` and `importAllModules` record `modules`; `resolvePrivateName` reads that whole list, since a module of
-any prefix can declare a private name in any namespace. `usesModuleFrom env P`, which every compile that emits C runs
+`allImportedModuleNames` and the accessors that replace the private `EnvironmentHeader` fields `modules` and
+`moduleNames` record `modules`; `importAllModules` records the `modules` question's field `importAll`. A `module`
+file's resolution of another module's private name (`resolvePrivateName`) asks `private D`: it tries only the `import
+all` modules that declare D's private name or one under a prefix of D, since a reserved name such as
+`D.congr_simp` comes from a declaration under a prefix (`Lean.isReservedName`), and a module of any prefix can declare a
+private name in any namespace. Batteries' `open private ids from M` asks `privateIn M S` for each suffix S it searches
+(`Environment.privateNamesIn`), and `resolve` of each name it lists, to keep the names M provides first.
+`usesModuleFrom env P`, which every compile that emits C runs
 for `Lean`, records `modulesUnder` with the field `anyRuntimeIR`. `Lean.githash` and `versionString` are uncached
 functions (`(_ : Unit := ())`, `@[never_extract, noinline]`) whose extern records `toolchainInfo` on every read; every
 other C++ use of `LEAN_GITHASH` goes through that extern, or is the `.olean` stamp or the `--githash` flag.

@@ -174,6 +174,35 @@ def Answerer.closureLoads (a : Answerer) : BaseIO Digest := do
       if (cm.constRow? cm.loadedView n).any (·.kinds &&& 1 != 0) then rows := rows.push (n, m, d)
   return Lean.ModuleUsage.Answer.closureLoadsOf rows
 
+/-- C1 row 30 (`Answer.privateHolders`): the closure modules whose effective import has `importAll` and that hold a
+`private P` item, for each `P` of `privateKeys` of `q`'s name, through the view `q`'s selector chooses. -/
+def Answerer.privateAnswer (a : Answerer) (q : Question) : BaseIO Digest := do
+  let n := q.names[0]!
+  let mut held : Std.HashSet (Name × Name) := {}
+  let mut mods : Std.HashSet Name := {}
+  for p in privateKeys n do
+    for (m, _) in ← a.holders { q with names := #[p] } do
+      held := held.insert (m, p)
+      mods := mods.insert m
+  let ordered := mods.toArray.filterMap fun m => do
+    let i ← a.closure.position[m]?
+    guard (← a.closure.modules[i]?).importAll
+    return (i, m)
+  let importAll := (ordered.qsort (·.1 < ·.1)).map (·.2)
+  return Lean.ModuleUsage.Answer.privateHolders n importAll fun m p => held.contains (m, p)
+
+/-- C1 row 32 (`Answer.privateNames`): the private names with `q`'s suffix that `q`'s module lists, in the view `q`'s
+selector chooses, and that module when there is one; absent when the closure lacks the module. -/
+def Answerer.privateInAnswer (a : Answerer) (q : Question) : Digest × Option Name :=
+  match a.closure.find? q.names[0]! with
+  | none => (.absent, none)
+  | some cm =>
+    let names := match cm.viewFor q.selector with
+      | some v => (cm.loaded.contrib.consts.filter (·.view == v)).map (·.name)
+      | none => #[]
+    let d := Lean.ModuleUsage.Answer.privateNames (Lean.privateNamesWith names q.names[1]!)
+    (d, if d == .absent then none else some cm.name)
+
 /-- A view as people read it. -/
 def viewText : View → String
   | .plain => "plain" | .exported => "exported" | .private => "private" | .ir => "IR only"
@@ -196,6 +225,8 @@ def Answerer.compute (a : Answerer) (q : Question) : BaseIO Answer := do
   let (digest, provider?) ← match q.kind with
     | .closureLoads => pure (← a.closureLoads, none)
     | .toolchainInfo => pure (Lean.ModuleUsage.Answer.toolchainInfo a.githash, none)
+    | .private => pure (← a.privateAnswer q, none)
+    | .privateIn => pure (a.privateInAnswer q)
     | kind =>
       if kind.ofClosure then
         pure ((Question.closureAnswer q a.closure.entries).getD Digest.absent, none)

@@ -769,7 +769,7 @@ md_t47b_public_s0() {
 md_t47b_public_s1() { md_t46_m 'Eq.refl 1'; }
 md_t47b_public_c_check() { md_decision N; md_built N && usage_compiled "$(md_dec 1)" T.N seal-breach; }
 
-## T48, T48b: a private name of an `import all` module that resolution finds or misses (`Environment.moduleDeclares`)
+## T48, T48b: a private name of an `import all` module that resolution finds or misses (`Environment.privateDeclarers`)
 
 # N `import all`s M and, in namespace Foo, names `x`. Resolution asks M's own tree for its private `Foo.x` first
 # (`resolvePrivateName`), then takes N's root `x`. T48: M gains a private `Foo.x` that N's state-0 compile looked up and
