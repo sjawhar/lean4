@@ -360,7 +360,7 @@ def declarers (rows : Array (Name × UInt8 × Digest)) : Digest :=
   | some (_, k, d) =>
     if hasKernel k then d
     else match rows.find? (fun (_, k, _) => hasKernel k) with
-      | none => if d == unvouchedDigest then d else tagged "declarers.noKernel" (·.digest d)
+      | none => d
       | some (_, _, kd) =>
         if anyUnvouched #[kd, d] then unvouchedDigest else tagged "declarers.pair" (·.digest kd |>.digest d)
 
