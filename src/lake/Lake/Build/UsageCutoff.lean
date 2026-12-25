@@ -1967,8 +1967,9 @@ Counted in `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
 public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (modsysBefore : ModuleUsage.Digest) (untrustedBefore? : Option Name)
     (oleanDigest? : Option ModuleUsage.Digest := none) (inputHash? : Option Hash := none)
-    (usageArt? : Option Hash := none) : JobM (Option ByteArray) := countedInFlight do
-  let some (usage, usageDigest) ← readOwnUsage mod.usageFile | return none
+    (usageArt? : Option Hash := none) (usageFile : FilePath := mod.usageFile) :
+    JobM (Option ByteArray) := countedInFlight do
+  let some (usage, usageDigest) ← readOwnUsage usageFile | return none
   unless usage.coversClosure importArts do return none
   let hashes ← ContentHashes.new
   let modsys ← modsysHash hashes importArts

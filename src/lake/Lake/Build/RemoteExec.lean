@@ -186,13 +186,12 @@ def noteUnusable (d : SessionDecision) : BaseIO Unit :=
 
 /--
 Whether requests may go on a connection whose `hello` answered `j` (`ClientConfig.admit`): only if
-it passes the decision's check. `lake build` decides before it waits for the workspace build lock
-and starts the bridge that carries its actions after the wait, so that bridge's own `hello` can find
-the service gone or another toolchain. Such a `hello` refuses every request; a refusal is recorded.
-An unreachable `hello` is recorded here only under `fail`: under `wait` and `local` the connection
-can be one that a probe (`awaitService`, the re-probe timer) has already replaced, and its stale
-answer must not undo the probe's newer verdict. The refused request then answers `UNAVAILABLE`, and
-`callService` (under `local`) and `retryWhileUnavailable` apply the epoch rule.
+it passes the decision's check. The service can go away or change toolchains between the probe
+and the connection carrying the actions. A refusal and a mismatch are recorded. An unreachable
+`hello` is recorded here only under `fail`. Under `wait` and `local` a probe (`awaitService`, the
+re-probe timer) may have already replaced the connection, and its stale answer must not undo the
+probe's newer verdict. The refused request answers `UNAVAILABLE`, and `callService` (under `local`)
+and `retryWhileUnavailable` apply the epoch rule.
 -/
 def admitHello (endpoint leanGithash : String) (fallback : RemoteFallback) (j : Json) :
     BaseIO (Option String) := do
@@ -733,10 +732,7 @@ public def startRemoteSession (ws : Workspace) : IO (Option (String × ExitCode)
   let helloParams ← mkHelloParams cfg sysroot leanGithash (command? := some "build")
   let client : RemoteExec.ClientConfig := {exe := cfg.client, socket? := cfg.socket?, helloParams}
   let decision ← ensureDecision client cfg.endpoint leanGithash cfg.fallback
-  -- This bridge starts before the build does, so it does not hold the workspace build lock, and it
-  -- carried nothing but `hello`, so no write of it can land: it is killed at once, and a stuck daemon
-  -- does not delay the build's start. The build's first request starts the bridge again, which then
-  -- holds the lock for as long as it can write into `.lake/build` (`RemoteExec.bridgeExitTimeoutMs`).
+  -- This bridge carried only `hello`, so it can be killed without waiting for any writes.
   RemoteExec.killBridge
   match decision with
   | .refused msg =>
@@ -1195,10 +1191,7 @@ def NativeArtifact.restorePromoted? (a : NativeArtifact) (depTrace : BuildTrace)
     pure none
   let some art := art? | return none
   let savedTrace ← readTraceFile (nativeTraceFile file)
-  -- The file has the local build's bytes, which `restoreArtifact` would replace only with a warning
-  removeFileIfExists file
-  clearFileHash file
-  let art ← restoreArtifact file art o.executable
+  let art ← restoreArtifact file art o.executable (replace := true)
   a.notePromoted depTrace savedTrace art record
   return some o
 
@@ -1468,7 +1461,7 @@ public partial def promotionRun (s : RemoteSession) (msg : String → String) (p
 Promotes the native artifact of `act` (see "Promotion of the inputs of service actions"): runs its action on the
 service, its inputs promoted first (`NativeAction.serviceInputs`), and, with `skipCacheLookup`, past the service's
 action cache; then materializes the output over the artifact's file with the output's executable bit, and writes the
-service's record into the file's trace, its Lake cache entry (`cacheServiceArtifact`) and `nativeArtifacts`, the trace
+service's record into the file's trace, its Lake cache entry (`recordServiceArtifact`) and `nativeArtifacts`, the trace
 and the entry under the hash of the action's inputs after their promotion (`NativeAction.retrace`). The trace of a
 `--no-build` run goes, and the artifact's `-o` entry, which its job wrote under the job's trace, becomes that hash mapped
 to the promoted file (`NativeArtifact.notePromoted`). The run, the materialize and the writes hold the input lock of
@@ -1488,16 +1481,16 @@ public partial def NativeAction.promote (act : NativeAction) (s : RemoteSession)
   let some out := result.outputs.find? (·.rel == act.rel)
     | return .error (.failed (msg "the build service's run made no output"))
   let materializeEpoch ← remoteEpoch
-  let materialized ← materializeFiles s materializeEpoch #[(out.digest, act.file, out.executable)]
-  -- The file can hold other bytes now
-  clearFileHash act.file
-  if let .error e := materialized then
+  withStagedFiles #[act.file] fun stage => do
+  let tmp := stage act.file
+  if let .error e ← materializeFiles s materializeEpoch #[(out.digest, tmp, out.executable)] then
     return .error (.ofError e materializeEpoch (msg s!"materializing failed: {e.message}"))
   let record := RemoteExec.Record.ofOutputs result.action #[(act.kind.outputName, out.digest, out.executable)]
   let depTrace ← act.retrace s a.depTrace
   let savedTrace ← readTraceFile (nativeTraceFile act.file)
-  let art ← cacheServiceArtifact a.pkg depTrace.hash act.file act.kind.cacheExt out.executable (some record)
-    savedTrace.log
+  let art ← prepareStagedArtifact tmp act.kind.cacheExt (← a.pkg.isArtifactCacheWritable) (exe := out.executable)
+  let art ← publishStagedArtifact act.file tmp art true
+  recordServiceArtifact a.pkg depTrace.hash art (some record) savedTrace.log
   a.notePromoted depTrace savedTrace art record
   return .ok {digest := out.digest, executable := out.executable}
 
@@ -1523,7 +1516,7 @@ executable bit and hash it (as an artifact with the extension `NativeKind.cacheE
 when it is the job's, as a Lean module's does (`Module.buildRemote`). Each step sets the line the job writes if it fails
 there (`outcome`).
 -/
-def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace : BuildTrace)
+def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (pkg : Package) (depTrace : BuildTrace)
     (outcome : IO.Ref RemoteOutcome) (why : IO.Ref (Option (String × Nat))) : JobM NativeBuild := do
   let pos ← getLogPos
   outcome.set (.error "request")
@@ -1539,7 +1532,6 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace 
     error s!"the build service returned an unexpected output {o.rel} for {act.target}"
   let out? := result.outputs[0]?
   let run := RemoteOutcome.ofRun result (out?.toArray.map fun o => (name, o.digest))
-  -- Replay the action's output and fail on a bad exit, as a local build does.
   try
     withLogErrorPos do
       logOutput {exitCode := 0, stdout := result.stdout, stderr := result.stderr} logInfo
@@ -1549,22 +1541,23 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace 
     recordRemoteNative result.cached
     outcome.set run
     throw e
-  -- From here on, a failure is the job's with the run's fields
   outcome.set (run.asError "materialize")
   let some out := out?
     | recordRemoteNative result.cached
       error s!"the build service's run of {act.target} made no output"
-  removeFileIfExists act.file
-  clearFileHash act.file
-  materializeOrLeave s outcome why pos act.target recordRemoteNative result.cached
-    #[(out.digest, act.file, out.executable)]
-  let art ← computeArtifact act.file act.kind.cacheExt
-  let record := RemoteExec.Record.ofOutputs result.action #[(name, out.digest, out.executable)]
-  return {art, record, outcome := run, depTrace := ← act.retrace s depTrace}
+  withStagedFiles #[act.file] fun stage => do
+    let tmp := stage act.file
+    materializeOrLeave s outcome why pos act.target recordRemoteNative result.cached
+      #[(out.digest, tmp, out.executable)]
+    let art ← prepareStagedArtifact tmp act.kind.cacheExt (← pkg.isArtifactCacheWritable) (exe := out.executable)
+    let art ← publishStagedArtifact act.file tmp art true
+    let record := RemoteExec.Record.ofOutputs result.action #[(name, out.digest, out.executable)]
+    return {art, record, outcome := run, depTrace := ← act.retrace s depTrace}
 
 /-- The job of `buildNativeArtifact` but its line: returns the artifact and its entry of `nativeArtifacts`. -/
 def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PUnit)
-    (outcome : IO.Ref RemoteOutcome) : JobM (Artifact × NativeArtifact) := do
+    (outcome : IO.Ref RemoteOutcome) (buildTo? : Option (FilePath → JobM PUnit)) :
+    JobM (Artifact × NativeArtifact) := do
   modifyTrace s.mixTimeout
   let depTrace ← getTrace
   let inputHash := depTrace.hash
@@ -1604,19 +1597,20 @@ def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PU
     else useService s outcome
   if useIt then
     let built? ← retryWhileUnavailable s outcome fun why =>
-      buildAction depTrace traceFile (act.buildRemote s depTrace outcome why) (remote? := (some ·.record))
+      buildAction depTrace traceFile (act.buildRemote s pkg depTrace outcome why) (remote? := (some ·.record))
         (finalTrace := (·.depTrace))
     if let some b := built? then
-      let art ← cacheServiceArtifact pkg b.depTrace.hash file ext (b.record.executable name) (some b.record)
+      recordServiceArtifact pkg b.depTrace.hash b.art (some b.record)
         (← readTraceFile traceFile).log
       outcome.set b.outcome
-      return ← finish art (some b.record) b.depTrace
+      return ← finish b.art (some b.record) b.depTrace
   let result ← fallbackResult
   -- A local build that fails gives the line no exit code
   outcome.set {result}
   let built ← trackBuilds
   -- Native outputs are always at their path, which a link's request names
   let art ← buildArtifactUnlessUpToDate file build (ext := ext) (restore := true) (remoteRead := false)
+    (buildTo? := buildTo?)
   if (← built) then
     recordRemoteNativeLocal
     outcome.set {result, exitCode? := some 0}
@@ -1637,20 +1631,21 @@ of the service's bytes, as the next build does. An artifact that is not up to da
 its trace or entry has a service record (`restoreServiceArtifact?`; the shared remote cache is not read, because its
 native bytes come from another machine's compiler). Else `useService` decides: the service runs the action
 (`NativeAction.buildRemote`, its inputs promoted first), its output is materialized at the file's path, and the trace
-and the Lake cache entry (`cacheServiceArtifact`) get the service's record, under the hash of the action's inputs after
+and the Lake cache entry (`recordServiceArtifact`) get the service's record, under the hash of the action's inputs after
 their promotion (`NativeAction.retrace`). The fallback `local` builds the artifact here with `build` on
 `buildArtifactUnlessUpToDate`'s path, with no record (it replays a file that is up to date, or restores one from the
 Lake cache, without the shared remote cache); under `fail` and `wait` it follows the rules of a Lean module
 (`useService`, `retryWhileUnavailable`). Under `--no-build` it sends no request. The job writes one line to
 `LAKE_REMOTE_EXEC_LOG`, also when it fails (`withRemoteLine`), and registers the artifact (`nativeArtifacts`).
 -/
-public def buildNativeArtifact (s : RemoteSession) (act : NativeAction) (build : JobM PUnit) : JobM Artifact := do
+public def buildNativeArtifact (s : RemoteSession) (act : NativeAction) (build : JobM PUnit)
+    (buildTo? : Option (FilePath → JobM PUnit) := none) : JobM Artifact := do
   let start ← RemoteLogStart.now
   let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
   let write (o : RemoteOutcome) : IO Unit := do
     if let some log := s.cfg.log? then appendRemoteLog log act.kind.lineKind act.target start o
   withRemoteLine act.target write outcome do
-    let (art, native) ← act.fetch s build outcome
+    let (art, native) ← act.fetch s build outcome buildTo?
     registerNativeArtifact native
     return art
 
@@ -1670,14 +1665,14 @@ public def buildModuleO (mod : Module) (facet : String) (oFile : FilePath) (cJob
   let args := Internal.leanOArgs (← getLeanInstall) weakArgs traceArgs leanIncludeDir?
   cJob.mapM fun cFile => do
     Internal.addLeanOTrace traceArgs leanIncludeDir?
-    let compile := Internal.compileLeanO oFile cFile args srcName?
+    let compile file := Internal.compileLeanO file cFile args srcName?
     let art ← match ← remoteSession? with
-      | none => buildArtifactUnlessUpToDate oFile compile (ext := "o")
+      | none => buildStagedArtifactUnlessUpToDate oFile compile (ext := "o")
       | some s =>
         let act : NativeAction := {
           kind := .cCompile, target := s!"{mod.name}:{facet}", file := oFile, rel := remoteIrPath mod facet
           inputs := .source cFile (remoteIrPath mod "c") promote, args := weakArgs ++ traceArgs }
-        buildNativeArtifact s act compile
+        buildNativeArtifact s act (pure ()) (buildTo? := some compile)
     return art.path
 
 /--
@@ -1709,7 +1704,8 @@ public def buildNativeSharedLib (kind : NativeKind) (target : String) (rel? : Op
     Internal.addLeanSharedLibTrace
     let act : NativeAction :=
       {kind, target, file := libFile, rel, inputs := .objects objs (libs.map (·.path)), args}
-    let art ← buildNativeArtifact s act (Internal.linkLeanSharedLib libFile objs libs args (linkDeps := linkDeps))
+    let art ← buildNativeArtifact s act (pure ()) (buildTo? := some fun tmp =>
+      Internal.linkLeanSharedLib libFile objs libs args (linkDeps := linkDeps) (staged? := some tmp))
     return {name := libName, path := art.path, deps := libs, plugin}
 
 end Lake
