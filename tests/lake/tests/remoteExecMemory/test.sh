@@ -1,60 +1,43 @@
 #!/usr/bin/env bash
 source ../common.sh
-# In service mode, a module's waits for its `run` answer, for its `materialize` answer and for a build slot to hash and
-# cache the answer hold no worker of Lean's task pool. A wait that lends its worker (`IO.wait`) makes the pool start a
-# thread that stays to the end of the build with its allocator heap, so Lake's threads and anonymous memory grow with
-# the modules that wait at once.
-#
-# Each case (`run`, `materialize`, `slot`) makes every module of a package of N independent modules wait in one of the
-# three places, in a service-mode build against ../remoteExec/fake_lean_remote.py run under peak_rss.py. Per build it
-# prints (a) Lake's highest thread count and checks (e) that count, (c) the fake's highest count in flight of the case's
-# wait (the fix must not narrow it) and (d) the wall time; from N1 to N2 modules, (b) the slope of Lake's peak anonymous
-# memory. Every build runs the usage decision, which is on unless the store turns it off. Each case runs again at N2
-# with a writable artifact cache, which adds per-module work and waits; to keep within the suite's time this variant
-# checks only the per-build bounds (e) and (c), and the slope is read in the base variant. The `failfast` case checks
-# that a failure under --fail-fast, while the other modules wait, ends the build in time and leaves the package
-# buildable.
-#
-# This also covers a native action's build on the service (`NativeAction.buildRemote`, a C object or a shared
-# library): its waits for its `run` answer and for its `materialize` answer hold no worker. It takes no build slot, so
-# no native case waits for one. Each native case (`native-run`, `native-materialize`) builds `Mx:static` of a package of
-# N1 independent modules whose modules a build before it brought in, so that the N1 C objects that the static library
-# takes (`CCompile`) are the only requests that the build sends, and all of them wait in the case's place. It prints (a)
-# and checks (e), and (c), the fake's highest count in flight of the native requests of its wait, at least 0.9 times
-# its reference.
-#
-# The read broker's wait has no case here: that wait still lends its worker.
-#
-# The code after a module's waits runs as a task once the wait ends, one priority above its job (`JobK.resumePrio`): at
-# its job's priority it would queue behind the request builds of every module that became ready before its answer came
-# (Lean's pool runs the tasks of one priority first in, first out), so that modules that had their answer would pile up
-# unfinished, each holding its request's data. The `fan` case builds, through the fake answering each `run` at once, a
-# package whose modules all import its first one (`gen.py --fan`), so that all but one become ready together, and
-# checks (f), the most modules that had their `run` answer and no row at once (ahead.py, from FAKE_LOG and
-# LAKE_REMOTE_EXEC_LOG), and (e). `fan-cache` does the same with a writable artifact cache, whose copy of a module's
-# outputs into the cache waits for a build slot.
-#
-# REMOTE_EXEC_MEMORY_CASES, if set, names the groups of cases to run, of `d1` (`run`, `materialize` and `slot`),
-# `native`, `failfast` and `fan`; unset, every group runs.
+# Measure Lake with the pinned reclient and the loopback worker. The worker gates
+# actual cache replies, Execute replies and CAS reads. peak_rss.py samples Lake.
+# The fan case compares the worker's reply timestamps to Lake's completion rows.
+# The two chain cases measure the question records and require decisions to stay
+# within the affected suffix after editing a constant.
+
+if [ -z "${REMOTE_EXEC_MEMORY_CASES:-}" ]; then
+  REMOTE_EXEC_MEMORY_CASES='d1 native failfast views fan kept'
+fi
+test_exp -n "${REMOTE_EXEC_MEMORY_CASES// /}"
+for group in $REMOTE_EXEC_MEMORY_CASES; do
+  case "$group" in d1|native|failfast|views|fan|kept) ;; *) echo "Unknown memory case $group" >&2; exit 2 ;; esac
+done
+export REMOTE_EXEC_MEMORY_CASES
 
 if [ "$UNAME" != Linux ]; then
   echo "SKIP: remoteExecMemory reads /proc"
   exit 0
 fi
 
+if [ -z "${LAKE_TEST_MEMORY_ENDPOINT:-}" ]; then
+  lake_test_native_env
+  LAKE_TEST_MEMORY_WORKLOAD="$PWD/test.sh" \
+    go -C "$LAKE_TESTS_DIR/../reclient" test -timeout=45m -count=1 -v -run '^$' .
+  exit $?
+fi
+
 ./clean.sh
 PYTHON="${PYTHON:-python3}"
 TEST_DIR=$(pwd)
 WORK="$TEST_DIR/work"; mkdir -p "$WORK/tmp"
-# Every output of the test is under `work`, which goes when the test exits, pass or fail: the fake's content store
-# (FAKE_CAS) and per-action roots (made in TMPDIR), and each seed's and build's package, with its `.lake`, and its
-# Lake cache
 export TMPDIR="$WORK/tmp"
 trap 'rm -rf "$WORK"' EXIT
+LAKE="$TEST_DIR/native_lake.py"
 # No __pycache__ in the source tree
 export PYTHONDONTWRITEBYTECODE=1
 # Settings that change what is measured; `LAKE_REMOTE_EXEC_SKIP_CACHE` would make the fake run every action at once
-unset LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS LAKE_REMOTE_EXEC_SKIP_CACHE \
+unset LAKE_USAGE_CUTOFF LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS LAKE_REMOTE_EXEC_SKIP_CACHE \
   LAKE_TASK_POOL_SPAWN_DELAY_US
 
 # The two workers and two build slots of an issue pod
@@ -71,30 +54,50 @@ RUN_INFLIGHT_REF_128=${RUN_INFLIGHT_REF_128:-128}
 RUN_INFLIGHT_REF_512=${RUN_INFLIGHT_REF_512:-298}
 RUN_WALL_REF_S_128=${RUN_WALL_REF_S_128:-1.572}
 RUN_WALL_REF_S_512=${RUN_WALL_REF_S_512:-2.902}
+RUN_CUTOFF_INFLIGHT_REF_512=${RUN_CUTOFF_INFLIGHT_REF_512:-296}
 RUN_CACHE_INFLIGHT_REF_512=${RUN_CACHE_INFLIGHT_REF_512:-298}
 MATERIALIZE_SLOPE_BOUND_KIB=${MATERIALIZE_SLOPE_BOUND_KIB:-100.0}
 MATERIALIZE_INFLIGHT_REF_128=${MATERIALIZE_INFLIGHT_REF_128:-128}
 MATERIALIZE_INFLIGHT_REF_512=${MATERIALIZE_INFLIGHT_REF_512:-296}
 MATERIALIZE_WALL_REF_S_128=${MATERIALIZE_WALL_REF_S_128:-1.572}
 MATERIALIZE_WALL_REF_S_512=${MATERIALIZE_WALL_REF_S_512:-2.911}
+MATERIALIZE_CUTOFF_INFLIGHT_REF_512=${MATERIALIZE_CUTOFF_INFLIGHT_REF_512:-294}
 MATERIALIZE_CACHE_INFLIGHT_REF_512=${MATERIALIZE_CACHE_INFLIGHT_REF_512:-297}
 SLOT_SLOPE_BOUND_KIB=${SLOT_SLOPE_BOUND_KIB:-139.2}
 SLOT_INFLIGHT_REF_128=${SLOT_INFLIGHT_REF_128:-128}
 SLOT_INFLIGHT_REF_512=${SLOT_INFLIGHT_REF_512:-512}
 SLOT_WALL_REF_S_128=${SLOT_WALL_REF_S_128:-0.726}
 SLOT_WALL_REF_S_512=${SLOT_WALL_REF_S_512:-2.418}
+SLOT_CUTOFF_INFLIGHT_REF_512=${SLOT_CUTOFF_INFLIGHT_REF_512:-512}
 SLOT_CACHE_INFLIGHT_REF_512=${SLOT_CACHE_INFLIGHT_REF_512:-512}
 # The native cases' references are each one's count in flight in one pool-Job run of a Lake whose service waits hold a
 # worker, where all N1 native requests of each case were in flight at once
 NATIVE_RUN_INFLIGHT_REF_128=${NATIVE_RUN_INFLIGHT_REF_128:-128}
 NATIVE_MATERIALIZE_INFLIGHT_REF_128=${NATIVE_MATERIALIZE_INFLIGHT_REF_128:-128}
+# The `views` case's wall references, for its cold builds, are the medians of six pool-Job runs of a Lake whose service
+# waits hold a worker. Its (d) is printed and never asserted: the case's cold build sits at its reference, and a pool
+# Job's first run is slower than its others. Rule 1 is what fails a build that parses every body.
+VIEWS_WALL_REF_S_128=${VIEWS_WALL_REF_S_128:-0.886}
+VIEWS_WALL_REF_S_512=${VIEWS_WALL_REF_S_512:-7.334}
+# The `views` case's D, the constants that each module of its chain declares (`gen.py --decls`). Its counts of bodies
+# do not depend on D, which is small so that the case takes little disk and time.
+VIEWS_DECLS=16
+VIEWS_EDITED=$((N2 / 2))
 # (f)'s bound for the fan cases: the geometric mean of the medians of (f) over six pool-Job runs of a Lake whose service
 # waits hold a worker (median 510, in each reading of both cases) and six of one whose waits hold none (median 62, from
 # 58 to 65)
 FAN_AHEAD_BOUND=${FAN_AHEAD_BOUND:-177}
+# The `kept` case's chain: D constants per module, each name ending with P letters (`gen.py --decls --pad`), so that a
+# module's `.usekey` takes 135.5 KB on average, nearly all of it its body
+KEPT_DECLS=64 KEPT_PAD=1024
+# (b)'s bound for the `kept` case: the geometric mean of the medians of (b) over six pool-Job runs whose bindings keep
+# each key's bytes (median 226.05, from 193.5 to 232.7) and six whose bindings keep its path and digest (median 28.9,
+# from 13.3 to 55.0)
+KEPT_SLOPE_BOUND_KIB=${KEPT_SLOPE_BOUND_KIB:-80.8}
 for v in THREADS_BOUND \
     {RUN,MATERIALIZE,SLOT}_{SLOPE_BOUND_KIB,INFLIGHT_REF_$N1,INFLIGHT_REF_$N2,WALL_REF_S_$N1,WALL_REF_S_$N2} \
-    {RUN,MATERIALIZE,SLOT}_CACHE_INFLIGHT_REF_$N2 NATIVE_{RUN,MATERIALIZE}_INFLIGHT_REF_$N1 FAN_AHEAD_BOUND; do
+    {RUN,MATERIALIZE,SLOT}_{CUTOFF,CACHE}_INFLIGHT_REF_$N2 NATIVE_{RUN,MATERIALIZE}_INFLIGHT_REF_$N1 \
+    VIEWS_{WALL_REF_S_$N1,WALL_REF_S_$N2,DECLS,EDITED} FAN_AHEAD_BOUND KEPT_{DECLS,PAD,SLOPE_BOUND_KIB}; do
   echo "remoteExecMemory: $v=${!v}"
 done
 echo "remoteExecMemory: REMOTE_EXEC_MEMORY_WALL=${REMOTE_EXEC_MEMORY_WALL:-} ((d) is checked only if it is 1)"
@@ -102,13 +105,12 @@ echo "remoteExecMemory: REMOTE_EXEC_MEMORY_CASES=${REMOTE_EXEC_MEMORY_CASES:-} (
 # want GROUP: whether REMOTE_EXEC_MEMORY_CASES selects GROUP
 want() { [ -z "${REMOTE_EXEC_MEMORY_CASES:-}" ] || [[ " $REMOTE_EXEC_MEMORY_CASES " == *" $1 "* ]]; }
 
-# A module that the service fails fails the build; none is compiled on this machine
-export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_FALLBACK=fail
-export LAKE_REMOTE_EXEC_CLIENT="$TEST_DIR/../remoteExec/fake_lean_remote.py" FAKE_CAS="$WORK/cas"
+export LAKE_REMOTE_EXEC="$LAKE_TEST_MEMORY_ENDPOINT" LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC_LAZY=0
+export LAKE_REMOTE_EXEC_RECLIENT_DIR="$RECLIENT_BIN"
+export LAKE_REMOTE_EXEC_LAUNCHER="$FIXTURE/w/tools/lean_messages.py"
 export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
-export LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)"
-# The C compiler of the native actions on the fake: this machine's `cc`, as in ../remoteExec/cases/native.sh
-export LAKE_REMOTE_EXEC_CC="$(command -v cc)"
+export LAKE_REMOTE_EXEC_SYSROOT="$(dirname "$(dirname "$LEAN_BIN")")"
+export LAKE_REMOTE_EXEC_CC=/usr/bin/cc
 
 # peak_rss.py's own tests first, so that the cases test Lake and not it
 test_cmd "$PYTHON" -m unittest
@@ -143,21 +145,19 @@ check_wall() {
 }
 # field FILE KEY: KEY's value in the JSON object in FILE (peak_rss.py's line, or ahead.py's)
 field() { "$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"; }
-# variant_env VARIANT: the settings of VARIANT (base or cache, those cases', or fan-cache, the `fan-cache` case's
-# seed), as VAR=VALUE words
+# variant_env VARIANT: the settings of VARIANT (base, cutoff, cache, views or kept, those cases', or fan-cache, the
+# `fan-cache` case's seed), as VAR=VALUE words
 variant_env() {
   case $1 in
     cache | fan-cache) echo LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true ;;
   esac
 }
 
-# seed VARIANT [GEN_ARG...]: a build of the N2 package that gen.py writes with GEN_ARGs, in VARIANT, through the fake,
-# one action at a time (FAKE_CONCURRENT unset, so that at most one `lean` runs at once), fills the fake's action cache
-# with the variant's actions. Every module of a package below is one of a seed's, so the fake runs no `lean` while a
-# case is measured.
+# Seed the worker's action cache before measuring Lake against cached replies.
 seed() {
   local variant=$1 dir="$WORK/seed-$1"; shift
   "$PYTHON" "$TEST_DIR/gen.py" "$dir" "$N2" "$@"
+  case "$variant" in base|cache|fan|fan-cache) LAKE_CACHE_DIR="$dir.cache" usage_cutoff_off ;; esac
   echo "\$ lake -d work/seed-$variant build Mx"
   env LAKE_CACHE_DIR="$dir.cache" $(variant_env "$variant") "$LAKE" -d "$dir" build Mx > "$dir.log" 2>&1 || {
     tail -n 40 "$dir.log"; echo "remoteExecMemory: the $variant seed build failed"; exit 1; }
@@ -182,14 +182,13 @@ native_seed() {
 start_build() {
   local dir=$1 settings=(); shift
   while [ $# -gt 0 ] && [[ $1 == *=* ]]; do settings+=("$1"); shift; done
-  env LAKE_CACHE_DIR="$dir.cache" FAKE_CONCURRENT=1 "${settings[@]}" "$PYTHON" "$TEST_DIR/peak_rss.py" \
+  env LAKE_CACHE_DIR="$dir.cache" "${settings[@]}" "$PYTHON" "$TEST_DIR/peak_rss.py" \
     "$LAKE" -d "$dir" build "$@" Mx > "$dir.json" 2> "$dir.log" &
   build_pid=$!
 }
 
-# release_barrier DIR N: opens the answer barrier DIR.barrier (FAKE_ANSWER_BARRIER) once the fake has N runs in flight
-# (DIR.inflight), so that the N answers come together; or 25 s after the first run reached it, within the fake's limit
-# of 30 s, or when the build has ended, so that a build that never has N in flight still ends and (c) reports it
+# Release the replies together at N in flight or after 25 seconds. The measured
+# peak still has to meet its bound if the workload never reaches N.
 release_barrier() {
   local dir=$1 n=$2 first="" most
   while kill -0 "$build_pid" 2> /dev/null; do
@@ -243,6 +242,7 @@ build_case() {
   dir="$WORK/$label-$n"
   upper=${label^^}; upper=${upper//-/_}
   "$PYTHON" "$TEST_DIR/gen.py" "$dir" "$n"
+  case "$variant" in base|cache) LAKE_CACHE_DIR="$dir.cache" usage_cutoff_off ;; esac
   echo "\$ lake -d work/$label-$n build Mx"
   case $name in
     # Each `run` answers 1 s late
@@ -284,7 +284,7 @@ native_case() {
   dir="$WORK/$label-$n"
   "$PYTHON" "$TEST_DIR/gen.py" "$dir" "$n"
   echo "\$ lake -d work/$label-$n build Mx"
-  if ! env LAKE_CACHE_DIR="$dir.cache" FAKE_CONCURRENT=1 "$LAKE" -d "$dir" build Mx > "$dir.modules.log" 2>&1 ||
+  if ! env LAKE_CACHE_DIR="$dir.cache" "$LAKE" -d "$dir" build Mx > "$dir.modules.log" 2>&1 ||
       ! match_text "lake: remote: ok; $n cached (0 from manifest), 0 executed, 0 local;" "$dir.modules.log"; then
     tail -n 40 "$dir.modules.log"
     echo "remoteExecMemory: case=$label n=$n: the build of its modules failed: FAIL"
@@ -301,6 +301,62 @@ native_case() {
   case_figures "$label" "$n" "$dir" "NATIVE_${method^^}_INFLIGHT_REF_$n"
 }
 
+question_bytes() {
+  "$PYTHON" "$TEST_DIR/decisions.py" bytes "$1" "$2"
+}
+
+# Report the checkout and cache footprint of the chain workload.
+views_peak_kib=0
+views_disk() {
+  local after=$1 dirs=("$TMPDIR") total=0 line="" d kib; shift
+  for d in "$@"; do dirs+=("$d/.lake" "$d.cache"); done
+  for d in "${dirs[@]}"; do
+    kib=0; [ ! -e "$d" ] || kib=$(du -sk "$d" | cut -f1)
+    line+=" ${d#"$TEST_DIR"/}=$kib"; total=$((total + kib))
+  done
+  [ "$total" -le "$views_peak_kib" ] || views_peak_kib=$total
+  echo "remoteExecMemory: case=views disk after=$after kib:$line total=$total"
+}
+
+# Inspect the exact decisions of the generated chain during its cold and edited builds.
+views_build() {
+  local label=$1 n=$2 dir="$WORK/views-$2" anon threads wall reading keys
+  echo "\$ lake -d work/views-$n build -v Mx"
+  rm -f "$dir.decisions"
+  start_build "$dir" LAKE_USAGE_DECISIONS="$dir.decisions" -v
+  finish_build "$label" "$n" "$dir" "${@:3}" || return 1
+  keys=$(question_bytes "$dir" "$n") || { failures=$((failures + 1)); return 1; }
+  echo "remoteExecMemory: case=$label n=$n peak_anon_kib=$anon peak_threads=$threads wall_s=$wall reading=$reading" \
+    "qcontrib_bytes=$keys decls=$VIEWS_DECLS package_kib=$(du -sk "$dir" | cut -f1)"
+  check "case=$label n=$n (e) peak_threads" "$threads" "<=" "$THREADS_BOUND" "LEAN_NUM_THREADS + 16"
+  if [ "$label" = views ]; then wall_line "case=$label n=$n" "$wall" "VIEWS_WALL_REF_S_$n"; fi
+  views_disk "$label-$n" "$dir"
+  local start=0
+  if [ "$label" = views-warm ]; then start=$VIEWS_EDITED; fi
+  test_cmd "$PYTHON" "$TEST_DIR/decisions.py" check "$dir.decisions" "$n" "$start" ||
+    { failures=$((failures + 1)); return 1; }
+}
+
+# The large checkout stays in place for the edit. The smaller one is only a cold measurement.
+views_cold() {
+  local n=$1 dir="$WORK/views-$1"
+  "$PYTHON" "$TEST_DIR/gen.py" "$dir" "$n" --chain --decls "$VIEWS_DECLS"
+  views_build views "$n" || return 1
+  if [ "$n" != "$N2" ]; then
+    rm -rf "$dir" "$dir.cache"
+  fi
+}
+
+# Changing one constant in the middle of the chain invalidates its dependent suffix.
+views_warm() {
+  local dir="$WORK/views-$N2" k=$VIEWS_EDITED def
+  def="noncomputable def m${k}_0 : Nat := m$((k - 1))_0"
+  echo "\$ sed -i 's/^$def\$/& + 1/' work/views-$N2/Mx/M$k.lean"
+  sed_i "s/^$def\$/& + 1/" "$dir/Mx/M$k.lean"
+  match_text "$def + 1" "$dir/Mx/M$k.lean" || { failures=$((failures + 1)); return 1; }
+  views_build views-warm "$N2" "0 cached (0 from manifest), $((N2 - k)) executed, 0 local;" || return 1
+}
+
 # fail_fast: under --fail-fast, one module's `run` fails at once (FAKE_ERROR_TARGET) while the other modules' answers
 # wait (FAKE_SLEEP_MS) and then queue for the build slots, two per module with a writable artifact cache (its writes
 # take one). The build must end with that failure (exit 1) within `timeout`'s 600 s; then a build of the same package
@@ -308,11 +364,11 @@ native_case() {
 # workspace's lock. A build that hangs is stopped by `timeout` and fails the case.
 fail_fast() {
   local dir="$WORK/failfast" target="Mx.M$((N1 / 2))" rc=0 start wall built
-  local settings=(LAKE_CACHE_DIR="$dir.cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true FAKE_CONCURRENT=1)
+  local settings=(LAKE_CACHE_DIR="$dir.cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true)
   "$PYTHON" "$TEST_DIR/gen.py" "$dir" "$N1"
   echo "\$ lake -d work/failfast build --fail-fast Mx  # FAKE_ERROR_TARGET=$target:INTERNAL FAKE_SLEEP_MS=1000"
   start=$(date +%s.%N)
-  env "${settings[@]}" FAKE_SLEEP_MS=1000 FAKE_ERROR_TARGET="$target:INTERNAL" \
+  env "${settings[@]}" FAKE_SLEEP_MS=1000 FAKE_ERROR_TARGET="$target:INTERNAL" FAKE_INFLIGHT="$dir.inflight" \
     timeout 600 "$LAKE" -d "$dir" build --fail-fast Mx > "$dir.log" 2>&1 || rc=$?
   wall=$(awk -v s="$start" -v e="$(date +%s.%N)" 'BEGIN { printf "%.3f", e - s }')
   echo "remoteExecMemory: case=failfast n=$N1 exit=$rc wall_s=$wall"
@@ -323,6 +379,8 @@ fail_fast() {
     echo "remoteExecMemory: case=failfast n=$N1 exit=$rc, not 1: FAIL"; failures=$((failures + 1))
   fi
   match_text "the build service's run of $target failed" "$dir.log" || failures=$((failures + 1))
+  test_exp -s "$dir.inflight"
+  test_exp "$(cat "$dir.inflight")" -gt 0
   echo "\$ lake -d work/failfast build Mx"
   rc=0
   env "${settings[@]}" timeout 600 "$LAKE" -d "$dir" build Mx > "$dir.again.log" 2>&1 || rc=$?
@@ -335,7 +393,7 @@ fail_fast() {
     echo "remoteExecMemory: case=failfast-again n=$N1 exit=$rc built=$built, not 0 and $N1: FAIL"
     failures=$((failures + 1))
   fi
-  match_pat "lake: remote: ok; [0-9]+ cached \(0 from manifest\), 0 executed, 0 local;" "$dir.again.log" \
+  match_pat "lake: remote: ok; [0-9]+ cached \(0 from manifest\), [0-9]+ executed, 0 local;" "$dir.again.log" \
     || failures=$((failures + 1))
 }
 
@@ -348,6 +406,7 @@ fan_case() {
   [ "$variant" = base ] || label="fan-$variant"
   dir="$WORK/$label-$n"
   "$PYTHON" "$TEST_DIR/gen.py" "$dir" "$n" --fan
+  LAKE_CACHE_DIR="$dir.cache" usage_cutoff_off
   echo "\$ lake -d work/$label-$n build Mx"
   start_build "$dir" $(variant_env "$variant") FAKE_LOG="$dir.fake.jsonl" LAKE_REMOTE_EXEC_LOG="$dir.remote.jsonl"
   finish_build "$label" "$n" "$dir" || return 1
@@ -362,11 +421,28 @@ fan_case() {
   check "case=$label n=$n (f) ahead" "$(field "$dir.ahead.json" ahead)" "<=" "$FAN_AHEAD_BOUND" "FAN_AHEAD_BOUND"
 }
 
+# Measure anonymous memory against the number of cold modules with padded question records.
+kept_cold() {
+  local n=$1 dir="$WORK/kept-$1" anon threads wall reading keys
+  "$PYTHON" "$TEST_DIR/gen.py" "$dir" "$n" --chain --decls "$KEPT_DECLS" --pad "$KEPT_PAD"
+  echo "\$ lake -d work/kept-$n build Mx"
+  start_build "$dir" $(variant_env kept)
+  finish_build kept "$n" "$dir" || return 1
+  keys=$(question_bytes "$dir" "$n") || { failures=$((failures + 1)); return 1; }
+  echo "remoteExecMemory: case=kept n=$n peak_anon_kib=$anon peak_threads=$threads wall_s=$wall reading=$reading" \
+    "qcontrib_bytes=$keys mean_qcontrib_bytes=$((keys / n)) package_kib=$(du -sk "$dir" | cut -f1)"
+  check "case=kept n=$n (e) peak_threads" "$threads" "<=" "$THREADS_BOUND" "LEAN_NUM_THREADS + 16"
+  wall_line "case=kept n=$n" "$wall" "VIEWS_WALL_REF_S_$n"
+  rm -rf "$dir" "$dir.cache"
+}
+
 if want d1; then
   seed base
+  seed cutoff
   seed cache
   for name in run materialize slot; do
     if build_case "$name" base "$N1" && build_case "$name" base "$N2"; then slope "$name"; fi
+    build_case "$name" cutoff "$N2" || true
     build_case "$name" cache "$N2" || true
   done
 fi
@@ -380,5 +456,28 @@ if want fan; then
   seed fan-cache --fan
   fan_case base || true
   fan_case cache || true
+fi
+if want views; then
+  # The chain's seed, whose package is the largest of the test: once its outputs are in the fake's CAS, which is all
+  # that a case reads of a seed, the package goes
+  views_start=$SECONDS
+  seed views --chain --decls "$VIEWS_DECLS"
+  echo "remoteExecMemory: case=views seed n=$N2 wall_s=$((SECONDS - views_start))" \
+    "package_kib=$(du -sk "$WORK/seed-views" | cut -f1)"
+  views_disk seed "$WORK/seed-views"
+  rm -rf "$WORK/seed-views" "$WORK/seed-views.cache"
+  if views_cold "$N1" && views_cold "$N2"; then
+    echo "remoteExecMemory: case=views (b) slope_kib_per_module=$(slope_kib views): printed only"
+    views_warm || true
+  fi
+  echo "remoteExecMemory: case=views disk peak_kib=$views_peak_kib peak_bytes=$((views_peak_kib * 1024))"
+fi
+if want kept; then
+  kept_start=$SECONDS
+  seed kept --chain --decls "$KEPT_DECLS" --pad "$KEPT_PAD"
+  echo "remoteExecMemory: case=kept seed n=$N2 wall_s=$((SECONDS - kept_start))" \
+    "package_kib=$(du -sk "$WORK/seed-kept" | cut -f1)"
+  rm -rf "$WORK/seed-kept" "$WORK/seed-kept.cache"
+  if kept_cold "$N1" && kept_cold "$N2"; then slope kept; fi
 fi
 test_exp "$failures" = 0

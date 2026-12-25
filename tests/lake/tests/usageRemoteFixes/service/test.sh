@@ -4,10 +4,7 @@ source ../../common.sh
 source ../../remoteExec/usage-cutoff.sh
 source ../../remoteExec/usage-keep.sh
 
-# The decision's records on the build service's paths: the store entry of a promotion, the key of a compile that loads
-# a module library its request hands, and the fallback with a toolchain that is not admitted. The fake service and the
-# helpers are `../../remoteExec`'s; usage-cutoff.sh names them from a suite one level up.
-export LAKE_REMOTE_EXEC_CLIENT="$HERE/../../remoteExec/fake_lean_remote.py"
+# Observe the stores of promoted modules and the result of toolchain admission.
 LINES_CHECK="$HERE/../../remoteExec/lines_check.py"
 
 # lean_sent LABEL: the Lean modules whose action the build LABEL ran on the service or found in its action cache
@@ -15,8 +12,8 @@ lean_sent() { remote_results "$1" | grep -E '^(cached|executed) ' || true; }
 
 # A promotion's store entry binds the records it materialized. A evaluates to 1 when it compiles here and to 2 on the
 # service, by `LAKE_TEST_PROMOTION_SIDE`, which `LAKE_LEAN_ENV` names (so A keeps its key) and which the fake sets to
-# `service` for every action. While the service is down, A and I compile here; then M's request promotes them, A first,
-# so that I's promotion compiles against A's service outputs and contribution record. Each promotion's entry, and M's,
+# `service` for every action. A plain build produces A and I, then M's native request promotes them, A first, so
+# I's promotion compiles against A's service outputs and contribution record. Each promotion's entry, and M's,
 # must bind the records in the tree: the importers' records name A's promoted contribution record, not the one its
 # compile here made.
 case_promoted() (
@@ -35,11 +32,10 @@ def a : Nat := sideValue
 LEAN
   printf 'import T.A\n/-! A plain importer of `A`. -/\ndef i : Nat := a + 1\n' > "$tree/T/I.lean"
   printf 'import T.I\n/-! The module whose request promotes `I` and `A`. -/\ndef m : Nat := i + 1\n' > "$tree/T/M.lean"
-  touch "$W/promoted.down"
-  FAKE_DOWN_FILE="$W/promoted.down" LAKE_REMOTE_EXEC_FALLBACK=local remote_build promoted-here "$tree" T.I:elabArts
-  test_cmd_eq $'local T.A\nlocal T.I' remote_results promoted-here
+  build_at promoted-here "$tree" -v T.I:elabArts
+  match_text 'Built T.A' "$W/promoted-here.out"
+  match_text 'Built T.I' "$W/promoted-here.out"
   cp "$tree/$OUT/A.qcontrib" "$W/promoted-here-A.qcontrib"
-  rm "$W/promoted.down"
   remote_build promoted "$tree" -v T.M:elabArts
   test_cmd_eq $'T.A\nT.I\nT.M' eval 'run_targets promoted | sort'
   if cmp -s "$W/promoted-here-A.qcontrib" "$tree/$OUT/A.qcontrib"; then
@@ -93,10 +89,7 @@ TOML
   test_cmd_eq '' lean_sent precompiled-again
 )
 
-# A toolchain that is not admitted turns off every reuse route, the service's action cache included, so a module that
-# needs a compile can only compile on this machine: under the fallback `fail` or `wait` it fails instead (line `error`,
-# code `toolchain-unverified`), and under `local` it compiles here. The toolchain is a copy whose `bin/lean` runs the
-# real one: its `--githash` is the real one's, so the service verifies it and the session is in use.
+# The worker has the right revision, but this local compiler wrapper is not an admitted toolchain.
 case_unadmitted() (
   local sysroot="$W/unadmitted-sysroot" mode tree label
   mkdir -p "$sysroot/bin"
@@ -108,21 +101,23 @@ case_unadmitted() (
     make_pkg "$tree"
     write_a "$tree"
     printf 'import T.A\n/-! An importer of `A`. -/\ndef p : Nat := a + 1\n' > "$tree/T/P.lean"
+    LAKE_OVERRIDE_LEAN=1 LEAN_SYSROOT="$sysroot" LAKE_REMOTE_EXEC_FALLBACK=$mode LAKE_CACHE_DIR="$W/$label.cache" \
+      remote_status 1 "$label" "$tree" T.P
     if [ "$mode" = local ]; then
-      LAKE_OVERRIDE_LEAN=1 LEAN_SYSROOT="$sysroot" LAKE_REMOTE_EXEC_FALLBACK=$mode LAKE_CACHE_DIR="$W/$label.cache" \
-        remote_build "$label" "$tree" T.P
-      test_cmd "$PYTHON" "$LINES_CHECK" "$W/$label.jsonl" --modules T.A,T.P --expect 'T.A|T.P:result=local'
-      test_exp -s "$tree/$OUT/A.olean"
+      match_text 'LAKE_REMOTE_EXEC_FALLBACK' "$W/$label.out"
+      match_text 'must be wait or fail' "$W/$label.out"
+      test_exp ! -e "$W/$label.requests"
+      test_exp ! -e "$W/$label.jsonl"
     else
-      LAKE_OVERRIDE_LEAN=1 LEAN_SYSROOT="$sysroot" LAKE_REMOTE_EXEC_FALLBACK=$mode LAKE_CACHE_DIR="$W/$label.cache" \
-        remote_status 1 "$label" "$tree" T.P
       match_text 'is not admitted' "$W/$label.out"
       test_cmd "$PYTHON" "$LINES_CHECK" "$W/$label.jsonl" --modules T.A,T.P \
         --expect 'T.A:result=error,code=toolchain-unverified' --expect 'T.P:result=import-failed,rest=null'
-      test_exp ! -e "$tree/$OUT/A.olean"
+      no_match_text 'did not verify its toolchain' "$W/$label.out"
+      test_cmd_eq '' run_targets "$label"
     fi
-    no_match_text 'did not verify its toolchain' "$W/$label.out"
-    test_cmd_eq '' run_targets "$label"
+    test_exp ! -e "$tree/$OUT/A.olean"
+    test_exp ! -e "$tree/$OUT/A.trace"
+    test_exp ! -e "$tree/$OUT/P.olean"
   done
 )
 # A module whose service route falls back to this machine is decided once: the fallback's local build compiles on the

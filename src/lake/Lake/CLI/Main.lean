@@ -37,6 +37,7 @@ import Lake.CLI.Actions
 import Lake.CLI.Translate
 import Lake.CLI.Serve
 public import Lake.CLI.BuiltinLint
+import Std.Async.Signal
 import Lake.CLI.Samply
 import Lake.CLI.UsageHeader
 import Lake.CLI.UsageSetup
@@ -1091,12 +1092,7 @@ protected def build : CliM PUnit := do
     | none, some _ => error "`--package` requires `-o`"
     | none, none => return none
   let buildConfig := mkBuildConfig opts (out := .stdout) (showSuccess := true) outputsPackage?
-  -- Say `hello` to the build service at the build's start, so its GetCapabilities carries the
-  -- build's invocation id (contract C5.1). A no-op when service mode is off. A refused service, or a
-  -- confirmed mismatch under `wait` or `fail`, fails each module that needs a build: its message shows
-  -- here once, and the build still runs, so that each module writes its line. Lake then exits with
-  -- code 1 for a refused service and 75 for a mismatch, also when no module needed a build.
-  let failure? ← startRemoteSession ws
+  let failure? ← if buildConfig.noBuild then pure none else startRemoteSession ws
   if let some (msg, _) := failure? then logError msg
   ws.runBuild (buildSpecs specs) {buildConfig with forgetContext := opts.oneShot}
   if let some (_, code) := failure? then exit code
@@ -1158,8 +1154,9 @@ def packArchive (ws : Workspace) (opts : LakeOptions) (file : FilePath) : CliSta
     ws.root.pack file
     return
   let cfg := {mkBuildConfig opts with verbosity := .quiet}
+  let records := some (commitRecordsDir ws.lakeCache.dir)
   let pack : LogIO Unit := do
-    let needsFetch ← ws.root.anyTracedModule (·.hasMissingRecordedOutputs (fun _ => true))
+    let needsFetch ← ws.root.anyTracedModule (·.hasMissingRecordedOutputs (fun _ => true) records)
     if needsFetch then
       ws.runFetchMWithLockHeld (do fetchAllOutputsOf (← ws.root.tracedModules)) cfg.asReader "fetch archive outputs"
     ws.root.pack file
@@ -1425,23 +1422,22 @@ protected def clean : CliM PUnit := do
       | some pkg => pure pkg
     pkgs.forM (·.clean)
 
-/-- A copy of the module name `n` that shares no object with it, for a name read from a compacted region that is freed
-later. A module name has only string components (`modToFilePath`). -/
-def copyName : Lean.Name → Lean.Name
-  | .str p s => .str (copyName p) s.toSlice.copy
-  | .num p k => .num (copyName p) k
+def copyImportName : Lean.Name → Lean.Name
+  | .str parent name => .str (copyImportName parent) name.toSlice.copy
+  | .num parent index => .num (copyImportName parent) index
   | .anonymous => .anonymous
 
-/-- Frees `regions`, then returns `a`, which must not refer into them. Taking `a` makes callers compute it first. -/
-@[noinline] def freeRegionsThen (regions : Array Lean.CompactedRegion) (a : α) : IO α := do
-  for r in regions do unsafe Lean.CompactedRegion.free r
-  return a
+-- The caller must copy the names before freeing the region that stores them.
+@[noinline] def finishOLeanImports (region : Lean.CompactedRegion) (imports : Array Lean.Name) :
+    IO (Array Lean.Name) := do
+  unsafe Lean.CompactedRegion.free region
+  return imports
 
-/-- Read the direct imports of compiled code, which can differ from its source after edits. -/
+/-- The direct imports saved in a compiled object can differ from its edited source. -/
 def readOLeanImports (file : FilePath) : IO (Array Lean.Name) := do
   let (data, region) ← Lean.readModuleData file
-  let imports := data.imports.foldl (·.push <| copyName ·.module) (Array.mkEmpty data.imports.size)
-  freeRegionsThen #[region] imports
+  let imports := data.imports.foldl (·.push <| copyImportName ·.module) (Array.mkEmpty data.imports.size)
+  finishOLeanImports region imports
 
 -- Lean resolves the first component of an import before looking for the entire module.
 -- A held root `.olean` also claims its position in that search.
@@ -1500,14 +1496,15 @@ def externalLeanPath (ws : Workspace) : IO SearchPath := do
 def fetchPathImportFiles (ws : Workspace) (opts : LakeOptions) (externalPath : SearchPath)
     (roots : Array Lean.Name) (lenient : Bool) (caption : String) : IO Unit := do
   let cfg := {mkBuildConfig opts with verbosity := .quiet}
+  let records := some (commitRecordsDir ws.lakeCache.dir)
   let readTrace (path : FilePath) : LogIO SavedTrace := do
     if lenient then
-      return (← (readTraceFile path).run?' {}).getD .invalid
-    readTraceFile path
+      return (← (readTraceFile path records).run?' {}).getD .invalid
+    readTraceFile path records
   let preflight : LogIO Bool := anyPathImportModuleM ws.packages externalPath roots readTrace fun mod => do
     if lenient then
-      return (← mod.hasMissingImportFiles.run?' {}).getD false
-    mod.hasMissingImportFiles
+      return (← (mod.hasMissingImportFiles records).run?' {}).getD false
+    mod.hasMissingImportFiles records
   let some needsFetch ← preflight.toBaseIO cfg.toLogConfig
     | throw <| IO.userError "build failed"
   -- Re-resolve and recheck the files under the lock before fetching.
@@ -1627,6 +1624,18 @@ def fetchEnvImportFiles (ws : Workspace) (opts : LakeOptions) (args : Array Stri
         imports := imports.push imp.module
   unless imports.isEmpty do
     fetchPathImportFiles ws opts (← externalLeanPath ws) imports (lenient := true) "fetch env imports"
+
+/-- Prepare the imports of named files for a standalone Lean invocation. -/
+protected def fetchImports : CliM PUnit := do
+  processOptions lakeOption
+  let opts ← getThe LakeOptions
+  let files := (← takeArgs).toArray
+  if files.isEmpty then error "fetch-imports needs at least one Lean file"
+  let config ← mkLoadConfig opts
+  unless config.lakeEnv.remoteExec?.any (·.lazy) do return
+  unless ← configFileExists config.configFile do return
+  let ws ← loadWorkspace config
+  fetchEnvImportFiles ws opts files
 
 protected def env : CliM PUnit := do
   let opts ← getThe LakeOptions
@@ -1786,6 +1795,7 @@ def lakeCli : (cmd : String) → CliM PUnit
 | "explain"             => lake.explain
 | "decide"              => lake.decide
 | "usage"               => lake.usage
+| "fetch-imports"       => lake.fetchImports
 | "test"                => lake.test
 | "check-test"          => lake.checkTest
 | "lint"                => lake.lint
@@ -1852,19 +1862,33 @@ def lake : CliM PUnit := do
       else
         throw <| CliError.missingCommand
 
-/--
-Runs the Lake command `args`. With `oneShot`, the process exits when it returns
-(`LakeOptions.oneShot`); if the command abandoned a re-probe of the build service
-(`remoteProbeAbandoned`), `cli` ends the process itself (`exitProcess`) with the command's exit code
-once the command has ended.
--/
+def stopRemoteOn (signal : Std.Async.Signal) : IO Std.Async.Signal.Waiter := do
+  let waiter ← Std.Async.Signal.Waiter.mk signal false
+  let wake ← waiter.wait
+  discard <| Std.Async.AsyncTask.mapIO (x := wake) (prio := .dedicated) fun n =>
+    RemoteExec.interrupt (128 + n.toNat).toUInt8
+  return waiter
+
+/-- Run a Lake command and stop its reproxy even when the command fails. -/
 public def cli (args : List String) (oneShot := false) : BaseIO ExitCode := do
-  -- However a command ends (an exception included), stop the build service's re-probe timer and
-  -- bridge: their tasks would otherwise keep this process from exiting.
-  let rc ← try inline <| (lake).run args oneShot finally shutdownRemote
-  -- When `main` returns, the runtime waits for every task, the abandoned re-probe's too, which waits
-  -- for its bridge. On POSIX the status is the one that returning `rc` gives.
-  if oneShot && (← remoteProbeAbandoned) then
-    (exitProcess rc.toUInt8).catchExceptions fun _ => pure rc
+  let run := inline <| (lake).run args oneShot
+  if oneShot && (← IO.getEnv "LAKE_REMOTE_EXEC").any (!·.trimAscii.isEmpty) then
+    let result ← (do
+      let term ← stopRemoteOn .sigterm
+      try
+        let intr ← stopRemoteOn .sigint
+        try run finally
+          shutdownRemote
+          -- The signal callback can exit the process, which tears down libuv's signal locks.
+          finishProcess
+          intr.stop
+      finally
+        finishProcess
+        term.stop : IO ExitCode).toBaseIO
+    match result with
+    | .ok code => return code
+    | .error err =>
+      (IO.eprintln s!"lake: could not manage the reproxy's signal handlers: {err}").catchExceptions fun _ => pure ()
+      return 1
   else
-    return rc
+    try run finally shutdownRemote

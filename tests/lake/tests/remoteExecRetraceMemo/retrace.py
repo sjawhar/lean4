@@ -13,7 +13,7 @@ LAKE = os.environ["LAKE"]
 N = 16
 TARGETS = [f"T.A{i}" for i in range(N)] + ["T.Left", "T.Right", "T.Z", "T.Root"]
 BASE = {k: v for k, v in os.environ.items() if not k.startswith(("LAKE_REMOTE_", "FAKE_"))}
-BASE.update(LAKE_ARTIFACT_CACHE="true", LAKE_RESTORE_ARTIFACTS="true")
+BASE.update(LAKE_USAGE_CUTOFF="false", LAKE_ARTIFACT_CACHE="true", LAKE_RESTORE_ARTIFACTS="true")
 REMOTE = dict(LAKE_REMOTE_EXEC="grpc://fake:1", LAKE_REMOTE_EXEC_FALLBACK="fail",
               LAKE_REMOTE_EXEC_CLIENT=str(HERE.parent / "remoteExec" / "fake_lean_remote.py"),
               LAKE_REMOTE_EXEC_TOOLCHAIN="sha256:" + "0" * 63 + "1",
@@ -58,7 +58,7 @@ def seed(name, edited=True):
     (tree / "lakefile.toml").write_text('name = "retrace"\n[[lean_lib]]\nname = "T"\n')
     (tree / "T/A0.lean").write_text("""import Lean
 elab "seedValue" : term => do
-  return Lean.mkNatLit (if (← IO.getEnv "RETRACE_LOCAL").isSome then 1 else 2)
+  return Lean.mkNatLit (if (← IO.getEnv "RETRACE_LOCAL") == some "1" then 1 else 2)
 def a0 : Nat := seedValue
 """)
     for i in range(1, N):
@@ -67,7 +67,7 @@ def a0 : Nat := seedValue
         (tree / "T" / f"{side}.lean").write_text(f"import T.A{N - 1}\ndef {side.lower()} := a{N - 1}\n")
     (tree / "T/Z.lean").write_text("def z : Nat := 7\n")
     (tree / "T/Root.lean").write_text("import T.Left\nimport T.Right\nimport T.Z\ndef root := left + right + z\n")
-    env = dict(BASE, LAKE_CACHE_DIR=str(tree / "cache"), RETRACE_LOCAL="1")
+    env = dict(BASE, LAKE_CACHE_DIR=str(tree / "cache"), RETRACE_LOCAL="1", LAKE_LEAN_ENV="RETRACE_LOCAL")
     run(tree, env, "build", *TARGETS, "-o", str(tree / "seed.jsonl"))
     run(tree, env, "cache", "add", str(tree / "seed.jsonl"))
     expected = {key: value for key, value in artifacts(tree).items() if key.endswith(".olean")}
@@ -77,8 +77,8 @@ def a0 : Nat := seedValue
     if edited:
         with (tree / "T/Root.lean").open("a") as source:
             source.write("def edited := 2390\nexample : a0 = 2 := rfl\n")
-    env.pop("RETRACE_LOCAL")
-    env.update(REMOTE, FAKE_CAS=str(tree / "cas"), FAKE_LOG=str(tree / "requests.jsonl"))
+    env.update(REMOTE, FAKE_CAS=str(tree / "cas"), FAKE_LOG=str(tree / "requests.jsonl"),
+               FAKE_ACTION_ENV="RETRACE_LOCAL=service")
     return tree, env
 
 
@@ -175,7 +175,7 @@ def check_corrupt_record():
     expected = {key: value for key, value in artifacts(tree).items() if key.endswith(".olean")}
     traces = {target: json.loads((tree / f".lake/build/lib/lean/{target.replace('.', '/')}.trace").read_text())
               for target in TARGETS}
-    local = dict(BASE, LAKE_CACHE_DIR=str(tree / "cache"), RETRACE_LOCAL="1")
+    local = dict(BASE, LAKE_CACHE_DIR=str(tree / "cache"), RETRACE_LOCAL="1", LAKE_LEAN_ENV="RETRACE_LOCAL")
     run(tree, local, "cache", "add", str(tree / "seed.jsonl"))
     shutil.rmtree(tree / ".lake/build/lib")
     run(tree, local, "build", "--no-build", *TARGETS[:-1])

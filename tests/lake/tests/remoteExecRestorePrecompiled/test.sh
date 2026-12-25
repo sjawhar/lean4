@@ -18,8 +18,8 @@ wrap_base_lake
 # makes the lookup a miss, and a process that a call of the compiler leaves holding the call's output delays neither the
 # build nor Lake's exit (case 4). A PATH without `sh` does not make the lookup a miss (`case_native_no_sh`). Case 9 also
 # checks that the plain route rejects those older entries but keeps record-free local restores. Each case runs with the
-# usage decision on (Lake's default); `REMOTE_CACHE_CASES` selects cases (`run_cases`), and `RESTORE_PLAIN_RUNS` case
-# 9's `cache`, `trace` and `genuine` runs.
+# usage cutoff off and on; `REMOTE_CACHE_CASES` selects cases (`run_cases`), `RESTORE_CUTOFFS` the cutoffs, and
+# `RESTORE_PLAIN_RUNS` case 9's `cache`, `trace` and `genuine` runs.
 
 # The client's C compiler runs the service's (LAKE_REMOTE_EXEC_CC) as the fake does, with only
 # PATH=$LAKE_REMOTE_EXEC_PATH (as in remoteExecUsagePrecompiled), so that both write the same bytes.
@@ -212,7 +212,7 @@ case_module_only() {
 # the content hash, name and mode that the plain route gave it, and the service gets no request. A second build on the
 # same tree replays them, with no request to the service or the shared cache.
 case_native_hit() {
-  local pkg=hit push="$W/hit-push-$s" tree="$W/hit-$s"
+  local pkg=hit$cutoff push="$W/hit-push-$s" tree="$W/hit-$s"
   make_precompiled "$push" "$pkg" own
   push_build "hit-push-$s" "$push" "${NATIVE_TARGETS[@]}"
   native_mapped "$pkg"
@@ -233,7 +233,7 @@ case_native_hit() {
 # `sh` that PATH names: with no `sh` on PATH, a service-mode build from a fresh tree restores each of P's native outputs
 # from the plain route's entries, as case_native_hit does, and the service gets no request.
 case_native_no_sh() {
-  local pkg=nosh push="$W/nosh-push-$s" tree="$W/nosh-$s" bin="$W/nosh-bin" dir entry
+  local pkg=nosh$cutoff push="$W/nosh-push-$s" tree="$W/nosh-$s" bin="$W/nosh-bin" dir entry
   local -a dirs
   make_precompiled "$push" "$pkg" own
   push_build "nosh-push-$s" "$push" "${NATIVE_TARGETS[@]}"
@@ -265,7 +265,7 @@ case_native_no_sh() {
 # path, and the service gets no request for P's native outputs: P.Own, of P's own library, loads P's dynamic library,
 # and T.B, of another library, loads P's library's shared library.
 case_native_bytes() {
-  local pkg=bytes push="$W/bytes-push-$s" tree own="$W/bytes-own-$s" cross="$W/bytes-cross-$s" own_libs lib_libs
+  local pkg=bytes$cutoff push="$W/bytes-push-$s" tree own="$W/bytes-own-$s" cross="$W/bytes-cross-$s" own_libs lib_libs
   local runs=0
   make_precompiled "$push" "$pkg" own
   push_build "bytes-push-$s" "$push" T.B:elabArts "${NATIVE_TARGETS[@]}"
@@ -314,7 +314,7 @@ case_native_bytes() {
 # service or the shared cache, and one on a fresh tree with the same Lake cache sends the service none. A later
 # plain-route build on the tree gives them the bytes of the client's compiler.
 case_native_miss() {
-  local pkg=miss push="$W/miss-push-$s" tree="$W/miss-$s" fresh="$W/miss-fresh-$s" lib_libs
+  local pkg=miss$cutoff push="$W/miss-push-$s" tree="$W/miss-$s" fresh="$W/miss-fresh-$s" lib_libs
   make_precompiled "$push" "$pkg" own
   push_build "miss-push-$s" "$push" "${NATIVE_TARGETS[@]}"
   native_mapped "$pkg"
@@ -337,7 +337,7 @@ case_native_miss() {
   no_shared_reads "miss-again-$s"
   make_precompiled "$fresh" "$pkg" own
   LAKE_REMOTE_EXEC_CC=$SERVICE_CC restore_build "miss-fresh-$s" "miss-$s" "$fresh" T.B:elabArts "${NATIVE_TARGETS[@]}"
-  restore_check no-native "$W/miss-fresh-$s.requests"
+  restore_check no-native "$W/miss-fresh-$s.requests" "$tree"
   native_lines "miss-fresh-$s" "$pkg" local-cache
 
   LAKE_CACHE_DIR="$W/miss-$s.cache" LAKE_REMOTE_CACHE=ok build_at "miss-plain-$s" "$tree" "${NATIVE_TARGETS[@]}"
@@ -474,25 +474,78 @@ old_link() {
   cp -a "$W/$seed.mappings" "$dir"
 }
 
-# fallback_link PUSH PACKAGE DYNLIB: the run `fallback` of case_native_partial. The shared cache lacks P's dynamic
-# library DYNLIB and the service does not answer, so the local fallback links DYNLIB from P's restored object, with the
-# client's compiler; Lake records it under service mode's key alone, with no service record.
+# The bucket has the object and lacks the dynlib. An unavailable worker must
+# leave the object's bytes and trace intact; a healthy worker can link them.
 fallback_link() {
   local push=$1 pkg=$2 dynlib=$3
-  local dir label="part-fallback-$s" tree="$W/part-fallback-$s"
+  local dir label="part-fallback-$s" tree="$W/part-fallback-$s" status=0 plain suffix
+  local obj=ir/P.c.o.export
   dir=$(pkg_mappings "$pkg")
   cp -a "$dir" "$W/$label.mappings"
   test_exp -n "$("$PYTHON" "$RESTORE_CHECK" drop "$dir" '(^|/)\+?P:dynlib$')"
+  plain=$(dep_hash "$push/.lake/build/$dynlib.trace")
+  test_exp -n "$plain" -a ! -e "$dir/$plain.json"
+
+  make_precompiled "$W/$label-retired" "$pkg" own
+  : > "$SERVER_LOG"
+  LAKE_REMOTE_EXEC_FALLBACK=local \
+    restore_build "$label-retired" "$label-retired" "$W/$label-retired" \
+      -o "$W/$label-retired.outputs" +P:dynlib || status=$?
+  test_exp "$status" = 1
+  match_text "'LAKE_REMOTE_EXEC_FALLBACK' must be wait or fail, got 'local'" "$W/$label-retired.out"
+  test_exp ! -e "$W/$label-retired/.lake" -a ! -e "$W/$label-retired.requests" -a ! -e "$W/$label-retired.jsonl"
+  test_exp ! -e "$W/$label-retired.outputs" -a ! -s "$SERVER_LOG"
+
   make_precompiled "$tree" "$pkg" own
-  FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local \
-    restore_build "$label" "$label" "$tree" -o "$W/$label.outputs" +P:dynlib
-  test_cmd_eq '' run_targets "$label"
-  line_kind_result "$label" P:c.o.export c bucket
-  line_kind_result "$label" P:dynlib shared local
-  restore_check same "$tree" "$push" "$dynlib"
-  restore_check recorded --local "$tree" "$push" "$W/$label.cache" "$W/$label.outputs" "$dynlib"
-  rm -rf "$dir"
-  cp -a "$W/$label.mappings" "$dir"
+  LAKE_REMOTE_EXEC_FALLBACK=fail \
+    restore_build "$label-object" "$label" "$tree" +P:c.o.export U:shared
+  hello_only "$label-object"
+  line_kind_result "$label-object" P:c.o.export c bucket
+  restore_check same "$tree" "$push" "$obj"
+  test_cmd cp "$tree/.lake/build/$obj.trace" "$W/$label.object.trace"
+  restore_check mark "$W/$label.object.trace"
+
+  status=0
+  : > "$SERVER_LOG"
+  FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=fail \
+    restore_build "$label-outage" "$label" "$tree" +P:dynlib || status=$?
+  test_exp "$status" = 75
+  match_text 'build service at grpc://fake:1 did not answer' "$W/$label-outage.out"
+  match_text '"reachable": false' "$W/$label-outage.requests"
+  hello_only "$label-outage"
+  match_text "/in/$plain.json -> 404" "$SERVER_LOG"
+  test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$label-outage.jsonl" \
+    --expect 'P:dynlib:kind=shared,result=error,code=UNAVAILABLE,action=null,outputs=null'
+  for suffix in '' .hash .trace; do
+    test_exp ! -e "$tree/.lake/build/$dynlib$suffix"
+  done
+  restore_check same "$tree" "$push" "$obj"
+  test_cmd cmp "$W/$label.object.trace" "$tree/.lake/build/$obj.trace"
+
+  LAKE_REMOTE_EXEC_FALLBACK=fail restore_build "$label" "$label" "$tree" -o "$W/$label.outputs" +P:dynlib
+  test_cmd_eq P:dynlib run_targets "$label"
+  line_kind_result "$label" P:dynlib shared executed
+  restore_check same "$tree" "$push" "$obj" "$dynlib"
+  test_cmd cmp "$W/$label.object.trace" "$tree/.lake/build/$obj.trace"
+  restore_check recorded "$tree" "$push" "$W/$label.cache" "$W/$label.outputs" "$dynlib"
+  test_cmd "$PYTHON" - "$W/$label.requests" "$tree/.lake/build/$obj" "$tree/.lake/build/$dynlib" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+log, obj, dynlib = map(Path, sys.argv[1:])
+rows = [json.loads(line) for line in log.read_bytes().splitlines()]
+run, = [r["params"] for r in rows if r.get("method") == "run" and r["params"]["target"] == "P:dynlib"]
+item, = [i for i in run["inputs"] if Path(i["rel"]).name == obj.name]
+assert item.get("path") and not item.get("digest"), item
+action, = [a for line in Path(f"{log}.actions").read_bytes().splitlines() if (a := json.loads(line))["argv"] == run["argv"]]
+def digest(path):
+    body = path.read_bytes()
+    return f"{hashlib.sha256(body).hexdigest()}/{len(body)}"
+assert [d for rel, d, _ in action["inputs"] if rel == item["rel"]] == [digest(obj)], item
+trace = json.loads(Path(f"{dynlib}.trace").read_bytes())
+assert trace["remote"]["outputs"]["so"]["digest"] == digest(dynlib), trace
+PY
+  test_cmd cp -a "$W/$label.mappings/." "$dir/"
 }
 
 # (8) The service builds a library of P that the shared cache lacks: P's dynamic library, with P's object restored
@@ -506,10 +559,10 @@ fallback_link() {
 # compiler. In the run `old` (`old_link`), the Lake cache, and in two of its builds the tree, hold what an older Lake
 # wrote for P's dynamic library, which the service linked, under the plain route's key with the service's record: Lake
 # takes neither, but restores the shared cache's entry of the library, or else has the service build the library. In
-# the run `fallback` (`fallback_link`), the service does not answer, and Lake records the library that its local
-# fallback links under service mode's key alone. `RESTORE_PARTIAL_RUNS` selects runs.
+# the run `fallback` checks failure during a worker outage and then recovery
+# under the same native policy. `RESTORE_PARTIAL_RUNS` selects runs.
 case_native_partial() {
-  local pkg=part push="$W/part-push-$s" dynlib shared part
+  local pkg=part$cutoff push="$W/part-push-$s" dynlib shared part
   make_precompiled "$push" "$pkg" own
   push_build "part-push-$s" "$push" "${NATIVE_TARGETS[@]}"
   native_mapped "$pkg"
@@ -589,7 +642,7 @@ escape_build() {
 # that never answers is a miss, and Lake takes the whole output of one that answers at once, so it identifies that
 # compiler and restores P's native outputs from the plain route's entries that the same compiler wrote.
 case_native_unrunnable() {
-  local pkg=cc esc=ccesc label
+  local pkg=cc$cutoff esc=ccesc$cutoff label
   test_exp ! -e "$(pkg_mappings "$pkg")"
   for label in "cc-ref-$s" "cc-unset-$s"; do
     make_precompiled "$W/$label" "$pkg" own
@@ -603,7 +656,8 @@ case_native_unrunnable() {
   same_native_keys "cc-ref-$s" "cc-unset-$s"
   if [ -n "$BASE_LAKE" ]; then
     make_precompiled "$W/cc-base-$s" "$pkg" own
-    LAKE="$BASE_LAKE" LEAN_CC=$NO_CC LAKE_CACHE_DIR="$W/cc-base-$s.cache" FAKE_CAS="$W/cc-base-$s.cas" \
+    RESTORE_TEST_CUTOFF= LAKE_USAGE_CUTOFF=$cutoff LAKE="$BASE_LAKE" \
+      LEAN_CC=$NO_CC LAKE_CACHE_DIR="$W/cc-base-$s.cache" FAKE_CAS="$W/cc-base-$s.cas" \
       remote_build "cc-base-$s" "$W/cc-base-$s" -o "$W/cc-base-$s.outputs" T.B:elabArts "${NATIVE_TARGETS[@]}"
     restore_check no-mark "$W/cc-base-$s"
     same_requests "cc-base-$s" "cc-unset-$s"
@@ -652,7 +706,7 @@ case_native_plain_route() (
   local route pkg label push tree dir seed dynlib plain key mapping run name
   local -a found
   for route in ${RESTORE_PLAIN_RUNS:-cache trace genuine}; do
-    pkg=plain$route
+    pkg=plain$route$cutoff
     label="plain-$route-$s"
     push="$W/$label-push"
     make_precompiled "$push" "$pkg" own
@@ -721,7 +775,14 @@ case_native_plain_route() (
   done
 )
 
-# `s` is the suffix of the cases' tree and label names
-s=c0
-run_cases case_module_only case_native_hit case_native_no_sh case_native_bytes case_native_miss case_native_partial \
-  case_native_unrunnable case_native_plain_route
+for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
+  unset LAKE_USAGE_CUTOFF
+  RESTORE_TEST_CUTOFF=$cutoff
+  s=c$cutoff
+  export LAKE_CACHE_DIR="$W/default-$s.cache"
+  prepare_restore_cutoff "$PWD"
+  echo "# usage cutoff $cutoff"
+  check_restore_cutoff
+  run_cases case_module_only case_native_hit case_native_no_sh case_native_bytes case_native_miss case_native_partial \
+    case_native_unrunnable case_native_plain_route
+done
