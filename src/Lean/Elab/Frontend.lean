@@ -640,6 +640,7 @@ def runFrontend
           serverImports := Elab.inServer.get headerOpts, recorderHeapFailure := heapFailure, sealedReaders
           cmdUsed, cmdEnvs := cmdRecords.map (·.startState.env), outputNames
           toolchainModules := ← toolchainModulesOf env setup?
+          toolchainLibDir? := some (← getLibDir (← getBuildDir))
           searchFree, searchLoads } path
       if let (some path, some c) := (qcontribFileName?, contrib?) then
         let outputs ← outputBinding env.header.isModule oleanFileName writeIR
