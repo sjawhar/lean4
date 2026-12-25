@@ -10,7 +10,7 @@
 # would compile with `toolchain-unverified`. The other entries are symbolic links, which change nothing of what they
 # name. `lib` and `lib/lean` are directories of DIR's own, with every entry of the sysroot's linked but the shared
 # `lib/lean/compiler-digest.verified`, which records the stamp of the shared `bin/lake`, not of the copy: so Lake
-# verifies DIR once and writes DIR's own `.verified` (`Lean.Toolchain.admitVerifying`), never through a link into the
+# verifies DIR once and writes DIR's own `.verified` (`Lean.Toolchain.admitPinned`), never through a link into the
 # shared one, and admits DIR.
 toolchain() {
   local sysroot f
