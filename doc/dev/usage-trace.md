@@ -104,13 +104,13 @@ A read of `getModuleEntriesRaw` at any other level (the server's arrays) is not 
 | 7 | `header` | module | digest of the module's header | `header` |
 | 8 | `index` | extension, trie, query words | ordered digest of the entries the retrieval returned | `index` |
 | 9 | `inst` | class | ordered digest of the class's instances | `instances` |
-| 10 | `code` | name | digest of the compiled code of the name and of what it calls | `code` |
+| 10 | `code` | name; selector `ir` only | digest of the IR declaration of the name in the first closure module, in import order, whose view holds one; absent when none does | `code` |
 | 11 | `spec` | specialization key digest | ordered providers | `spec` |
 | 12 | `whole` | extension | ordered digest of the extension's entries | `whole` |
 | 13 | `allConsts` | none | ordered digest of every closure module's `consts` digest | `consts` |
 | 14 | `allResolved` | none | ordered digest of every closure module's provided names | names in `consts` |
 | 15 | `tables` | none; every compile asks it | ordered list of (module, digest) over the closure modules whose cross-module compiler tables, less the derived constants of their own declarations, are not empty (R2) | `tables` |
-| 16 | `inits` | none; every compile asks it | ordered list of (module, digest of the code of the `[init]` declarations that the module's effective `irPhases`, `hasData` and `hasIR` make available, read through `ir`) over the closure modules that have any | `inits` |
+| 16 | `inits` | none; every compile asks it; selector `ir` only | ordered list of (module, digest of the `[init]` rows that the module's effective `irPhases`, `hasData` and `hasIR` make available: each declaration and initializer with the digest of its IR declaration in that view) over the closure modules that have any | `inits` |
 | 17 | `extra` | module, selector | the module's `moduleDigest` in the view its selector chooses | `moduleDigest` |
 | 18 | `closureLoads` | none; every compile asks it | ordered digest, per kernel name that two or more closure modules declare, of every declarer's (module, exact digest: type, universe names, kind, value of a definition) | `consts` |
 | 19 | `module` | module name | the module's whole effective import in the closure, or absent; its position and its order against other modules are rows 21 and 22 | closure membership, from `importArts` |
@@ -120,8 +120,11 @@ A read of `getModuleEntriesRaw` at any other level (the server's arrays) is not 
 | 23 | `toolchainInfo` | none | the build githash | COMPILE.json's `toolchain_githash` |
 | 24 | `modulesUnder` | name prefix P | field `anyRuntimeIR`: whether some closure module under P (by `Name.isPrefixOf`, quoted components included) has `irPhases` other than `comptime`; field `list`: ordered digest (R3) of (module, whole effective import) over the closure modules under P, absent when none (R2) | closure membership and `irPhases`, from `importArts` |
 
-The recorder asks every kind but `sig`, `index` and `code`: an index retrieval records a `whole` question of its
-extension, and a read of interpreted code records an `extra` question of each closure module.
+The recorder asks every kind but `sig` and `index`: an index retrieval records a `whole` question of its extension.
+The IR interpreter asks `code` of each declaration whose code it enters (a call, a constant, a closure applied, a boxed
+entry), not of one it only resolves or closes over; the name's callees ask their own `code` question when they run. A
+compile that compacts a closure (`CompactedRegion.save (allowClosures := true)`, `--incr-save`) is flagged `io` and
+never reused: the file holds the IR declaration the closure carries, which no question covers when nothing ran it.
 
 Where the module-list kinds are recorded: `getModuleIdx?` records `module`. `ModuleIdx` is opaque: its `toNat`,
 `Repr` and `ToString` record `moduleIdx` for the module at that index, and its `compare` and `<` record `moduleOrder`.

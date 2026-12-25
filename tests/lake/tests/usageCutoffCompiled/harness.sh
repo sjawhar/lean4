@@ -1895,9 +1895,8 @@ negfail_scoped_s1() { scoped_inst_s1; printf 'def nok : Nat := "x"\n' > T/N.lean
 # (`hard_rejected`, in each case's `_c_check`). `hard_recording` clears the flag that switches usage recording
 # on, `hard_speclookups` the specialization-cache keys recorded as looked up, and `hard_moduleext` the digests
 # recorded for `M`'s imports: `Y` then starts providing the key `M` looked up, so `M` must build again.
-# `hard_compilercode` clears the flag that records that a compile ran passes or folders beyond the built-in
-# ones (`fold_env`'s folder reads state that `F` changes), so `M` must build again and print 42.
-# `hard_usedbychecks` clears the names recorded as used while `B` evaluates `A`'s function;
+# `hard_usedbychecks` clears the names recorded as used beside the terms (`usedByChecksRef`) in `B`, which evaluates
+# `A`'s function;
 # `hard_declconsts` empties the constants recorded for `M`'s declarations; `hard_extramod` clears the module
 # uses recorded for a macro that a discarded command expands.
 hard_try() {
@@ -1999,19 +1998,20 @@ hard_speclookups_s0() {
 hard_speclookups_s1() { nonbuiltin_y '' 'def y : List Nat := myMap k [0]'; }
 hard_speclookups_c_check() { hard_rejected hard_speclookups && grep -qE 'Built T\.M( |$)' ../hard_speclookups.1.log; }
 
-hard_compilercode_s0() { fold_env_s0; hard_try 'run_meta Lean.compilerCodeRef.set false' >> T/M.lean; }
-hard_compilercode_s1() { env_flag; }
-hard_compilercode_c_check() { hard_rejected hard_compilercode && grep -qE 'Built T\.M( |$)' ../hard_compilercode.1.log; }
-
 # `M` adds a reserved-name predicate to its own environment before `h` is compiled, so the predicate runs inside
-# every lookup of that compile: `M`'s usage data then depends on every import, and a change to `Y` that `M` does not
-# use and that provides no key `M` looked up builds `M` again.
-rp_own_s0() {
-  nonbuiltin_files; nonbuiltin_y '' ''
-  hard_m $'import Lean\nrun_meta Lean.modifyEnv fun env => Lean.reservedNamePredicatesExt.modifyState (log := .unlogged) env (·.push fun _ _ => false)\n'
+# every lookup of that compile, and `M` then calls it itself. The predicate is `M`'s own code, and what it reads asks
+# its own question: one that reads nothing keeps `M` when `Y`, which `M` does not use and which provides no key `M`
+# looked up, gains a definition (`rp_own`); one that reads whether `T.yOther` exists builds `M` again when `Y` gains it
+# (`rp_read`), though its answer for the names it is asked stays `false`.
+rp_m() {
+  hard_m "$(printf 'import Lean\nrun_meta Lean.modifyEnv fun env => Lean.reservedNamePredicatesExt.modifyState (log := .unlogged) env (·.push %s)\nrun_meta Lean.logInfo m!"reserved: {Lean.isReservedName (← Lean.getEnv) `T.zz}"' "$1")"$'\n'
 }
+rp_own_s0() { nonbuiltin_files; nonbuiltin_y '' ''; rp_m 'fun _ _ => false'; }
 rp_own_s1() { nonbuiltin_y '' 'def yOther : Nat := 1'; }
-rp_own_c_check() { grep -qE 'Built T\.M( |$)' ../rp_own.1.log; }
+rp_own_c_check() { grep -qE 'Replayed T\.M( |$)' ../rp_own.1.log; }
+rp_read_s0() { nonbuiltin_files; nonbuiltin_y '' ''; rp_m 'fun env n => env.contains `T.yOther && n == `T.noSuchName'; }
+rp_read_s1() { rp_own_s1; }
+rp_read_c_check() { grep -qE 'Built T\.M( |$)' ../rp_read.1.log; }
 
 ## Tables a module writes through public functions.
 
@@ -2502,7 +2502,7 @@ all_cases="spec_transitive spec_link spec_type spec_precomp plugin_replay csimp_
   kern_body kern_body_after kern_codegen kern_thm_dup kern_thm_dup_after kern_thm_flip kern_thm_trans
   kern_thm_conflict kern_thm_all kern_thm_third dup_new dup_new_trans dup_new_thm dup_new_tc dup_new_own dup_new_ms
   dup_new_third dup_new_tc_outside dup_new_deep axiom_summary axiom_summary_trans
-  hard_recording hard_moduleext hard_speclookups hard_compilercode rp_own
+  hard_recording hard_moduleext hard_speclookups rp_read rp_own
   hard_usedbychecks hard_declconsts
   hard_extramod emu_indirect emu_indirect_rev perkey_provider_inl
   class_same class_cross nospec_type folder_cross reducible_cross binder_inline perkey_provider_folder
