@@ -575,11 +575,10 @@ when it passes, else why. A toolchain without `compilerDigest` (bound by its git
 -/
 def checkToolchain (bctx : BuildContext) : BaseIO (Option String) := do
   let some (.ok pin) := bctx.usage.start | return none
-  let lean := bctx.workspace.lakeEnv.lean
-  match ← (Lean.Toolchain.admitAgainst lean.sysroot pin).toBaseIO with
+  match ← (Lean.Toolchain.admitAgainst pin).toBaseIO with
   | .ok (.ok ()) => return none
   | .ok (.error (file, why)) => return some s!"{file}: {why}"
-  | .error err => return some s!"could not check the toolchain at {lean.sysroot}: {err}"
+  | .error err => return some s!"could not check the toolchain at {pin.root}: {err}"
 
 /--
 A checkpoint of the build's commit (PC14 r9, r10; `Lake.traceCommitted`). It takes the publications queued so far
