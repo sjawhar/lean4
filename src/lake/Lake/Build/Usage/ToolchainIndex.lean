@@ -239,10 +239,8 @@ def findStored (tci : FilePath) (key : String) : IO Found := do
   let blob := tci / "blobs" / ptr.sha256
   let mismatch := s!"{blob} is missing or does not hold the SHA-256 its pointer names; the build indexes the records \
     and saves a new one"
-  let stamp ← match ptr.stamp? with
-    | some s => if (← fileStamp blob) == some s then pure (some s) else rehash blob pointer ptr mismatch
-    | none => rehash blob pointer ptr mismatch
-  let some stamp := stamp | return .unsettled blob
+  -- mutant (never merged): the blob is mapped under whatever stamp it has now, never hashed
+  let some stamp ← fileStamp blob | return .missing mismatch
   match ← (mapUnderStamp blob stamp).toBaseIO with
   | .ok (.ok t) =>
     if t.key == key then return .ok t blob
