@@ -290,8 +290,7 @@ code that inspects the instance table without synthesis (`(← getGlobalInstance
 entries). Erased instances stay in, as there. The table is read by key, as `getInstances` reads it (LINUX-4034): the
 unification query, `type`'s metavariables as wildcards, stands for the read, the entries it returns are recorded for
 the self-check of reads by key, and the class, with the alias the index keys `type` under when that differs
-(`indexKeyClass?`), is recorded, and its `inst` questions stand for the read by key (`classReads`). Under its removal
-control (`readRecordOffTest`) its query runs on tree `0`, which records neither it nor the entries it returns. -/
+(`indexKeyClass?`), is recorded, and its `inst` questions stand for the read by key (`classReads`). -/
 @[noinline]
 def _root_.Lean.Meta.getGlobalInstancesByKey (type : Expr) : MetaM (Array InstanceEntry) := do
   recordExtGenAccess instanceExtension.ext.toEnvExtension
@@ -307,7 +306,7 @@ def _root_.Lean.Meta.getGlobalInstancesByKey (type : Expr) : MetaM (Array Instan
     -- usage precision: exact
     -- usage selector: loaded
     let env := if let some c := keyClass? then noteUsageInstance c env else env
-    let tree := if readRecordOffTest 4 then 0 else usageTreeId (usageTreeTag instanceExtension.ext.name) 0
+    let tree := usageTreeId (usageTreeTag instanceExtension.ext.name) 0
     let index := (instanceExtension.getStateRaw (genRecorded := true) env).discrTree
     return noteInstancesReturned tree 0 (← index.getUnifyIn type tree)
 

@@ -2211,10 +2211,6 @@ struct tree_slot {
     // the child is a field of an object the query's root holds (`tree_held_field`): alive until the query ends, so it
     // owns its address, and a key event of its identity is its own even after a skip
     bool held = false;
-    // for a held slot, the path the check mode walks (`g_tree_held_check_test`): the held slot whose child this one's
-    // is a field of (-1 for the root's) and the field (`tree_held_field`)
-    int32_t held_parent = -1;
-    uint32_t held_step = 0;
     bool skipped = false;  // dropped unkeyed: claimed only with the content hash `hash`, unless `held`
     bool hashed = false;  // `hash` holds the child's content hash (false past the hash's budget: never claimed)
     uint64_t hash = 0;
@@ -2234,8 +2230,6 @@ struct tree_frame {
     std::vector<tree_slot> slots;
     std::vector<tree_node> nodes;
     std::unordered_multimap<tree_id, uint32_t, tree_id_hash> unclaimed;     // identity -> slots no node claimed
-    // under `g_tree_skip_off_test` only: the slots skip events dropped since the last key event
-    std::vector<uint32_t> dropped;
     // under `g_compile_heap_test` only: every node, child and children array the frame was told of, each with one
     // reference it owns until the query ends (`tree_hold`)
     std::vector<object *> held;
@@ -2260,37 +2254,13 @@ void tree_release(tree_frame & f) {
     for (object * o : f.held) lean_dec(o);
     f.held.clear();
 }
-// `LEAN_USAGE_TREE_SKIP_OFF_TEST=1` (a test switch, read once at startup): skip events do not skip, and the next key
-// event claims each slot they dropped, as a temporary the compile allocates at a freed child's address would if the
-// retrieval sent no skip (the `tk_skip_*` cases' removal control).
-static bool const g_tree_skip_off_test = [] {
-    char const * v = std::getenv("LEAN_USAGE_TREE_SKIP_OFF_TEST");
-    return v != nullptr && v[0] == '1' && v[1] == 0;
-}();
-// `LEAN_USAGE_TREE_HELD_OFF_TEST=1` (a test switch, read once at startup): no child is held (`tree_slot::held`), so
-// each dropped child takes the content hash (the `tk_skip_held*` cases' removal control).
-static bool const g_tree_held_off_test = [] {
-    char const * v = std::getenv("LEAN_USAGE_TREE_HELD_OFF_TEST");
-    return v != nullptr && v[0] == '1' && v[1] == 0;
-}();
-// `LEAN_USAGE_TREE_HELD_CHECK_TEST=1` (a test switch, read once at startup): each claim through a held slot follows the
-// slot's fields from the query's root and stops the process unless they reach the claimant (`tree_held_check`).
-static bool const g_tree_held_check_test = [] {
-    char const * v = std::getenv("LEAN_USAGE_TREE_HELD_CHECK_TEST");
-    return v != nullptr && v[0] == '1' && v[1] == 0;
-}();
 uint64_t tree_mix(uint64_t h, uint64_t w) {
     h ^= w + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
     h *= 0xbf58476d1ce4e5b9ull;
     return h ^ (h >> 31);
 }
-// The node budget of a skipped child's content hash (`tree_shape_hash`). `LEAN_USAGE_TREE_ID_BUDGET_TEST=<n>` (a test
-// switch, read once at startup) sets it (tk_skip_budget).
-static size_t const g_tree_shape_budget = [] {
-    char const * v = std::getenv("LEAN_USAGE_TREE_ID_BUDGET_TEST");
-    size_t n = v ? static_cast<size_t>(std::strtoull(v, nullptr, 10)) : 0;
-    return n > 0 ? n : static_cast<size_t>(4096);
-}();
+// The node budget of a skipped child's content hash (`tree_shape_hash`).
+static size_t const g_tree_shape_budget = 4096;
 /* A 64-bit hash of the whole contents of `e`, in preorder, beside `Expr.data`'s 32-bit hash: the constructor of each
 node, the full 64-bit name hash of each constant, free and meta variable and projection, each bound variable's index,
 the literals, and the data of each node (which covers the levels of a sort or constant and the binder info); `none`
@@ -2422,69 +2392,31 @@ void tree_record(tree_frame const & f, bool local) {
     w.children(f.children);
     tree_add_query(std::move(w.out), local);
 }
-// The field of `o` that stores `c`, by address, read from `o`: an argument of an application on `o`'s spine (`k`
-// applications below `o`), the structure of a projection on it, a binder's domain or body, or, for `o` itself
-// metadata, its expression. These are the children `getKeyArgs` returns of an `o` it did not reduce; a child of a
-// reduced `o` (beta, an unfolded abbreviation, an instantiated metavariable) is another object's field, and not found,
-// even where it equals one. As a step `kind << 24 | k` (`tree_held_step` follows it); none if no such field holds `c`.
-constexpr uint32_t tree_step_arg = 1, tree_step_proj = 2, tree_step_domain = 3, tree_step_body = 4, tree_step_mdata = 5;
-std::optional<uint32_t> tree_held_field(object * o, object * c) {
-    if (static_cast<expr_kind>(lean_ptr_tag(o)) == expr_kind::MData)
-        return lean_ctor_get(o, 1) == c ? std::optional<uint32_t>(tree_step_mdata << 24) : std::nullopt;
-    for (uint32_t k = 0; k < (1u << 24); ++k) {
+// Whether a field of `o` stores `c`, by address, read from `o`: an argument of an application on `o`'s spine, the
+// structure of a projection on it, a binder's domain or body, or, for `o` itself metadata, its expression. These are the
+// children `getKeyArgs` returns of an `o` it did not reduce; a child of a reduced `o` (beta, an unfolded abbreviation,
+// an instantiated metavariable) is another object's field, and not found, even where it equals one.
+bool tree_held_field(object * o, object * c) {
+    if (static_cast<expr_kind>(lean_ptr_tag(o)) == expr_kind::MData) return lean_ctor_get(o, 1) == c;
+    while (true) {
         switch (static_cast<expr_kind>(lean_ptr_tag(o))) {
         case expr_kind::App:
-            if (lean_ctor_get(o, 1) == c) return tree_step_arg << 24 | k;
+            if (lean_ctor_get(o, 1) == c) return true;
             o = lean_ctor_get(o, 0);
             break;
         case expr_kind::Proj:
-            if (lean_ctor_get(o, 2) == c) return tree_step_proj << 24 | k;
-            return std::nullopt;
+            return lean_ctor_get(o, 2) == c;
         case expr_kind::Lambda: case expr_kind::Pi:
-            if (lean_ctor_get(o, 1) == c) return tree_step_domain << 24 | k;
-            if (lean_ctor_get(o, 2) == c) return tree_step_body << 24 | k;
-            return std::nullopt;
+            return lean_ctor_get(o, 1) == c || lean_ctor_get(o, 2) == c;
         default:
-            return std::nullopt;
+            return false;
         }
-    }
-    return std::nullopt;
-}
-// The object at the field `step` (`tree_held_field`) of `o`, or null where `o` has no such field.
-object * tree_held_step(object * o, uint32_t step) {
-    uint32_t kind = step >> 24, k = step & 0xffffff;
-    auto is = [&](expr_kind x) { return static_cast<expr_kind>(lean_ptr_tag(o)) == x; };
-    if (kind == tree_step_mdata) return is(expr_kind::MData) ? lean_ctor_get(o, 1) : nullptr;
-    for (uint32_t i = 0; i < k; ++i) {
-        if (!is(expr_kind::App)) return nullptr;
-        o = lean_ctor_get(o, 0);
-    }
-    switch (kind) {
-    case tree_step_arg: return is(expr_kind::App) ? lean_ctor_get(o, 1) : nullptr;
-    case tree_step_proj: return is(expr_kind::Proj) ? lean_ctor_get(o, 2) : nullptr;
-    case tree_step_domain: return is(expr_kind::Lambda) || is(expr_kind::Pi) ? lean_ctor_get(o, 1) : nullptr;
-    case tree_step_body: return is(expr_kind::Lambda) || is(expr_kind::Pi) ? lean_ctor_get(o, 2) : nullptr;
-    default: return nullptr;
-    }
-}
-// Under `g_tree_held_check_test`: the fields of held slot `s`'s path, read from the query's root on, must lead to the
-// claimant `e`, its address and its data; else the process stops with a message.
-void tree_held_check(tree_frame const & f, uint32_t s, object * e) {
-    std::vector<uint32_t> chain;
-    for (int32_t t = static_cast<int32_t>(s); t >= 0; t = f.slots[t].held_parent)
-        chain.push_back(static_cast<uint32_t>(t));
-    object * o = f.root;
-    for (size_t i = chain.size(); i-- > 0 && o != nullptr;) o = tree_held_step(o, f.slots[chain[i]].held_step);
-    if (o != e || lean_expr_data(o) != f.slots[s].id.data) {
-        std::fprintf(stderr, "LEAN_USAGE_TREE_HELD_CHECK: a claim through a held slot does not reach its child "
-            "(path of %zu fields)\n", chain.size());
-        std::abort();
     }
 }
 // Makes a slot for each element of `args`, unclaimed; `args` are the children of `parent`, and `held` whether `parent`
 // is held until the query ends: the root (its retrieval passes it to the query's end, `Lean.noteTreeEnd`), or the
-// child of the held slot `held_slot`.
-std::vector<uint32_t> tree_slots(tree_frame & f, b_obj_arg args, b_obj_arg parent, bool held, int32_t held_slot) {
+// child of a held slot.
+std::vector<uint32_t> tree_slots(tree_frame & f, b_obj_arg args, b_obj_arg parent, bool held) {
     size_t n = lean_array_size(args);
     std::vector<uint32_t> cs(n);
     for (size_t i = 0; i < n; ++i) {
@@ -2492,14 +2424,7 @@ std::vector<uint32_t> tree_slots(tree_frame & f, b_obj_arg args, b_obj_arg paren
         object * c = lean_array_get_core(args, i);
         tree_id id = tree_id_of(c);
         f.slots.push_back({id});
-        if (held && !g_tree_held_off_test) {
-            if (auto step = tree_held_field(parent, c)) {
-                tree_slot & sl = f.slots.back();
-                sl.held = true;
-                sl.held_parent = held_slot;
-                sl.held_step = *step;
-            }
-        }
+        if (held && tree_held_field(parent, c)) f.slots.back().held = true;
         f.unclaimed.emplace(id, s);
         cs[i] = s;
     }
@@ -2553,7 +2478,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_root(b_obj_arg e, uint64_t code, 
     f.mode = (flags & tree_flag_unify) ? 1 : 0;
     f.tree = tree;
     f.code = code;
-    if (tree != 0) f.children = tree_slots(f, args, e, true, -1);
+    if (tree != 0) f.children = tree_slots(f, args, e, true);
     tree_hold(f, e, args);
     compile_heap_keep(x);
     return x;
@@ -2584,28 +2509,21 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_key(b_obj_arg e, uint64_t code, b
         }
         claims.push_back(s->second);
     }
-    if (LEAN_UNLIKELY(g_tree_skip_off_test)) {
-        for (uint32_t s : f.dropped) if (f.slots[s].node < 0) claims.push_back(s);
-        f.dropped.clear();
-    }
     // a node that claims nothing is another position's, already written; past the bound a node claims nothing, so its
     // slots stay unknown
     if (claims.empty() || f.nodes.size() >= tree_frame_nodes_max) return x;
     int32_t n = static_cast<int32_t>(f.nodes.size());
     f.nodes.push_back({code, {}});
     // a held slot's child owns its address: the node is that child, held through that slot
-    int32_t held_via = -1;
+    bool held = false;
     for (uint32_t s : claims) {
-        if (f.slots[s].held) {
-            if (held_via < 0) held_via = static_cast<int32_t>(s);
-            if (LEAN_UNLIKELY(g_tree_held_check_test)) tree_held_check(f, s, e);
-        }
+        if (f.slots[s].held) held = true;
         f.slots[s].node = n;
         auto r = f.unclaimed.equal_range(f.slots[s].id);
         for (auto it = r.first; it != r.second; ++it)
             if (it->second == s) { f.unclaimed.erase(it); break; }
     }
-    f.nodes[n].children = tree_slots(f, args, e, held_via >= 0, held_via);
+    f.nodes[n].children = tree_slots(f, args, e, held);
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_tree_skip(b_obj_arg es, uint8 flags, obj_arg x) {
@@ -2625,7 +2543,6 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_skip(b_obj_arg es, uint8 flags, o
         for (auto s = range.first; s != range.second; ++s) {
             tree_slot & sl = f.slots[s->second];
             if (sl.skipped) continue;
-            if (LEAN_UNLIKELY(g_tree_skip_off_test)) { f.dropped.push_back(s->second); continue; }
             sl.skipped = true;
             if (sl.held) continue;
             // while the child is alive: a later claim must show the same content
@@ -2774,41 +2691,5 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_keyed() {
 extern "C" LEAN_EXPORT obj_res lean_usage_tree_names(uint8 symbols) {
     lock_guard<mutex> lock(g_reads_mutex);
     return tree_hash_array(symbols ? *g_tree_symbols : *g_tree_names);
-}
-
-/* The removal control of a keyed reader's record (LINUX-4034), a test switch read once at startup:
-`LEAN_USAGE_READ_RECORD_OFF_TEST=<reader>[,<reader>...]` makes each reader it names record nothing of what it reads
-(`Lean.readRecordOffTest`); a name it does not know stops the process. */
-namespace {
-// The readers of `LEAN_USAGE_READ_RECORD_OFF_TEST`, in the order of their numbers (`Lean.readRecordOffTest`).
-char const * const g_read_record_readers[] = {
-    "getMatchingSimpTheorems", "isErased", "isDeclToUnfold", "isLetDeclToUnfold", "getGlobalInstancesByKey"};
-uint32_t const g_read_record_off_test = [] {
-    char const * v = std::getenv("LEAN_USAGE_READ_RECORD_OFF_TEST");
-    uint32_t bits = 0;
-    if (v == nullptr) return bits;
-    char const * p = v;
-    while (*p != 0) {
-        char const * end = std::strchr(p, ',');
-        size_t len = end ? static_cast<size_t>(end - p) : std::strlen(p);
-        bool known = false;
-        for (unsigned i = 0; i < sizeof(g_read_record_readers) / sizeof(g_read_record_readers[0]); ++i) {
-            if (std::strlen(g_read_record_readers[i]) == len && std::strncmp(g_read_record_readers[i], p, len) == 0) {
-                bits |= 1u << i;
-                known = true;
-            }
-        }
-        if (!known) {
-            std::fprintf(stderr, "LEAN_USAGE_READ_RECORD_OFF_TEST: unknown reader '%.*s'\n", static_cast<int>(len), p);
-            std::abort();
-        }
-        p += len;
-        if (*p == ',') ++p;
-    }
-    return bits;
-}();
-}
-extern "C" LEAN_EXPORT uint8 lean_usage_read_record_off_test(uint8 reader) {
-    return reader < 32 && ((g_read_record_off_test >> reader) & 1);
 }
 }
