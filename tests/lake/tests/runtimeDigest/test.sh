@@ -6,6 +6,7 @@
 # - two runs in one environment print one digest, and an `LD_LIBRARY_PATH` of an empty directory changes nothing;
 # - a copy of the host's `libm.so.6` that `LD_LIBRARY_PATH` makes the loader map gives another digest, and the copy's
 #   bytes changed in place, with its path, inode, size and modification time kept, another again;
+# - `lean --require-runtime=HEX` compiles under the runtime HEX names and exits with 78, writing no output, under another;
 # - a plugin A whose `DT_NEEDED` dependency B the loader pulls in: the record holds a `dlopen` of each with all its
 #   bytes; B rebuilt with other bytes changes B's row only; a library A's initializer loads past any recorded load
 #   (`RUNTIME_TEST_LAZY`) is found by the end-of-compile sweep with its bytes, and one it loads and then removes
@@ -41,6 +42,20 @@ D2=$(LD_LIBRARY_PATH=$PWD/lib digest)
 echo "with the copy: $D2"
 test_exp "$D2" != "$D1"
 test_exp "$(LD_LIBRARY_PATH=$PWD/lib digest)" = "$D2"
+# `--require-runtime`: under the runtime it names a compile runs and writes its output; under another one (the copy of
+# libm) it exits with 78 and writes nothing, and with a malformed digest it exits with 1
+printf 'def required : Nat := 1\n' > Req.lean
+lean --require-runtime="$D1" -o Req.olean Req.lean
+test_exp -s Req.olean
+rm -f Req.olean
+rc=0
+LD_LIBRARY_PATH=$PWD/lib lean --require-runtime="$D1" -o Req.olean Req.lean || rc=$?
+test_exp "$rc" = 78
+test_exp ! -e Req.olean
+rc=0
+lean --require-runtime=xyz -o Req.olean Req.lean || rc=$?
+test_exp "$rc" = 1
+test_exp ! -e Req.olean
 # The copy is mapped, by its real path, only under that `LD_LIBRARY_PATH`
 printf '#eval show IO Unit from do\n  IO.println s!"MAPPED {((← IO.FS.readFile "/proc/self/maps").splitOn "%s").length != 1}"\n' \
   "$(realpath lib/libm.so.6)" > Maps.lean
