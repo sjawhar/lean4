@@ -3194,6 +3194,13 @@ def Module.usageDecision (mod : Module) (presetup : ModulePreSetup) :
   return (some spec, verdict, record)
 
 /--
+The decision record of the keep that wrote the module's outputs, beside its trace (`Module.decideModule`): `lake usage
+audit sample` reports it with a wrong keep. A later compile leaves it in place; the audit takes it only while the
+trace's keep (`SavedTrace.usageKeep?`) has its generation.
+-/
+public def Module.keepRecordFile (mod : Module) : FilePath := mod.leanLibPath "keep.json"
+
+/--
 The decision of a module whose Lake trace is stale (`Module.usageDecision`): its record goes to `LAKE_USAGE_DECISIONS`,
 and `lake build -v` prints `Kept <M> (<N> questions hold)` or `Compiling <M>: <reason>`. A keep whose entry cannot be
 restored compiles, recorded as `store-unreadable`.
@@ -3206,6 +3213,8 @@ def Module.decideModule (mod : Module) (presetup : ModulePreSetup) (depTrace : B
     if let some keep := keep? then
       if let some (arts, parts) ← mod.keepFromStore presetup depTrace name keep then
         appendDecision record
+        if let .error e ← (writeBinAtomic mod.keepRecordFile (record.line ++ "\n").toUTF8).toBaseIO then
+          logWarning s!"{mod.name}: could not write the record of its keep ({mod.keepRecordFile}): {e}"
         (← getBuildContext).usage.store.noteKept name
         logVerbose s!"Kept {mod.name} ({record.questions} questions hold)"
         return .kept arts keep parts
@@ -3271,6 +3280,53 @@ public def Module.recompileInto (mod : Module) (dir : FilePath) : FetchM (Job Re
       if (← fresh.pathExists) || (← file.pathExists) then return some (part, fresh, file) else return none
     return {identity? := spec?.map Lake.Usage.compileIdentity, parts,
             qcontrib? := spec?.map fun _ => place mod.qcontribFile}
+
+/--
+A compile of a module as the build would run it, gathered without running it (`Module.compilePlan`), so that it can run
+later outside the build, from copies of its inputs (`lake usage audit sample`): its source as the compile names it in
+its package's directory, its setup, `lean`'s arguments and environment, the outputs the compile writes (`finals`, at the
+module's own paths, which a compile into a directory replaces by that directory) and its usage spec (COMPILE.json), if
+it has one, whose identity and digests say which inputs the compile reads.
+-/
+public structure CompilePlan where
+  module : Name
+  pkgDir : FilePath
+  srcName : FilePath
+  srcFile : FilePath
+  setup : ModuleSetup
+  finals : ModuleArtifacts
+  leanArgs : Array String
+  leanPath : SearchPath
+  lean : FilePath
+  leanEnv : Array (String × String)
+  spec? : Option Lake.Usage.CompileSpec
+  /-- Whether the module postpones code generation (`compiler.postponeCompile`): its compile then writes no `.c`. -/
+  postponeCompile : Bool
+  /-- Each output part (`Lake.Usage.outputParts`) with the file name the compile gives it. -/
+  partNames : Array (String × String)
+  /-- The file names of the question trace, the contribution record and the times the compile writes. -/
+  qtraceName : String
+  qcontribName : String
+  qtimesName : String
+
+/--
+The compile `lake build` would run for `mod` now, as a plan (`CompilePlan`): its presetup and setup are fetched, as
+`Module.recompileInto` fetches them, and nothing runs. In a build that may not build (`noBuild`), a module whose imports
+are not up to date fails here instead.
+-/
+public def Module.compilePlan (mod : Module) : FetchM (Job CompilePlan) := do
+  (← mod.presetup.fetch).mapM fun presetup => do
+    let setup ← mkModuleSetup mod presetup
+    let spec? := (← mod.usageSpec presetup setup).toOption
+    let name (f : FilePath) := f.fileName.getD f.toString
+    return {
+      module := mod.name, pkgDir := mod.pkg.dir, srcName := mod.sourceName presetup.srcFile
+      srcFile := presetup.srcFile, setup, finals := mod.mkArtifacts presetup.srcFile presetup.isModule
+      leanArgs := mod.weakLeanArgs ++ mod.leanArgs, leanPath := ← getLeanPath, lean := ← getLean
+      leanEnv := ← compileEnv, spec?
+      postponeCompile := presetup.isModule && Compiler.compiler.postponeCompile.get setup.options.toOptions
+      partNames := Lake.Usage.outputParts.filterMap fun part => (part, name ·) <$> mod.outputPartFile? part
+      qtraceName := name mod.qtraceFile, qcontribName := name mod.qcontribFile, qtimesName := name mod.qtimesFile }
 
 /--
 The entry of a fresh compile of `spec` whose outputs are the files `files` (each with its part of

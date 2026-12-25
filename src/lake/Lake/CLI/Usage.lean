@@ -86,6 +86,8 @@ public structure CliArgs where
   staging? : Option String := none
   /-- `--evidence`: the merge-queue sample's evidence (`lake usage audit ingest`). -/
   evidence? : Option String := none
+  /-- `--report`: the file `lake usage audit sample` appends its JSON lines to. -/
+  report? : Option String := none
   deriving Inhabited
 
 /-- The value `v?` of the option `opt`; an error naming the command `cmd` if it is missing. -/
@@ -220,33 +222,105 @@ public def dumpCli (file : String) : IO Unit := do
       pure #[s!"entry {entry.name}", entry.toJson.pretty]
   lines.forM IO.println
 
+/-- Appends `line` and a newline to `file`, its parents created. -/
+def appendLine (file : FilePath) (line : String) : IO Unit := do
+  createParentDirs file
+  let h ← IO.FS.Handle.mk file .append
+  h.putStrLn line
+  h.flush
+
+/-- The line `lake usage audit sample` prints for a sampled module. -/
+def SampledModule.line (m : SampledModule) : String :=
+  match m.outcome with
+  | .same => s!"audit: {m.module}: same"
+  | .confirmed ps => s!"audit: {m.module}: confirmed: {", ".intercalate ps.toList}"
+  | .nondeterministic ps => s!"audit: {m.module}: nondeterministic: {", ".intercalate ps.toList}"
+  | .notComparable why => s!"audit: {m.module}: not comparable: {why}"
+  | .interrupted why => s!"audit: {m.module}: interrupted: {why}"
+
 /--
-`lake usage audit sample --n N [--seed S] [--json]`: compiles `N` kept modules of the workspace again in a scratch
-directory under the workspace's build directory and compares every output part (`auditSample`). Prints
-`audit: <M>: same` or `audit: <M>: differs: <parts>` per module and `audit: sampled <K> of <M> kept modules; <D>
-differ`, or with `json` one object `{"seed","kept","sampled","differ"}`. Exits 0 when none differs, 1 when one does, and
-2, printing `audit: UNKNOWN: no kept module to sample`, when the workspace has no kept module: a sample of nothing
-passes nothing.
+`lake usage audit sample --n N [--seed S] [--json] [--report FILE]`: audits `N` kept modules of the workspace, chosen by
+`S` (random by default), as a step of its own after a build, which never makes a `lake build` of the workspace wait:
+- it takes no lock: a build that builds nothing gathers each sampled module's compile (`Workspace.runNoBuild`,
+  `auditSamplePlan`), and each compile runs from copies of its inputs into a scratch directory under `.lake/audit`
+  (`auditSampled`); it writes nothing else but, on a confirmed wrong keep, the local store's `ctl/cutoff`;
+- while a `lake build` of the workspace runs (it holds `.lake/build.lock`, `lockHeld?`), it does not start, and once
+  one starts, it stops its compile and reports `interrupted`, never a pass.
+A mismatch with the keep's entry is compiled once more: confirmed when the two fresh compiles agree with each other and
+differ from the entry, which disables the store's cutoff (`disableControl`: one generation later, so every keep before
+it compiles again); nondeterministic when they differ from each other (the cutoff stays on).
+
+Prints one line per sampled module (`audit: <M>: same | confirmed: <parts> | nondeterministic: <parts> | not comparable:
+<why> | interrupted: <why>`) and a summary, or with `json` none of them. Each confirmed or nondeterministic module also
+gets a JSON line (`SampledModule.toJson`: the module, its keep's DECISION.json record and each part's kept and fresh
+digests; a confirmed one with the control after the disable), on stdout and appended to `FILE`, and so does the summary
+(`SampleCounts.toJson`). Exits 0 (pass), 1 (confirmed; the cutoff is off now), 2 (`UNKNOWN`: no kept module, or none
+could be compared: never a pass), 3 (interrupted), 5 (confirmed, but the disable was not written) or 6
+(nondeterministic).
 -/
-public def auditSampleCli (ws : Workspace) (cfg : BuildConfig) (args : CliArgs) (json : Bool) : IO UInt32 := do
+public def auditSampleCli (ws : Workspace) (sel : StoreSelection) (args : CliArgs) (json : Bool) : IO UInt32 := do
   let n ← required "lake usage audit sample" "--n" args.n?
   let seed ← match args.seed? with
     | some s => pure s
     | none => pure <| (← IO.getRandomBytes 4).foldl (fun acc b => acc * 256 + b.toNat) (0 : Nat)
-  let dir ← uniqueTmpPath ((← IO.currentDir) / ws.root.buildDir / "audit")
-  let result ← try ws.runBuild (auditSample n seed dir) cfg finally removeDirAllIfExists dir
-  let differ := (result.sampled.filter (!·.differs.isEmpty)).size
-  if json then
-    IO.println (Json.mkObj [("seed", toJson result.seed), ("kept", toJson result.kept),
-      ("sampled", toJson result.sampled.size), ("differ", toJson differ)]).compress
-  else if result.kept == 0 then
-    IO.println "audit: UNKNOWN: no kept module to sample"
-  else
-    for o in result.sampled do
-      IO.println <| if o.differs.isEmpty then s!"audit: {o.module}: same"
-        else s!"audit: {o.module}: differs: {", ".intercalate o.differs.toList}"
-    IO.println s!"audit: sampled {result.sampled.size} of {result.kept} kept modules; {differ} differ"
-  return if result.kept == 0 then 2 else if differ > 0 then 1 else 0
+  let building : BaseIO Bool := return (← lockHeld? (ws.root.lakeDir / "build.lock")) == some true
+  let emit (j : Json) : IO Unit := do
+    IO.println j.compress
+    if let some f := args.report? then appendLine f j.compress
+  let finish (counts : SampleCounts) (extra : List (String × Json)) (code : UInt32) : IO UInt32 := do
+    let summary := (counts.toJson seed).mergeObj (Json.mkObj extra)
+    if json then emit summary
+    else
+      if let some f := args.report? then appendLine f summary.compress
+      IO.println <| match counts.verdict with
+        | "UNKNOWN" =>
+          if counts.kept == 0 then "audit: UNKNOWN: no kept module to sample"
+          else s!"audit: UNKNOWN: none of the {counts.sampled} sampled modules could be compared"
+        | _ => s!"audit: sampled {counts.sampled} of {counts.kept} kept modules: {counts.same} same, \
+          {counts.confirmed} confirmed, {counts.nondeterministic} nondeterministic, {counts.notComparable} not \
+          comparable, {counts.interrupted} interrupted"
+    return code
+  let none' : SampleCounts := {kept := 0, sampled := 0, same := 0, confirmed := 0, nondeterministic := 0,
+    notComparable := 0, interrupted := 0}
+  if ← building then
+    unless json do IO.println "audit: interrupted: a build of the workspace runs"
+    let counts := {none' with interrupted := 1}
+    return ← finish counts [("detail", .str "a build of the workspace runs")] counts.exitCode
+  let (kept, picks) ← match ← ws.runNoBuild (auditSamplePlan n seed) with
+    | .ok r => pure r
+    | .error e => return ← finish none' [("detail", .str s!"the sample could not be gathered: {e}")] 2
+  sel.withStore none fun store => do
+  let (c0, _) ← match ← readControlAt store with
+    | .ok r => pure r
+    | .error e => return ← finish none' [("detail", .str s!"the store's control cannot be read: {e}")] 2
+  let dir ← uniqueTmpPath (ws.root.lakeDir / "audit" / "sample")
+  let ms ← try auditSampled store picks dir building finally removeDirAllIfExists dir
+  let counts := SampleCounts.of kept ms
+  let mut code := counts.exitCode
+  let mut control? : Option Json := none
+  unless json do ms.forM fun m => IO.println m.line
+  if counts.confirmed > 0 then
+    let confirmed := ms.filterMap fun m => match m.outcome with
+      | .confirmed ps => some s!"{m.module} ({", ".intercalate ps.toList})"
+      | _ => none
+    let reason := s!"sampled audit: {confirmed.size} kept module(s) differ from two fresh compiles that agree: \
+      {", ".intercalate confirmed.toList}"
+    match ← (disableControl store reason none (some sel.env.leanGithash) none c0.store).toBaseIO with
+    | .ok (.ok u) =>
+      unless json do IO.println u.report.1
+      match u with
+      | .written c | .unchanged c _ => control? := some c.toJson
+      | _ => code := 5
+    | .ok (.error e) =>
+      unless json do IO.println s!"usage control: not written: {e}"
+      code := 5
+    | .error e =>
+      unless json do IO.println s!"usage control: not written: {e}"
+      code := 5
+  for m in ms do
+    if (m.outcome matches .confirmed _) || (m.outcome matches .nondeterministic _) then
+      emit <| m.toJson.mergeObj (Json.mkObj [("seed", toJson seed), ("control", control?.getD .null)])
+  finish counts [("control", control?.getD .null)] code
 
 /--
 `lake usage control show [--json] [--store URL|DIR]`: the store's `ctl/cutoff` (`readControlAt`; a store without one is

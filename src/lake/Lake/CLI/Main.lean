@@ -497,6 +497,9 @@ def lakeLongOption : (opt : String) → CliM PUnit
 | "--evidence" => do
   let file ← takeOptArg "--evidence" "evidence file"
   modifyThe LakeOptions ({· with usage.evidence? := some file})
+| "--report" => do
+  let file ← takeOptArg "--report" "report file"
+  modifyThe LakeOptions ({· with usage.report? := some file})
 -- Store options (`lake cache usage-*`)
 | "--outputs" => do
   let dir ← takeOptArg "--outputs" "directory of a compile's outputs"
@@ -1365,7 +1368,7 @@ protected def usage : CliM PUnit := do
     match sub with
     | "sample" =>
       let ws ← loadWorkspace (← mkLoadConfig opts)
-      exit <| ← Lake.Usage.auditSampleCli ws (mkBuildConfig opts) opts.usage json
+      exit <| ← Lake.Usage.auditSampleCli ws (← usageStoreSelection opts) opts.usage json
     | "clean" =>
       let sel ← usageStoreSelection opts
       let lakeMode? : Option Lake.Usage.CleanLakeMode ← if opts.usage.cleanManifest?.isSome then pure none else do
