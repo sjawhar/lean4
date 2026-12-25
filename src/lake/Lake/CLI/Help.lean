@@ -213,8 +213,8 @@ BUILD SERVICE:          compile Lean modules and their native code on a shared s
   LAKE_REMOTE_EXEC_LAZY       1: fetch outputs only when read; unset or 0: fetch all outputs
   LAKE_REMOTE_EXEC_FALLBACK   fail (default) or wait when the service does not answer
   LEAN_REMOTE_CLIENT_LABEL    optional caller label in service request metadata
-  LAKE_REMOTE_EXEC_LOG        append one JSON line for each module, and for each C object and shared
-                              library of a native action whose inputs were built (results below)
+  LAKE_REMOTE_EXEC_LOG        append JSON lines for modules, service native jobs, and worker
+                              executions of held-output hash actions (kind hash, target :hashes)
   LAKE_USAGE_CUTOFF           record usage and skip compiles when no used constant changed
   LAKE_USAGE_CUTOFF_KEEP      false records usage but disables cutoff keeps, usage-index restores,
                               aliases and kept-module checks (default: true)
@@ -235,21 +235,23 @@ Lake exits with code 75. Service mode does not queue writes to LAKE_REMOTE_CACHE
 
 The usage cutoff applies to local and service compiles. With the cutoff on, Lake can keep a module
 before sending its action. The `result` of a line of LAKE_REMOTE_EXEC_LOG is cached, executed,
-local-cache, stamp, kept, bucket, import-failed, timeout or error.
+local-cache, stamp, kept, bucket, import-failed, timeout, unknown or error.
 
 Unless -q is set, the build ends with `lake: remote: <state>; <c> cached (<m> from manifest),
-<e> executed, <l> local; other actions: …` (C objects and shared libraries). `cached` and
-`executed` count, with the exceptions that README lists, the targets whose action the service
-answered, from its cache or by running it for this build, compiles that failed there included;
+<e> executed, <l> local; other actions: …` (native jobs and worker executions of held-output
+hash actions). Counts include service cache answers for build jobs and worker executions,
+including action deadlines. Hash cache answers add no count or log row.
 `<m>` is always 0. `<state>` is ok, unreachable, off: <reason>, or idle.
 The next line is `lake: usage cutoff: <on|off>, keep <on|off>; <e> executed, <c> cached,
 <l> local, <k> kept`. These counts are for Lean modules; `<k>` counts the `kept` rows.
+If the client loses a hash action's result while downloading its output, Lake counts it on a
+separate `lake: unknown hash actions: <n>` line and writes an unknown log row.
 Before the completion or failure report, Lake also prints `lake: retries: <r>`, which counts job
 restarts of build-service actions after the service did not answer, Lean modules and other actions
 together (one job starting its action three times counts 2). Promotions and lost-input recovery
 within one attempt do not count as job restarts. A clean run prints `lake: retries: 0`. The retry
 line is separate from the `lake: remote:` line and adds no line between the report and that line.
-Read it from Lake's own output; -q omits all three remote-statistics lines, and a missing retry line
+Read it from Lake's own output; -q omits the remote-statistics lines, and a missing retry line
 leaves the count unknown, not 0.
 
 The section \"Build-Service Mode\" of Lake's README (src/lake/README.md) states the rules: the

@@ -627,6 +627,8 @@ def finalizeBuild
     print! mctx.out s!"{({stats with state}).line}\n"
     let env := bctx.workspace.lakeEnv
     print! mctx.out s!"{stats.usageCutoffLine env.usageCutoff env.usageCutoffKeep}\n"
+    if stats.unknownHashes > 0 then
+      print! mctx.out s!"lake: unknown hash actions: {stats.unknownHashes}\n"
     flush mctx.out
   -- A command such as `lake exe` can continue after the build ends.
   shutdownRemote

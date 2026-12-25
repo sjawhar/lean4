@@ -130,6 +130,9 @@ func lazyFaultVerdict(t *testing.T, log string) map[string]map[string]json.RawMe
 	for line := range strings.SplitSeq(strings.TrimSpace(string(integrityRead(t, log))), "\n") {
 		var row map[string]json.RawMessage
 		integrityOK(t, json.Unmarshal([]byte(line), &row))
+		if string(row["kind"]) == `"hash"` {
+			continue
+		}
 		target := string(row["target"])
 		if target == "" || rows[target] != nil {
 			t.Fatalf("missing or repeated target in %s: %s", log, line)
@@ -561,12 +564,14 @@ func TestLazyHashFailureDoesNotDiscardReadableServiceOutputs(t *testing.T) {
 		{"cached-unavailable-default", codes.Unavailable, "", "+P.B", true, ""},
 		{"cached-deadline-default", codes.DeadlineExceeded, "", "+P.B", true, ""},
 		{"cached-unavailable-upload", codes.Unavailable, "fail", "+P.B", true, ""},
+		{"cached-deadline-upload", codes.DeadlineExceeded, "fail", "+P.B", true, ""},
 		{"executed-unavailable", codes.Unavailable, "fail", "+P.A", false, ""},
 		{"internal", codes.Internal, "fail", "+P.B", true, "hashing P.A on the build service failed"},
 		{"short-answer", codes.OK, "fail", "+P.A", false, "expected one hash for each requested output"},
 		{"short-answer-cache-disabled", codes.OK, "fail", "+P.A", true, "expected one hash for each requested output"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			upload := strings.HasSuffix(tc.name, "-upload")
 			// c.run does not set a fallback by itself. Test the actual default, not an alias for fail.
 			t.Setenv("LAKE_REMOTE_EXEC_FALLBACK", tc.policy)
 			if tc.policy == "" {
@@ -580,7 +585,7 @@ func TestLazyHashFailureDoesNotDiscardReadableServiceOutputs(t *testing.T) {
 						for _, candidate := range find.GetBlobDigests() {
 							if digest.NewFromProtoUnvalidated(candidate) == *key {
 								uploadFaults.Add(1)
-								return nil, status.Error(codes.Unavailable, "fixture refused hash input discovery")
+								return nil, status.Error(tc.code, "fixture refused hash input discovery")
 							}
 						}
 					}
@@ -634,7 +639,7 @@ func TestLazyHashFailureDoesNotDiscardReadableServiceOutputs(t *testing.T) {
 					}
 				}
 				reads = lazyFaultOutputReads(t, c, eager, "P/A")
-				if tc.name == "cached-unavailable-upload" {
+				if upload {
 					// A is an action-cache hit. Before its first output download,
 					// only its hash action should name A's own .olean as an input.
 					key, err := digest.NewFromString(lazyFaultTrace(t, eager, "P/A").Remote.Outputs["olean"].Digest)
@@ -648,20 +653,45 @@ func TestLazyHashFailureDoesNotDiscardReadableServiceOutputs(t *testing.T) {
 			flags := append(slices.Clone(lazyFaultNoCache), "LAKE_REMOTE_EXEC_LAZY=1", "LAKE_REMOTE_EXEC_LOG="+log)
 			out, err := c.run(t, root, true, flags, "build", "-v", tc.target)
 			aHashes := 0
+			var hashAction string
 			for _, call := range wire()[before:] {
 				if lazyFaultHashForA(call.command) {
 					aHashes++
+					hashAction = call.id.String()
 				}
 			}
-			if tc.name == "cached-unavailable-upload" {
+			if upload {
 				if uploadFaults.Load() == 0 || aHashes != 0 {
 					t.Fatalf("the upload fault did not prevent A's hash Execute: faults=%d executes=%d\n%s", uploadFaults.Load(), aHashes, out)
 				}
 			} else if aHashes == 0 {
 				t.Fatalf("the fault never reached the hash action for A:\n%s", out)
 			}
-			if tc.code == codes.DeadlineExceeded && aHashes != 1 {
+			if tc.code == codes.DeadlineExceeded && !upload && aHashes != 1 {
 				t.Fatalf("hash action deadline should not retry: got %d executions for P.A:hashes\n%s", aHashes, out)
+			}
+			if tc.code == codes.DeadlineExceeded || upload {
+				rows := nativeRouteLogRows(t, log)
+				hits := 0
+				want := 0
+				if tc.code == codes.DeadlineExceeded && !upload {
+					want = 1
+				}
+				for _, row := range rows {
+					if row.Kind == "hash" && row.Target == "P.A:hashes" {
+						hits++
+						if row.Result != "timeout" || row.Action == nil || *row.Action != hashAction || row.ExitCode != nil {
+							t.Errorf("wrong accounting for P.A:hashes: %+v", row)
+						}
+					}
+				}
+				if hits != want {
+					t.Errorf("P.A:hashes has %d log rows, want %d\n%s", hits, want, out)
+				}
+				wantSummary := fmt.Sprintf("other actions: 0 cached, %d executed, 0 local", 1+want)
+				if !strings.Contains(out, wantSummary) {
+					t.Errorf("want %q for the importer hash and any producer deadline\n%s", wantSummary, out)
+				}
 			}
 			rows := nativeRouteLog(t, log)
 			if tc.diagnostic != "" {

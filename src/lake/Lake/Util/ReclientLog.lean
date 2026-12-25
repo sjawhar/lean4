@@ -29,6 +29,7 @@ public structure ReclientLog where
   cached : Bool := false
   stdoutDigest? : Option Digest := none
   stderrDigest? : Option Digest := none
+  logicalBytesDownloaded : Nat := 0
   outputs : Array LoggedOutput := #[]
 
 def quoted (line : String) : Except String String :=
@@ -81,6 +82,9 @@ public def parseReclientLog (text : String) : Except String ReclientLog := do
         result := {result with stdoutDigest? := ← streamDigest value}
       else if let some value := field line "\tstderr_digest:" then
         result := {result with stderrDigest? := ← streamDigest value}
+      else if let some value := field line "\tlogical_bytes_downloaded:" then
+        let some logicalBytesDownloaded := value.toNat? | throw "invalid rewrapper download byte count"
+        result := {result with logicalBytesDownloaded}
       else if line.startsWith "\toutput_file_digests:" then
         outputField := some .digest
       else if line.startsWith "\toutput_file_is_executable:" then
