@@ -110,7 +110,8 @@ def aliases : List (Name × Name) := [
   (`Lean.Meta.NormCast.normCastExt.down, `Lean.Meta.NormCast.normCastExt),
   (`Lean.Meta.NormCast.normCastExt.squash, `Lean.Meta.NormCast.normCastExt),
   (`specMap, `Lean.Elab.Tactic.Do.SpecAttr.specAttr),
-  (`internalSpecMap, `Lean.Elab.Tactic.VCGen.SpecAttr.specAttr)]
+  (`internalSpecMap, `Lean.Elab.Tactic.VCGen.SpecAttr.specAttr),
+  (`Lean.exportedAxiomsExt, Lean.mkPrivateNameCore `Lean.Util.CollectAxioms `Lean.exportedAxiomsExt)]
 
 /-- `extension name → (class, reason)`. Only extensions the BFS below finds reachable need to be
 present and non-`notRead`/`uncovered`; everything else defaults to `notRead`. -/
@@ -1112,7 +1113,8 @@ def digestedDeclKeyed : List Name := [
   `Lean.auxRecExt, `Lean.sparseCasesOnExt, `Lean.projectionFnInfoExt, `Lean.auxParentProjInfoExt,
   `Lean.Elab.Structural.eqnInfoExt, `Lean.privateConstKindsExt,
   `Lean.Compiler.LCNF.trivialStructureInfoExt, `Lean.Compiler.LCNF.impureTrivialStructureInfoExt,
-  `Lean.Compiler.LCNF.impureTypeExt, `Lean.Compiler.LCNF.monoTypeExt, `Lean.Compiler.LCNF.ctorLayoutExt]
+  `Lean.Compiler.LCNF.impureTypeExt, `Lean.Compiler.LCNF.monoTypeExt, `Lean.Compiler.LCNF.ctorLayoutExt,
+  `Lean.exportedAxiomsExt]
 
 /-- Declaration-keyed extensions whose state holds what their import builds from every module's entries, so their
 class stays `module`: `indirectModUseExt`, whose state gives each declaration its providers (`indirectModUseIdxs`). -/
