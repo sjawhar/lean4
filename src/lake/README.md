@@ -769,6 +769,17 @@ Lake refuses a service that does not verify that its toolchain runs this Lake's 
 
 In these cases Lake still runs the build, so that each module writes its line. A module that is up to date writes `local-cache`, and a module whose import failed writes `import-failed`. Under `--no-build`, each of these targets that needs a build fails with the code `no-build` instead, and Lake exits with code 3. Lake prints the message of the service once. When `lake build` finds the refusal at its start, or the mismatch under `wait` or `fail`, it exits with code 1 or 75 also when no module needed a build. A mismatch under `local` only warns.
 
+### The Runtime of Service Compiles
+
+A compile's identity holds the runtime that runs it (`lean --runtime-digest`: the host files its process maps at startup, outside the toolchain; see [Keeping a Module's Earlier Outputs](#keeping-a-modules-earlier-outputs)), so a store entry of one runtime is never kept under another. With a service whose `hello` answers `runtimeAdmission: true` (its workers advertise their runtime as the platform property `runtime`, it schedules an action that names that property only on a worker that advertises the same value, and a run's result names the runtime of its worker as `workerRuntime`), a build pins one runtime for its module compiles there:
+
+* **The probe.** Before the first decision of a module that goes to the service, Lake runs `lean --runtime-digest` there, in the environment of a module compile, with `skipCacheLookup`, `doNotCache` and an inline file of a random nonce, so that no action cache answers it. Its output is the pinned runtime, once it equals the `workerRuntime` of the worker that ran it; a worker whose runtime changed under its advertisement makes Lake probe again (at most three probes).
+* **The compiles.** Each module compile on the service, a promotion's included, names the pinned runtime in its platform (so the action's key, which holds the platform, differs by runtime) and passes `lean --require-runtime=<runtime>` first, which exits with 78 before anything of the compile runs on another runtime; the service reports that exit as the error `RUNTIME_MISMATCH`, never as the action's result. Its COMPILE.json, and so its identity and its records, name the pinned runtime, and the module's decision takes only entries of that runtime.
+* **Re-pinning.** When a compile answers `RUNTIME_UNADMITTED` (no worker advertises the pinned runtime: an image rollout, a pool change) or `RUNTIME_MISMATCH`, Lake probes again, pins the new runtime, and decides the module again before it sends its request again (at most three times; then the fallback, or the code `runtime`). A module kept before keeps an entry of the runtime pinned when it was decided.
+* **The fallback.** A module that the fallback `local` compiles on this machine is decided again with this machine's runtime before any keep, unless that is the pinned one.
+
+A service without `runtimeAdmission` gets the requests it got before: Lake pins nothing, and a decision under this machine's runtime keeps no entry of a service compile whose runtime is another.
+
 ### The Log
 
 With `LAKE_REMOTE_EXEC_LOG` set, the job of each module, and of each C object and shared library of a native action, appends one line to that file when the job ends, also when it fails. Each line is one JSON object with all of the fields below. A field with no value is `null`. Lines of jobs that end at the same time do not mix.
@@ -821,6 +832,7 @@ The `code` of an `error` line is the code of the service as it sent it (for exam
 | `no-build` | The target needs a build, and `--no-build` is set. |
 | `canceled` | `--fail-fast` stopped the job. |
 | `source-changed` | The source of the module changed during the build. |
+| `runtime` | The service admits runtimes, and the build pinned none for its compiles there, or no worker admitted the pinned runtime after three pins (see [The Runtime of Service Compiles](#the-runtime-of-service-compiles)). |
 
 These write no line:
 

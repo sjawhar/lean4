@@ -140,6 +140,26 @@ Knobs, all through the environment:
                       (`image_digest`, printed by `fake_lean_remote.py image-digest DIR`); a `run` whose
                       platform names another `toolchain` answers INVALID before any cache lookup, as no
                       worker of the service runs an image other than the one its digest names
+  FAKE_WORKERS        a directory holding the service's pool of workers (runtime admission, Task 4.21 of LINUX-2693):
+                      each subdirectory is a worker, in name order, whose `lib` directory goes first on the
+                      `LD_LIBRARY_PATH` of every action it runs, so that the host files it maps (a test puts a copy of
+                      the host's libm there) are that worker's runtime. A worker registers when it first serves: it
+                      measures `lean --runtime-digest` (LAKE_REMOTE_EXEC_SYSROOT's) with its `lib` first and advertises
+                      that value as the platform property `runtime`, kept in `<worker>/advertised` across fakes. With a
+                      pool, `hello` answers `runtimeAdmission: true`; an action whose platform names a `runtime` runs on
+                      the first worker that advertises it, after the action-cache lookup, and answers RUNTIME_UNADMITTED
+                      when none does; any other action (the runtime probe, a native action) runs on the first worker.
+                      A result names the runtime of the worker that ran it as `workerRuntime`, and the fake logs
+                      `{"answer": "run", "target", "worker", "runtime", "required"}` to FAKE_LOG. A `lean` that exits
+                      with 78 under `--require-runtime` (the worker's runtime changed under it) is an infrastructure
+                      error: RUNTIME_MISMATCH, nothing cached, stored or returned, and the worker registers again (it
+                      measures again); a `LeanRuntimeProbe` whose measurement is not the worker's advertised runtime
+                      is answered with that runtime, and then the worker registers again. A request with `doNotCache`
+                      leaves no action-cache entry.
+  FAKE_WORKER_NO_CHECK `1`: workers run a compile without its `--require-runtime` argument, as a worker without the
+                      per-compile check: a drifted worker's result is cached and returned
+  FAKE_WORKER_NO_SCHEDULE `1`: workers schedule by the platform without the `runtime` property: every action runs on
+                      the pool's workers in turn (`<FAKE_WORKERS>/.turn` counts)
 """
 import datetime, hashlib, json, os, queue, shutil, signal, subprocess, sys, tempfile, threading, time
 
@@ -162,6 +182,11 @@ DISK_FILL_BYTES = 101 << 30
 # The workspace's declarations, by the name the client looks for first
 WORKSPACE_INPUTS = ("build-remote.json", "lean-remote.json")
 IMPORT_EXTS = (".olean", ".olean.server", ".olean.private", ".ir.sig", ".ir")
+WORKERS_DIR = os.environ.get("FAKE_WORKERS")
+WORKER_NO_CHECK = os.environ.get("FAKE_WORKER_NO_CHECK") == "1"
+WORKER_NO_SCHEDULE = os.environ.get("FAKE_WORKER_NO_SCHEDULE") == "1"
+# The exit code of `lean --require-runtime=HEX` under another runtime (`Lean.ModuleUsage.runtimeMismatchExitCode`)
+RUNTIME_MISMATCH_EXIT = 78
 
 _lock = threading.Lock()   # the in-flight counters, the log files and the CAS
 _out = threading.Lock()    # whole response lines on stdout
@@ -170,6 +195,7 @@ _max_inflight = 0
 _gone = threading.Event()  # end of input: the client is gone
 _wrong_output_digests = {}  # reported digest -> original digest, only for the opt-in fixture
 _inline_source_path = False  # this connection's `hello` answered `inlineSourcePath: true`
+_workers_lock = threading.Lock()  # the workers' registrations and turns
 
 
 class Err(Exception):
@@ -245,6 +271,72 @@ def check_image(p):
     runs, asked = image_digest(image), (p.get("platform") or {}).get("toolchain")
     if asked != runs:
         raise Err("INVALID", f"fake: no worker runs the toolchain image {asked}; this one runs {runs}")
+
+
+def workers():
+    """The pool (FAKE_WORKERS): each worker's name and directory, in name order; empty without a pool."""
+    if not WORKERS_DIR: return []
+    return [(n, os.path.join(WORKERS_DIR, n)) for n in sorted(os.listdir(WORKERS_DIR))
+            if os.path.isdir(os.path.join(WORKERS_DIR, n))]
+
+
+def worker_env(wdir, env):
+    """`env` as the worker at `wdir` runs an action with it: the worker's `lib` first on `LD_LIBRARY_PATH`."""
+    env = dict(env)
+    lib = os.path.join(wdir, "lib")
+    env["LD_LIBRARY_PATH"] = lib + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+    return env
+
+
+def register(wdir):
+    """Registers the worker at `wdir` (again): measures its runtime as a compile's environment maps it, and advertises
+    that value. Returns it."""
+    sysroot = os.environ.get("LAKE_REMOTE_EXEC_SYSROOT") or ""
+    lean = os.path.join(sysroot, "bin", "lean") if sysroot else "lean"
+    env = worker_env(wdir, {"LD_LIBRARY_PATH": os.path.join(sysroot, "lib", "lean")} if sysroot else {})
+    out = subprocess.run([lean, "--runtime-digest"], env=env, capture_output=True, text=True)
+    runtime = out.stdout.strip() if out.returncode == 0 else ""
+    path = os.path.join(wdir, "advertised")
+    tmp = tmp_name(path)
+    with open(tmp, "w") as f: f.write(runtime + "\n")
+    os.replace(tmp, path)
+    return runtime
+
+
+def advertised(wdir):
+    """The runtime the worker at `wdir` advertises (`<wdir>/advertised`), registering it first if it never was."""
+    with _workers_lock:
+        path = os.path.join(wdir, "advertised")
+        if not os.path.exists(path): return register(wdir)
+        with open(path) as f: return f.read().strip()
+
+
+def next_turn():
+    """The next turn of FAKE_WORKER_NO_SCHEDULE, counted in `<FAKE_WORKERS>/.turn` across fakes."""
+    with _workers_lock:
+        path = os.path.join(WORKERS_DIR, ".turn")
+        n = int(open(path).read() or 0) if os.path.exists(path) else 0
+        tmp = tmp_name(path)
+        with open(tmp, "w") as f: f.write(str(n + 1))
+        os.replace(tmp, path)
+        return n
+
+
+def schedule(p):
+    """The worker (name, directory, advertised runtime) that runs `p`, or None without a pool (see FAKE_WORKERS)."""
+    pool = workers()
+    if not pool: return None
+    want = (p.get("platform") or {}).get("runtime")
+    if WORKER_NO_SCHEDULE:
+        name, wdir = pool[next_turn() % len(pool)]
+        return name, wdir, advertised(wdir)
+    if not want:
+        name, wdir = pool[0]
+        return name, wdir, advertised(wdir)
+    for name, wdir in pool:
+        runtime = advertised(wdir)
+        if runtime == want: return name, wdir, runtime
+    raise Err("RUNTIME_UNADMITTED", f"fake: no worker of the pool advertises the runtime {want}")
 
 
 def named(var, target):
@@ -618,6 +710,7 @@ def run_action(p):
     if os.path.exists(ac) and not p.get("skipCacheLookup"):
         res = json.load(open(ac)); res["cached"] = True; return res
     if p.get("noExecute"): raise Err("NOT_FOUND", "no cached result")
+    worker = schedule(p)
     check_digest_inputs(p)
     queued = time.time()
     root = tempfile.mkdtemp(prefix="fake-root-")
@@ -639,7 +732,14 @@ def run_action(p):
         for item in filter(None, (os.environ.get("FAKE_ACTION_ENV") or "").split(",")):
             name, _, value = item.partition("=")
             env[name] = value
-        proc = subprocess.Popen(p["argv"], cwd=root, env=env,
+        argv = p["argv"]
+        required = (p.get("platform") or {}).get("runtime")
+        if worker:
+            env = worker_env(worker[1], env)
+            if WORKER_NO_CHECK: argv = [a for a in argv if not a.startswith("--require-runtime=")]
+            append(LOG, {"answer": "run", "target": p.get("target"), "worker": worker[0], "runtime": worker[2],
+                         "required": required, "t": time.time(), "pid": os.getpid()})
+        proc = subprocess.Popen(argv, cwd=root, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         deadline = time.monotonic() + p.get("timeoutSecs", DEFAULT_TIMEOUT_S) if enforce else None
         while True:
@@ -652,13 +752,25 @@ def run_action(p):
                     kill(proc); out, err = proc.communicate()
                     raise timeout_error(p, action_digest(key), out, err, max(0, tree_bytes(root) - staged))
         ended = time.time()
+        mismatch = proc.returncode == RUNTIME_MISMATCH_EXIT and any(a.startswith("--require-runtime=") for a in argv)
+        if worker and mismatch:
+            # The worker's runtime changed under it: an infrastructure error, not the action's result; the worker
+            # withdraws and registers again with what it measures now
+            with _workers_lock: register(worker[1])
+            raise Err("RUNTIME_MISMATCH", f"fake: worker {worker[0]} advertised the runtime {worker[2]}, but its lean "
+                      f"measured another: {err.decode().strip()}")
+        if worker and p.get("mnemonic") == "LeanRuntimeProbe" and out.decode().strip() != worker[2]:
+            with _workers_lock: register(worker[1])
         outs = [{"rel": o, "digest": put(os.path.join(root, o)), "executable": False}
                 for o in p["outputs"] if os.path.exists(os.path.join(root, o))]
         res = {"action": action_digest(key), "cached": False, "exitCode": proc.returncode,
                "stdout": out.decode(), "stderr": err.decode(), **stream_digests(out, err),
                "outputs": outs or None, "metadata": metadata(queued, started, ended, time.time())}
+        if worker:
+            res["workerRuntime"] = worker[2]
+            res["metadata"]["worker"] = worker[0]
         # As the service: a failure is stored only when the action declares outputs, never a kill.
-        if proc.returncode == 0 or (proc.returncode > 0 and p["outputs"]):
+        if (proc.returncode == 0 or (proc.returncode > 0 and p["outputs"])) and not p.get("doNotCache"):
             os.makedirs(os.path.dirname(ac), exist_ok=True)
             tmp = tmp_name(ac)
             with open(tmp, "w") as h: json.dump(res, h)
@@ -737,6 +849,7 @@ def hello_answer(p):
     githash = "0" * 40 if mismatch else (os.environ.get("FAKE_GITHASH") or client)
     res = {"daemonVersion": "fake", "daemonPid": os.getpid(), "reachable": True,
            "toolchainVerified": bool(githash) and githash == client}
+    if WORKERS_DIR: res["runtimeAdmission"] = True
     if githash:
         res["toolchainGithash"] = githash
     else:

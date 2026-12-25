@@ -47,9 +47,13 @@ public structure RemoteSession where
   leanGithash : String
 
 /-- The platform of every action of the session (contract C2.1), a Lean module's and a native one's, as the request's
-`platform` object. -/
-public def RemoteSession.platformJson (s : RemoteSession) : Json :=
-  Json.mkObj [("arch", "x86_64"), ("memory", "std"), ("os", "linux"), ("toolchain", s.toolchain)]
+`platform` object; a module compile's names the runtime it requires (`runtime?`, the build's pin, `RuntimePin`), so that
+only a worker that advertises that runtime runs it, and the action's key, which holds the platform, differs by runtime
+(Task 4.21). -/
+public def RemoteSession.platformJson (s : RemoteSession) (runtime? : Option Sha256 := none) : Json :=
+  let base : List (String × Json) :=
+    [("arch", "x86_64"), ("memory", "std"), ("os", "linux"), ("toolchain", s.toolchain)]
+  Json.mkObj (base ++ (runtime?.map fun r => [("runtime", Json.str r.hex)]).getD [])
 
 /--
 `t` with the session's timeout mixed in (the timeout rule of a service-mode job's trace): unchanged for the default,
@@ -210,6 +214,21 @@ def helloVerdict (endpoint leanGithash : String) (j : Json) : SessionDecision :=
   return .refused s!"build service at {endpoint} did not verify its toolchain: \
     {(str? "reason").getD "no reason given"}; refusing to record its outputs"
 
+/-- Whether the service in use admits runtimes (Task 4.21): its last `hello` that put it in use answered
+`runtimeAdmission: true`, so it schedules an action that names the platform property `runtime` only on a worker that
+advertises that runtime, and a run's result names the runtime of the worker that ran it (`workerRuntime`). Only then
+does a build pin a runtime for its compiles there (`pinnedRuntime`); a service without it gets the requests it got
+before, and a decision under this machine's runtime keeps none of its compiles whose runtime is another. -/
+builtin_initialize remoteRuntimeAdmissionRef : IO.Ref Bool ← IO.mkRef false
+
+/-- Notes whether the `hello` answer `j`, which put the service in use, admits runtimes (`remoteRuntimeAdmissionRef`). -/
+def noteRuntimeAdmission (j : Json) : BaseIO Unit :=
+  remoteRuntimeAdmissionRef.set ((j.getObjValAs? Bool "runtimeAdmission").toOption.getD false)
+
+/-- Whether the service in use admits runtimes (`remoteRuntimeAdmissionRef`). -/
+public def remoteRuntimeAdmission : BaseIO Bool :=
+  remoteRuntimeAdmissionRef.get
+
 /-- Records that a service in use can no longer be used, so that the end-of-build line says so
 (`remoteDecisionState`). A decision that did not put the service in use is kept. -/
 def noteUnusable (d : SessionDecision) : BaseIO Unit :=
@@ -232,7 +251,9 @@ retry is left and a new `hello` finds the service (`recheckService`).
 -/
 def admitHello (endpoint leanGithash : String) (fallback : RemoteFallback) (j : Json) : BaseIO (Option String) := do
   match helloVerdict endpoint leanGithash j with
-  | .active => return none
+  | .active =>
+    noteRuntimeAdmission j
+    return none
   | .unreachable msg => return some msg
   | .toolchainMismatch msg =>
     noteUnusable (.toolchainMismatch msg)
@@ -274,7 +295,9 @@ outcome. -/
 def decide (client : RemoteExec.ClientConfig) (endpoint leanGithash : String) :
     BaseIO (SessionDecision × Except RemoteExec.Error Json) := do
   let hello ← RemoteExec.hello client
-  return (helloOutcome endpoint leanGithash hello, hello)
+  let verdict := helloOutcome endpoint leanGithash hello
+  if let (.active, .ok j) := (verdict, hello) then noteRuntimeAdmission j
+  return (verdict, hello)
 
 /-- The first delay between two probes of the service (the fallback `wait`'s and the re-probe
 timer's), in milliseconds; each next one is twice the last, up to `remoteProbeMaxDelayMs`. -/
@@ -1088,6 +1111,10 @@ public structure ServiceAttempt where
   /-- Set when the attempt leaves through `remoteUnavailable` for the job to send its request again or take the
   fallback: the message, and `remoteEpoch` when the request was sent. -/
   why : IO.Ref (Option (String × Nat))
+  /-- For a module compile that requires the build's pinned runtime (`RuntimePin`): set when a request of the attempt
+  answers that no worker admits that runtime, or that the worker's `lean` measured another one (`leaveRunError`), so
+  that the job pins the runtime again and decides the module again (`Module.fetchRemote`). -/
+  repin? : Option (IO.Ref Bool) := none
 
 /--
 Leaves the build action of a service action (`Module.buildRemote`, `NativeAction.buildRemote`) after a request of
@@ -1125,18 +1152,25 @@ Runs `build`, the build action of a service action, until its result is the job'
 the request again: under `wait` once the service answers again (`awaitServiceAgain`); under `fail` once, after a new
 `hello` found the service answering (`remoteUnavailable` asked it; `remoteFailAttempts`); under `local` when a probe
 found the service again after the request was sent (the epoch moved). Else it returns `none`, and the fallback `local`
-builds on this machine. Every other failure is the job's. Each time the job restarts its action, it counts one retry
-on the `lake: retries:` line (`recordRemoteRetry`).
+builds on this machine. With `repin?`, an attempt that leaves because the service admitted no worker of the runtime its
+request requires (`leaveRunError`) sets it and returns `none` too, with what it logged dropped. Every other failure is
+the job's. Each time the job restarts its action, it counts one retry on the `lake: retries:` line
+(`recordRemoteRetry`).
 -/
 public def retryWhileUnavailable (s : RemoteSession) (outcome : IO.Ref RemoteOutcome)
-    (build : ServiceAttempt → JobM α) : JobM (Option α) := do
+    (build : ServiceAttempt → JobM α) (repin? : Option (IO.Ref Bool) := none) : JobM (Option α) := do
   let mut attempts := 1
   repeat
     let why ← IO.mkRef (none : Option (String × Nat))
-    let attempt : ServiceAttempt := {retry := attempts < remoteFailAttempts, verdicts := ← remoteVerdicts, why}
+    let attempt : ServiceAttempt :=
+      {retry := attempts < remoteFailAttempts, verdicts := ← remoteVerdicts, why, repin?}
     try
       return some (← build attempt)
     catch pos =>
+      if let some repin := repin? then
+        if (← repin.get) then
+          dropLogFrom pos
+          return none
       let some (_, epoch) ← why.get | throw pos
       dropLogFrom pos
       match s.cfg.fallback with
@@ -1148,14 +1182,20 @@ public def retryWhileUnavailable (s : RemoteSession) (outcome : IO.Ref RemoteOut
 
 /--
 Leaves the build action of a service action for `target`, which started at the log position `pos`, because its `run`
-request, sent at `epoch`, failed with `e`: through `remoteUnavailable` for `UNAVAILABLE`, else with `e` as the job's
-result, counted with `count` when the service ran the action and it failed there.
+request, sent at `epoch`, failed with `e`: through `remoteUnavailable` for `UNAVAILABLE`; for a request that requires
+the build's pinned runtime (`attempt.repin?`), with no log entry when no worker admits that runtime or the worker's
+`lean` measured another one (`runtimeUnadmitted`, `runtimeMismatch`), for the job to pin the runtime again; else with `e`
+as the job's result, counted with `count` when the service ran the action and it failed there.
 -/
 public def leaveRunError (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt)
     (pos : Log.Pos) (epoch : Nat) (target : String) (count : Bool → JobM Unit) (e : RemoteExec.Error) : JobM α := do
   let msg := s!"the build service's run of {target} failed: {e.message}"
   if e.code == .unavailable then
     remoteUnavailable s outcome attempt pos epoch msg
+  if e.code == .runtimeUnadmitted || e.code == .runtimeMismatch then
+    if let some repin := attempt.repin? then
+      repin.set true
+      throw pos
   -- These answers say the service ran the action and it failed there (contract C5.1).
   if e.code == .oom || e.code == .timeout || e.code == .diskLimit then
     count false
@@ -1297,6 +1337,91 @@ public def promoteOnce [BEq κ] [Hashable κ]
     promises.atomically (m := BaseIO) (modify (·.erase key))
   promise.resolve r
   return r
+
+/-! ## The runtime a build's compiles on the service require (Task 4.21, runtime admission) -/
+
+/--
+The runtime that this process requires of its module compiles on the service: the digest the build's probe measured on
+a worker (`lean --runtime-digest`, C3's `runtimeDigest`), and the count of the pins this process made (`epoch`), which
+a compile that no worker admits ends (`repinRuntime`).
+-/
+public structure RuntimePin where
+  epoch : Nat
+  runtime : Sha256
+
+/-- The epoch of this process's current pin (`RuntimePin.epoch`). -/
+builtin_initialize runtimePinEpoch : IO.Ref Nat ← IO.mkRef 1
+
+/-- Each epoch's pin, made once by a probe (`pinnedRuntime`). -/
+builtin_initialize runtimePins : Std.Mutex (Std.HashMap Nat (IO.Promise (Except PromotionError RuntimePin))) ←
+  Std.Mutex.new {}
+
+/-- How many probes a pin takes at most when each finds its worker's measurement other than the runtime that worker
+advertises (the worker withdraws and registers again with a new measurement). -/
+public def runtimeProbeAttempts : Nat := 3
+
+/--
+The `run` request of the runtime probe: `lean --runtime-digest` of the session's toolchain, in the environment `env` of a
+module compile (its runtime is the one a compile maps), on the session's platform with no runtime property (the probe
+measures what any eligible worker runs). It is never answered from the action cache: it asks for no lookup
+(`skipCacheLookup`) and no store (`doNotCache`), and an inline file of a fresh random `nonce` makes its key one no
+other request has.
+-/
+public def RemoteSession.runtimeProbeRequest (s : RemoteSession) (env : Json) (nonce : String) : Json :=
+  Json.mkObj [
+    ("argv", toJson #[s!"{s.sysroot}/bin/lean", "--runtime-digest"]),
+    ("env", env),
+    ("workingDirectory", ""),
+    ("inputs", Json.arr #[]),
+    ("inputDirs", Json.arr #[]),
+    ("files", Json.arr #[Json.mkObj [("rel", "runtime-probe.nonce"), ("contents", nonce)]]),
+    ("outputs", Json.arr #[]),
+    ("platform", s.platformJson),
+    ("timeoutSecs", toJson s.cfg.timeoutSecs),
+    ("mnemonic", Json.str "LeanRuntimeProbe"),
+    ("target", Json.str "lean-runtime-probe"),
+    ("skipCacheLookup", (true : Json)),
+    ("doNotCache", (true : Json))]
+
+/--
+Probes the runtime of the service's workers for the pin of `epoch`: the probe's `lean` prints the digest it measured at
+startup, and the worker that ran it names the runtime it advertises (`RunResult.workerRuntime?`). Where the two differ,
+the worker's runtime changed under it: it withdraws and registers again, and Lake probes again
+(`runtimeProbeAttempts`). A probe that the service did not answer is `unavailable`, which no pin keeps.
+-/
+def probeRuntime (s : RemoteSession) (env : Json) (epoch : Nat) : JobM (Except PromotionError RuntimePin) := do
+  let mut last := "the runtime probe ran no attempt"
+  for _ in [0:runtimeProbeAttempts] do
+    let nonce := String.join ((← IO.getRandomBytes 16).toList.map byteHex)
+    let sent ← remoteEpoch
+    match ← runAction s sent (s.runtimeProbeRequest env nonce) with
+    | .error e => return .error (.ofError e sent s!"the build service's runtime probe failed: {e.message}")
+    | .ok r =>
+      let measured := r.stdout.trimAscii.copy
+      let some runtime := Sha256.ofHex? measured
+        | return .error (.failed s!"the build service's runtime probe measured no runtime (exit code {r.exitCode}): \
+            {r.stderr.trimAscii.copy}")
+      if r.workerRuntime? == some measured then return .ok {epoch, runtime}
+      last := s!"its worker advertises the runtime {r.workerRuntime?.getD "(none)"} and runs {measured}"
+  return .error (.failed s!"the build service's runtime probe found no worker that runs the runtime it advertises: \
+    {last}")
+
+/--
+The runtime this process's module compiles on the service require (`RuntimePin`): probed once per epoch
+(`probeRuntime`) by the first job that needs it, with `env`, a module compile's environment, while every other job
+waits for that probe.
+-/
+public def pinnedRuntime (s : RemoteSession) (env : Json) : JobM (Except PromotionError RuntimePin) := do
+  let epoch ← runtimePinEpoch.get
+  promoteOnce runtimePins epoch (probeRuntime s env epoch)
+
+/--
+The pin after `stale`, whose runtime no worker admits any longer: the next epoch's (`pinnedRuntime`), started by the
+first job that finds `stale` failing; a job that finds it later takes that same next pin.
+-/
+public def repinRuntime (s : RemoteSession) (env : Json) (stale : Nat) : JobM (Except PromotionError RuntimePin) := do
+  runtimePinEpoch.modify fun e => if e == stale then e + 1 else e
+  pinnedRuntime s env
 
 /-! ## Native actions (contract C3.1) -/
 

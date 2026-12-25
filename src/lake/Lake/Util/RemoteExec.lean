@@ -28,21 +28,30 @@ open System Lean
 
 namespace Lake.RemoteExec
 
+/--
+The code of an error answer (contract C5.1). Two are of runtime admission (Task 4.21 of LINUX-2693): `runtimeUnadmitted`,
+no worker of the action's pool advertises the runtime its platform requires; `runtimeMismatch`, the worker's `lean`
+measured another runtime than the one its argument `--require-runtime` names and exited with 78, which the worker
+reports as an infrastructure error, never as the action's result.
+-/
 public inductive ErrorCode
   | unavailable | notFound | oom | timeout | diskLimit | invalid | unauthenticated | permissionDenied | internal
+  | runtimeUnadmitted | runtimeMismatch
   deriving DecidableEq, Repr, Inhabited
 
 public def ErrorCode.ofString : String → ErrorCode
   | "UNAVAILABLE" => .unavailable | "NOT_FOUND" => .notFound | "OOM" => .oom | "TIMEOUT" => .timeout
   | "DISK_LIMIT" => .diskLimit
   | "INVALID" => .invalid | "UNAUTHENTICATED" => .unauthenticated
-  | "PERMISSION_DENIED" => .permissionDenied | _ => .internal
+  | "PERMISSION_DENIED" => .permissionDenied
+  | "RUNTIME_UNADMITTED" => .runtimeUnadmitted | "RUNTIME_MISMATCH" => .runtimeMismatch | _ => .internal
 
 /-- The code's text on the wire (`ErrorCode.ofString` reads it back). -/
 public def ErrorCode.toString : ErrorCode → String
   | .unavailable => "UNAVAILABLE" | .notFound => "NOT_FOUND" | .oom => "OOM" | .timeout => "TIMEOUT"
   | .diskLimit => "DISK_LIMIT" | .invalid => "INVALID" | .unauthenticated => "UNAUTHENTICATED"
   | .permissionDenied => "PERMISSION_DENIED" | .internal => "INTERNAL"
+  | .runtimeUnadmitted => "RUNTIME_UNADMITTED" | .runtimeMismatch => "RUNTIME_MISMATCH"
 
 public structure Error where
   code : ErrorCode
@@ -391,6 +400,9 @@ public structure RunResult where
   as the bridge sent it. -/
   limits? : Option JsonObject := none
   outputs : Array OutputFile := #[]
+  /-- The runtime (`lean --runtime-digest`, 64 hex digits) that the worker which ran the action advertises as its
+  platform property `runtime` (Task 4.21), where the bridge names it. -/
+  workerRuntime? : Option String := none
   deriving Inhabited
 
 public def RunResult.ofJson? (j : Json) : Except String RunResult := do
@@ -406,6 +418,7 @@ public def RunResult.ofJson? (j : Json) : Except String RunResult := do
     stderrDigest? := ← o.get? "stderrDigest"
     limits? := ← o.get? "limits"
     outputs := ← o.getD "outputs" #[]
+    workerRuntime? := ← o.get? "workerRuntime"
   }
 public instance : FromJson RunResult := ⟨RunResult.ofJson?⟩
 
