@@ -16,6 +16,7 @@ public import Lake.Build.RemoteStats
 public import Lake.Build.StampStore
 public import Lake.Build.Usage.Store
 public import Lake.Build.Usage.ToolchainIndex
+public import Lean.Util.ToolchainDigest
 
 open System
 namespace Lake
@@ -202,6 +203,10 @@ public structure UsageContext where
   /-- How the build found the store's toolchain index (`Lake.Usage.ToolchainIndex.load`), which seeded the store's memo;
   the build saves a new one at its end if it indexed more (`Lake.Usage.ToolchainIndex.save`). -/
   toolchainIndex : Lake.Usage.ToolchainIndexState := {}
+  /-- The toolchain's manifest, read and parsed once per build (`mkBuildContext`), or why it could not be: what the
+  toolchain facts, the toolchain traces, the stored index's key and the read checks take of it. A manifest changed
+  during the build fails the admission at its end (`writeUsageEntries`), which then writes no entry. -/
+  manifest : Except String Lean.Toolchain.Manifest := .error "not read"
 
 /-- The traces of the toolchain's files that its stamp (`BuildContext.leanTrace`) does not cover
 (`Lake.toolchainTraces`). -/

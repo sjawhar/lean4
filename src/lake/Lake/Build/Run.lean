@@ -430,11 +430,12 @@ def mkDecisionSink? : BaseIO (Option DecisionSink) := do
     return none
 
 /-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, its memo
-seeded with the store's toolchain index (`Lake.Usage.ToolchainIndex.load`), the control it holds now, and the directory
-beside the store where the toolchain's verification goes when the toolchain's own directory is not writable. -/
-def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
+seeded with the store's toolchain index (`Lake.Usage.ToolchainIndex.load`), the control it holds now, the directory
+beside the store where the toolchain's verification goes when the toolchain's own directory is not writable, and the
+toolchain's manifest `manifest` as the build read it. -/
+def mkUsageContext (ws : Workspace) (manifest : Except String Lean.Toolchain.Manifest) : BaseIO UsageContext := do
   let store ← Lake.Usage.Store.local (usageStoreCache ws.lakeEnv ws.lakeCache) ws.root.dir
-  let toolchainIndex ← Lake.Usage.ToolchainIndex.load store.root ws.lakeEnv.lean.sysroot store.memo
+  let toolchainIndex ← Lake.Usage.ToolchainIndex.load store.root ws.lakeEnv.lean.sysroot manifest store.memo
   let control ← match ← store.control.toBaseIO with
     | .ok c => pure c
     | .error e => pure (.error (toString e))
@@ -442,61 +443,76 @@ def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
     store, control, admission := ← Std.Mutex.new none, toolchain := ← Std.Mutex.new none
     verifiedFallback := ws.lakeCache.dir / "usage" / "toolchain-verified"
     contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[], storeUnwritable := ← Std.Mutex.new none
-    toolchainIndex
+    toolchainIndex, manifest
   }
+
+/-- The manifest of the toolchain at `sysroot`, read and parsed once per build, and the files it lists put in the read
+checks' cache under the stamp the manifest had across the read (`primeListedFiles`). -/
+def readBuildManifest (sysroot : FilePath) : BaseIO (Except String Lean.Toolchain.Manifest) := do
+  let file := sysroot / Lean.Toolchain.manifestFile
+  let before ← Lean.Toolchain.stampOf file
+  let manifest ← match ← (Lean.Toolchain.readManifest sysroot).toBaseIO with
+    | .ok m => pure m
+    | .error e => pure (.error (toString e))
+  if let (.ok m, some stamp) := (manifest, before) then
+    if (← Lean.Toolchain.stampOf file) == some stamp then
+      discard <| (primeListedFiles sysroot stamp m).toBaseIO
+  return manifest
 
 def mkBuildContext
   (ws : Workspace) (cfg : BuildConfig) (jobs : JobQueue)
   (cancelTk? : Option IO.CancelToken := none) (moduleTimes? : Option ModuleTimes := none)
-: BaseIO BuildContext := return {
-  opaqueWs := ws
-  toBuildConfig := {cfg with
-    macosxDeploymentTarget? := ← id do
-      if System.Platform.isOSX then
-        match cfg.macosxDeploymentTarget? with
-        | some ver => return some ver
-        | none =>
-          -- TODO: Consider adding `MACOSX_DEPLOYMENT_TARGET` to `Lake.Env`
-          return some <| (← IO.getEnv "MACOSX_DEPLOYMENT_TARGET").getD "99.0"
+: BaseIO BuildContext := do
+  let manifest ← readBuildManifest ws.lakeEnv.lean.sysroot
+  return {
+    opaqueWs := ws
+    toBuildConfig := {cfg with
+      macosxDeploymentTarget? := ← id do
+        if System.Platform.isOSX then
+          match cfg.macosxDeploymentTarget? with
+          | some ver => return some ver
+          | none =>
+            -- TODO: Consider adding `MACOSX_DEPLOYMENT_TARGET` to `Lake.Env`
+            return some <| (← IO.getEnv "MACOSX_DEPLOYMENT_TARGET").getD "99.0"
+        else
+          return cfg.macosxDeploymentTarget?
+      }
+    outputsRef? := ← id do
+      if cfg.outputsFile?.isSome && cfg.outputsIdx < ws.packages.size then
+        some <$> CacheRef.mk
       else
-        return cfg.macosxDeploymentTarget?
-    }
-  outputsRef? := ← id do
-    if cfg.outputsFile?.isSome && cfg.outputsIdx < ws.packages.size then
-      some <$> CacheRef.mk
-    else
-      return none
-  registeredJobs := jobs
-  moduleTimes?
-  moduleCells := ← Std.Mutex.new {}
-  remoteReadStatus := ← IO.mkRef {}
-  decisionSink? := ← mkDecisionSink?
-  usage := ← mkUsageContext ws
-  importIds := ← Std.Mutex.new {}
-  remoteStats := ← IO.mkRef {}
-  leanTrace := .ofHash (pureHash ws.lakeEnv.toolchainStamp)
-    s!"Lean {Lean.versionStringCore}, compiler {ws.lakeEnv.toolchainStamp}"
-  toolchainTraces := ← toolchainTraces ws.lakeEnv.lean
-  cancelTk?
-  leanIncludeDirs := ← ws.packages.mapM fun pkg => do
-    unless pkg.bootstrap do
-      return none
-    let dir := pkg.bootstrapIncludeDir
-    let mut trace := BuildTrace.nil "Lean includes"
-    -- Must be kept up-to-date with the files `lean.h` can include
-    for header in #["lean.h", "config.h", "version.h", "mimalloc.h"] do
-      let leanH := TextFilePath.mk <| dir / "lean" / header
-      match ← (computeTrace (n := IO) leanH).toBaseIO with
-      | .ok fileTrace =>
-        trace := trace.mix fileTrace
-      | .error (.noFileOrDirectory ..) =>
-        -- some headers (e.g., `mimalloc.h`) are optional
-        -- missing required headers will be caught during compilation
-        continue
-      | _ =>
         return none
-    return some (dir, trace)
-}
+    registeredJobs := jobs
+    moduleTimes?
+    moduleCells := ← Std.Mutex.new {}
+    remoteReadStatus := ← IO.mkRef {}
+    decisionSink? := ← mkDecisionSink?
+    usage := ← mkUsageContext ws manifest
+    importIds := ← Std.Mutex.new {}
+    remoteStats := ← IO.mkRef {}
+    leanTrace := .ofHash (pureHash ws.lakeEnv.toolchainStamp)
+      s!"Lean {Lean.versionStringCore}, compiler {ws.lakeEnv.toolchainStamp}"
+    toolchainTraces := ← toolchainTraces ws.lakeEnv.lean manifest
+    cancelTk?
+    leanIncludeDirs := ← ws.packages.mapM fun pkg => do
+      unless pkg.bootstrap do
+        return none
+      let dir := pkg.bootstrapIncludeDir
+      let mut trace := BuildTrace.nil "Lean includes"
+      -- Must be kept up-to-date with the files `lean.h` can include
+      for header in #["lean.h", "config.h", "version.h", "mimalloc.h"] do
+        let leanH := TextFilePath.mk <| dir / "lean" / header
+        match ← (computeTrace (n := IO) leanH).toBaseIO with
+        | .ok fileTrace =>
+          trace := trace.mix fileTrace
+        | .error (.noFileOrDirectory ..) =>
+          -- some headers (e.g., `mimalloc.h`) are optional
+          -- missing required headers will be caught during compilation
+          continue
+        | _ =>
+          return none
+      return some (dir, trace)
+  }
 
 def Workspace.startBuild
   (bctx : BuildContext) (build : FetchM α) (caption := "job computation")

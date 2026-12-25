@@ -193,21 +193,18 @@ def recordsProjection (man : Toolchain.Manifest) : String :=
   String.join <| man.paths.toList.filterMap fun p =>
     if p.endsWith ".qcontrib" then some s!"{p}\t{(man.exact? p).getD "-"}\n" else none
 
-/-- The key of the toolchain at `root` and of this Lake process (see the module docstring), with the manifest read for
-it, or why there is none. -/
-def keyOf (tci root : FilePath) : IO (Except String (String × Toolchain.Manifest)) := do
+/-- The key of the toolchain at `root`, whose manifest is `man`, and of this Lake process (see the module docstring),
+or why there is none. -/
+def keyOf (tci root : FilePath) (man : Toolchain.Manifest) : IO (Except String String) := do
   let compiler ← match ← Toolchain.readCompilerDigest root with
     | .ok d => pure d
-    | .error e => return .error e
-  let man ← match ← Toolchain.readManifest root with
-    | .ok m => pure m
     | .error e => return .error e
   let code ← match ← mappedCodeDigest tci with
     | .ok d => pure d
     | .error e => return .error e
   let text := s!"compiler {compiler}\nrecords {(sha256Bytes (recordsProjection man).toUTF8).hex}\ncode {code}\n\
     format {toolchainIndexFormat}\n"
-  return .ok ((sha256Bytes text.toUTF8).hex, man)
+  return .ok (sha256Bytes text.toUTF8).hex
 
 /-! ## Load -/
 
@@ -272,17 +269,22 @@ public def ToolchainIndex.seed (memo : Memo) (t : ToolchainIndex) (recordDir : S
   memo.files.set (t.files.foldl (init := {}) fun m rel d => m.insert (recordDir ++ rel) d)
 
 /--
-Seeds `memo` with the stored index of the toolchain at `root` and this Lake process, if the store at `storeRoot` holds a
-good one (see the module docstring), and the memo's manifest with the manifest read for the key. Fails no build: a
-missing, unsettled or mismatched index leaves the memo's maps empty and says why in the state's note.
+Seeds `memo` with the stored index of the toolchain at `root`, whose manifest as the build read it is `manifest`, and of
+this Lake process, if the store at `storeRoot` holds a good one (see the module docstring), and the memo's manifest with
+`manifest`. Fails no build: a missing, unsettled or mismatched index leaves the memo's maps empty and says why in the
+state's note.
 -/
-public def ToolchainIndex.load (storeRoot root : FilePath) (memo : Memo) : BaseIO ToolchainIndexState := do
+public def ToolchainIndex.load (storeRoot root : FilePath) (manifest : Except String Toolchain.Manifest)
+    (memo : Memo) : BaseIO ToolchainIndexState := do
   let tci := storeRoot / "tci"
   let recordDir := (root / "lib" / "lean").toString ++ "/"
-  let (key, man) ← match ← (keyOf tci root).toBaseIO with
-    | .ok (.ok r) => pure r
-    | .ok (.error e) | .error e => return {recordDir, note := s!"toolchain index: no key ({e})"}
+  let man ← match manifest with
+    | .ok m => pure m
+    | .error e => return {recordDir, note := s!"toolchain index: no key ({e})"}
   memo.toolchain.set (some (root.toString, man.exact?))
+  let key ← match ← (keyOf tci root man).toBaseIO with
+    | .ok (.ok k) => pure k
+    | .ok (.error e) | .error e => return {recordDir, note := s!"toolchain index: no key ({e})"}
   let base : ToolchainIndexState := {pointer? := some (tci / s!"{key}.json"), key, recordDir}
   match ← (findStored tci key).toBaseIO with
   | .error e => return {base with note := s!"toolchain index: {e}"}
@@ -425,8 +427,11 @@ index to verify.
 public def ToolchainIndex.verify (storeRoot root : FilePath) : IO (Array String × UInt32) := do
   let tci := storeRoot / "tci"
   let recordDir := (root / "lib" / "lean").toString ++ "/"
-  let (key, _) ← match ← keyOf tci root with
-    | .ok r => pure r
+  let man ← match ← Toolchain.readManifest root with
+    | .ok m => pure m
+    | .error e => return (#[s!"index: no key ({e})"], 2)
+  let key ← match ← keyOf tci root man with
+    | .ok k => pure k
     | .error e => return (#[s!"index: no key ({e})"], 2)
   let (t, blob) ← match ← (findStored tci key).toBaseIO with
     | .ok (.ok t blob) => pure (t, blob)

@@ -538,6 +538,20 @@ def listedFilesCached (root : String) : IO (Std.HashSet String) := do
   return files
 
 /--
+Puts the files the manifest `m` of the toolchain at `sysroot` lists (as `Lean.ReadRecord.listedFiles` gives them, by
+their real paths) into `listedFilesCached`'s cache under the manifest's stamp `stamp`, keyed by the toolchain's real path
+and by `sysroot` as given, so that the read checks of a build that read the manifest once parse it no more. The cache
+takes it only while the manifest keeps that stamp, as for a manifest it read itself.
+-/
+public def primeListedFiles (sysroot : FilePath) (stamp : String) (m : Lean.Toolchain.Manifest) : IO Unit := do
+  let some root := (← (IO.FS.realPath sysroot).toBaseIO).toOption.bind (Lean.ReadRecord.normalizePath ·.toString) |
+    return
+  let files := m.paths.foldl (init := ({} : Std.HashSet String)) fun s p =>
+    s.insert (if root == "/" then "/" ++ p else root ++ "/" ++ p)
+  let keys := [root] ++ ((Lean.ReadRecord.normalizePath sysroot.toString).filter (· != root)).toList
+  listedCache.modify fun c => keys.foldl (init := c) fun c k => c.insert k (stamp, files)
+
+/--
 The verdict on an observation of the path `p` in the toolchain (`#[p, op, phases, state, dev, ino, created, read]`):
 `some none`, keyed by the toolchain's identity, for a load by the import loader alone (phase `h`) of a file the
 toolchain's manifest lists (`listed`, by its real path, `Lean.ReadRecord.keyedByToolchain`), and on the build service
