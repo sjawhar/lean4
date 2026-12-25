@@ -868,6 +868,33 @@ ud_flat_changed_used_s1() { ud_flat_m module; }
 ud_flat_changed_used_check() { uf_expect Fix.N compile; }
 ud_flat_changed_used_obs=Fix.N
 ud_flat_changed_used_buildfails=1
+# Compiler-made names of an import (`_redArg`, `_closed_N`; found by PortR27 as self-check misses in Init/Std/Lean): A
+# has a definition with an erased argument and one with a closed term, B calls them, and H's unrelated declaration is
+# the edit B must keep across. `cm_plain`: plain files; `cm_module`: `module` files. Each prints B's questions that
+# name a compiler-made name of A at state 0.
+cm_a_lines=('def aRed (n : Nat) (_m : Nat) : Nat := n * 3 + 1' 'def aEmpty {α : Type} : Array α := #[]'
+  'def aClosed (n : Nat) : Bool := [10, 20, 30, 40, 50].contains n'
+  '@[inline] def aClosedInl (n : Nat) : Bool := [11, 21, 31, 41, 51].contains n')
+cm_b_body='def b (n : Nat) : Nat := aRed n 0 + (aEmpty : Array Nat).size + (if aClosed n then 1 else 0) + (if aClosedInl n then 1 else 0)'
+cm_questions() {
+  echo "B's questions naming compiler-made names of A at state 0:"
+  "$LAKE" usage dump .lake/build/lib/lean/T/B.qtrace | grep -E '_redArg|_closed|_spec|_lam' || echo "  none"
+}
+cm_plain_s0() {
+  uf_lib; printf 'import T.B\n' > T.lean; uf_w T/H.lean 'def h0 : Nat := 0'
+  uf_w T/A.lean "${cm_a_lines[@]}"; uf_w T/B.lean 'import T.A' 'import T.H' "$cm_b_body"
+}
+cm_plain_s1() { cm_questions; uf_w T/H.lean 'def h0 : Nat := 0' 'def h1 : Nat := 1'; }
+cm_plain_check() { uf_expect T.B keep; }
+cm_module_s0() {
+  vw_files B; vw_w A 'public def aRed (n : Nat) (_m : Nat) : Nat := n * 3 + 1' \
+    'public def aEmpty {α : Type} : Array α := #[]' 'public def aClosed (n : Nat) : Bool := [10, 20, 30, 40, 50].contains n' \
+    '@[inline] public def aClosedInl (n : Nat) : Bool := [11, 21, 31, 41, 51].contains n'
+  vw_w B 'import T.A' 'import T.H' "public $cm_b_body"
+}
+cm_module_s1() { cm_questions; vw_touch; }
+cm_module_check() { uf_expect T.B keep; }
+
 # The header kind of a direct import (usageCutoffCompiled's md_t45, found by S5f): the `module` file T.N `public
 # import`s T.M, which turns from a `module` file into a plain `prelude` file. A `module` file cannot import a plain one
 # (`importModulesCore`), so a clean N fails and N must compile. Twin: T.M stays a `module` file and gains a public
@@ -1325,4 +1352,4 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
   ia_attr_join ia_attr_join_twin seal_evalraw seal_evalraw_twin seal_casesraw hk_to_plain hk_to_plain_twin
-  hk_to_module_plain hk_to_module_module"
+  hk_to_module_plain hk_to_module_module cm_plain cm_module"
