@@ -359,6 +359,15 @@ def noteModuleMemberNative {α : Type u} (mod : @& Name) (x : α) : α := x
 def noteModuleMember {α : Type u} (mod : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteModuleMemberNative mod x
 
+@[never_extract, extern "lean_usage_note_module_header_kind"]
+def noteModuleHeaderKindNative {α : Type u} (mod : @& Name) (x : α) : α := x
+
+/-- Records the `module` question's field `isModule` (C1 row 19): the header kind of `mod`, a direct import, which
+decides whether a `module` root may import it and whether it imported everything privately. -/
+@[inline, never_extract]
+def noteModuleHeaderKind {α : Type u} (mod : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteModuleHeaderKindNative mod x
+
 @[never_extract, extern "lean_usage_note_module_list"]
 def noteModuleListNative {α : Type u} (x : α) : α := x
 
@@ -472,7 +481,8 @@ that command. `kind` names the recorder (`src/library/usage_digest.cpp`, `attrib
 `noteToolchainInfo`, 17 `noteModulesUnderAnyRuntimeIR` (the prefix), 18 `noteFoundIn` through the public base's view,
 19 `noteFoundIn` through the private base's view and `noteFoundPrivate`, 20 `noteFoundProvider`, 21 `noteResolvedIn`
 (and the lookup of 18) through the public base's view, 22 `noteResolvedIn` (and the lookup of 19) through the private
-base's view, 23 `noteImportAllModules`, 30 `noteUsageModuleIR` (extension, module), 31 `noteUsageStateIR` (extension).
+base's view, 23 `noteImportAllModules`, 30 `noteUsageModuleIR` (extension, module), 31 `noteUsageStateIR` (extension),
+43 `noteModuleHeaderKind` (module).
 An absent key is `Name.anonymous`. -/
 structure AttributedRead where
   cmd : UInt64

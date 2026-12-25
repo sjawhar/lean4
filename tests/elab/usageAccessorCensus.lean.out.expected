@@ -58,6 +58,7 @@ Lean/Environment.lean
   noteUsageState [loaded]
   noteUsageState [loaded]
   noteUsageStateIR [ir]
+  noteModuleHeaderKind [closure]
   noteUsageState [loaded]
 Lean/ExtraModUses.lean
   noteResolved [provider]
@@ -82,7 +83,7 @@ Lean/Util/CollectAxioms.lean
   noteFoundProvider [provider]
 Init/Meta/Defs.lean
   getGithash [closure]
-files read: over 1000: true, call sites: 66
+files read: over 1000: true, call sites: 67
 unannotated: 0
 selectors the writer does not ask: 0
 registered slices: []

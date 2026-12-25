@@ -3363,11 +3363,13 @@ partial def importModulesCore
     (loadIRSig : Bool := false) :
     ImportStateM Unit := do
   go imports (importAll := true) (isExported := isExported) (needsData := true) (needsIRTrans := false)
-  if globalLevel < .private then
-    for i in imports do
-      if let some mod := (← get).moduleNameMap[i.module]?.bind (·.mainModule?) then
-        if !mod.isModule then
-          throw <| IO.userError s!"cannot import non-`module` {i.module} from `module`"
+  -- Every root reads each direct import's header kind: a `module` root rejects a plain one here, and
+  -- `checkImportConflicts` counts a plain one as having imported everything privately (`privGlobal`)
+  for i in imports do
+    if let some mod := (← get).moduleNameMap[i.module]?.bind (·.mainModule?) then
+      -- usage selector: closure
+      if !noteModuleHeaderKind i.module mod.isModule && globalLevel < .private then
+        throw <| IO.userError s!"cannot import non-`module` {i.module} from `module`"
 /-
 When the module system is disabled for the root, we import all transitively referenced modules and
 ignore any module system annotations on the way.
