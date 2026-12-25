@@ -134,6 +134,8 @@ public structure Artifact extends descr : ArtifactDescr where
   `.hash` file, with no read of the bytes). An importer's compile is keyed by it (`Lake.Module.recordImportIds`).
   -/
   state? : Option String := none
+  /-- The service output of an artifact that can be used without local bytes. -/
+  held? : Option RemoteExec.RecordOutput := none
   deriving Inhabited, Repr
 
 namespace Artifact
