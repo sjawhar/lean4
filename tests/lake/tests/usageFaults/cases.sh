@@ -1012,16 +1012,13 @@ uj_csimp_check() { uf_expect T.B compile question; }
 
 ## Import binding, the seal, the store and the control generation.
 
-# Import binding. Each plant is an output of A that A's trace names (`uf_plant_output`), so that A's replay keeps it and
-# only the importers' decisions can refuse it. `ib_contrib`: A changes and is built alone, and state 0's `A.qcontrib` is
-# planted beside the fresh `A.olean`: every importer compiles with `binding`. `ib_irsig`: the same with a stale
-# `A.ir.sig` beside the fresh `A.olean` of a `module` file (with `compiler.postponeCompile`, under which `leanir` writes
-# the `.ir.sig` from the module's exported data, and A's trace does not describe it: its `.hash` file names the planted
-# bytes). X and B are plain files, whose `lean` loads every part of a `module` file they reach, the `.ir.sig` included
-# (`HandedSlot.whole`): a `module` importer's `lean` loads its `.olean` alone (`HandedSlot.olean`), and only its `leanir`
-# reads the `.ir.sig`, which no decision covers. `ib_edit`: one name of an answer section of `A.qcontrib` is changed,
-# its output binding intact, and J joins. Twins: no plant (`ib_none`, `ib_irsig_twin`), or the edited record is of a
-# module outside B's closure (`ib_edit_twin`).
+# Import binding. `ib_contrib`: A changes and is built alone, and state 0's `A.qcontrib` is planted beside the fresh
+# `A.olean`: every importer compiles with `binding`. `ib_irsig`: the same with a stale `A.ir.sig` beside the fresh
+# `A.olean` of a `module` file (with `compiler.postponeCompile`, under which `leanir` writes the `.ir.sig` from the
+# module's exported data). `ib_edit`: one name of an answer section of `A.qcontrib` is changed, its output binding
+# intact, and J joins. Twins: no plant (`ib_none`, `ib_irsig_twin`), or the edited record is of a module outside B's
+# closure (`ib_edit_twin`). A plant of `A.qcontrib` is an output A's trace names (`uf_plant_output`), so that A's replay
+# keeps it and only the importers' decisions can refuse it.
 ib_binding() { local m; for m in "$@"; do uf_expect "$m" compile binding; uf_expect_field "$m" provider T.A; done; }
 ib_contrib_s0() { jr_files "$jr_b_plain"; }
 ib_contrib_s1() {
@@ -1038,16 +1035,16 @@ ib_m_files() {
   uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["T"]' '[[lean_lib]]' 'name = "T"' \
     'leanOptions = { compiler.postponeCompile = true }'
   mkdir -p T; uf_w T/A.lean 'module' 'public def aa : Nat := 1'
-  uf_w T/X.lean 'import T.A' 'def x0 : Nat := aa'
-  uf_w T/B.lean 'import T.X' 'def b0 : Nat := x0'
-  uf_w T.lean 'import T.B'
+  uf_w T/X.lean 'module' 'public import T.A' 'public def x0 : Nat := aa'
+  uf_w T/B.lean 'module' 'import T.X' 'public def b0 : Nat := x0'
+  uf_w T.lean 'module' 'import T.B'
 }
 ib_irsig_s0() { ib_m_files; }
 ib_irsig_s1() {
   uf_save lib/lean/T/A.ir.sig
   uf_w T/A.lean 'module' 'public def aa : Nat := 1' 'public def aFn (n : Nat) : Nat := n + 1'
   uf_lake 1a T.A || uf_fail "the build of T.A alone fails"
-  uf_plant_saved lib/lean/T/A.ir.sig hash
+  uf_plant_saved lib/lean/T/A.ir.sig
 }
 ib_irsig_check() { ib_binding T.X T.B; }
 ib_irsig_twin_s0() { ib_m_files; }

@@ -91,8 +91,8 @@ uf_trunc_trace() {
   if out=$(uf_tool trunc-trace "$UF_STORE" "$1"); then echo "PLANT $out"; else uf_fail "plant: $out"; fi
 }
 
-# uf_save PATH / uf_plant_saved PATH KEY: copy a file of the build tree (`.lake/build/PATH`) aside, and later back over
-# the file a build wrote since, as its module's output KEY (`uf_plant_output`).
+# uf_save PATH / uf_plant_saved PATH [KEY]: copy a file of the build tree (`.lake/build/PATH`) aside, and later back
+# over the file a build wrote since: as its module's output KEY (`uf_plant_output`), or, with no KEY, its bytes alone.
 uf_save() {
   mkdir -p "$(dirname "$UF_OUT.saved/$1")"
   if cp ".lake/build/$1" "$UF_OUT.saved/$1"; then echo "SAVED $1"; else uf_fail "plant: cannot save $1"; fi
@@ -100,8 +100,13 @@ uf_save() {
 uf_plant_saved() {
   if cmp -s "$UF_OUT.saved/$1" ".lake/build/$1"; then
     uf_fail "plant: the saved $1 equals the current one, so planting it changes nothing"
-  else
+  elif [ -n "${2:-}" ]; then
     uf_plant_output "$1" "$2" "$UF_OUT.saved/$1"
+  elif cp "$UF_OUT.saved/$1" ".lake/build/$1"; then
+    uf_planted "$1"
+    echo "PLANT the saved $1"
+  else
+    uf_fail "plant: cannot plant $1"
   fi
 }
 # uf_plant_output PATH KEY SRC: puts SRC's bytes at the build-tree file `.lake/build/PATH`, an output of its module, as
@@ -109,12 +114,9 @@ uf_plant_saved() {
 # planted bytes, so that the module's replay keeps them, and only the importers' decisions can refuse them. A plant of
 # the bytes alone is removed by the replay, which compiles the module again (`Module.outputsAtRest`), so no decision
 # would see it: after the final build, a planted file that no longer holds its planted bytes fails the case UNKNOWN.
-# KEY `hash`: an output the trace does not describe (the `irArts` outputs of a postponed compile), whose `.hash` file
-# alone names the planted bytes (`plant-hashed`).
 uf_plant_output() {
   local p=$1 out
-  if if [ "$2" = hash ]; then out=$(uf_tool plant-hashed ".lake/build/$p" "$3")
-     else out=$(uf_tool plant-traced ".lake/build/${p%%.*}.trace" "$2" ".lake/build/$p" "$3"); fi; then
+  if out=$(uf_tool plant-traced ".lake/build/${p%%.*}.trace" "$2" ".lake/build/$p" "$3"); then
     uf_planted "$p"
     mkdir -p "$(dirname "$UF_OUT.plantedbytes/$p")"
     cp ".lake/build/$p" "$UF_OUT.plantedbytes/$p"
