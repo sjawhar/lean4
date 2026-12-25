@@ -248,9 +248,9 @@ newdec
 test_err "Building Test.N" build -v Test.N
 compiled Test.N question
 # `import all` reads past the recording readers (here a module's entries, `ModuleData.entriesRaw`), and only a
-# module-system file may write it. The decision keeps `module` files, but never one whose own header reaches a sealed
-# module through `import all` (`seal-breach`, C5 step 4): IA compiles again when its import IX gains an unused
-# constant. Control: NB, a non-module file whose import NX gains one, is kept
+# module-system file may write it. The decision keeps `module` files, but never one whose own compile named a sealed
+# reader (its trace's `sealed` flag, C5 step 6; an `import all` alone refuses nothing): IA compiles again when its
+# import IX gains an unused constant. Control: NB, a non-module file whose import NX gains one, is kept
 printf 'module\npublic def ix : Nat := 1\n' > Test/IX.lean
 printf 'module\npublic import Lean\nimport all Lean.Environment\npublic import Test.IX\nopen Lean\ndef ia (md : ModuleData) : Nat := md.entriesRaw.size + ix\n' > Test/IA.lean
 printf 'def nx := 0\n' > Test/NX.lean
@@ -261,7 +261,7 @@ printf 'def nx := 0\ndef nx2 := 0\n' > Test/NX.lean
 newdec
 lake_out build -v Test.IA Test.NB
 match_text "Built Test.IA" produced.out
-compiled Test.IA seal-breach
+compiled Test.IA uncacheable
 kept Test.NB
 # a module of a `precompileModules` library is never kept either (`ineligible`, C5 step 2): PP compiles again when its
 # import PY gains an unused constant (it would in any case, since PY's shared library is in its trace, so the case
