@@ -14,6 +14,8 @@ import all Lean.Environment  -- for the raw readers of imported data
 import all Lean.Namespace
 import all Lean.ConstTrie  -- for `SealedData.get`
 import Lean.Compiler.InitAttr
+import all Lean.Parser.Extension  -- for the parser table's import index and own rows (`usageAnswer`, `usageRowsOf`)
+import Lean.KeyedDeclsAttribute
 import Lean.Compiler.MetaAttr
 import Lean.Compiler.IR.CompilerM
 import Lean.CoreM
@@ -121,7 +123,7 @@ def selectorsOf : UInt8 → Array Selector
   | 19 | 22 => #[.privateConst]
   | 2 | 11 | 20 => #[.provider]
   | 4 | 6 => #[.loaded, .ir]
-  | 3 | 5 | 7 | 8 => #[.loaded]
+  | 3 | 5 | 7 | 8 | 38 | 39 | 40 | 41 => #[.loaded]
   | _ => #[.closure]
 
 /-- The questions of recorded read `r`. `exts` gives each persistent extension by name. -/
@@ -173,6 +175,15 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo) (r : Attrib
   | 16 => acc.ask { kind := .toolchainInfo } by_
   | 17 => acc.ask { kind := .modulesUnder, names := #[r.a], field := .anyRuntimeIR } by_
   | 23 => acc.ask { kind := .modules, field := .importAll } by_
+  | 38 => each acc fun s => { kind := .token, names := #[r.a], selector := s }
+  | 39 =>
+    match r.b with
+    | .num key role =>
+      if role ≤ 2 then each acc fun s => { kind := .grammar, names := #[r.a, key], words := #[role.toUInt64], selector := s }
+      else { acc with io := acc.io.push s!"malformed grammar read:{r.a}:{r.b}" }
+    | _ => { acc with io := acc.io.push s!"malformed grammar read:{r.a}:{r.b}" }
+  | 40 => each acc fun s => { kind := .category, names := #[r.a], selector := s }
+  | 41 => each acc fun s => { kind := .keyed, names := #[r.a, r.b], selector := s }
   | k => { acc with io := acc.io.push s!"unknown read kind {k}" }
 
 /-- A toolchain module's loaded view (`OwnData`) with the rows the writer reads per question, each computed once:
@@ -193,6 +204,8 @@ private structure Closure where
   inServer : Bool
   /-- Per closure module, its loaded view's own data if it is a toolchain module. -/
   own : Array (Option (Thunk OwnLoaded))
+  /-- The keyed attribute tables this process built (`KeyedDeclsAttribute.usageTables`), for `keyed` questions. -/
+  keyedTables : Array KeyedDeclsAttribute.UsageTable := #[]
 
 private def Closure.name (c : Closure) (i : Nat) : Name := c.env.header.moduleNamesRaw[i]!
 
@@ -471,6 +484,11 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
       if ds.size ≥ 2 then dups := dups.push (x, ds)
     return (Answer.closureLoads (dups.qsort fun a b => Name.quickLt a.1 b.1), io)
   | .toolchainInfo => (Answer.toolchainInfo githash, #[])
+  | .token | .grammar | .category => (Parser.usageAnswer c.env c.name q, #[])
+  | .keyed =>
+    match KeyedDeclsAttribute.UsageTable.answer? c.keyedTables c.env c.name n q.names[1]! with
+    | some d => (d, #[])
+    | none => (.absent, #[s!"unknown keyed table:{n}"])
   | .index | .code => (.absent, #[s!"unrecorded kind:{q.kind.label}"])
   | _ => ((q.closureAnswer c.entries).getD .absent, #[])
 
@@ -521,6 +539,31 @@ private def localPart (final env : Environment) (k : Nat) (q : Question)
     let group := all.filter (key · == q.names[1]!)
     return if group.isEmpty then none else some (entryDigest (keyedEntriesValue group))
   | _ => return none
+
+/-- The module's own parser-table rows (`ParserRows`) when a command started from `cmdEnv`: the rows of the first own
+parser entries of `evaluated` (the module's own entries, evaluated once, of which `cmdEnv` holds a prefix) and its
+`keyed` rows there. -/
+private def ownParserRowsAt (cmdEnv : Environment) (evaluated : Array Parser.ParserExtension.Entry)
+    (tables : Array KeyedDeclsAttribute.UsageTable) : ParserRows :=
+  let n := (Parser.ownUsageEntries cmdEnv).size
+  { Parser.usageRowsOfEntries (evaluated.extract 0 n) with
+    keyed := KeyedDeclsAttribute.UsageTable.ownRows tables cmdEnv }
+
+/-- The local part (C1 R4) of `q`, a parser-table question, from the module's own rows `rows` when the command started:
+the item its rows give `q`'s key, and for a `token` question the `token` answer over its own tokens; `none` when they
+give none. -/
+private def parserLocalPart (rows : ParserRows) (q : Question) : Option Digest :=
+  match q.kind with
+  | .token =>
+    let w := tokenKey q
+    let d := tokenAnswerOf w rows.tokens.contains (rows.tokens.filter (w.isPrefixOf ·))
+    if d == .absent then none else some d
+  | .grammar =>
+    let role := (q.words[0]?.getD 0).toUInt8
+    (rows.grammar.find? fun (c, k, r, _) => c == q.names[0]! && k == q.names[1]! && r == role).map (·.2.2.2)
+  | .category => (rows.categories.find? (·.1 == q.names[0]!)).map (·.2)
+  | .keyed => (rows.keyed.find? fun (t, k, _) => t == q.names[0]! && k == q.names[1]!).map (·.2.2)
+  | _ => none
 
 /-- The trace flags of the compile, each with its detail, sorted by tag and detail, each once. -/
 private def traceFlags (snap : ReadSnapshot) (inputs : TraceInputs) (io : Array String) :
@@ -617,7 +660,9 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
         let data := OwnData.ofModuleData m view moduleData[i]! extOf
         { data, insts := Thunk.mk fun _ => data.instRows
           scopes := Thunk.mk fun _ => scopeExts.foldl (fun acc x => acc.insert x (data.scopeRows x)) {} }
-  let c : Closure := { env, s, exts, inServer := inputs.serverImports, entries, isModule, own }
+  let c : Closure := {
+    env, s, exts, inServer := inputs.serverImports, entries, isModule, own
+    keyedTables := ← KeyedDeclsAttribute.usageTables }
   let specs : Array (Nat × Array (Digest × Name)) :=
     if questions.any (·.kind == .spec) then
       (Array.range c.entries.size).filterMap fun i =>
@@ -647,15 +692,29 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   let mut byAttribution : Std.HashMap Attribution (Array Nat) := {}
   for (q, as) in byQuestion.toArray do
     for a in as do byAttribution := byAttribution.alter a fun is? => some ((is?.getD #[]).push ids[q]!)
-  -- per command, the questions it asked and their local parts
+  -- per command, the questions it asked and their local parts; the parser-table questions' local parts come from the
+  -- module's own entries, evaluated once (an entry that does not evaluate leaves no local part to vouch for)
   let entriesCache ← IO.mkRef {}
+  let evaluated? : Option (Array Parser.ParserExtension.Entry) ←
+    if questions.any (·.kind.isParserTable) then
+      try pure (some (← Parser.usageEntriesOf env {} (Parser.ownUsageEntries env))) catch _ => pure none
+    else pure none
   let mut commands := #[]
   for cmd in cmds do
     let qs := ((byAttribution[cmd.idx.toUInt64 + 2]?).getD #[]).qsort (· < ·) |>.eraseReps
     let mut locals : Array (Nat × Digest) := #[]
     if let some cmdEnv := inputs.cmdEnvs[cmd.idx]? then
+      let mut rowsHere : Option ParserRows := none
       for i in qs do
-        if let some d ← localPart env cmdEnv cmd.idx questions[i]! entriesCache exts then
+        let q := questions[i]!
+        if q.kind.isParserTable then
+          let some evaluated := evaluated? | locals := locals.push (i, unvouchedDigest); continue
+          let rows ← match rowsHere with
+            | some r => pure r
+            | none => pure (ownParserRowsAt cmdEnv evaluated c.keyedTables)
+          rowsHere := some rows
+          if let some d := parserLocalPart rows q then locals := locals.push (i, d)
+        else if let some d ← localPart env cmdEnv cmd.idx q entriesCache exts then
           if d != .absent then locals := locals.push (i, d)
     commands := commands.push { cmd with questions := qs, localAnswers := locals }
   let commandCount := cmds.size.toUInt64
@@ -672,11 +731,42 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     (path : System.FilePath) : IO Unit := do
   writeFileReplacing path (← traceOf env snap cmds inputs).encode
 
+/-- The global entries of the extension named `ext` that module data `d` holds: what the module exports of it. -/
+private def globalEntriesOf {α : Type} (d : ModuleData) (ext : Name) : Array α :=
+  let es : Array (ScopedEnvExtension.Entry α) := match d.entries.find? (·.1 == ext) with
+    | some (_, es) => unsafe unsafeCast es
+    | none => #[]
+  es.filterMap fun | .global e => some e | .scoped .. => none
+
+/-- Whether module data `d` holds a parser entry (`OLeanEntry.parser`), whose table keys only its evaluation gives. -/
+private def hasParserEntry (d : ModuleData) : Bool :=
+  (globalEntriesOf (α := Parser.ParserExtension.OLeanEntry) d Parser.parserExtension.ext.name).any
+    fun | .parser .. => true | _ => false
+
+/-- For each of the toolchain modules `mods`, an environment that imports it, to evaluate its parser entries in: the
+modules of one root (`Init`, `Lean`, `Lake`, …) are imported together, and when that import fails, each alone. A module
+whose own import fails has none. -/
+private def parserEvalEnvs (mods : Array Name) : IO (NameMap Environment) := do
+  if mods.isEmpty then return {}
+  initSearchPath (← getBuildDir)
+  unsafe enableInitializersExecution
+  let mut out : NameMap Environment := {}
+  for r in (mods.map (·.getRoot)).qsort Name.quickLt |>.eraseReps do
+    let group := mods.filter (·.getRoot == r)
+    try
+      let env ← importModules (group.map ({ module := · })) {} (loadExts := true)
+      for m in group do out := out.insert m env
+    catch _ =>
+      for m in group do
+        try out := out.insert m (← importModules #[{ module := m }] {} (loadExts := true)) catch _ => pure ()
+  return out
+
 /-- The `reconstructed` contribution record of toolchain module `module` from its source header (`source`, as Lean's
 parser gives it) and its parts `base.<ext>` (`toolchainPartExts`, those that exist, as an import reads them), with its
-output binding: the SHA-256 of each part it read. -/
-private def reconstructedOf (exts : NameMap ExtInfo) (module : Name) (source base : System.FilePath) :
-    IO Contrib := do
+output binding: the SHA-256 of each part it read. Its parser-table rows evaluate its parser entries in `evalEnv`, which
+imports it, and read its entries of each keyed table of `tables`. -/
+private def reconstructedOf (exts : NameMap ExtInfo) (module : Name) (source base : System.FilePath)
+    (evalEnv : Environment) (tables : Array KeyedDeclsAttribute.UsageTable) : IO Contrib := do
   let input ← IO.FS.readFile source
   let (stx, _, msgs) ← Parser.parseHeader (Parser.mkInputContext input source.toString)
   if msgs.hasErrors then
@@ -696,6 +786,13 @@ private def reconstructedOf (exts : NameMap ExtInfo) (module : Name) (source bas
     views := #[OwnData.ofModuleData module .plain main ext?]
   let extNames := (parts ++ irParts).foldl (fun acc (d, _) => acc ++ d.entries.map (·.1)) #[]
   let c := Contrib.ofOwnData module header.isModule (!stx.raw[1].isNone) header.imports views extNames
+  -- the parser table and the keyed tables export the same entries at every level: the main part's are the module's
+  let rows ← try Parser.usageRowsOf evalEnv {} (globalEntriesOf main Parser.parserExtension.ext.name)
+    catch e => throw <| IO.userError s!"{module}: its parser entries do not evaluate: {e}"
+  let keyed := tables.foldl (init := #[]) fun acc t => acc ++ KeyedDeclsAttribute.UsageTable.rowsOf t.name
+    (globalEntriesOf main t.name)
+  let c := c.withParserRows ((views.map (·.view)).filter (· != .ir))
+    { rows with keyed := keyed.qsort fun a b => namePairLt (a.1, a.2.1) (b.1, b.2.1) }
   let mut outputs := #[]
   for ext in toolchainPartExts do
     if (← (part ext).pathExists) then outputs := outputs.push (ext, sha256 (← IO.FS.readBinFile (part ext)))
@@ -709,11 +806,20 @@ in parallel. Returns the number of modules not read back, each printed with why.
   let mut exts : NameMap ExtInfo := {}
   for x in (← persistentEnvExtensionsRef.get) do exts := exts.insert x.name { ext := x }
   let lines := ((← IO.FS.readFile list).splitOn "\n").filter (!·.isEmpty)
+  -- the modules whose parser entries need evaluating, and an environment for each that imports it
+  let mut needEval := #[]
+  for line in lines do
+    let [mod, _, base] := line.splitOn "\t" | continue
+    let some (main, _) := (← readModuleDataPartsOfFile ⟨base ++ ".olean"⟩)[0]? | continue
+    if hasParserEntry main then needEval := needEval.push mod.toName
+  let evalEnvs ← parserEvalEnvs needEval
+  let emptyEnv ← mkEmptyEnvironment
+  let tables ← KeyedDeclsAttribute.usageTables
   let tasks ← lines.toArray.mapM fun line => IO.asTask do
     let [mod, source, base] := line.splitOn "\t"
       | throw <| IO.userError s!"{list}: not MODULE<TAB>SOURCE<TAB>BASE: {line}"
     let base : System.FilePath := base
-    let c ← reconstructedOf exts mod.toName source base
+    let c ← reconstructedOf exts mod.toName source base ((evalEnvs.find? mod.toName).getD emptyEnv) tables
     writeFileReplacing ⟨base.toString ++ ".qcontrib"⟩ c.encode
   let mut failed := 0
   for t in tasks do

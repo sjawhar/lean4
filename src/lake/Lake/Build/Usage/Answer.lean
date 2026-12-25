@@ -92,6 +92,8 @@ def Memo.indexItems (m : Memo) (cm : ClosureModule) (key : String) (items : Arra
     m.index.modify fun idx => items.foldl (init := idx) fun idx (q, d) =>
       let c : Contributor := {module := cm.name, contrib, view := key, digest := d}
       idx.insert q (((idx.find? q).getD #[]).push c)
+    m.tokens.modify fun t => items.foldl (init := t) fun t (q, _) =>
+      if q.kind == .token then let w := tokenKey q; t.insert w w else t
     if countDeclarers then
       let names := items.filterMap fun (q, _) =>
         if q.kind == .const && q.field == .exact then q.names[0]? else none
@@ -192,10 +194,20 @@ def Answerer.text (a : Answerer) (q : Question) (d : Digest) (provider? : Option
   | _, some m => return s!"{d.hex} ({m})"
   | _, none => return d.hex
 
+/-- C1 row 25 (`tokenAnswerOf`): the longest token that a closure module's view gives and that is a prefix of the key,
+and the tokens that closure modules' views give and that extend the key. -/
+def Answerer.tokenAnswer (a : Answerer) (q : Question) : BaseIO Digest := do
+  let w := tokenKey q
+  let gives (t : String) : BaseIO Bool := return !(← a.holders { q with names := #[Name.mkSimple t] }).isEmpty
+  let prefixes ← (tokenPrefixes w).filterM gives
+  let extensions ← ((← a.memo.tokens.get).findPrefix w).filterM gives
+  return tokenAnswerOf w prefixes.contains extensions
+
 def Answerer.compute (a : Answerer) (q : Question) : BaseIO Answer := do
   let (digest, provider?) ← match q.kind with
     | .closureLoads => pure (← a.closureLoads, none)
     | .toolchainInfo => pure (Lean.ModuleUsage.Answer.toolchainInfo a.githash, none)
+    | .token => pure (← a.tokenAnswer q, none)
     | kind =>
       if kind.ofClosure then
         pure ((Question.closureAnswer q a.closure.entries).getD Digest.absent, none)

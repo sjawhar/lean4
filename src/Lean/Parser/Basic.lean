@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Parser.Types
+import Lean.Util.UsedByChecks
 
 public section
 
@@ -1733,10 +1734,18 @@ structure ParserCategory where
 
 abbrev ParserCategories := PersistentHashMap Name ParserCategory
 
-def indexed {α : Type} (map : TokenMap α) (c : ParserContext) (s : ParserState) (behavior : LeadingIdentBehavior) : ParserState × List α :=
+/--
+The parsers of `map` the next token selects. Records the `grammar` question (C1 row 26) of category `cat`, role `role`
+(0 leading, 1 trailing) and each table key it looks up.
+-/
+def indexed {α : Type} (map : TokenMap α) (c : ParserContext) (s : ParserState) (behavior : LeadingIdentBehavior)
+    (cat : Name) (role : UInt8) : ParserState × List α :=
   let (s, stx) := peekToken c s
+  let get? (n : Name) : Option (List α) :=
+    -- usage selector: loaded
+    noteUsageGrammar cat n role (map.get? n)
   let find (n : Name) : ParserState × List α :=
-    match map.get? n with
+    match get? n with
     | some as => (s, as)
     | _       => (s, [])
   match stx with
@@ -1745,16 +1754,16 @@ def indexed {α : Type} (map : TokenMap α) (c : ParserContext) (s : ParserState
     match behavior with
     | .default => find identKind
     | .symbol =>
-      match map.get? val with
+      match get? val with
       | some as => (s, as)
       | none    => find identKind
     | .both =>
-      match map.get? val with
+      match get? val with
       | some as =>
         if val == identKind then
           (s, as)  -- avoid running the same parsers twice
         else
-          match map.get? identKind with
+          match get? identKind with
           | some as' => (s, as ++ as')
           | _        => (s, as)
       | none    => find identKind
@@ -1955,10 +1964,11 @@ private def mkResult (s : ParserState) (iniSz : Nat) : ParserState :=
 
 def leadingParserAux (kind : Name) (tables : PrattParsingTables) (behavior : LeadingIdentBehavior) : ParserFn := fun c s => Id.run do
   let iniSz   := s.stackSize
-  let (s, ps) := indexed tables.leadingTable c s behavior
+  let (s, ps) := indexed tables.leadingTable c s behavior kind 0
   if s.hasError then
     return s
-  let ps      := tables.leadingParsers ++ ps
+  -- usage selector: loaded
+  let ps      := noteUsageGrammar kind .anonymous 0 tables.leadingParsers ++ ps
   if ps.isEmpty then
     -- if there are no applicable parsers, consume the leading token and flag it as unexpected at this position
     let s := tokenFn [toString kind] c s
@@ -1976,25 +1986,28 @@ def leadingParser (kind : Name) (tables : PrattParsingTables) (behavior : Leadin
 def trailingLoopStep (tables : PrattParsingTables) (left : Syntax) (ps : List (Parser × Nat)) : ParserFn := fun c s =>
   longestMatchFn left (ps ++ tables.trailingParsers) c s
 
-partial def trailingLoop (tables : PrattParsingTables) (c : ParserContext) (s : ParserState) : ParserState := Id.run do
+partial def trailingLoop (kind : Name) (tables : PrattParsingTables) (c : ParserContext) (s : ParserState) :
+    ParserState := Id.run do
   let iniSz  := s.stackSize
   let iniPos := s.pos
-  let (s, ps)       := indexed tables.trailingTable c s LeadingIdentBehavior.default
+  let (s, ps)       := indexed tables.trailingTable c s LeadingIdentBehavior.default kind 1
   if s.hasError then
     -- Discard token parse errors and break the trailing loop instead.
     -- The error will be flagged when the next leading position is parsed, unless the token
     -- is in fact valid there (e.g. EOI at command level, no-longer forbidden token)
     return s.restore iniSz iniPos
-  if ps.isEmpty && tables.trailingParsers.isEmpty then
+  -- usage selector: loaded
+  let unindexed := noteUsageGrammar kind .anonymous 1 tables.trailingParsers
+  if ps.isEmpty && unindexed.isEmpty then
     return s -- no available trailing parser
   let left   := s.stxStack.back
   let s      := s.popSyntax
-  let s      := trailingLoopStep tables left ps c s
+  let s      := longestMatchFn left (ps ++ unindexed) c s
   if s.hasError then
     -- Discard non-consuming parse errors and break the trailing loop instead, restoring `left`.
     -- This is necessary for fallback parsers like `app` that pretend to be always applicable.
     return if s.pos == iniPos then s.restore (iniSz - 1) iniPos |>.pushSyntax left else s
-  trailingLoop tables c s
+  trailingLoop kind tables c s
 
 /--
 
@@ -2022,7 +2035,7 @@ def prattParser (kind : Name) (tables : PrattParsingTables) (behavior : LeadingI
   if s.hasError then
     s
   else
-    trailingLoop tables c s
+    trailingLoop kind tables c s
 
 def fieldIdxFn : ParserFn := fun c s =>
   let initStackSz := s.stackSize

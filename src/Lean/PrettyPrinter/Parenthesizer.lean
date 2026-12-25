@@ -169,12 +169,12 @@ unsafe builtin_initialize categoryParenthesizerAttribute : KeyedDeclsAttribute C
       let env ← getEnv
       let stx ← Attribute.Builtin.getIdent stx
       let id := stx.getId
-      let some cat := (Parser.parserExtension.getState env).categories.find? id
+      let some declName := Parser.getParserCategoryDeclName? env id
         | throwError "Invalid `[category_parenthesizer]` argument: Unknown parser category `{toString id}`"
-      if (← getEnv).contains cat.declName then
-        recordExtraModUseFromDecl (isMeta := false) cat.declName
+      if (← getEnv).contains declName then
+        recordExtraModUseFromDecl (isMeta := false) declName
         if (← Elab.getInfoState).enabled then
-          Elab.addConstInfo stx cat.declName none
+          Elab.addConstInfo stx declName none
       pure id
   }
 

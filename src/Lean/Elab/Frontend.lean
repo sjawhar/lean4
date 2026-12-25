@@ -622,6 +622,7 @@ def runFrontend
           toolchainModules := ← toolchainModulesOf env setup? } path
       if let (some path, some c) := (qcontribFileName?, contrib?) then
         let outputs ← outputBinding env.header.isModule oleanFileName writeIR
+        let c ← ModuleUsage.withOwnParserRows c env finalOpts
         IO.FS.writeBinFile path { c.rebind outputs with sealedRead := !sealedReaders.isEmpty, sealedReaders }.encode
       if let some path := qtimesFileName? then
         writeCommandTimes path

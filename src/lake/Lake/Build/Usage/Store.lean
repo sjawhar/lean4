@@ -10,6 +10,7 @@ public import Lake.Config.Cache
 public import Lake.Build.Usage.Contracts
 public import Lean.Data.PersistentHashMap
 public import Lean.Data.PersistentHashSet
+public import Lean.Data.Trie
 public import Std.Sync.Mutex
 import Lake.Util.IO
 
@@ -94,6 +95,9 @@ public structure Memo where
   declarers : IO.Ref (PersistentHashMap Name Nat)
   /-- The names that two or more indexed loaded views declare: the only names `closureLoads` can list. -/
   duplicated : IO.Ref (PersistentHashSet Name)
+  /-- Every token an indexed record view gives (C2 section 25), each its own value: the `token` answer folds the holders
+  of the tokens that extend a question's key, which only a prefix search finds. -/
+  tokens : IO.Ref (Lean.Data.Trie String)
   /-- The toolchain manifest's exact projection (path under the root to 64 hex), with the root it was read under. -/
   toolchain : IO.Ref (Option (String × (String → Option String)))
   /-- Held while a record view is added to the index (`Memo.indexItems`): the check that it is not indexed yet and its
@@ -103,7 +107,7 @@ public structure Memo where
 public def Memo.new : BaseIO Memo := do
   return {
     files := ← IO.mkRef {}, contribs := ← IO.mkRef {}, index := ← IO.mkRef {}, indexed := ← IO.mkRef {}
-    declarers := ← IO.mkRef {}, duplicated := ← IO.mkRef {}, toolchain := ← IO.mkRef none
+    declarers := ← IO.mkRef {}, duplicated := ← IO.mkRef {}, tokens := ← IO.mkRef {}, toolchain := ← IO.mkRef none
     indexLock := ← Std.Mutex.new () }
 
 /-- The SHA-256 of the file at `path`, hashed once per build unless its stamp changes. -/

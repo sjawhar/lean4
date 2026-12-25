@@ -22,10 +22,8 @@ open Lean.Parser (registerParserAttributeHook)
 open Lean.Parser.Attr
 
 /-- Check whether a name is a tactic syntax kind -/
-def isTactic (env : Environment) (kind : Name) : Bool := Id.run do
-  let some tactics := (Lean.Parser.parserExtension.getState env).categories.find? `tactic
-    | return false
-  return tactics.kinds.contains kind
+def isTactic (env : Environment) (kind : Name) : Bool :=
+  Lean.Parser.isCategoryKind env `tactic kind
 
 /--
 Stores a collection of *tactic alternatives*, to track which new syntax rules represent new forms of

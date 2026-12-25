@@ -101,15 +101,14 @@ def unreachableTacticLinter : Linter where run := withSetOptionIn fun stx => do
     return
   if (← get).messages.hasErrors then
     return
-  let cats := (Parser.parserExtension.getState (← getEnv)).categories
+  let env ← getEnv
   -- These lookups may fail when the linter is run in a fresh, empty environment
-  let some tactics := Parser.ParserCategory.kinds <$> cats.find? `tactic
-    | return
-  let some convs := Parser.ParserCategory.kinds <$> cats.find? `conv
-    | return
+  unless Parser.isParserCategory env `tactic && Parser.isParserCategory env `conv do
+    return
   let trees ← getInfoTrees
   let go : M Unit := do
-    getTactics (← ignoreTacticKindsRef.get) (fun k => tactics.contains k || convs.contains k) stx
+    getTactics (← ignoreTacticKindsRef.get)
+      (fun k => Parser.isCategoryKind env `tactic k || Parser.isCategoryKind env `conv k) stx
     eraseUsedTacticsList trees
   let (_, map) ← go.run {}
   let unreachable := map.toArray

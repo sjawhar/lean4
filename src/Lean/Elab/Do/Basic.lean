@@ -939,8 +939,7 @@ private partial def expandNestedActionsAux (baseId : Name) (inQuot : Bool) (inBi
       let arg ← expandNestedActionsAux baseId inQuot inBinder args[1]!
       -- Pre-stage0-update format stored a term in `args[1]`; the new format stores a doElem.
       -- Wrap raw terms in `doExpr` so the subsequent `let _ ← _` quotation parses correctly.
-      let isDoElem :=
-        (Parser.getParserCategory? (← getEnv) `doElem).any (·.kinds.contains arg.getKind)
+      let isDoElem := Parser.isCategoryKind (← getEnv) `doElem arg.getKind
       let act : DoElem ←
         if isDoElem then pure ⟨arg⟩
         else let t : Term := ⟨arg⟩; `(doElem| $t:term)

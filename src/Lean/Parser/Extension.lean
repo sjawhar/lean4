@@ -11,6 +11,7 @@ public import Lean.ScopedEnvExtension
 public import Lean.Util.ModuleUsage.Kinds.Parser
 import all Lean.ScopedEnvExtension  -- for `ScopedEnvExtension.getStateRaw`: the parser's reads record precise questions
 import Lean.BuiltinDocAttr
+import Lean.Util.UsedByChecks
 
 public section
 
@@ -91,10 +92,62 @@ def Entry.toOLeanEntry : Entry → OLeanEntry
   | category c d b      => OLeanEntry.category c d b
   | parser c d _ _ prio => OLeanEntry.parser c d prio
 
+/--
+What the imports alone give the parser tables, which the usage writer answers the `token`, `grammar` and `category`
+questions from (C1 rows 25 to 27) in time per question (D9). The import builds it beside the tables, from the same
+evaluated entries (`ImportIndex.add`, the parser extension's import indexer), only while reads are recorded. The
+builtin tables, the module's own entries and activated scoped entries are in no answer: the compile identity, the
+source and the `scope` questions fix them.
+-/
+structure ImportIndex where
+  /-- The imported tokens, each its own value. -/
+  tokens : Lean.Data.Trie Token := {}
+  /-- Per (category, table key, role 0 leading or 1 trailing), `Name.anonymous` the unindexed parsers' key: each
+  imported module with parsers there, in import order, with its (declaration, priority) list in its entry order. -/
+  grammar : PersistentHashMap (Name × Name × UInt8) (Array (Nat × Array (Name × Nat))) := {}
+  /-- The (category, parser declaration) pairs and the (`Name.anonymous`, syntax node kind) pairs the imports list. -/
+  members : PersistentHashMap (Name × Name) Unit := {}
+  /-- Per category the imports declare, the first declarer's declaration and behaviour (`LeadingIdentBehavior.usageTag`),
+  the one the tables keep (`addEntryImpl`). -/
+  categories : PersistentHashMap Name (Name × UInt8) := {}
+  deriving Inhabited
+
+/-- `ix` with the evaluated entry `e` of the imported module of index `mod`, keyed as the tables key it. -/
+def ImportIndex.add (ix : ImportIndex) (mod : Nat) : Entry → ImportIndex
+  | .token tk => { ix with tokens := ix.tokens.insert tk tk }
+  | .kind k => { ix with members := ix.members.insert (.anonymous, k) () }
+  | .category c d b =>
+    if ix.categories.contains c then ix else { ix with categories := ix.categories.insert c (d, b.usageTag) }
+  | .parser c d leading p prio =>
+    let ix := { ix with members := ix.members.insert (c, d) () }
+    let role : UInt8 := if leading then 0 else 1
+    ((p.info.tableKeys?).getD [.anonymous]).foldl (init := ix) fun ix k =>
+      let rows := (ix.grammar.find? (c, k, role)).getD #[]
+      let rows := match rows.back? with
+        | some (m, es) => if m == mod then rows.pop.push (m, es.push (d, prio)) else rows.push (mod, #[(d, prio)])
+        | Option.none => rows.push (mod, #[(d, prio)])
+      { ix with grammar := ix.grammar.insert (c, k, role) rows }
+
+/-- Module `mod`'s rows of the parser-table sections (`ModuleUsage.ParserRows`, all but `keyed`), from an index that
+holds only that module's entries. -/
+def ImportIndex.rowsOf (ix : ImportIndex) (mod : Nat) : ModuleUsage.ParserRows :=
+  let grammar := ix.grammar.foldl (init := #[]) fun acc (c, k, r) rows =>
+    match rows.find? (·.1 == mod) with
+    | some (_, es) => acc.push (c, k, r, ModuleUsage.Answer.grammarItem es)
+    | Option.none => acc
+  let grammar := ix.members.foldl (init := grammar) fun acc (c, k) _ =>
+    acc.push (c, k, 2, ModuleUsage.Answer.grammarMember)
+  let categories := ix.categories.foldl (init := #[]) fun acc c (d, b) =>
+    acc.push (c, ModuleUsage.Answer.categoryItem d b)
+  { tokens := ix.tokens.values.qsort (· < ·), grammar := grammar.qsort ModuleUsage.grammarKeyLt
+    categories := categories.qsort (Name.quickLt ·.1 ·.1) }
+
 structure State where
   tokens      : TokenTable := {}
   kinds       : SyntaxNodeKindSet := {}
   categories  : ParserCategories := {}
+  /-- What each imported module gave the tables (`ImportIndex`), while reads are recorded. -/
+  imported    : ImportIndex := {}
   deriving Inhabited
 
 end ParserExtension
@@ -115,36 +168,33 @@ private def addTokenConfig (tokens : TokenTable) (tk : Token) : Except String To
 def throwUnknownParserCategory {α} (catName : Name) : ExceptT String Id α :=
   throw s!"unknown parser category `{catName}`"
 
-abbrev getCategory (categories : ParserCategories) (catName : Name) : Option ParserCategory :=
-  categories.find? catName
+/-- The category `catName` of `categories`. Records the `category` question of `catName` (C1 row 27): whether it
+exists, its declaration and its leading-identifier behaviour, which a caller's result can depend on. -/
+def getCategory (categories : ParserCategories) (catName : Name) : Option ParserCategory :=
+  -- usage selector: loaded
+  noteUsageCategory catName (categories.find? catName)
 
 def addLeadingParser (categories : ParserCategories) (catName declName : Name) (p : Parser) (prio : Nat) : Except String ParserCategories :=
   match getCategory categories catName with
-  | none     =>
+  | Option.none =>
     throwUnknownParserCategory catName
   | some cat =>
     let kinds := cat.kinds.insert declName
-    let addTokens (tks : List Token) : Except String ParserCategories :=
-      let tks    := tks.map Name.mkSimple
-      let tables := tks.eraseDups.foldl (init := cat.tables) fun tables tk =>
+    match p.info.tableKeys? with
+    | some tks =>
+      let tables := tks.foldl (init := cat.tables) fun tables tk =>
         { tables with leadingTable := tables.leadingTable.insert tk (p, prio) }
       pure $ categories.insert catName { cat with kinds, tables }
-    match p.info.firstTokens with
-    | FirstTokens.tokens tks    => addTokens tks
-    | FirstTokens.optTokens tks => addTokens tks
-    | _ =>
+    | Option.none =>
       let tables := { cat.tables with leadingParsers := (p, prio) :: cat.tables.leadingParsers }
       pure $ categories.insert catName { cat with kinds, tables }
 
 private def addTrailingParserAux (tables : PrattParsingTables) (p : TrailingParser) (prio : Nat) : PrattParsingTables :=
-  let addTokens (tks : List Token) : PrattParsingTables :=
-    let tks := tks.map fun tk => Name.mkSimple tk
-    tks.eraseDups.foldl (init := tables) fun tables tk =>
+  match p.info.tableKeys? with
+  | some tks =>
+    tks.foldl (init := tables) fun tables tk =>
       { tables with trailingTable := tables.trailingTable.insert tk (p, prio) }
-  match p.info.firstTokens with
-  | FirstTokens.tokens tks    => addTokens tks
-  | FirstTokens.optTokens tks => addTokens tks
-  | _                         => { tables with trailingParsers := (p, prio) :: tables.trailingParsers }
+  | Option.none => { tables with trailingParsers := (p, prio) :: tables.trailingParsers }
 
 def addTrailingParser (categories : ParserCategories) (catName declName : Name) (p : TrailingParser) (prio : Nat) : Except String ParserCategories :=
   match getCategory categories catName with
@@ -357,19 +407,43 @@ private def ParserExtension.OLeanEntry.toEntry (s : State) : OLeanEntry → Impo
     let (leading, p) ← mkParserOfConstant s.categories declName
     return Entry.parser catName declName leading p prio
 
-builtin_initialize parserExtension : ParserExtension ←
-  registerScopedEnvExtension {
+builtin_initialize parserExtension : ParserExtension ← do
+  -- the import callback evaluates each entry's declaration (`find?` and the interpreter record those reads) and looks
+  -- up its category through the recording `getCategory`: it records what it reads (`recordedImport`)
+  let ext ← registerScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true, recordedImport := true }) {
+    name            := `Lean.Parser.parserExtension
     mkInitial       := ParserExtension.mkInitial
     addEntry        := ParserExtension.addEntryImpl
     toOLeanEntry    := ParserExtension.Entry.toOLeanEntry
     ofOLeanEntry    := ParserExtension.OLeanEntry.toEntry
   }
+  ext.registerImportIndexer fun s mod e => { s with imported := s.imported.add mod e }
+  return ext
 
+/-- The parser table's state in effect, read without the record of a whole read that `getState` makes: each reader
+below records the precise question it asks (`token`, `grammar`, `category`). -/
+private def parserStateRaw (env : Environment) : ParserExtension.State :=
+  parserExtension.getStateRaw env
+
+/-- Category `catName`, handed out whole: a read of the whole parser table (`getState`). -/
 def getParserCategory? (env : Environment) (catName : Name) : Option ParserCategory :=
   (parserExtension.getState env).categories.find? catName
 
 def isParserCategory (env : Environment) (catName : Name) : Bool :=
-  getParserCategory? env catName |>.isSome
+  (getCategory (parserStateRaw env).categories catName).isSome
+
+/-- The declaration of category `catName`, if it exists. Records the `category` question of `catName`. -/
+def getParserCategoryDeclName? (env : Environment) (catName : Name) : Option Name :=
+  (getCategory (parserStateRaw env).categories catName).map (·.declName)
+
+/-- Whether parser declaration `k` is one of category `catName`'s (`ParserCategory.kinds`). Records the `category`
+question of `catName` and the `grammar` question of role 2 of (`catName`, `k`). -/
+def isCategoryKind (env : Environment) (catName k : Name) : Bool :=
+  match getCategory (parserStateRaw env).categories catName with
+  | some cat =>
+    -- usage selector: loaded
+    noteUsageGrammar catName k 2 (cat.kinds.contains k)
+  | Option.none => false
 
 def addParserCategory (env : Environment) (catName declName : Name) (behavior : LeadingIdentBehavior) : Except String Environment := do
   if isParserCategory env catName then
@@ -378,12 +452,12 @@ def addParserCategory (env : Environment) (catName declName : Name) (behavior : 
     return parserExtension.addEntry env <| ParserExtension.Entry.category catName declName behavior
 
 def leadingIdentBehavior (env : Environment) (catName : Name) : LeadingIdentBehavior :=
-  match getCategory (parserExtension.getState env).categories catName with
-  | none     => LeadingIdentBehavior.default
+  match getCategory (parserStateRaw env).categories catName with
+  | Option.none => LeadingIdentBehavior.default
   | some cat => cat.behavior
 
 unsafe def evalParserConstUnsafe (declName : Name) (evalFallback? : Option ParserFn := none) : ParserFn := fun ctx s => unsafeBaseIO do
-  let categories := (parserExtension.getState ctx.env).categories
+  let categories := (parserStateRaw ctx.env).categories
   match (← (mkParserOfConstant categories declName { env := ctx.env, opts := ctx.options }).toBaseIO) with
   | .ok (_, p) =>
     -- We should manually register `p`'s tokens before invoking it as it might not be part of any syntax category (yet)
@@ -438,7 +512,7 @@ def mkCategoryAntiquotParser (kind : Name) : Parser :=
 
 def categoryParserFnImpl (catName : Name) : ParserFn := fun ctx s =>
   let catName := if catName == `syntax then `stx else catName -- temporary Hack
-  let categories := (parserExtension.getState ctx.env).categories
+  let categories := (parserStateRaw ctx.env).categories
   match getCategory categories catName with
   | some cat =>
     prattParser catName cat.tables cat.behavior (mkCategoryAntiquotParserFn catName) ctx s
@@ -449,25 +523,75 @@ builtin_initialize
 
 def addToken (tk : Token) (kind : AttributeKind) : AttrM Unit := do
   -- Recall that `ParserExtension.addEntry` is pure, and assumes `addTokenConfig` does not fail.
-  -- So, we must run it here to handle exception.
-  discard <| ofExcept <| addTokenConfig (parserExtension.getState (← getEnv)).tokens tk
+  -- So, we must run it here to handle exception. Its result never depends on the table.
+  discard <| ofExcept <| addTokenConfig {} tk
   parserExtension.add (ParserExtension.Entry.token tk) kind
 
 def addSyntaxNodeKind (env : Environment) (k : SyntaxNodeKind) : Environment :=
   parserExtension.addEntry env <| ParserExtension.Entry.kind k
 
+/-- Whether `k` is a syntax node kind. Records the `grammar` question of role 2 of (`Name.anonymous`, `k`). -/
 def isValidSyntaxNodeKind (env : Environment) (k : SyntaxNodeKind) : Bool :=
-  let kinds := (parserExtension.getState env).kinds
+  let kinds := (parserStateRaw env).kinds
   -- accept any constant in stage 1 (i.e. when compiled by stage 0) so that
   -- we can add a built-in parser and its elaborator in the same stage
-  kinds.contains k || (Internal.isStage0 () && env.contains k)
+  -- usage selector: loaded
+  noteUsageGrammar .anonymous k 2 (kinds.contains k) || (Internal.isStage0 () && env.contains k)
 
 def getSyntaxNodeKinds (env : Environment) : List SyntaxNodeKind :=
   let kinds := (parserExtension.getState env).kinds
   kinds.foldl (fun ks k _ => k::ks) []
 
+/-- The token table in effect. Every read of it records the `token` question it asks (`TokenTable`), so handing it out
+records nothing. -/
 def getTokenTable (env : Environment) : TokenTable :=
-  (parserExtension.getState env).tokens
+  (parserStateRaw env).tokens
+
+/-- A module's exported global parser entries `entries` evaluated as an importer evaluates them (`OLeanEntry.toEntry`,
+in an import context over `env`, whose categories it reads). Throws when a parser entry's declaration does not evaluate
+in `env`. Only the usage writers call it, after the compile's reads are taken. -/
+private def usageEntriesOf (env : Environment) (opts : Options) (entries : Array ParserExtension.OLeanEntry) :
+    IO (Array ParserExtension.Entry) := do
+  let s := parserStateRaw env
+  entries.mapM fun e => (ParserExtension.OLeanEntry.toEntry s e) { env, opts }
+
+/-- The parser-table rows (`ModuleUsage.ParserRows`, all but `keyed`) of a module's evaluated entries `entries`, in its
+entry order, keyed by `ImportIndex.add`, which every importer's import index uses too, so that an importer's answer and
+Lake's answer from these rows fold the same items. -/
+private def usageRowsOfEntries (entries : Array ParserExtension.Entry) : ModuleUsage.ParserRows :=
+  (entries.foldl (fun ix e => ix.add 0 e) ({} : ParserExtension.ImportIndex)).rowsOf 0
+
+/-- `usageRowsOfEntries` of `usageEntriesOf`. -/
+private def usageRowsOf (env : Environment) (opts : Options) (entries : Array ParserExtension.OLeanEntry) :
+    IO ModuleUsage.ParserRows :=
+  return usageRowsOfEntries (← usageEntriesOf env opts entries)
+
+/-- The module's own exported global parser entries, in its entry order. -/
+private def ownUsageEntries (env : Environment) : Array ParserExtension.OLeanEntry :=
+  parserExtension.ownGlobalEntriesRaw env
+
+/-- The usage writer's answer to `q`, a `token`, `grammar` or `category` question (C1 rows 25 to 27), in `env`: from
+the import index of its parser table (`ImportIndex`), which only the imports fill; `moduleName i` names imported module
+`i`. -/
+private def usageAnswer (env : Environment) (moduleName : Nat → Name) (q : ModuleUsage.Question) : ModuleUsage.Digest :=
+  let ix := (parserStateRaw env).imported
+  match q.kind with
+  | .token =>
+    let w := ModuleUsage.tokenKey q
+    let exts := ((ix.tokens.findPrefix w).filter (· != w)).qsort (· < ·) |>.eraseReps
+    ModuleUsage.Answer.tokenAnswer (ix.tokens.matchPrefix w 0) exts
+  | .grammar =>
+    let (c, k) := (q.names[0]!, q.names[1]!)
+    let role := (q.words[0]?.getD 0).toUInt8
+    if role == 2 then
+      ModuleUsage.Answer.member (if ix.members.contains (c, k) then #[(c, ModuleUsage.Answer.grammarMember)] else #[])
+    else
+      ModuleUsage.Answer.ordered <| ((ix.grammar.find? (c, k, role)).getD #[]).map fun (m, es) =>
+        (moduleName m, ModuleUsage.Answer.grammarItem es)
+  | .category =>
+    ModuleUsage.Answer.first <| ((ix.categories.find? q.names[0]!).map fun (d, b) =>
+      (q.names[0]!, ModuleUsage.Answer.categoryItem d b)).toArray
+  | _ => ModuleUsage.Digest.absent
 
 set_option linter.unusedVariables.funArgs false in
 -- Note: `crlfToLf` preserves logical line and column numbers for each character.
@@ -559,7 +683,7 @@ def registerBuiltinParserAttribute (attrName declName : Name)
 private def ParserAttribute.add (_attrName : Name) (catName : Name) (declName : Name) (stx : Syntax) (attrKind : AttributeKind) : AttrM Unit := do
   let prio ← Attribute.Builtin.getPrio stx
   let env ← getEnv
-  let categories := (parserExtension.getState env).categories
+  let categories := (parserStateRaw env).categories
   let p ← mkParserOfConstant categories declName
   let leading    := p.1
   let parser     := p.2
@@ -622,7 +746,7 @@ private def withNamespaces (ids : Array Name) (addOpenSimple : Bool) : ParserFn 
       let env := parserExtension.activateScoped env ns
       (env, openDecls)
     { c with env, openDecls }
-  let tokens := parserExtension.getState c.env |>.tokens
+  let tokens := (parserStateRaw c.env).tokens
   { c with tokens }
 
 def withOpenDeclFnCore (openDeclStx : Syntax) (p : ParserFn) : ParserFn := fun c s =>

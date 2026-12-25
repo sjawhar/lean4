@@ -89,10 +89,10 @@ def checkLeftRec (stx : Syntax) : ToParserDescrM Bool := do
 def elabParserName? (stx : Syntax.Ident) : TermElabM (Option Parser.ParserResolution) := do
   match ← Parser.resolveParserName stx with
   | [n@(.category catId)] =>
-    if let some cat := Parser.getParserCategory? (← getEnv) catId then
-      if !(← hasConst cat.declName) && (← withoutExporting <| hasConst cat.declName) then
+    if let some declName := Parser.getParserCategoryDeclName? (← getEnv) catId then
+      if !(← hasConst declName) && (← withoutExporting <| hasConst declName) then
         throwError "unknown category `{catId}`, must be imported publicly"
-      recordExtraModUseFromDecl (isMeta := true) cat.declName
+      recordExtraModUseFromDecl (isMeta := true) declName
     addCategoryInfo stx catId
     return n
   | [n@(.parser parser _)] =>
@@ -401,11 +401,11 @@ def elabSyntax (stx : Syntax) : CommandElabM Name := do
     | throwUnsupportedSyntax
   withExporting (isExporting := !isLocalAttrKind attrKind) do
   let catId := catStx.getId.eraseMacroScopes
-  if let some cat := Parser.getParserCategory? (← getEnv) catId then
-    if !(← hasConst cat.declName) && (← withoutExporting <| hasConst cat.declName) then
+  if let some declName := Parser.getParserCategoryDeclName? (← getEnv) catId then
+    if !(← hasConst declName) && (← withoutExporting <| hasConst declName) then
       throwErrorAt catStx "unknown category `{catId}`, must be imported publicly"
     -- The category must be imported but is not directly referenced afterwards.
-    recordExtraModUseFromDecl (isMeta := true) cat.declName
+    recordExtraModUseFromDecl (isMeta := true) declName
   else
     throwErrorAt catStx "unknown category `{catId}`"
   liftTermElabM <| Term.addCategoryInfo catStx catId

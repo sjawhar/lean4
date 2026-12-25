@@ -17,6 +17,11 @@ the self-check compares like with like (D8).
 
 namespace Lean.ModuleUsage
 
+/-- Whether questions of kind `k` ask of the parser table or a keyed attribute table (C1 rows 25 to 28). -/
+def QKind.isParserTable : QKind → Bool
+  | .token | .grammar | .category | .keyed => true
+  | _ => false
+
 /-- The role word of a `grammar` question: 0 leading, 1 trailing, 2 member. -/
 abbrev GrammarRole := UInt8
 

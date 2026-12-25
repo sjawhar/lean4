@@ -7,9 +7,12 @@ module
 
 prelude
 public import Lean.ScopedEnvExtension
+public import Lean.Util.ModuleUsage.Kinds.Parser
+import all Lean.ScopedEnvExtension  -- for `ScopedEnvExtension.getStateRaw`: `getEntries` records the `keyed` question
 import Lean.Compiler.InitAttr
 import Lean.Compiler.IR.CompilerM
 import Lean.ExtraModUses
+import Lean.Util.UsedByChecks
 
 public section
 
@@ -73,6 +76,10 @@ structure ExtensionState (γ : Type) where
   table      : Table γ := {}
   declNames  : PHashSet Name := {}
   erased     : PHashSet Name := {}
+  /-- Per key, each imported module with entries under it, in import order, with its declarations in its entry order:
+  what the usage writer answers the `keyed` question from (C1 row 28), filled by the import (`ExtensionState.index`)
+  while reads are recorded. -/
+  imported   : PersistentHashMap Key (Array (Nat × Array Name)) := {}
   deriving Inhabited
 
 abbrev Extension (γ : Type) := ScopedEnvExtension OLeanEntry (AttributeEntry γ) (ExtensionState γ)
@@ -94,12 +101,20 @@ private def Table.insert (table : Table γ) (v : AttributeEntry γ) : Table γ :
   | some vs => SMap.insert table v.key (v::vs)
   | none    => SMap.insert table v.key [v]
 
-def ExtensionState.insert (s : ExtensionState γ) (v : AttributeEntry γ) :  ExtensionState γ := {
+def ExtensionState.insert (s : ExtensionState γ) (v : AttributeEntry γ) :  ExtensionState γ := { s with
   table      := s.table.insert v
   newEntries := v.toOLeanEntry :: s.newEntries
   declNames  := s.declNames.insert v.declName
   erased     := s.erased.erase v.declName
 }
+
+/-- `s` with imported module `mod`'s entry `v` in its import index (`ExtensionState.imported`). -/
+def ExtensionState.index (s : ExtensionState γ) (mod : Nat) (v : AttributeEntry γ) : ExtensionState γ :=
+  let rows := (s.imported.find? v.key).getD #[]
+  let rows := match rows.back? with
+    | some (m, ds) => if m == mod then rows.pop.push (m, ds.push v.declName) else rows.push (mod, #[v.declName])
+    | Option.none => rows.push (mod, #[v.declName])
+  { s with imported := s.imported.insert v.key rows }
 
 def addBuiltin (attr : KeyedDeclsAttribute γ) (key : Key) (declName : Name) (value : γ) : IO Unit :=
   attr.tableRef.modify fun m => m.insert { key, declName, value, isBuiltin := true }
@@ -114,10 +129,56 @@ def ExtensionState.erase (s : ExtensionState γ) (attrName : Name) (declName : N
     throwError "Cannot erase attribute `{attrName}`: `{.ofConstName declName}` does not have this attribute"
   return { s with erased := s.erased.insert declName, declNames := s.declNames.erase declName }
 
+/--
+A keyed attribute table as the usage writers read it: its import index and the module's own entries (`init` registers
+each table it builds, with closures it builds itself).
+-/
+structure UsageTable where
+  /-- The table's extension name, which `keyed` questions name (C1 row 28). -/
+  name : Name
+  /-- Per key, each imported module with entries under it, in import order, with its declarations in its entry order
+  (`ExtensionState.imported`). -/
+  imported : Environment → Key → Array (Nat × Array Name)
+  /-- The module's own exported global entries, in its entry order. -/
+  own : Environment → Array OLeanEntry
+
+private builtin_initialize usageTablesRef : IO.Ref (Array UsageTable) ← IO.mkRef #[]
+
+/-- The keyed attribute tables `init` built in this process. -/
+def usageTables : IO (Array UsageTable) := usageTablesRef.get
+
+/-- This module's mark (`ToolchainMark`), minted while the toolchain initializes, which `init` passes for the tables it
+registers, a library's included: `init` builds their import callback, indexer and readers itself. -/
+private builtin_initialize keyedDeclsMark : Option ToolchainMark ← mintToolchainMark
+
+/-- The answer to a `keyed` question of `table` and `key` in `env` (C1 row 28), from the import index of the table of
+`tables` (`usageTables`) of that name: the imported modules with entries under the key, in import order, each with its
+declarations; `none` when none of `tables` is `table`. `moduleName i` names imported module `i`. -/
+def UsageTable.answer? (tables : Array UsageTable) (env : Environment) (moduleName : Nat → Name) (table key : Name) :
+    Option ModuleUsage.Digest := do
+  let t ← tables.find? (·.name == table)
+  return ModuleUsage.Answer.ordered <| (t.imported env key).map fun (m, ds) =>
+    (moduleName m, ModuleUsage.Answer.keyedItem ds)
+
+/-- The `keyed` rows (C2 section 28) of table `table` from its entries `entries` in a module's entry order: per key, the
+declarations under it in that order (`ModuleUsage.Answer.keyedItem`), sorted by key. -/
+def UsageTable.rowsOf (table : Name) (entries : Array OLeanEntry) : Array (Name × Name × ModuleUsage.Digest) :=
+  (ModuleUsage.groupByKey (entries.map fun e => (e.key, e.declName)) Name.quickLt).map fun (k, ds) =>
+    (table, k, ModuleUsage.Answer.keyedItem ds)
+
+/-- The module's `keyed` rows of every table of `tables`, from its own exported global entries, sorted by table and
+key. -/
+def UsageTable.ownRows (tables : Array UsageTable) (env : Environment) : Array (Name × Name × ModuleUsage.Digest) :=
+  (tables.foldl (init := #[]) fun rows t => rows ++ UsageTable.rowsOf t.name (t.own env)).qsort fun a b =>
+    ModuleUsage.namePairLt (a.1, a.2.1) (b.1, b.2.1)
+
 /-- safety: requires that `mkConst df.valueTypeName _` and `γ` are definitionally equal. -/
 protected unsafe def init {γ} (df : Def γ) (attrDeclName : Name := by exact decl_name%) : IO (KeyedDeclsAttribute γ) := do
   let tableRef ← IO.mkRef ({} : Table γ)
-  let ext : Extension γ ← registerScopedEnvExtension {
+  -- the import callback evaluates each entry's declaration, which `find?` and the interpreter record, and reads nothing
+  -- else (`recordedImport`)
+  let ext : Extension γ ← registerScopedEnvExtensionWithPolicy (mark? := keyedDeclsMark)
+      (usagePolicy := { «scoped» := true, recordedImport := true }) {
     name         := attrDeclName
     mkInitial    := return mkStateOfTable (← tableRef.get)
     ofOLeanEntry := fun _ entry => do
@@ -128,6 +189,11 @@ protected unsafe def init {γ} (df : Def γ) (attrDeclName : Name := by exact de
     addEntry     := fun s e => s.insert e
     toOLeanEntry := (·.toOLeanEntry)
   }
+  ext.registerImportIndexer (mark? := keyedDeclsMark) fun s mod e => s.index mod e
+  usageTablesRef.modify (·.push {
+    name := attrDeclName
+    imported := fun env key => (ext.getStateRaw env).imported.findD key #[]
+    own := fun env => ext.ownGlobalEntriesRaw env })
   unless df.builtinName.isAnonymous do
     registerBuiltinAttribute {
       ref   := attrDeclName
@@ -173,10 +239,13 @@ protected unsafe def init {γ} (df : Def γ) (attrDeclName : Name := by exact de
   }
   pure { defn := df, tableRef := tableRef, ext := ext }
 
-/-- Retrieve entries tagged with `[attr key]` or `[builtinAttr key]`. -/
+/-- Retrieve entries tagged with `[attr key]` or `[builtinAttr key]`. Records the `keyed` question of the table and
+`key` (C1 row 28). -/
 def getEntries {γ} (attr : KeyedDeclsAttribute γ) (env : Environment) (key : Name) : List (AttributeEntry γ) :=
-  let s := attr.ext.getState env
-  let attrs := s.table.findD key []
+  if attr.ext.refused then EnvExtension.refuseDescriptor attr.ext.ext.name [] else
+  let s := attr.ext.getStateRaw env
+  -- usage selector: loaded
+  let attrs := noteUsageKeyed attr.ext.ext.name key (s.table.findD key [])
   if s.erased.isEmpty then
     attrs
   else

@@ -1345,8 +1345,7 @@ private partial def expandNestedActionAux (inQuot : Bool) (inBinder : Bool) : Sy
       -- The parser has been extended to accept arbitrary `doElem`s, but the legacy `do` elaborator
       -- only supports a term after `←`. Pre-stage0-update format stored a term directly; the new
       -- format wraps a term in `doExpr`. Anything else is a non-trivial `doElem` we cannot lift.
-      let isDoElem :=
-        (Parser.getParserCategory? (← getEnv) `doElem).any (·.kinds.contains arg.getKind)
+      let isDoElem := Parser.isCategoryKind (← getEnv) `doElem arg.getKind
       let termArg ←
         if arg.getKind == ``Parser.Term.doExpr then
           pure arg[0]

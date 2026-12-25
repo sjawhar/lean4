@@ -299,9 +299,10 @@ public def sealedDataModules : Array Name := #[
   `Lean.Attributes, `Lean.Class, `Lean.Compiler.IR.CompilerM, `Lean.Compiler.InitAttr, `Lean.Compiler.LCNF.Basic,
   `Lean.Compiler.LCNF.ElimDeadBranches, `Lean.Compiler.LCNF.PhaseExt, `Lean.Compiler.LCNF.SpecInfo,
   `Lean.Compiler.LCNF.Specialize, `Lean.Compiler.MetaAttr, `Lean.Compiler.ModPkgExt, `Lean.Elab.Frontend,
-  `Lean.EnvExtension, `Lean.ExtraModUses, `Lean.Meta.Basic, `Lean.Meta.Instances, `Lean.Meta.Match.MatcherInfo,
-  `Lean.Meta.SynthInstance, `Lean.Namespace, `Lean.ReducibilityAttrs, `Lean.ScopedEnvExtension, `Lean.Structure,
-  `Lean.Util.CollectAxioms, `Lean.Util.ModuleUsage.Compiled]
+  `Lean.EnvExtension, `Lean.ExtraModUses, `Lean.KeyedDeclsAttribute, `Lean.Meta.Basic, `Lean.Meta.Instances,
+  `Lean.Meta.Match.MatcherInfo, `Lean.Meta.SynthInstance, `Lean.Namespace, `Lean.Parser.Extension,
+  `Lean.ReducibilityAttrs, `Lean.ScopedEnvExtension, `Lean.Structure, `Lean.Util.CollectAxioms,
+  `Lean.Util.ModuleUsage.Compiled]
 
 -- `Thunk` fields have no `sizeOf` theorems
 set_option genSizeOfSpec false in

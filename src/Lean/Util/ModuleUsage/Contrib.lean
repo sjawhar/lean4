@@ -190,7 +190,10 @@ def Contrib.sectionNames (c : Contrib) : Array Name :=
 
 /-- The bytes `moduleDigest` covers for view `v`: that view's rows of every section, in the sections' order, names as
 `Enc.name`. Not `byCommand`, whose command indices move with every command added before them in any view, and which no
-importer reads (R4): an exported view's digest must not move with a private declaration's command. -/
+importer reads (R4): an exported view's digest must not move with a private declaration's command. Not the parser-table
+sections (25 to 28): their rows evaluate the module's parser entries, so they are computed after the compile's reads are
+taken, when the `.olean` that carries `moduleDigest` is written already; the module's entries of those tables are in its
+`whole` rows, which `moduleDigest` covers. -/
 def Contrib.viewBytes (c : Contrib) (v : View) : ByteArray :=
   let rows {α : Type} (xs : Array α) (view : α → View) : Array α := xs.filter (view · == v)
   (({} : Enc).u8 v.tag
@@ -207,11 +210,7 @@ def Contrib.viewBytes (c : Contrib) (v : View) : ByteArray :=
     |>.varray (rows c.whole (·.1)) (fun e (_, x, d) => e.name x |>.digest d)
     |>.varray (rows c.tables (·.1)) (fun e (_, d) => e.digest d)
     |>.varray (rows c.inits (·.1)) (fun e (_, n, f, dn, df, m) => e.name n |>.name f |>.digest dn |>.digest df |>.bool m)
-    |>.varray (rows c.header (·.1)) (fun e (_, d) => e.digest d)
-    |>.varray (rows c.tokens (·.1)) (fun e (_, t) => e.name t)
-    |>.varray (rows c.grammar (·.1)) (fun e (_, x, y, r, d) => e.name x |>.name y |>.u8 r |>.digest d)
-    |>.varray (rows c.categories (·.1)) (fun e (_, x, d) => e.name x |>.digest d)
-    |>.varray (rows c.keyed (·.1)) (fun e (_, x, y, d) => e.name x |>.name y |>.digest d)).buf
+    |>.varray (rows c.header (·.1)) (fun e (_, d) => e.digest d)).buf
 
 /-- Every digest of view `v`'s rows, in `viewBytes`'s order. -/
 def Contrib.viewDigests (c : Contrib) (v : View) : Array Digest := Id.run do
@@ -228,9 +227,6 @@ def Contrib.viewDigests (c : Contrib) (v : View) : Array Digest := Id.run do
   for (w, d) in c.tables do if w == v then ds := ds.push d
   for (w, _, _, dn, df, _) in c.inits do if w == v then ds := ds.push dn |>.push df
   for (w, d) in c.header do if w == v then ds := ds.push d
-  for (w, _, _, _, d) in c.grammar do if w == v then ds := ds.push d
-  for (w, _, d) in c.categories do if w == v then ds := ds.push d
-  for (w, _, _, d) in c.keyed do if w == v then ds := ds.push d
   return ds
 
 /-- View `v`'s `moduleDigest`: the digest of its rows (`viewBytes`), or the unvouched marker when any of its rows'
@@ -243,6 +239,18 @@ def Contrib.viewDigest (c : Contrib) (v : View) : Digest :=
 def Contrib.withViews (c : Contrib) (vs : Array View) : Contrib :=
   let c := { c with moduleDigest := #[] }
   { c with moduleDigest := (vs.qsort (·.tag < ·.tag)).map fun v => (v, c.viewDigest v) }
+
+/-- `c` with the parser-table sections (25 to 28) holding `rows` in each of the data views `views`, sorted as the record
+sorts its sections: by view tag, then by key, names by `Name.quickLt` (the order of their ids). The module's exports of
+the parser table and the keyed tables are the same at every level, so every data view holds the same rows. -/
+def Contrib.withParserRows (c : Contrib) (views : Array View) (rows : ParserRows) : Contrib :=
+  let views := views.qsort (·.tag < ·.tag)
+  let tokens := (rows.tokens.map Name.mkSimple).qsort Name.quickLt
+  { c with
+    tokens := views.foldl (init := #[]) fun acc v => acc ++ tokens.map (v, ·)
+    grammar := views.foldl (init := #[]) fun acc v => acc ++ rows.grammar.map fun (x, y, r, d) => (v, x, y, r, d)
+    categories := views.foldl (init := #[]) fun acc v => acc ++ rows.categories.map fun (x, d) => (v, x, d)
+    keyed := views.foldl (init := #[]) fun acc v => acc ++ rows.keyed.map fun (x, y, d) => (v, x, y, d) }
 
 /-- `c` bound to `outputs`, each part's name and SHA-256, put in order of name: the output binding replaced, nothing
 else, so the views' `moduleDigest` stays as it is. -/

@@ -9,6 +9,7 @@ public import Lean.Declaration
 public import Init.System.IO
 import Init.Meta.Defs
 import Lean.Util.FoldConsts
+import Lean.Util.UsageSlices
 public section
 namespace Lean
 
@@ -368,6 +369,8 @@ under `key`. -/
 @[inline, never_extract]
 def noteUsageKeyed {α : Type u} (table key : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageKeyedNative table key x
+
+builtin_initialize ModuleUsage.registerUsageSlice `S5b
 
 @[never_extract, extern "lean_usage_note_module_member"]
 def noteModuleMemberNative {α : Type u} (mod : @& Name) (x : α) : α := x

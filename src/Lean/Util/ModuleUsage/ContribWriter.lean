@@ -8,6 +8,8 @@ public import Lean.Util.ModuleUsage
 import all Lean.Util.ModuleUsage
 import all Lean.Util.ModuleUsage.Basic  -- for `objDigest`
 import all Lean.Environment  -- for the raw readers of the extensions' local states
+import all Lean.Parser.Extension  -- for the parser table's own rows (`usageRowsOf`)
+import Lean.KeyedDeclsAttribute
 import all Lean.Namespace
 import all Lean.Compiler.IR.CompilerM  -- for `exportIREntries`, the arrays of the module's IR part
 import Lean.Compiler.InitAttr
@@ -245,6 +247,19 @@ private def Contrib.ofEnvironment (env : Environment) (inputs : ContribInputs) :
     header := parts.foldl (· ++ ·.header) #[]
     byCommand := commandDeltas env inputs.cmdEnvs (datas.map (·.view)) consts namespaces }
   return c.withViews views
+
+/-- `c`, the contribution record of the current module (`Contrib.ofEnvironment`), with its parser-table rows (C2
+sections 25 to 28) in each of its data views: its own exported global parser entries evaluated as an importer evaluates
+them (`Parser.usageRowsOf`), and its own entries of every keyed attribute table. Run after the compile's reads are taken
+(`ReadSnapshot.take`): the evaluation runs the entries' declarations, whose reads must not reach the trace. When an
+entry does not evaluate, the record is not `complete`. -/
+private def withOwnParserRows (c : Contrib) (env : Environment) (opts : Options) : IO Contrib := do
+  try
+    let rows ← Parser.usageRowsOf env opts (Parser.ownUsageEntries env)
+    let rows := { rows with keyed := KeyedDeclsAttribute.UsageTable.ownRows (← KeyedDeclsAttribute.usageTables) env }
+    return c.withParserRows ((c.moduleDigest.map (·.1)).filter (· != .ir)) rows
+  catch _ =>
+    return { c with complete := false }
 
 /-- `env` carrying the `moduleDigest` of `c`'s data views, which `writeModule` then writes into its `.olean` parts. -/
 def setModuleDigests (env : Environment) (c : Contrib) : Environment :=
