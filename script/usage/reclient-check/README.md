@@ -54,5 +54,7 @@ worker's environment).
 | --- | --- | --- | --- |
 | `baseline` | unchanged | the build succeeds, Fix.ReadsEnv sees `S4RC_INJECTED` unset, its .olean equals a clean local build's | the build sent a probe and compiles |
 | `injected` (check 6) | the runner adds `S4RC_INJECTED=set-by-worker` to every action | as `baseline` | with the leaky launcher the compile sees `set-by-worker` |
-| `mixed` (check 7) | two runners, one platform, different runtimes | the build ends with every module built; no module line records a refused (78) compile; a refusal is followed by a new probe | at least one compile was refused |
-| `exit78` (check 8) | unchanged | Fix.Exit78 is sent exactly 3 times, the build fails, Fix.Exit78 has no .olean and no store entry | the 8 leaf modules compiled |
+| `mixed` (check 7) | two runners, one platform, different runtimes | the build ends with every module built; no module line records a refused (78) compile; a refusal is followed by a new probe; a module refused at all 3 pinned attempts gets exactly one successful unpinned compile and no store record | at least one compile was refused |
+| `exit78` (check 8) | unchanged | Fix.Exit78 is sent 3 times pinned and at most once unpinned, all exit 78; the build fails; Fix.Exit78 has no .olean and no store entry | the 8 leaf modules compiled |
+| `keep` (r27's reuse) | unchanged | build, a new theorem in Fix.Base (unread by Fix.User), build again: no compile request for Fix.User, its decision is `keep` with the identity of its pinned compile in build 1, its trace holds the pinned runtime | a used edit (`base` becomes an Int) compiles Fix.User again and keeps nothing of it |
+| `inactive` | none (the endpoint is a closed port; `LAKE_REMOTE_EXEC_FALLBACK=fail`) | the build fails, no compile goes through reclient, the usage store holds no record | a planted pinless record in a copy of the store is reported |

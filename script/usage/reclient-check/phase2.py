@@ -50,6 +50,12 @@ def write_fixture(root, arm, nonce):
     # The nonce keeps each run's actions out of the action cache that earlier runs filled.
     (root / 'Fix' / 'ReadsEnv.lean').write_text(READS_ENV + '-- %s\n' % nonce)
     imports = ['Fix.' + m for m in mods] + ['Fix.ReadsEnv']
+    if arm == 'keep':
+        # Fix.User reads Fix.Base's `base` (its type) and nothing else of it, so a new theorem in Fix.Base is an edit
+        # it does not read, and a change of `base`'s type is one it reads (the pattern of remoteExecUsageKeep).
+        (root / 'Fix' / 'Base.lean').write_text('def base : Nat := 1\n')
+        (root / 'Fix' / 'User.lean').write_text('import Fix.Base\ndef user := base + 1\n')
+        imports += ['Fix.Base', 'Fix.User']
     if arm == 'exit78':
         (root / 'Fix' / 'Exit78.lean').write_text(EXIT78)
         imports.append('Fix.Exit78')
@@ -87,8 +93,22 @@ def store_modules(store):
         if p.is_file():
             head = p.read_bytes()[:160]
             m = re.search(rb'Fix[\x00-\x1f]{1,16}([A-Za-z][A-Za-z0-9]*)', head)
-            names[str(p.relative_to(store))] = ('Fix.' + m.group(1).decode()) if m else None
+            names[str(p.relative_to(store))] = ('Fix.' + m.group(1).decode()) if m else ('Fix' if b'Fix' in head else None)
     return names
+
+
+def blob_runtimes(store, candidates):
+    """For each usage-store blob, the candidate runtime digests whose 32 bytes it holds (a trace records its runtime)."""
+    out = {}
+    for p in sorted(store.rglob('*')) if store.exists() else []:
+        if p.is_file():
+            data = p.read_bytes()
+            out[str(p.relative_to(store))] = sorted(c for c in candidates if c and bytes.fromhex(c) in data)
+    return out
+
+
+def decisions(path):
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()] if path.exists() else []
 
 
 def remote_lines(path):
@@ -103,7 +123,7 @@ def sha256(path):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument('--arm', required=True, choices=('baseline', 'injected', 'mixed', 'exit78'))
+    p.add_argument('--arm', required=True, choices=('baseline', 'injected', 'mixed', 'exit78', 'keep', 'inactive'))
     p.add_argument('--toolchain-dir', required=True, help='host Lean toolchain (bin/lake, bin/lean), same githash as the worker')
     p.add_argument('--tools', required=True, help='pinned reclient tool directory')
     p.add_argument('--launcher', required=True, help='lake-launch binary')
@@ -124,20 +144,23 @@ def main():
                'githash': subprocess.run([str(tc / 'bin' / 'lean'), '--githash'], capture_output=True,
                                          text=True).stdout.strip(), 'runs': {}}
 
-    def service_build(name, launcher):
-        root = out / name / 'project'
-        write_fixture(root, args.arm, nonce)
+    def service_build(name, launcher, root=None, cache=None, endpoint=None, fallback='fail'):
+        if root is None:
+            root = out / name / 'project'
+            write_fixture(root, args.arm, nonce)
+        cache = cache or out / name / 'lake-cache'
         env = {k: v for k, v in os.environ.items() if not k.startswith(('LAKE_', 'RBE_', 'LEAN_'))}
         env.update({
             'PATH': '%s:%s' % (tc / 'bin', os.environ.get('PATH', '/usr/bin:/bin')),
-            'LAKE_REMOTE_EXEC': args.endpoint, 'LAKE_REMOTE_EXEC_INSTANCE': args.instance,
+            'LAKE_REMOTE_EXEC': endpoint or args.endpoint, 'LAKE_REMOTE_EXEC_INSTANCE': args.instance,
             'LAKE_REMOTE_EXEC_TOOLCHAIN': args.remote_toolchain, 'LAKE_REMOTE_EXEC_SYSROOT': args.sysroot,
-            'LAKE_REMOTE_EXEC_FALLBACK': 'fail', 'LAKE_REMOTE_EXEC_TIMEOUT': '600',
+            'LAKE_REMOTE_EXEC_FALLBACK': fallback, 'LAKE_REMOTE_EXEC_TIMEOUT': '600',
             'LAKE_REMOTE_EXEC_RECLIENT_DIR': str(Path(args.tools).resolve()),
             'LAKE_REMOTE_EXEC_LAUNCHER': str(Path(launcher).resolve()),
             'LAKE_REMOTE_EXEC_RECLIENT_LOG_DIR': str(out / name / 'reclient'),
             'LAKE_REMOTE_EXEC_LOG': str(out / name / 'remote.jsonl'),
-            'LAKE_CACHE_DIR': str(out / name / 'lake-cache'), 'TMPDIR': str(out / name / 'tmp'),
+            'LAKE_CACHE_DIR': str(cache), 'TMPDIR': str(out / name / 'tmp'),
+            'LAKE_USAGE_DECISIONS': str(out / name / 'decisions.jsonl'),
         })
         (out / name / 'tmp').mkdir(parents=True)
         rc = run([str(tc / 'bin' / 'lake'), 'build', 'Fix'], root, env, out / name / 'build.log')
@@ -148,8 +171,10 @@ def main():
             rb = subprocess.run([str(tc / 'bin' / 'lean'), 'Read.lean'], cwd=root, capture_output=True, text=True,
                                 env={'PATH': env['PATH'], 'LEAN_PATH': str(lib)})
             rec['readback'] = (rb.stdout + rb.stderr).strip()
-        store = out / name / 'lake-cache' / 'usage'
+        store = cache / 'usage'
         rec['store'] = store_modules(store)
+        rec['decisions'] = decisions(out / name / 'decisions.jsonl')
+        rec['root'] = str(root)
         (out / name / 'record.json').write_text(json.dumps(rec, indent=1, sort_keys=True) + '\n')
         summary['runs'][name] = {k: rec[k] for k in ('exit', 'readback') if k in rec}
         return rec
@@ -165,6 +190,8 @@ def main():
         return {'exit': rc, 'oleans': {p.name: sha256(p) for p in sorted(lib.rglob('*.olean'))} if lib.exists() else {}}
 
     reasons, unknown, control = [], [], {'verdict': 'UNKNOWN'}
+    if args.arm in ('keep', 'inactive'):
+        return finish(summary, out, *(keep_arm if args.arm == 'keep' else inactive_arm)(args, out, tc, service_build))
     main_rec = service_build('service', args.launcher)
     probes = [l for l in main_rec['launches'] if l['target'] == 'lean-runtime-probe']
     compiles = [l for l in main_rec['launches'] if l['target'] not in ('lean-runtime-probe', 'verify Lean toolchain')]
@@ -251,6 +278,11 @@ def main():
         others = [n for n in main_rec['oleans'] if n.startswith('Leaf')]
         control = {'verdict': 'FIRED' if len(others) == 8 else 'BLIND', 'leafOleans': len(others),
                    'detail': "the build's other modules compiled remotely"}
+    return finish(summary, out, reasons, unknown, control)
+
+
+def finish(summary, out, reasons, unknown, control, extra=None):
+    summary.update(extra or {})
     summary['control'] = control
     if reasons:
         summary['verdict'] = 'FAIL'
@@ -260,9 +292,118 @@ def main():
         summary['verdict'] = 'PASS'
     summary['reasons'] = reasons + unknown
     (out / 'summary.json').write_text(json.dumps(summary, indent=1, sort_keys=True) + '\n')
-    print(json.dumps({k: summary[k] for k in ('arm', 'verdict', 'reasons', 'probes', 'compileLaunches')}, indent=1))
+    print(json.dumps({k: summary.get(k) for k in ('arm', 'verdict', 'reasons', 'probes', 'compileLaunches')}, indent=1))
     return 0 if summary['verdict'] == 'PASS' else 1
 
 
-if __name__ == '__main__':
-    sys.exit(main())
+def module_launches(rec, module):
+    return [l for l in rec['launches'] if l['target'] == module]
+
+
+def keep_arm(args, out, tc, service_build):
+    """Build, an unused edit to Fix.Base (a new theorem), build again in the same workspace: Fix.User is kept with no
+    compile request, its keep names the identity of its pinned compile, and its trace holds the pinned runtime.
+    Control: a third build after a used edit (`base` becomes an Int) must compile Fix.User again and keep nothing of it.
+    With --leaky-launcher, a fourth build with a launcher of other bytes must not keep it either (the identity binds
+    the launcher's SHA-256)."""
+    reasons, unknown = [], []
+    b1 = service_build('build1', args.launcher)
+    root, cache = Path(b1['root']), out / 'build1' / 'lake-cache'
+    user1 = module_launches(b1, 'Fix.User')
+    pins1 = sorted({l['requiredRuntime'] for l in user1 if l['requiredRuntime'] and l['exit'] == 0})
+    if b1['exit'] != 0 or not pins1:
+        unknown.append('build 1 did not compile Fix.User remotely under a pin (exit %s, launches %s)' %
+                       (b1['exit'], [(l['exit'], bool(l['requiredRuntime'])) for l in user1]))
+    d1 = [d for d in b1['decisions'] if d.get('module') == 'Fix.User' and d.get('record') == 'decision']
+    with open(root / 'Fix' / 'Base.lean', 'a') as f:
+        f.write('theorem s4rcUnused : True := trivial\n')
+    b2 = service_build('build2', args.launcher, root=root, cache=cache)
+    d2 = [d for d in b2['decisions'] if d.get('module') == 'Fix.User' and d.get('record') == 'decision']
+    leaf0 = [l for l in module_launches(b2, 'Fix.Base') if l['exit'] == 0]
+    extra = {'build1': {'exit': b1['exit'], 'userPins': pins1, 'userDecisions': d1},
+             'build2': {'exit': b2['exit'], 'userLaunches': len(module_launches(b2, 'Fix.User')),
+                        'baseLaunches': len(leaf0), 'userDecisions': d2,
+                        'userRemote': [r for r in b2['remote'] if r.get('target') == 'Fix.User']}}
+    if b2['exit'] != 0:
+        reasons.append('build 2 failed (exit %s)' % b2['exit'])
+    if not leaf0:
+        unknown.append('build 2 did not compile the edited Fix.Base, so the edit did not reach the build')
+    if module_launches(b2, 'Fix.User'):
+        reasons.append('build 2 sent a compile request for Fix.User, which an unused edit must not need')
+    keep = [d for d in d2 if d.get('verdict') == 'keep']
+    if not keep:
+        reasons.append('build 2 recorded no keep for Fix.User: %s' % d2)
+    elif d1 and keep[0].get('identity') != d1[-1].get('identity'):
+        reasons.append('the keep names identity %s, not the identity %s of the pinned compile in build 1' %
+                       (keep[0].get('identity'), d1[-1].get('identity')))
+    elif not d1:
+        unknown.append('build 1 recorded no decision for Fix.User, so the kept identity cannot be compared')
+    traces = [p for p in (root / '.lake').rglob('User*') if p.is_file() and p.suffix in ('.qtrace', '.trace')]
+    held = sorted({c[:8] for t in traces for c in pins1 if bytes.fromhex(c) in t.read_bytes()})
+    extra['build2']['userTraces'] = [str(t.relative_to(root)) for t in traces]
+    extra['build2']['tracePins'] = held
+    if pins1 and not held:
+        reasons.append("no trace of Fix.User holds build 1's pinned runtime %s" % pins1[0][:8])
+    base_src = root / 'Fix' / 'Base.lean'
+    base_src.write_text(base_src.read_text().replace('def base : Nat := 1', 'def base : Int := 1', 1))
+    b3 = service_build('build3-used-edit', args.launcher, root=root, cache=cache)
+    user3 = [l for l in module_launches(b3, 'Fix.User') if l['exit'] == 0]
+    d3 = [d for d in b3['decisions'] if d.get('module') == 'Fix.User' and d.get('record') == 'decision']
+    extra['build3'] = {'exit': b3['exit'], 'userLaunches': len(user3), 'userDecisions': d3}
+    fired = bool(user3) and not any(d.get('verdict') == 'keep' for d in d3)
+    control = {'verdict': 'FIRED' if fired else 'BLIND',
+               'detail': "after a used edit (base's type), Fix.User was compiled again and not kept"}
+    if args.leaky_launcher:
+        b4 = service_build('build4-other-launcher', args.leaky_launcher, root=root, cache=cache)
+        user4 = [l for l in module_launches(b4, 'Fix.User') if l['exit'] == 0]
+        d4 = [d for d in b4['decisions'] if d.get('module') == 'Fix.User' and d.get('record') == 'decision']
+        extra['build4'] = {'exit': b4['exit'], 'userLaunches': len(user4), 'userDecisions': d4}
+        if any(d.get('verdict') == 'keep' for d in d4) or not user4:
+            reasons.append('with a launcher of other bytes Fix.User was kept or not compiled: the keep does not bind '
+                           'the launcher')
+    return reasons, unknown, control, extra
+
+
+def inactive_arm(args, out, tc, service_build):
+    """An inactive session: the service does not answer at the start (a closed port) and LAKE_REMOTE_EXEC_FALLBACK is
+    `fail`. Every module that needs a compile fails; no compile goes through reclient; nothing is recorded, so the usage
+    store holds no blob for any module. Control: the same check on a copy of that store with one planted pinless record
+    must report it."""
+    import socket
+    reasons, unknown = [], []
+    with socket.socket() as s_:
+        s_.bind(('127.0.0.1', 0))
+        dead = 'grpc://127.0.0.1:%d' % s_.getsockname()[1]
+    ina = service_build('inactive', args.launcher, endpoint=dead, fallback='fail')
+    compiles = [l for l in ina['launches'] if l['target'] not in ('lean-runtime-probe', 'verify Lean toolchain')]
+    store = out / 'inactive' / 'lake-cache' / 'usage'
+    extra = {'endpoint': dead, 'inactive': {'exit': ina['exit'], 'compileLaunches': len(compiles),
+                                            'remote': sorted({(r.get('result'), r.get('code')) for r in ina['remote']}),
+                                            'stored': ina['store']}}
+    if ina['exit'] == 0:
+        reasons.append('the build succeeded with the service not answering and the fallback `fail`')
+    if compiles:
+        reasons.append('%d compiles went through reclient with the session inactive' % len(compiles))
+    recorded = recorded_modules(store)
+    if recorded:
+        reasons.append('the usage store holds records with the session inactive: %s' % recorded)
+    if not ina['remote']:
+        unknown.append('Lake wrote no module line, so the build did not reach the service path')
+    # Control: one pinless record (a trace head naming Fix.Leaf0, as a store blob begins) planted into a copy of the
+    # inactive store must be reported by the same check.
+    planted = out / 'planted-store' / 'usage'
+    if store.exists():
+        shutil.copytree(store, planted)
+    blob = planted / 'v1' / 'cas' / ('0' * 64)
+    blob.parent.mkdir(parents=True, exist_ok=True)
+    blob.write_bytes(b'QTRC\x02\x9e' + b'\x00' * 10 + b'Fix' + b'\x00' * 7 + b'\x05Leaf0' + b'\x00' * 64)
+    caught = recorded_modules(planted)
+    extra['planted'] = {'blob': str(blob.relative_to(out)), 'reported': caught}
+    control = {'verdict': 'FIRED' if 'Fix.Leaf0' in caught else 'BLIND',
+               'detail': 'a planted pinless record of Fix.Leaf0 in a copy of the store is reported'}
+    return reasons, unknown, control, extra
+
+
+def recorded_modules(store):
+    """The modules the usage store holds a record of (every blob counts; an unnamed one as '?')."""
+    return sorted({m or '?' for m in store_modules(store).values()})

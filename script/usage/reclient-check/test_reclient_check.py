@@ -250,6 +250,98 @@ class AcReadTest(unittest.TestCase):
             server.stop(0)
 
 
+class Phase2ArmTest(unittest.TestCase):
+    """phase2.py's keep and inactive arms judged on scripted builds (no Lake), each with the fault its control and
+    checks must catch."""
+
+    R = 'ba' * 32
+
+    def setUp(self):
+        import phase2
+        self.phase2 = phase2
+        self.tmp = Path(tempfile.mkdtemp(prefix='p2-test.'))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def keep_builds(self, user_in_b2=False, kept=True, b3_kept=False, trace_pin=True):
+        R = self.R
+        out = self.tmp / 'keep'
+        root = out / 'build1' / 'project'
+
+        def fake(name, launcher, root=root, cache=None, endpoint=None, fallback='fail'):
+            r = root
+            (r / 'Fix').mkdir(parents=True, exist_ok=True)
+            (r / 'Fix' / 'Base.lean').touch()
+            (r / '.lake').mkdir(exist_ok=True)
+            (r / '.lake' / 'User.qtrace').write_bytes(b'QTRC' + (bytes.fromhex(R) if trace_pin else b'\0' * 32))
+            launch = lambda m, rt=R, e=0: {'target': m, 'exit': e, 'requiredRuntime': rt}
+            ident = {'module': 'Fix.User', 'record': 'decision', 'identity': 'I1'}
+            if name == 'build1':
+                return {'exit': 0, 'root': str(r), 'launches': [launch('Fix.Base'), launch('Fix.User')],
+                        'decisions': [dict(ident, verdict='compile')], 'remote': []}
+            if name == 'build2':
+                return {'exit': 0, 'root': str(r), 'launches': [launch('Fix.Base')] + ([launch('Fix.User')] if user_in_b2 else []),
+                        'decisions': [dict(ident, verdict='keep' if kept else 'compile')], 'remote': []}
+            return {'exit': 0, 'root': str(r), 'launches': [launch('Fix.Base')] + ([] if b3_kept else [launch('Fix.User')]),
+                    'decisions': [dict(ident, identity='I3', verdict='keep' if b3_kept else 'compile')], 'remote': []}
+
+        args = type('A', (), {'launcher': 'L', 'leaky_launcher': None})()
+        return self.phase2.keep_arm(args, out, Path('/nonexistent'), fake)
+
+    def test_keep_passes_on_a_keep(self):
+        reasons, unknown, control, _ = self.keep_builds()
+        self.assertEqual((reasons, unknown, control['verdict']), ([], [], 'FIRED'))
+
+    def test_keep_fails_when_the_module_is_sent_again(self):
+        reasons, _, _, _ = self.keep_builds(user_in_b2=True)
+        self.assertTrue(any('sent a compile request' in r for r in reasons), reasons)
+
+    def test_keep_fails_without_a_keep_record(self):
+        reasons, _, _, _ = self.keep_builds(kept=False)
+        self.assertTrue(any('no keep' in r for r in reasons), reasons)
+
+    def test_keep_fails_when_the_trace_lacks_the_pin(self):
+        reasons, _, _, _ = self.keep_builds(trace_pin=False)
+        self.assertTrue(any('pinned runtime' in r for r in reasons), reasons)
+
+    def test_keep_control_blind_when_a_used_edit_is_kept(self):
+        _, _, control, _ = self.keep_builds(b3_kept=True)
+        self.assertEqual(control['verdict'], 'BLIND')
+
+    def inactive(self, exit_=1, launches=(), stored=False):
+        out = self.tmp / 'inactive'
+
+        def fake(name, launcher, root=None, cache=None, endpoint=None, fallback='fail'):
+            self.assertEqual(fallback, 'fail')
+            store = out / name / 'lake-cache' / 'usage' / 'v1' / 'cas'
+            store.mkdir(parents=True, exist_ok=True)
+            if stored:
+                (store / ('1' * 64)).write_bytes(b'QTRC' + b'\0' * 8 + b'Fix' + b'\0' * 7 + b'\x05Leaf3')
+            return {'exit': exit_, 'launches': [{'target': t, 'exit': 0, 'requiredRuntime': None} for t in launches],
+                    'remote': [{'result': 'error', 'code': 'unavailable'}],
+                    'store': self.phase2.store_modules(out / name / 'lake-cache' / 'usage')}
+
+        args = type('A', (), {'launcher': 'L'})()
+        return self.phase2.inactive_arm(args, out, Path('/nonexistent'), fake)
+
+    def test_inactive_passes_when_nothing_is_recorded(self):
+        reasons, unknown, control, _ = self.inactive()
+        self.assertEqual((reasons, unknown, control['verdict']), ([], [], 'FIRED'))
+
+    def test_inactive_fails_on_a_recorded_module(self):
+        reasons, _, _, _ = self.inactive(stored=True)
+        self.assertTrue(any('holds records' in r for r in reasons), reasons)
+
+    def test_inactive_fails_on_a_reclient_compile(self):
+        reasons, _, _, _ = self.inactive(launches=['Fix.Leaf0'])
+        self.assertTrue(any('went through reclient' in r for r in reasons), reasons)
+
+    def test_inactive_fails_on_success(self):
+        reasons, _, _, _ = self.inactive(exit_=0)
+        self.assertTrue(any('succeeded' in r for r in reasons), reasons)
+
+
 class UnitTest(unittest.TestCase):
     def test_compare_env_reports_a_planted_variable(self):
         c = rc.compare_env([['A', '1'], ['P', 'x']], [['A', '1']])
