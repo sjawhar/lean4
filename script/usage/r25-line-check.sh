@@ -102,8 +102,15 @@ def parse_members(notes):
     return members
 
 
+def slices(rev, d):
+    """The slice tests `d/<name>/test.sh` of the test directory `d` at `rev` (a test that runs as several slices)."""
+    out = git('ls-tree', '--name-only', f'{rev}:{TESTS}/{d}', check=False).stdout.split()
+    return sorted(f'{d}/{s}' for s in out if has_path(rev, f'{TESTS}/{d}/{s}/test.sh'))
+
+
 def test_dirs(rev, files):
-    """The tests (directories of tests/lake/tests with a test.sh at `rev`) that `files` lie in."""
+    """The tests (directories of tests/lake/tests with a test.sh at `rev`) that `files` lie in. A file of a directory
+    that has no test.sh of its own but slices (`sN/test.sh`) belongs to every slice."""
     dirs = set()
     for f in files:
         if not f.startswith(TESTS + '/'):
@@ -113,10 +120,11 @@ def test_dirs(rev, files):
         for n in range(len(parts), 0, -1):
             d = '/'.join(parts[:n])
             if has_path(rev, f'{TESTS}/{d}/test.sh'):
-                found = d
+                found = [d]
                 break
-        if found:
-            dirs.add(found)
+        if not found and parts:
+            found = slices(rev, parts[0])
+        dirs.update(found or [])
     return dirs
 
 
