@@ -373,7 +373,7 @@ extern "C" LEAN_EXPORT obj_res lean_toolchain_manifest_exact(b_obj_arg manifest,
         auto it = wanted.find(p);
         if (it != wanted.end())
             for (size_t i : it->second) {
-                found[i] = x;
+                found[i] = a;
                 hit[i] = true;
             }
     }
