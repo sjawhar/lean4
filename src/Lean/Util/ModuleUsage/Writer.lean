@@ -734,11 +734,21 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     | .error e => io := io.push s!"no toolchain manifest: {e}"
   tq ← lap "outside" tq
   let mut table : Array (Question × Digest) := #[]
+  let mut ansKind : Std.HashMap String (Nat × Nat) := {}
   for q in questions do
-    let (d, qio) := c.answer q inputs.githash specs
+    let a0 ← IO.monoNanosNow
+    let (d, qio) ← IO.lazyPure fun _ => c.answer q inputs.githash specs
+    let a1 ← IO.monoNanosNow
+    let key := match q.kind with
+      | .entry | .scope | .modEntries | .whole => s!"{repr q.kind} {q.names[0]?.getD .anonymous}"
+      | _ => s!"{repr q.kind}"
+    ansKind := ansKind.alter key fun v? => let (t, n) := v?.getD (0, 0); some (t + (a1 - a0), n + 1)
     io := io ++ qio
     table := table.push (q, Answer.mixOutside d outside?)
-  tq ← lap "answers" tq
+  tq ← lap s!"answers ({questions.size} questions)" tq
+  if qp then
+    for (k, (t, n)) in (ansKind.toArray.qsort fun a b => a.2.1 > b.2.1).toList.take 12 do
+      IO.eprintln s!"QREC     answer {k}: {t / 1000000} ms over {n} questions"
   let ids : Std.HashMap Question Nat := questions.zipIdx.foldl (fun m (q, i) => m.insert q i) {}
   let mut byAttribution : Std.HashMap Attribution (Array Nat) := {}
   for (q, as) in byQuestion.toArray do

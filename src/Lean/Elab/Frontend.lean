@@ -626,20 +626,30 @@ def runFrontend
         -- the sweep binds what mapped since the last load, so it runs after every other output
         let runtimeSweepOk ← ModuleUsage.runtimeSweepOk
         let t ← lap "runtimeSweepOk" t
-        ModuleUsage.writeTrace env snapshot (cmdRecords.map ModuleUsage.commandInfoOf) {
-          identity, githash := Lean.githash, runtimeDigest? := ← ModuleUsage.runtimeDigest?, runtimeSweepOk
+        let infos := cmdRecords.map ModuleUsage.commandInfoOf
+        let t ← lap s!"commandInfoOf ({infos.size} commands)" t
+        let toolchainModules ← toolchainModulesOf env setup?
+        let runtimeDigest? ← ModuleUsage.runtimeDigest?
+        let t ← lap "toolchainModulesOf and runtimeDigest?" t
+        ModuleUsage.writeTrace env snapshot infos {
+          identity, githash := Lean.githash, runtimeDigest?, runtimeSweepOk
           incrLoaded := incrLoadFileName?.isSome
           serverImports := Elab.inServer.get headerOpts, recorderHeapFailure := heapFailure, sealedReaders
           cmdUsed, cmdEnvs := cmdRecords.map (·.startState.env), outputNames
-          toolchainModules := ← toolchainModulesOf env setup? } path
+          toolchainModules } path
         lap s!"writeTrace ({cmdRecords.size} commands, {snapshot.reads.size} reads)" t
       else pure t
-      if let (some path, some c) := (qcontribFileName?, contrib?) then
+      let t ← if let (some path, some c) := (qcontribFileName?, contrib?) then
         let outputs ← outputBinding env.header.isModule oleanFileName writeIR
-        IO.FS.writeBinFile path { c.rebind outputs with sealedRead := !sealedReaders.isEmpty, sealedReaders }.encode
-        discard <| lap "contribution" t
+        let t ← lap "contribution: outputBinding" t
+        let bytes ← IO.lazyPure fun _ => { c.rebind outputs with sealedRead := !sealedReaders.isEmpty, sealedReaders }.encode
+        let t ← lap s!"contribution: rebind and encode ({bytes.size} bytes)" t
+        IO.FS.writeBinFile path bytes
+        lap "contribution: write" t
+      else pure t
       if let some path := qtimesFileName? then
         writeCommandTimes path
+        discard <| lap "qtimes" t
 
   -- no point in freeing the snapshot graph and all referenced data this close to process exit
   Runtime.forget snaps

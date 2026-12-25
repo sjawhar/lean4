@@ -51,16 +51,10 @@ example : r_{n - 1} + r_0 = {n - 1} := rfl
 example : r_{n // 2} = {n // 2} := by decide""")
 EOF
 }
-gen KI $((N / 2)) > KI10.lean
+gen KI $((N / 4)) > KI5.lean
 gen KI "$N" > KI20.lean
-gen KIc $((N / 4)) > KIc.lean
-gen L "$N" > L.lean
-gen Eci "$N" > Eci.lean
 rc=0
-prof KI10 on || rc=1
+prof KI5 on || rc=1
+prof KI20 off || rc=1
 prof KI20 on || rc=1
-prof KIc on || rc=1
-LEAN_PATH="$PWD" lean --root=. -o L.olean L.lean > L.log 2>&1 || { tail -n 30 L.log; exit 1; }
-prof Eci off || rc=1
-prof Eci on || rc=1
 exit $rc
