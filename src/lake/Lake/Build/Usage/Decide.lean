@@ -87,8 +87,6 @@ public def DecideFiles.disk : DecideFiles where
 def candidateFailure (t : Trace) (answer : Question → Answer) (io : IoResult) : Option Reason :=
   if let some (flag, detail) := t.flags[0]? then
     some {rule := .uncacheable flag, detail}
-  else if let some (q, why) := firstAmbiguous t answer then
-    some {rule := .ambiguousDeclarer, question? := some q, detail := why}
   else if let some (q, old, new) := firstChanged t answer then
     some {rule := .question, question? := some q, old? := some old, new? := some new, provider? := new.provider?}
   else match io with
@@ -466,8 +464,7 @@ public def decide (admission : Except (FilePath × String) Admission) (spec : Co
   let mut ios : Std.HashMap String IoResult := {}
   for (cand?, _) in cands do
     let some cand := cand? | continue
-    if cand.trace.flags.isEmpty && (firstAmbiguous cand.trace answer).isNone &&
-        (firstChanged cand.trace answer).isNone then
+    if cand.trace.flags.isEmpty && (firstChanged cand.trace answer).isNone then
       ios := ios.insert cand.name.hex (← observe files roots cand)
   let io : IoCheck := fun n => ios.getD n.hex (.changed n.hex "not observed")
   let valid := cands.filterMap (·.1) |>.map fun c => (c.name, c.entry, c.trace)
