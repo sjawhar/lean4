@@ -3283,10 +3283,7 @@ public def Module.recompileInto (mod : Module) (dir : FilePath) :
       bc? := finals.bc?.map place}
     IO.FS.createDirAll dir
     let srcName := mod.sourceName presetup.srcFile
-    let usageArgs := match (← mod.usageSpec presetup setup).toOption with
-      | some spec => #[s!"--qtrace={place mod.qtraceFile}", s!"--qcontrib={place mod.qcontribFile}",
-          s!"--qtimes={place mod.qtimesFile}", s!"--qtrace-identity={(Lake.Usage.compileIdentity spec).hex}"]
-      | none => #[]
+    let usageArgs : Array String := #[]
     withJobBuildSlot do
       compileLeanModule srcName srcName setup (dir / "setup.json") outputs
         (mod.weakLeanArgs ++ mod.leanArgs ++ usageArgs) (← getLeanPath) (← getLean) (takeSlot := false)
@@ -3414,7 +3411,6 @@ def Module.buildLean
       let args := mod.weakLeanArgs ++ mod.leanArgs
       -- The compile's dependency file (`Lean.ReadRecord`)
       let leanReads := stage / "reads.lean.json"
-      let args := args.push s!"--reads={leanReads}"
       -- The source's name is `Core.Context.fileName` and part of the key (`Module.sourceName`)
       let relSrcFile := mod.sourceName presetup.srcFile
       let setup ← setup?.getDM (mkModuleSetup mod presetup)
@@ -3423,10 +3419,6 @@ def Module.buildLean
       let spec? ← match spec? with
         | some spec => pure (some spec)
         | none => pure (← mod.usageSpec presetup setup).toOption
-      let args := match spec? with
-        | some spec => args ++ #[s!"--qtrace={staged mod.qtraceFile}", s!"--qcontrib={staged mod.qcontribFile}",
-            s!"--qtimes={staged mod.qtimesFile}", s!"--qtrace-identity={(Lake.Usage.compileIdentity spec).hex}"]
-        | none => args
       let finals := mod.mkArtifacts presetup.srcFile presetup.isModule
       let outputPaths : ModuleArtifacts := {finals with
         olean? := finals.olean?.map staged, oleanServer? := finals.oleanServer?.map staged
