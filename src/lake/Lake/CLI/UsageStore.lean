@@ -221,7 +221,8 @@ def recordChecks (spec : CompileSpec) (dir workspace : FilePath) : IO (Except St
     | .error (.noFileOrDirectory ..) => pure {}
     | .error e => return .error s!"{dir / "handed.json"}: {e}"
   let notRaw := handed.outputs ++ handed.sources ++ handed.imports
-  let byPath := (handed.handed.filter (!notRaw.contains ·)).map fun rel => (rel, FilePath.mk cwd / rel)
+  let byPath : Array (String × FilePath) :=
+    (handed.handed.filter (!notRaw.contains ·)).map fun (rel : String) => (rel, FilePath.mk cwd / rel)
   let unfixedEnv : Std.HashSet String :=
     if spec.env.any (·.1 == "PATH") then {} else ({} : Std.HashSet String).insert "PATH"
   let sr ← ModuleReads.ofServiceRecordWith file handed.handed handed.imports handed.outputs
