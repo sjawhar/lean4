@@ -121,6 +121,34 @@ native_promote() (
 )
 row r3-native-promote-refetch-lost native_promote
 
+native_replay_identity() (
+  local mode=$1 name="r4-native-replay-$1" tree="$W/r4-native-replay-$1" o
+  local verify="$HERE/native_identity_check.py"
+  export FAKE_CAS="$W/$name-cas" LAKE_REMOTE_EXEC_LAZY=0 LAKE_REMOTE_EXEC_CC="$(command -v cc)"
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  if command -v ld.lld > /dev/null; then
+    export LAKE_REMOTE_EXEC_PATH="$(dirname "$(command -v ld.lld)"):/usr/bin:/bin"
+  fi
+  new_chain "$name"
+  remote_build "$name-seed" "$tree" +T.A:c.o.export
+  remote_build "$name-warm" "$tree" +T.A:c.o.export
+  test_cmd_eq '' lazy_check runs "$W/$name-warm.requests" CCompile
+  o=$(file_digest "$tree/.lake/build/ir/T/A.c.o.export")
+  test_exp "$o" != missing
+  "$PYTHON" "$verify" snapshot "$tree" "$LAKE_CACHE_DIR" > "$W/$name.before.json"
+  REVIEW_NATIVE_REPLAY=$mode FAKE_DROP_ONCE="$o" LAKE_REMOTE_EXEC_FALLBACK=fail \
+    run_status "$name-build" remote_build "$name-build" "$tree" +T.A:dynlib
+  test_exp -f "$FAKE_CAS.dropped-${o%/*}"
+  if [ "$mode" = flip ]; then
+    test_exp -f "$FAKE_CAS.native-identity-A"
+  fi
+  "$PYTHON" "$verify" snapshot "$tree" "$LAKE_CACHE_DIR" > "$W/$name.after.json"
+  test_cmd "$PYTHON" "$verify" check "$mode" "${REVIEW_NATIVE_EXPECT:-reject}" "$tree" "$W/$name.before.json" \
+    "$W/$name.after.json" "$W/$name-build.requests" "$W/$name-build.out" "$(status_of "$name-build")"
+)
+row r4-native-replay-same native_replay_identity same
+row r4-native-replay-flip native_replay_identity flip
+
 cutoff_decision() (
   local name=r3-cutoff-decision-lost tree=$W/r3-cutoff-decision-lost b
   export FAKE_CAS="$W/$name-cas" LAKE_REMOTE_EXEC_LAZY=1 LAKE_USAGE_CUTOFF=1
