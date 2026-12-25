@@ -13,6 +13,9 @@ import Init.Data.Random
 import Lake.Util.IO
 import Init.Data.String.Legacy
 import Init.While
+import Lake.Build.Usage.Decide
+import Lean.Util.ModuleUsage.Contrib
+import Lean.Util.ModuleUsage.Trace
 
 /-!
 # The audits and the control's writes
@@ -59,14 +62,14 @@ public def seedOfDigest (d : Sha256) : Nat :=
     acc * 16 + if c.isDigit then c.toNat - '0'.toNat else c.toNat - 'a'.toNat + 10
 
 /--
-One sampled kept module as the build gathered it (`auditSamplePlan`): the keep its trace names, its keep's decision
-record (`keepRecord?`, from a build's decision records, else the file `Module.keepRecordFile`), and its compile
-(`Module.compilePlan`), or why the build could not gather it (a job failed: in a build that builds nothing, one whose
-inputs are not up to date).
+One sampled kept module as the build gathered it (`auditSamplePlan`): the keep its trace names now (`keep?`, only
+without a build's decision records), its keep's decision record (`keepRecord?`, from a build's decision records, else
+the file `Module.keepRecordFile`), and its compile (`Module.compilePlan`), or why the build could not gather it (a job
+failed: in a build that builds nothing, one whose inputs are not up to date).
 -/
 public structure SamplePick where
   module : Name
-  keep : UsageKeep
+  keep? : Option UsageKeep
   keepFile : FilePath
   keepRecord? : Option Json
   plan : Except String CompilePlan
@@ -87,10 +90,11 @@ public def keepsOfDecisions (text : String) : NameMap Json :=
     | .error _ => m
 
 /--
-The number of the workspace's kept modules, and `n` of them chosen by `seed` (`sampleOf`), each with its compile plan.
-Given a build's keeps (`only?`, `keepsOfDecisions`), only those of them whose trace a keep still wrote are kept modules,
-each with its record from there. Run by `Workspace.tryNoBuild`, it builds nothing: a module whose compile would need a
-build first gets the reason.
+The number of kept modules, and `n` of them chosen by `seed` (`sampleOf`), each with its compile plan. Given a build's
+keeps (`only?`, `keepsOfDecisions`), the kept modules are the workspace's modules that build kept, each with its record
+from there, whatever their traces say now (a later build may have compiled one again); else those whose trace a keep
+wrote. Run by `Workspace.tryNoBuild`, it builds nothing: a module whose compile would need a build first gets the
+reason.
 -/
 public def auditSamplePlan (n seed : Nat) (only? : Option (NameMap Json) := none) :
     FetchM (Job (Nat × Array SamplePick)) := do
@@ -99,11 +103,12 @@ public def auditSamplePlan (n seed : Nat) (only? : Option (NameMap Json) := none
     for lib in pkg.leanLibs do
       for m in (← (← lib.modules.fetch).await) do
         unless mods.any (·.name == m.name) do mods := mods.push m
-  if let some only := only? then mods := mods.filter (only.contains ·.name)
-  let kept ← keptModules mods
-  let jobs ← (sampleOf kept n seed).mapM fun (mod, keep) => do
+  let kept : Array (Module × Option UsageKeep) ← match only? with
+    | some only => pure <| (mods.filter (only.contains ·.name)).map (·, none)
+    | none => do return (← keptModules mods).map fun (m, k) => (m, some k)
+  let jobs ← (sampleOf kept n seed).mapM fun (mod, keep?) => do
     let pick (plan : Except String CompilePlan) : SamplePick :=
-      {module := mod.name, keep, keepFile := mod.keepRecordFile, keepRecord? := only?.bind (·.find? mod.name)
+      {module := mod.name, keep?, keepFile := mod.keepRecordFile, keepRecord? := only?.bind (·.find? mod.name)
        plan}
     let stale := "its compile cannot be gathered without building: an input is not up to date"
     return (← mod.compilePlan).mapResult (sync := true) fun
@@ -535,41 +540,71 @@ public def lockVisible (probe : FilePath) : IO Bool := do
 public def yieldsTo : String :=
   "a lake build of this workspace in this process ID namespace (its flock of .lake/build.lock, as /proc/locks lists it)"
 
-/-- `src` at `dst`, its parents created: a hard link, else a copy. Either keeps the bytes `src` has now, also when a
-build later replaces `src` (a build publishes an output by renaming a new file into place, which a link does not
-follow). -/
-def linkOrCopy (src dst : FilePath) : IO Unit := do
+/--
+`src` at `dst`, its parents created, as the bytes read from `src` once: they are hashed and those same bytes are written,
+so an edit of `src` after the read does not reach the copy, and the copy is exactly the bytes checked. When `want?`
+names a SHA-256 (hex) the bytes must have it; else, or when `src` is gone, why not.
+-/
+def stageChecked (src dst : FilePath) (want? : Option String) : IO (Except String ByteArray) := do
+  let bytes ← match ← (IO.FS.readBinFile src).toBaseIO with
+    | .ok b => pure b
+    | .error _ => return .error s!"{src} is gone"
+  if let some w := want? then
+    unless (sha256Bytes bytes).hex == w do
+      return .error s!"{src} is not the file its keep was decided on"
   createParentDirs dst
-  removeFileIfExists dst
-  match ← (IO.FS.hardLink src dst).toBaseIO with
-  | .ok () => pure ()
-  | .error _ => IO.FS.writeBinFile dst (← IO.FS.readBinFile src)
+  IO.FS.writeBinFile dst bytes
+  return .ok bytes
+
+/-- The parts of `ImportArtifacts.toArrays`, by position: `#[#[olean, oleanServer?, oleanPrivate?], #[irSig, ir?]]`. -/
+def importPartNames : Array (Array String) := #[#["olean", "olean.server", "olean.private"], #["ir.sig", "ir"]]
+
+/-- Test hook, which only waits: with `LAKE_TEST_HOLD_STAGE`, the staging of a module whose `<dir>/<module>.hold`
+exists writes `<dir>/<module>.staging` after its imports and before its source, and waits until the hold file is
+gone. -/
+def holdStage (m : Name) : IO Unit := do
+  let some dir := (← IO.getEnv "LAKE_TEST_HOLD_STAGE").map FilePath.mk | return
+  let hold := dir / s!"{m}.hold"
+  unless ← hold.pathExists do return
+  IO.FS.writeFile (dir / s!"{m}.staging") ""
+  while (← hold.pathExists) do IO.sleep 50
 
 /--
-The inputs of `plan` copied under `dir` (`linkOrCopy`), and its setup naming the copies: its source, at the path the
-compile names it by, under `dir / "src"`, and each import's files of the workspace (each `importArts` entry that is not
-the toolchain's) under `dir / "imports" / <module>`. An error when the copy of the source, or of an import's contribution
-record, is not the one `spec` names: that input changed after the build gathered the plan.
+The inputs of `plan` staged under `dir` (`stageChecked`), each checked against `spec`, the COMPILE.json its keep was
+decided on, and its setup naming the copies: each import's files of the workspace (each `importArts` entry that is not
+the toolchain's) under `dir / "imports" / <module>`, its contribution record against `spec.contribDigests` and each
+part against that record's output binding; then its source, at the path the compile names it by, under `dir / "src"`,
+against `spec.source`. An error, the module stale, when an input is gone or is not the one `spec` names.
 -/
 def snapshotInputs (plan : CompilePlan) (spec : CompileSpec) (dir : FilePath) : IO (Except String ModuleSetup) := do
-  let src := dir / "src" / plan.srcName
-  linkOrCopy plan.srcFile src
-  unless (← sha256File src) == spec.source.sha256 do
-    return .error s!"its source {plan.srcFile} changed after the build gathered its compile"
   let mut arts := plan.setup.importArts
   for (n, a) in plan.setup.importArts.toList do
     if a.origin? matches some .toolchain then continue
     let base := dir / "imports" / n.toString
-    let place (f : FilePath) : IO FilePath := do
-      let g := base / (f.fileName.getD f.toString)
-      linkOrCopy f g
-      return g
-    let toArrays ← a.toArrays.mapM (·.mapM place)
-    let contrib? ← a.contrib?.mapM place
-    if let (some c, some d) := (contrib?, spec.contribDigests.find? n) then
-      unless (← sha256File c) == d do
-        return .error s!"the contribution record of its import {n} changed after the build gathered its compile"
-    arts := arts.insert n {a with toArrays, contrib?}
+    let place (f : FilePath) : FilePath := base / (f.fileName.getD f.toString)
+    let some c := a.contrib? | return .error s!"its import {n} names no contribution record"
+    let some d := spec.contribDigests.find? n
+      | return .error s!"its COMPILE.json binds no contribution record of its import {n}"
+    let bytes ← match ← stageChecked c (place c) (some d.hex) with
+      | .ok b => pure b
+      | .error why => return .error why
+    let .ok contrib := Lean.ModuleUsage.Contrib.decode? bytes
+      | return .error s!"the contribution record of its import {n} does not decode"
+    let mut toArrays := #[]
+    for (row, i) in a.toArrays.zipIdx do
+      let names := importPartNames[i]?.getD #[]
+      let mut placed := #[]
+      for (f, j) in row.zipIdx do
+        let part := names[j]?.getD f.toString
+        let some want := boundOutput? contrib part
+          | return .error s!"the contribution record of its import {n} binds no {part}"
+        if let .error why ← stageChecked f (place f) (some want) then return .error why
+        placed := placed.push (place f)
+      toArrays := toArrays.push placed
+    arts := arts.insert n {a with toArrays, contrib? := some (place c)}
+  holdStage plan.module
+  if let .error why ← stageChecked plan.srcFile (dir / "src" / plan.srcName) (some spec.source.sha256.hex) then
+    return .error why
   return .ok {plan.setup with importArts := arts}
 
 /--
@@ -631,7 +666,10 @@ public inductive SampleOutcome where
   | nondeterministic (parts : Array String)
   /-- Nothing to compare, as `why` says. -/
   | notComparable (why : String)
-  /-- A build of the workspace started, or an input changed, while the audit ran: it stopped, as `why` says. -/
+  /-- An input of the compile its keep was decided on changed or is gone, as `why` says: neither a difference nor a
+  pass. -/
+  | stale (why : String)
+  /-- A build of the workspace started while the audit ran: it stopped, as `why` says. -/
   | interrupted (why : String)
 
 public def SampleOutcome.verdict : SampleOutcome → String
@@ -639,6 +677,7 @@ public def SampleOutcome.verdict : SampleOutcome → String
   | .confirmed _ => "confirmed"
   | .nondeterministic _ => "nondeterministic"
   | .notComparable _ => "notComparable"
+  | .stale _ => "stale"
   | .interrupted _ => "interrupted"
 
 public def SampleOutcome.detail : SampleOutcome → Json
@@ -646,6 +685,7 @@ public def SampleOutcome.detail : SampleOutcome → Json
   | .confirmed ps => Lean.toJson ps
   | .nondeterministic ps => Lean.toJson ps
   | .notComparable why => .str why
+  | .stale why => .str why
   | .interrupted why => .str why
 
 /-- One sampled module's audit: its outcome, its keep's decision record (DECISION.json, as the keep wrote it), and each
@@ -668,13 +708,16 @@ public def SampledModule.toJson (m : SampledModule) : Json :=
       (p, Json.mkObj [("kept", digestJson k), ("fresh", .arr (fs.map digestJson))]))]
 
 /--
-The audit of one sampled module (`auditSampled`). Its keep's record (`SamplePick.keepRecord?`, else the file
-`SamplePick.keepFile`) must be of the keep its trace names, its compile as the build gathered it must have the identity
-that keep was decided for, and the keep's entry is read from `store`. Then the compile runs from copies of its inputs
-(`snapshotInputs`, `runPlan`) into `dir / "1"`, and each part it makes (`lakeAuditedParts`) is compared with the
-entry's. A difference is compiled twice more from clean, into `dir / "2"` and `dir / "3"`: confirmed when those two
-agree with each other and differ from the entry, nondeterministic otherwise. Interrupted when `yield?` says a build of
-the workspace started.
+The audit of one sampled module (`auditSampled`), bound to the build that kept it. Its keep's record
+(`SamplePick.keepRecord?`, from that build's decision records, else the file `SamplePick.keepFile`) names the store
+entry it kept and the SHA-256 of the COMPILE.json it was decided on (`DecisionRecord.compile`). The module's COMPILE.json
+is computed again (`SamplePick.plan`); it is stale unless that is the same COMPILE.json, and unless each input staged
+under `dir / "inputs"` is the file that COMPILE.json names (`snapshotInputs`). The compile then runs from those copies
+(`runPlan`) into `dir / "1"`, and each part it makes (`lakeAuditedParts`) is compared with the kept entry's blobs, never
+with the files at the module's output paths. A difference is compiled twice more from clean from the same copies, into
+`dir / "2"` and `dir / "3"`: confirmed when those two agree with each other and differ from the entry, nondeterministic
+otherwise. Not comparable when the local runtime is not the one the kept entry was compiled under; interrupted when
+`yield?` says a build of the workspace started.
 -/
 def auditPick (store : Store) (p : SamplePick) (dir : FilePath) (yield? : BaseIO Bool) : IO SampledModule := do
   let ret (outcome : SampleOutcome) (keep? : Option Json)
@@ -693,26 +736,39 @@ def auditPick (store : Store) (p : SamplePick) (dir : FilePath) (yield? : BaseIO
     | return ← ret (.notComparable "its keep's record does not parse") none #[]
   let keep? := some json
   let nc (why : String) := ret (.notComparable why) keep? #[]
-  unless record.verdict == some "keep" && record.generation == p.keep.generation do
-    return ← nc "its keep's record is of another keep than its trace names"
+  let stale (why : String) := ret (.stale why) keep? #[]
+  unless record.verdict == some "keep" do return ← nc "its record is not a keep"
+  if let some k := p.keep? then
+    unless record.generation == k.generation do
+      return ← nc "its keep's record is of another keep than its trace names"
   let (some name, some identity) := (record.entry, record.identity) | return ← nc "its keep's record names no entry"
-  let plan ← match p.plan with
-    | .ok plan => pure plan
-    | .error why => return ← nc why
-  let some spec := plan.spec? | return ← nc "it has no usage spec now"
-  unless compileIdentity spec == identity do
-    return ← nc "its compile has another identity now than its keep's: the next build decides it again"
+  let some decided := record.compile | return ← nc "its keep's record names no COMPILE.json"
   let entry ← match ← store.readEntry name with
     | .ok e => pure e
     | .error _ => return ← nc s!"its entry {name} cannot be read from the store"
   unless entry.module == p.module && entry.identity == identity do
     return ← nc s!"its entry {name} is not of {p.module} with identity {identity}"
+  let plan ← match p.plan with
+    | .ok plan => pure plan
+    | .error why => return ← stale why
+  let some spec := plan.spec? | return ← stale "it has no usage spec now"
+  let entryRuntime? ← match ← store.readBlob entry.trace with
+    | .ok b => pure ((Lean.ModuleUsage.Trace.decode? b).toOption.map (·.runtimeDigest.map hexOfBytes))
+    | .error _ => pure none
+  let some entryRuntime := entryRuntime? | return ← nc s!"the trace of its entry {name} cannot be read"
+  unless entryRuntime == spec.runtimeDigest.map (·.hex) do
+    return ← nc s!"the local runtime ({(spec.runtimeDigest.map (·.hex)).getD "unmeasured"}) is not the one its kept \
+      entry was compiled under ({entryRuntime.getD "unmeasured"})"
+  unless compileSpecDigest spec == some decided do
+    return ← stale "its COMPILE.json is not the one its keep was decided on: an input changed after that build"
+  unless compileIdentity spec == identity do
+    return ← nc "its keep's record names another identity than its COMPILE.json has"
   let kept := entry.outputs.push ("qcontrib", some entry.contrib)
   let built := "a build of the workspace started, so the audit stopped"
   if ← yield? then return ← ret (.interrupted built) keep? #[]
   let setup ← match ← (snapshotInputs plan spec (dir / "inputs")).toBaseIO with
     | .ok (.ok s) => pure s
-    | .ok (.error why) => return ← ret (.interrupted why) keep? #[]
+    | .ok (.error why) => return ← stale why
     | .error e => return ← nc s!"its inputs cannot be copied: {e}"
   let compile (k : String) : IO (Except SampleOutcome (Array (String × Option Sha256))) := do
     match ← runPlan plan setup (dir / "inputs") (dir / k) yield? with
@@ -769,16 +825,23 @@ public structure SampleCounts where
   confirmed : Nat
   nondeterministic : Nat
   notComparable : Nat
+  stale : Nat := 0
   interrupted : Nat
+
+/-- The modules recompiled (checked): those whose inputs were their keep's and whose fresh compile was compared. -/
+public def SampleCounts.recompiled (c : SampleCounts) : Nat := c.same + c.confirmed + c.nondeterministic
+
+/-- The recompiled modules whose fresh compile differed from their keep's entry. -/
+public def SampleCounts.differ (c : SampleCounts) : Nat := c.confirmed + c.nondeterministic
 
 public def SampleCounts.of (kept : Nat) (ms : Array SampledModule) : SampleCounts :=
   let n (f : SampleOutcome → Bool) := (ms.filter (f ·.outcome)).size
   {kept, sampled := ms.size, same := n (· matches .same), confirmed := n (· matches .confirmed _),
    nondeterministic := n (· matches .nondeterministic _), notComparable := n (· matches .notComparable _),
-   interrupted := n (· matches .interrupted _)}
+   stale := n (· matches .stale _), interrupted := n (· matches .interrupted _)}
 
-/-- The audit's verdict: `confirmed`, `interrupted`, `nondeterministic`, `pass` when it compared a sampled module and
-found it its keep's, else `UNKNOWN` (no kept module, or none compared): never a pass. -/
+/-- The audit's verdict: `confirmed`, `interrupted`, `nondeterministic`, `pass` when it recompiled a sampled module and
+found it its keep's, else `UNKNOWN` (no kept module, or none recompiled: all stale or not comparable): never a pass. -/
 public def SampleCounts.verdict (c : SampleCounts) : String :=
   if c.confirmed > 0 then "confirmed"
   else if c.interrupted > 0 then "interrupted"
@@ -796,12 +859,15 @@ public def SampleCounts.exitCode (c : SampleCounts) : UInt32 :=
   | "nondeterministic" => 6
   | _ => 2
 
+/-- The summary line: `usage audit: N kept modules recompiled, D differ, S stale`. -/
+public def SampleCounts.line (c : SampleCounts) : String :=
+  s!"usage audit: {c.recompiled} kept modules recompiled, {c.differ} differ, {c.stale} stale"
+
 public def SampleCounts.toJson (c : SampleCounts) (seed : Nat) : Json :=
   Json.mkObj [("audit", .str "sample"), ("verdict", .str c.verdict), ("seed", Lean.toJson seed),
     ("kept", Lean.toJson c.kept), ("sampled", Lean.toJson c.sampled), ("same", Lean.toJson c.same),
-    ("recompiled", Lean.toJson (c.same + c.confirmed + c.nondeterministic)),
-    ("differ", Lean.toJson (c.confirmed + c.nondeterministic)), ("confirmed", Lean.toJson c.confirmed),
-    ("nondeterministic", Lean.toJson c.nondeterministic), ("notComparable", Lean.toJson c.notComparable),
-    ("interrupted", Lean.toJson c.interrupted)]
+    ("recompiled", Lean.toJson c.recompiled), ("differ", Lean.toJson c.differ), ("stale", Lean.toJson c.stale),
+    ("confirmed", Lean.toJson c.confirmed), ("nondeterministic", Lean.toJson c.nondeterministic),
+    ("notComparable", Lean.toJson c.notComparable), ("interrupted", Lean.toJson c.interrupted)]
 
 end Lake.Usage

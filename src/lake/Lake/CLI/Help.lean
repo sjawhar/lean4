@@ -279,8 +279,9 @@ line. Exits 0 whatever the verdict.
 
 DECISION.json is one line of JSON: `v`, `module`, `identity`, `verdict`
 (`keep` or `compile`), `rule`, `question`, `old`, `new`, `provider`, `entry`,
-`candidates`, `questions`, `answerNs`, `generation`. `lake build` appends one
-line to the file LAKE_USAGE_DECISIONS names for each decision it makes."
+`candidates`, `questions`, `answerNs`, `generation`, `compile` (of a keep, the
+SHA-256 of the COMPILE.json it was decided on). `lake build` appends one line
+to the file LAKE_USAGE_DECISIONS names for each decision it makes."
 
 def helpDecide :=
 "Decide one compile from its COMPILE.json
@@ -341,26 +342,30 @@ audit sample
            (a check that builds nothing gathers each module's compile), each
            compile runs from copies of its inputs into `.lake/audit`, and when
            a `lake build` of the workspace starts, it stops (interrupted).
-           With --decisions (the build's LAKE_USAGE_DECISIONS file) it samples
-           only the modules that build kept, N is by default max(32, 2% of
-           them), all when fewer, and S the SHA-256 of the file; without it,
-           --n is required. A module whose fresh compile differs from its
-           keep's store entry is compiled twice more from clean: when those
-           two agree with each other and differ from the entry, the wrong
-           keep is confirmed and the store's cutoff is disabled (one
-           generation later, so every module kept before compiles again);
-           otherwise it is nondeterministic and the cutoff stays on. Prints
-           `audit: <module>: same | confirmed: <parts> | nondeterministic:
-           <parts> | not comparable: <why> | interrupted: <why>` and `usage
-           audit: N kept modules recompiled, D differ` (`usage audit:
-           UNKNOWN: <why>` when it compared nothing); a confirmed or
+           With --decisions (the build's LAKE_USAGE_DECISIONS file) it audits
+           that build: it samples the modules that build kept, N is by default
+           max(32, 2% of them), all when fewer, and S the SHA-256 of the file;
+           without it, --n is required. Each module is bound to the build that
+           kept it: its COMPILE.json, computed again, must be the one its keep
+           was decided on, and each input is copied as the bytes whose digest
+           was checked; else it is stale, neither a difference nor a pass. A
+           module whose fresh compile differs from its keep's store entry (its
+           blobs, not the files at its output paths) is compiled twice more
+           from clean, from the same copies: when those two agree with each
+           other and differ from the entry, the wrong keep is confirmed and
+           the store's cutoff is disabled (one generation later, so every
+           module kept before compiles again); otherwise it is
+           nondeterministic and the cutoff stays on. Prints `audit: <module>:
+           same | confirmed: <parts> | nondeterministic: <parts> | not
+           comparable: <why> | stale: <why> | interrupted: <why>` and `usage
+           audit: N kept modules recompiled, D differ, S stale` (`usage audit:
+           UNKNOWN: <why>` when it recompiled nothing); a confirmed or
            nondeterministic module also gets a JSON line (the module, its
            keep's DECISION.json record, each part's kept and fresh digests),
            and so does the summary, on stdout (--json: only the JSON lines)
-           and appended to
-           --report. Exits 0 (pass), 1 (confirmed; the cutoff is off), 2
-           (`UNKNOWN`: no kept module, or none compared), 3 (interrupted), 5
-           (confirmed, but the disable was not written) or 6
+           and appended to --report. Exits 0 (pass), 1 (confirmed; the cutoff
+           is off), 2 (`UNKNOWN`: no kept module, or none recompiled), 3
+           (interrupted), 5 (confirmed, but the disable was not written) or 6
            (nondeterministic).
 audit clean
            compares each module a cutoff build of <SHA> kept (each --manifest:

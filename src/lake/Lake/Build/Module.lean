@@ -1330,7 +1330,7 @@ def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) (hand : ImportArtsF
     FetchM ModuleSetup := do
   let level := importerLevel presetup.isModule atServer
   -- Outside the module system, the walk over the build's cells (made once per build, which the cutoff's checks also
-  -- read) hands what `fetchTransImportArts` would at every `hand` (`tests/elab/lakeModuleSetup.lean`)
+  -- read) hands what `fetchTransImportArts` would at every `hand` (`tests/lake/tests/moduleSetup/Test.lean`)
   let importArts ← if !presetup.isModule then
       fetchCellImportArts mod.name presetup.directImports
     else

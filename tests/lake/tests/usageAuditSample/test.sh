@@ -6,11 +6,16 @@
 # - decisions: `--decisions FILE` samples only the modules that build's decision records list as kept, takes each
 #   keep's record from FILE (the keep.json beside the trace is not read), and by default samples max(32, 2%) of them
 #   (all three here) with the SHA-256 of FILE as the seed.
+# - stale (the sample is bound to the build it audits: a keep's record names the SHA-256 of its COMPILE.json): an edit
+#   between the build and the sample to a kept module's source (stale-src), and one to an import (stale-import), and an
+#   edit of a source while the audit stages its inputs (stale-stage, held with `LAKE_TEST_HOLD_STAGE`): each edited
+#   module is stale, neither a difference nor a pass, and nothing is disabled.
 # - confirmed: a planted wrong keep (the store held an entry whose .olean is another module's, and the build kept B from
-#   it): a difference compiled twice more from clean, those two agree: confirmed, the local ctl/cutoff disabled one
-#   generation later (read back), one JSON line with the keep's record and each part's kept and fresh digests (stdout
-#   and --report), exit 1; the next `lake build` compiles every module kept before (`cutoff-disabled`).
-# - nondeterministic: a kept module whose compile writes its time into its .olean: its two fresh compiles differ from
+#   it), whose output files a later build replaced with a fresh compile's: a difference with the kept entry's blobs,
+#   compiled twice more from clean, those two agree: confirmed, the local ctl/cutoff disabled one generation later (read
+#   back), one JSON line with the keep's record and each part's kept and fresh digests (stdout and --report), exit 1;
+#   the next `lake build` compiles every module kept before (`cutoff-disabled`).
+# - nondeterministic: a kept module whose compile writes its time into its .olean: its confirming compiles differ from
 #   each other: nondeterministic, exit 6, the cutoff stays on.
 # - no-block: a `lake build` started while the audit compiles is not delayed (no wait on the build lock; measured
 #   against the same build without the audit), and the audit stops: interrupted, exit 3, never a pass.
@@ -118,7 +123,8 @@ done
 before=$(build_files "$p")
 audit pass "$p" --n 10 --seed 1
 if [ $rc = 0 ] && grep -q '^audit: B: same' "$work/pass.out" && grep -q '^audit: C: same' "$work/pass.out" &&
-    grep -q '^audit: D: same' "$work/pass.out" && grep -qx 'usage audit: 3 kept modules recompiled, 0 differ' "$work/pass.out"
+    grep -q '^audit: D: same' "$work/pass.out" &&
+    grep -qx 'usage audit: 3 kept modules recompiled, 0 differ, 0 stale' "$work/pass.out"
 then ok "pass: three kept modules compiled again from copies of their inputs: same, exit 0"
 else fail "pass: exit $rc: $(cat "$work/pass.out")"; fi
 [ "$(build_files "$p")" = "$before" ] && ok "pass: no file under .lake/build changed" ||
@@ -142,10 +148,62 @@ for line in open(sys.argv[1], encoding="utf-8"):
 EOF
 audit decisions-b "$p" --decisions "$work/p2-b.dec"
 if [ $rc = 0 ] && grep -q '^audit: B: same' "$work/decisions-b.out" && ! grep -q '^audit: [CD]:' "$work/decisions-b.out" &&
-    grep -qx 'usage audit: 1 kept modules recompiled, 0 differ' "$work/decisions-b.out"
+    grep -qx 'usage audit: 1 kept modules recompiled, 0 differ, 0 stale' "$work/decisions-b.out"
 then ok "decisions: records that keep only B: only B is audited"
 else fail "decisions (B only): exit $rc: $(cat "$work/decisions-b.out")"; fi
 for m in B C D; do mv "$work/$m.keep.json.saved" "$p/.lake/build/lib/lean/$m.keep.json"; done
+
+## stale: the sample is bound to the build it audits; an input changed since is stale, and nothing is disabled
+ctl_now() {
+  python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["enabled"], c["generation"])' \
+    "$LAKE_CACHE_DIR/usage/v1/ctl/cutoff"
+}
+[[ $(usage_decision "$work/p2.dec" B compile) =~ ^[0-9a-f]{64}$ ]] &&
+  ok "p2: B's keep record names the SHA-256 of the COMPILE.json it was decided on" ||
+  fail "p2: B's keep record names no COMPILE.json: $(grep '"module":"B"' "$work/p2.dec")"
+c0=$(ctl_now)
+cp "$p/A.lean" "$work/A.lean.saved"
+cp "$p/B.lean" "$work/B.lean.saved"
+# a kept module's source edited between the build and the sample
+printf 'def tb2 : TA := TA.b\n' >> "$p/B.lean"
+audit stale-src "$p" --decisions "$work/p2.dec" --report "$work/stale-src.report"
+if [ $rc = 0 ] && grep -q '^audit: B: stale: ' "$work/stale-src.out" && grep -q '^audit: C: same' "$work/stale-src.out" &&
+    grep -qE '^audit: D: (same|stale)' "$work/stale-src.out" &&
+    grep -qE '^usage audit: [12] kept modules recompiled, 0 differ, [12] stale$' "$work/stale-src.out" &&
+    [ "$(ctl_now)" = "$c0" ]
+then ok "stale-src: B's source edited after the build: B stale, C same, nothing differs, nothing disabled"
+else fail "stale-src: exit $rc: $(cat "$work/stale-src.out"); ctl/cutoff $(ctl_now), was $c0"; fi
+cp "$work/B.lean.saved" "$p/B.lean"
+# an import edited between the build and the sample (and not built again)
+printf 'def aLater : TA := TA.a\n' >> "$p/A.lean"
+audit stale-import "$p" --decisions "$work/p2.dec" --report "$work/stale-import.report"
+if [ $rc = 2 ] && grep -q '^audit: B: stale: ' "$work/stale-import.out" && grep -q '^audit: C: stale: ' "$work/stale-import.out" &&
+    grep -q '^usage audit: UNKNOWN: ' "$work/stale-import.out" && [ "$(jfield "$work/stale-import.report" stale)" = 3 ] &&
+    [ "$(ctl_now)" = "$c0" ]
+then ok "stale-import: A edited after the build: B, C and D stale, UNKNOWN (exit 2), nothing disabled"
+else fail "stale-import: exit $rc: $(cat "$work/stale-import.out"); ctl/cutoff $(ctl_now), was $c0"; fi
+cp "$work/A.lean.saved" "$p/A.lean"
+# B's source edited while the audit stages B's inputs: after its imports, before its source (`LAKE_TEST_HOLD_STAGE`)
+mkdir -p "$work/hold"
+: > "$work/hold/B.hold"
+(cd "$p" && LAKE_TEST_HOLD_STAGE="$work/hold" "$LAKE" usage audit sample --decisions "$work/p2.dec") \
+  > "$work/stale-stage.out" 2>&1 &
+apid=$!
+for _ in $(seq 1 600); do [ -e "$work/hold/B.staging" ] && break; sleep 0.1; done
+if [ -e "$work/hold/B.staging" ]; then
+  printf 'def tb2 : TA := TA.b\n' >> "$p/B.lean"
+  rm "$work/hold/B.hold"
+  wait $apid && arc=0 || arc=$?
+  if [ $arc = 0 ] && grep -q '^audit: B: stale: .*is not the file its keep was decided on' "$work/stale-stage.out" &&
+      [ "$(ctl_now)" = "$c0" ]
+  then ok "stale-stage: B's source edited while its inputs were staged: B stale, nothing disabled"
+  else fail "stale-stage: exit $arc: $(cat "$work/stale-stage.out"); ctl/cutoff $(ctl_now), was $c0"; fi
+else
+  rm -f "$work/hold/B.hold"
+  wait $apid || true
+  fail "stale-stage: UNKNOWN: the audit never reached B's staging: $(cat "$work/stale-stage.out")"
+fi
+cp "$work/B.lean.saved" "$p/B.lean"
 
 ## confirmed: a planted wrong keep
 c=$work/c
@@ -185,11 +243,23 @@ usage_kept "$work/c2.dec" B || fail "c2: B not kept (premise)"
   fail "c2: B was kept from $(usage_decision "$work/c2.dec" B entry), not the planted $planted_name"
 g0=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["generation"])' "$store/ctl/cutoff")
 id0=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["store"])' "$store/ctl/cutoff")
-audit confirmed "$c" --n 10 --seed 1 --report "$work/confirmed.report"
+# A later build replaced B's kept outputs with a fresh compile's (the same tree compiled clean elsewhere): the audit
+# compares with the kept entry's blobs, not with the files at B's output paths, so it still finds the wrong keep.
+cc=$work/cc
+tree "$cc"
+edit_a "$cc"
+(export LAKE_CACHE_DIR=$work/cc.cache; build cc1 "$cc") || fail "cc1: the build failed"
+for x in olean olean.server olean.private; do
+  if [ -f "$cc/.lake/build/lib/lean/B.$x" ]; then cp "$cc/.lake/build/lib/lean/B.$x" "$c/.lake/build/lib/lean/B.$x"; fi
+done
+[ "$(sha256sum < "$c/.lake/build/lib/lean/B.olean" | cut -c1-64)" != "$c_olean" ] &&
+  ok "c2: B's output files now hold a fresh compile's bytes, not the planted entry's (premise)" ||
+  fail "c2: B's .olean is still the planted one"
+audit confirmed "$c" --decisions "$work/c2.dec" --report "$work/confirmed.report"
 ctl=$store/ctl/cutoff
 if [ $rc = 1 ] && grep -q '^audit: B: confirmed: olean' "$work/confirmed.out" &&
     [ "$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["enabled"], c["generation"], c["store"])' "$ctl")" = "False $((g0 + 1)) $id0" ]
-then ok "confirmed: a planted wrong keep is confirmed, and the store's cutoff is off one generation later (read back)"
+then ok "confirmed: a planted wrong keep is confirmed although a later build replaced its output files, and the store's cutoff is off one generation later (read back)"
 else fail "confirmed: exit $rc: $(cat "$work/confirmed.out"); ctl/cutoff: $(cat "$ctl")"; fi
 for f in "$work/confirmed.out" "$work/confirmed.report"; do
   if [ "$(modline "$f" B verdict)" = confirmed ] && [ "$(modline "$f" B keep entry)" = "$planted_name" ] &&

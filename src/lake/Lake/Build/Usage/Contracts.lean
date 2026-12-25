@@ -559,7 +559,10 @@ and the first differing question with the recorded (`old`) and the computed (`ne
 trace flag, `null` with any other rule. `question` is the question as `Question.render` prints it; `old` and `new` the
 answers' texts as the reason prints them; `provider` the module that gives the new answer or the closure module a
 closure rule names. `candidates` counts the entries considered, `questions` the questions of the kept (or first
-failing) trace, `answerNs` the time spent answering, `generation` the control generation the decision read.
+failing) trace, `answerNs` the time spent answering, `generation` the control generation the decision read. `compile`,
+of a keep, is the SHA-256 of the canonical COMPILE.json it decided on (`compileSpecDigest`), which binds every input of
+the compile (its source, the closure's contribution records, its setup and runtime), so that `lake usage audit sample`
+recompiles a keep only from the inputs that build decided on; `null` for any other record.
 -/
 public structure DecisionRecord where
   record : RecordKind := .decision
@@ -577,10 +580,15 @@ public structure DecisionRecord where
   questions : Nat := 0
   answerNs : Nat := 0
   generation : Nat := 0
+  compile : Option Sha256 := none
+
+/-- The SHA-256 of `c`'s canonical COMPILE.json (`CompileSpec.toJson`), `none` when it has none. -/
+public def compileSpecDigest (c : CompileSpec) : Option Sha256 :=
+  (c.toJson.toOption).map fun j => sha256Bytes (canonicalJson j).toUTF8
 
 def decisionKeys : Array String :=
-  #["answerNs", "candidates", "entry", "flag", "generation", "identity", "module", "new", "old", "provider", "question",
-    "questions", "record", "rule", "v", "verdict"]
+  #["answerNs", "candidates", "compile", "entry", "flag", "generation", "identity", "module", "new", "old", "provider",
+    "question", "questions", "record", "rule", "v", "verdict"]
 
 public def DecisionRecord.toJson (d : DecisionRecord) : Json :=
   Json.mkObj [
@@ -589,7 +597,7 @@ public def DecisionRecord.toJson (d : DecisionRecord) : Json :=
     ("flag", optJson (d.rule.bind (·.flag?) |>.map (·.label))), ("question", optJson d.question),
     ("old", optJson d.old), ("new", optJson d.new), ("provider", optJson d.provider), ("entry", optJson d.entry),
     ("candidates", Lean.toJson d.candidates), ("questions", Lean.toJson d.questions),
-    ("answerNs", Lean.toJson d.answerNs), ("generation", Lean.toJson d.generation)]
+    ("answerNs", Lean.toJson d.answerNs), ("generation", Lean.toJson d.generation), ("compile", optJson d.compile)]
 
 /--
 The one parser of DECISION.json (`lake usage replay`, `lake usage audit`, the production checker). Besides the version
@@ -635,6 +643,7 @@ public def DecisionRecord.fromJson? (j : Json) : Except String DecisionRecord :=
     questions := ← j.getObjValAs? Nat "questions"
     answerNs := ← j.getObjValAs? Nat "answerNs"
     generation := ← j.getObjValAs? Nat "generation"
+    compile := ← optField j "compile"
   }
 
 /-- The record as its one line. -/
