@@ -62,8 +62,19 @@ printf '%s\n' 'import Batteries.Linter.UnreachableTactic' 'def Mid.use : Nat := 
 printf '%s\n' 'module' 'public import Batteries.Linter.UnreachableTactic' 'public def Mid.useM : Nat := 1' \
   > "$here/work/mid/Mid/UseM.lean"
 printf '%s\n' 'import Mid.Use' 'import Mid.UseM' > "$here/work/mid/Mid.lean"
+# daybreak-15's shape: iris-lean be8675ea's Iris/Std/Linter/DupNamespace.lean registers `linter.iris.dupNamespace` with
+# `public register_option` inside a `meta section` of a `module` file; the workspace requires the package
+mkdir -p "$here/work/iris/Iris/Std/Linter"
+printf '%s\n' 'name = "iris"' '[[lean_lib]]' 'name = "Iris"' > "$here/work/iris/lakefile.toml"
+printf '%s\n' 'module' '' 'public meta import Lean.Linter.Basic' '' 'meta section' '' \
+  'public register_option linter.iris.dupNamespace : Bool := {' '  defValue := true' \
+  '  descr := "enable the duplicated namespace linter"' '}' > "$here/work/iris/Iris/Std/Linter/DupNamespace.lean"
+printf '%s\n' 'module' '' 'public def Iris.base : Nat := 1' > "$here/work/iris/Iris/Base.lean"
+printf '%s\n' 'module' '' 'public import Iris.Std.Linter.DupNamespace' 'public import Iris.Base' \
+  > "$here/work/iris/Iris.lean"
 printf '%s\n' 'name = "ws"' '[[require]]' 'name = "mid"' 'path = "../mid"' \
   '[[require]]' 'name = "batteries"' 'path = "../batteries"' \
+  '[[require]]' 'name = "iris"' 'path = "../iris"' \
   '[[lean_lib]]' 'name = "W"' 'globs = ["W.+"]' \
   '[[lean_lib]]' 'name = "WP"' 'precompileModules = true' \
   '[[lean_lib]]' 'name = "WX"' 'precompileModules = true' > "$here/work/ws/lakefile.toml"
@@ -80,17 +91,19 @@ printf '%s\n' 'import Mid.Use' 'set_option linter.unreachableTactic false in' 'd
 printf '%s\n' 'import Mid.UseM' 'set_option linter.unreachableTactic false in' 'def W.tm : Nat := 3' \
   > "$here/work/ws/W/TM.lean"
 # J5's route (S2Overlay's bisect B1 at 764f1d7a): the registrar is NOT in the importer's import closure. WX, a
-# precompiled library of a package that requires `batteries`, imports another Batteries module; W.TX imports only WX
-# and sets the option, which only Batteries' library plugin (the whole `libbatteries_Batteries`, loaded because a
-# precompiled import's package depends on Batteries) registers.
-printf '%s\n' 'import Batteries.Tactic.Unreachable' 'def WX.x : Nat := 5' > "$here/work/ws/WX.lean"
+# precompiled library of a package that requires `batteries` and `iris`, imports another Batteries module and another
+# Iris module, so its whole library depends on Batteries' and Iris's whole libraries; W.TX imports only WX and sets
+# the option which only Batteries' library plugin (the whole `libbatteries_Batteries`) registers.
+printf '%s\n' 'import Batteries.Tactic.Unreachable' 'import Iris.Base' 'def WX.x : Nat := 5' > "$here/work/ws/WX.lean"
 printf '%s\n' 'import WX' 'set_option linter.unreachableTactic false in' 'def W.tx : Nat := 3' \
   > "$here/work/ws/W/TX.lean"
+# daybreak-15's route: W.TI imports only WX and sets the option which only Iris's whole library registers.
+printf '%s\n' 'import WX' 'set_option linter.iris.dupNamespace false' 'def W.ti : Nat := 3' > "$here/work/ws/W/TI.lean"
 
 # case NAME MODULE [DIR]: `lake build MODULE` in DIR (the package by default), every build directory fresh
 case_() {
   local name=$1 mod=$2 dir=${3:-$pkg} rc=0
-  rm -rf "$pkg/.lake" "$here/work/batteries/.lake" "$here/work/mid/.lake" "$here/work/ws/.lake"
+  rm -rf "$pkg/.lake" "$here/work/batteries/.lake" "$here/work/mid/.lake" "$here/work/iris/.lake" "$here/work/ws/.lake"
   (cd "$dir" && "$LAKE" build "$mod") > "work/$name.log" 2>&1 || rc=$?
   if [ $rc = 0 ]; then echo "CASE $name ($mod): PASS"
   else
@@ -115,9 +128,10 @@ case_ packages_module_mid W.TM "$here/work/ws"
 case_ precompiled_via_mid W.TP "$here/work/ws"
 case_ precompiled_beside W.TQ "$here/work/ws"
 case_ plugin_only W.TX "$here/work/ws"
+case_ plugin_only_iris W.TI "$here/work/ws"
 
 if [ $fails -gt 0 ]; then
-  echo "FAILURE: $fails of 15 cases fail"
+  echo "FAILURE: $fails of 16 cases fail"
   exit 1
 fi
 echo "every importer knows the option its import registers"
