@@ -145,8 +145,8 @@ def writeLines (out : FilePath) (lines : Array Json) : IO Unit := do
 closure's records (`closureDigest`); or why the build can make no COMPILE.json for it. A header names the toolchain. -/
 public def replayIdentities : FetchM (Job (Array Json)) := do
   let jobs ← (← builtModules).mapM fun mod => do
-    (← mod.replaySpec).mapM fun spec? => do
-      let spec? := match spec? with | .ok s => some s | .error (s?, _) => s?
+    (← mod.replaySpec).mapM fun (spec?, _) => do
+      let spec? := spec?.toOption
       return (spec?, match spec? with
         | some s => Json.mkObj [("module", toJson mod.name), ("identity", toJson (compileIdentity s)),
             ("fields", identityJson s), ("closure", toJson (closureDigest s))]
@@ -235,15 +235,14 @@ that a command reuse could take, per C1 R4: the head compile's command at its in
 state, and each question the command asked holds, imported (the closure's answer) and local (the head command's local
 answer is the base command's). The head `.qtimes` gives each command's CPU.
 -/
-def analyses (ctx : DecideCtx) (mod : Module) (spec : CompileSpec) (base : Trace) (head : Trace) :
-    IO (List (String × Json)) := do
+def analyses (ctx : DecideCtx) (mod : Module) (spec : CompileSpec) (admission : Admission) (base : Trace)
+    (head : Trace) : IO (List (String × Json)) := do
   let failure ← IO.mkRef none
   let closure ← match ← (Closure.ofSetup spec.setup (contribSource spec ctx.store failure) spec.imports
       spec.isModule).toBaseIO with
     | .ok c => pure c
     | .error e => return [("analyses", .str s!"no closure: {e}")]
-  let exact? := ((← ctx.store.memo.toolchainExact spec.toolchainRoot).toOption).getD fun _ => none
-  let answerer ← Answerer.ofClosure closure spec.toolchainGithash ctx.store.memo exact?
+  let answerer ← Answerer.ofClosure closure spec.toolchainGithash ctx.store.memo admission.exact?
   let mut out := []
   if ctx.causes then
     let mut kinds : Std.HashMap String Nat := {}
@@ -278,16 +277,17 @@ def analyses (ctx : DecideCtx) (mod : Module) (spec : CompileSpec) (base : Trace
   return out
 
 /-- One built module decided against the base store (`DecideCtx`), as one line of `decisions.jsonl`. -/
-def decideOne (ctx : DecideCtx) (mod : Module)
-    (spec? : Except (Option CompileSpec × Reason) CompileSpec) : IO Json := do
+def decideOne (ctx : DecideCtx) (mod : Module) (spec? : Except String CompileSpec)
+    (admission : Except (FilePath × String) Admission) : IO Json := do
   let head? ← match ← (IO.FS.readBinFile mod.qtraceFile).toBaseIO with
     | .ok b => pure (Trace.decode? b).toOption
     | .error _ => pure none
   let traceIdentity := head?.map (hexOfBytes ·.identity)
   let fields : List (String × Json) := [("module", toJson mod.name), ("trace_identity", optStr traceIdentity)]
   match spec? with
-  | .error (s?, reason) =>
-    let identity := s?.map compileIdentity
+  | .error e =>
+    let reason : Reason := {rule := .binding, detail := s!"no compile identity: {e}"}
+    let identity : Option Sha256 := none
     let r : DecisionRecord := {
       module := mod.name, identity, verdict := some "compile", rule := some reason.rule }
     return Json.mkObj <| fields ++ [("identity", identity.elim .null (toJson ·)),
@@ -297,7 +297,7 @@ def decideOne (ctx : DecideCtx) (mod : Module)
     let identity := compileIdentity spec
     ctx.lock.atomically (m := IO) do
       let t0 ← IO.monoNanosNow
-      let (v, r) ← decide spec ctx.store
+      let (v, r) ← decide admission spec ctx.store
       let decideNs := (← IO.monoNanosNow) - t0
       let reported? ← reportedEntry? ctx.store identity r
       let traceBytes ← match reported? with
@@ -307,7 +307,7 @@ def decideOne (ctx : DecideCtx) (mod : Module)
         | none => pure .null
       let selfCheck ← match head? with
         | none => pure (Json.mkObj [("error", .str "the head .qtrace does not decode")])
-        | some head => match ← SelfCheck.run spec ctx.store head with
+        | some head => match ← SelfCheck.run admission spec ctx.store head with
           | .ok s => pure <| Json.mkObj [("checked", toJson s.checked), ("misses", toJson s.misses.size),
               ("first", optStr (s.misses[0]?.map fun (q, a, b) => s!"{q.render}: {a.text} → {b.text}"))]
           | .error reason => pure (Json.mkObj [("error", .str reason.render)])
@@ -315,18 +315,18 @@ def decideOne (ctx : DecideCtx) (mod : Module)
       let mut plants : List (String × Json) := []
       for k in ctx.plants do
         if r.rule == some .question && (questionKind == some k || r.candidates ≥ 2) then
-          let (pv, pr) ← decide spec ctx.store (plant := dropKind k)
+          let (pv, pr) ← decide admission spec ctx.store (plant := dropKind k)
           plants := (k.label, Json.mkObj (decisionJson pv pr)) :: plants
-      let extra ← match reported?, head? with
-        | some (_, e), some head =>
+      let extra ← match reported?, head?, admission with
+        | some (_, e), some head, .ok adm =>
           if (ctx.causes || ctx.commands) && r.rule == some .question then
             match ← ctx.store.readBlob e.trace with
             | .ok bytes => match Trace.decode? bytes with
-              | .ok base => analyses ctx mod spec base head
+              | .ok base => analyses ctx mod spec adm base head
               | .error err => pure [("analyses", .str s!"base trace: {err}")]
             | .error err => pure [("analyses", .str s!"base trace: {err}")]
           else pure []
-        | _, _ => pure []
+        | _, _, _ => pure []
       let base := ctx.base[mod.name]?
       return Json.mkObj <| fields ++ [("identity", toJson identity),
         ("identity_ok", traceIdentity.elim .null (toJson <| identity.hex == ·))] ++ decisionJson v r ++ [
@@ -348,9 +348,9 @@ that names the largest base trace a decision read, with its size and the time to
 -/
 def replayDecide (ctx : DecideCtx) : FetchM (Job (Array Json)) := do
   let jobs ← (← builtModules).mapM fun mod => do
-    (← mod.replaySpec).mapM fun spec? => do
-      let line ← decideOne ctx mod spec?
-      return (match spec? with | .ok s => some s | .error (s?, _) => s?, line)
+    (← mod.replaySpec).mapM fun (spec?, admission) => do
+      let line ← decideOne ctx mod spec? admission
+      return (spec?.toOption, line)
   (Job.collectArray jobs "replay decide").mapM fun rows => do
     let (githash, compiler) := toolchainOf (rows.filterMap (·.1))
     let lines := rows.map (·.2)
