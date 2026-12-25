@@ -148,7 +148,8 @@ def displayHelp (useStderr : Bool) : IO Unit := do
   out.putStrLn    "                         record their stamps in lib/lean/compiler-digest.verified"
   out.putStrLn    "      --runtime-digest   display the digest of the host files this process mapped at startup"
   out.putStrLn    "      --require-runtime=hex  exit with code 78 before anything else runs unless the digest of the"
-  out.putStrLn    "                         host files this process mapped at startup is hex (64 hex digits); give it first"
+  out.putStrLn    "                         host files this process mapped at startup is hex (64 hex digits), writing"
+  out.putStrLn    "                         the refusal to the file LEAN_RUNTIME_REFUSAL names; give it first"
   out.putStrLn    "      --usage-slices     display the slices of the usage plan compiled into this binary (JSON array)"
   out.putStrLn    "      --run <file>       call the 'main' definition in the given file with the remaining arguments"
   out.putStrLn    "  -o, --o=oname          create olean file"
@@ -405,13 +406,16 @@ def ShellOptions.process (opts : ShellOptions)
     let some want := hexBytes? arg 32
       | do eprint "error: --require-runtime takes 64 lowercase hex digits\n"; throw 1
     -- Checked as the option is read, so that with it first nothing of the compile runs (no plugin loads) on another
-    -- runtime, and no output is written
+    -- runtime, and no output is written; the refusal's record (`writeRuntimeRefusal`) is written only here, before any
+    -- code of the compile could run
     match ← liftIO ModuleUsage.runtimeDigestOrUnmatched with
     | .ok d =>
       unless d == want do
+        liftIO <| ModuleUsage.writeRuntimeRefusal arg (some (Toolchain.hex d))
         eprint s!"error: this process runs under the runtime {Toolchain.hex d}, not the required {arg}\n"
         throw ModuleUsage.runtimeMismatchExitCode
     | .error e =>
+      liftIO <| ModuleUsage.writeRuntimeRefusal arg none
       eprint s!"error: no runtime digest ({e} matches no file at its path), so not the required runtime {arg}\n"
       throw ModuleUsage.runtimeMismatchExitCode
     return opts

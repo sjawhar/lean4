@@ -30,10 +30,26 @@ def runtimeDigest? : IO (Option ByteArray) :=
   return (← runtimeDigestOrUnmatched).toOption
 
 /-- The exit code of `lean --require-runtime=HEX` when the runtime digest it measured at startup is not `HEX`, or when
-it measured none: the build service's worker reports that exit as an infrastructure error, never as the action's
-result, so no result of a compile on another runtime is cached, stored or returned (Task 4.21 of LINUX-2693's plan,
-the runtime admission contract). -/
+it measured none. Code that a compile runs can exit with this code too, so the code alone says nothing: the build
+service's worker takes a refusal only from the record `writeRuntimeRefusal` writes. -/
 def runtimeMismatchExitCode : UInt32 := 78
+
+/--
+Writes the record of a refusal of `lean --require-runtime=HEX` to the file that the variable `LEAN_RUNTIME_REFUSAL`
+names, if it names one, before `lean` exits with `runtimeMismatchExitCode`: one line of JSON,
+`{"required": "<HEX>", "measured": "<64 hex digits>"}`, with `"measured": null` when no runtime digest was measured.
+The refusal happens as the option is read, before any code of the compile runs. The build service's worker names a
+fresh file outside the action's input root, and reports a runtime mismatch only when the record names the runtime the
+action requires and the runtime the worker measures now. A file that cannot be written is ignored: the exit code
+still refuses the compile.
+-/
+def writeRuntimeRefusal (required : String) (measured? : Option String) : IO Unit := do
+  let some path := (← IO.getEnv "LEAN_RUNTIME_REFUSAL").filter (!·.isEmpty) | return
+  let measured := match measured? with
+    | some m => "\"" ++ m ++ "\""
+    | none => "null"
+  try IO.FS.writeFile path ("{\"required\": \"" ++ required ++ "\", \"measured\": " ++ measured ++ "}\n")
+  catch _ => pure ()
 
 /--
 The end-of-compile sweep: binds every object mapped since the last load (one the C library loads lazily, such as
