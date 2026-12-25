@@ -1,0 +1,6 @@
+// Lean compiler output
+// Module: Fix.Leaf6
+// Imports: public import Init public meta import Init
+#include <lean/lean.h>
+#if defined(__clang__)
+#pragma clang diagnostic ignored "-Wunused-parameter"

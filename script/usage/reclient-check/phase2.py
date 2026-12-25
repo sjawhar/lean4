@@ -99,20 +99,49 @@ def launches(log_dir):
 RECORD_MAGIC = (b'QTRC', b'QCTB')  # a module's trace and its contribution record
 
 
+def record_module(head):
+    """The module a QTRC/QCTB record is of, read from its head: the name is stored as an ASCII component count ('1' for
+    Fix, '2' for Fix.Leaf0), then per component 0x01, a little-endian u64 length and the bytes. The fixture's first
+    component is Fix. None when the head holds no such name."""
+    i = head.find(b'\x01\x03' + b'\x00' * 7 + b'Fix')
+    if i < 1:
+        return None
+    count = head[i - 1] - 0x30
+    if not 1 <= count <= 8:
+        return None
+    pos, parts = i, []
+    for _ in range(count):
+        if pos + 9 > len(head) or head[pos] != 1:
+            return None
+        n = int.from_bytes(head[pos + 1:pos + 9], 'little')
+        if pos + 9 + n > len(head):
+            return None
+        parts.append(head[pos + 9:pos + 9 + n].decode('utf-8', 'replace'))
+        pos += 9 + n
+    return '.'.join(parts)
+
+
 def store_modules(store):
-    """For each usage-store blob, the module it is a record of: a trace (QTRC) or contribution (QCTB) names its own
-    module near its start. Any other blob (an output Lake keeps beside the records: .olean, .ilean, C, an index or a
-    service record) is no module's record and maps to None, even when its text names Fix.* symbols."""
+    """For each usage-store blob, the module it is a record of: a trace (QTRC) or contribution (QCTB), named by
+    record_module ('?' when a record's name cannot be read). Any other blob (an output Lake keeps beside the records:
+    .olean, .ilean, C, an index or a service record) is no module's record and maps to None, even when its text names
+    Fix.* symbols."""
     names = {}
     for p in sorted(store.rglob('*')) if store.exists() else []:
         if p.is_file():
-            head = p.read_bytes()[:160]
-            name = None
-            if head.startswith(RECORD_MAGIC):
-                m = re.search(rb'Fix[\x00-\x1f]{1,16}([A-Za-z][A-Za-z0-9]*)', head)
-                name = ('Fix.' + m.group(1).decode()) if m else ('Fix' if b'Fix' in head else None)
-            names[str(p.relative_to(store))] = name
+            head = p.read_bytes()[:200]
+            names[str(p.relative_to(store))] = (record_module(head) or '?') if head.startswith(RECORD_MAGIC) else None
     return names
+
+
+def fallback_record_findings(fell_back, names):
+    """The mixed arm's store check: (reasons, unknowns). A module that took the unpinned compile after the bound must
+    have no record; a record whose module cannot be read leaves the check unable to say."""
+    stored = {m for m in names.values() if m}
+    reasons = ['%s: the unpinned compile has a usage-store entry' % mod for mod in sorted(fell_back) if mod in stored]
+    unread = sorted(k for k, m in names.items() if m == '?')
+    unknown = ['records whose module cannot be read: %s' % unread] if unread else []
+    return reasons, unknown
 
 
 def blob_runtimes(store, candidates):
@@ -389,7 +418,6 @@ def main():
                 reasons.append('a module line records a refused compile as its result: %s' % line.get('target'))
         if refused and len(probes) < 2:
             reasons.append('a compile exited 78 but Lake did not probe again')
-        stored = set(main_rec['store'].values())
         by_module = {}
         for l in compiles:
             by_module.setdefault(l['target'], []).append(l)
@@ -402,12 +430,13 @@ def main():
                 if len(unpinned) != 1 or unpinned[0]['exit'] != 0:
                     reasons.append('%s: refused at the bound, then %d unpinned compiles (%s), not one that succeeded' %
                                    (mod, len(unpinned), [l['exit'] for l in unpinned]))
-                if mod in stored:
-                    reasons.append('%s: the unpinned compile has a usage-store entry' % mod)
             elif unpinned:
                 reasons.append('%s: an unpinned compile before the bound' % mod)
         summary['fellBack'] = fell_back
-        summary['storedModules'] = sorted(m for m in stored if m)
+        summary['storedModules'] = sorted({m for m in main_rec['store'].values() if m})
+        store_reasons, store_unknown = fallback_record_findings(fell_back, main_rec['store'])
+        reasons += store_reasons
+        unknown += store_unknown
         control = {'verdict': 'FIRED' if refused else 'BLIND', 'refusals': len(refused), 'fellBack': fell_back,
                    'detail': 'at least one compile landed on the other runtime and was refused'}
         if refused and not fell_back:
@@ -553,7 +582,8 @@ def inactive_arm(args, out, tc, service_build):
         shutil.copytree(store, planted)
     blob = planted / 'v1' / 'cas' / ('0' * 64)
     blob.parent.mkdir(parents=True, exist_ok=True)
-    blob.write_bytes(b'QTRC\x02\x9e' + b'\x00' * 10 + b'Fix' + b'\x00' * 7 + b'\x05Leaf0' + b'\x00' * 64)
+    blob.write_bytes(b'QTRC\x02' + b'\x00' * 8 + b'2' + b'\x01' + (3).to_bytes(8, 'little') + b'Fix' + b'\x01' +
+                     (5).to_bytes(8, 'little') + b'Leaf0' + b'\x00' * 64)  # the name as a real record stores it
     caught = recorded_modules(planted)
     extra['planted'] = {'blob': str(blob.relative_to(out)), 'reported': caught}
     control = {'verdict': 'FIRED' if 'Fix.Leaf0' in caught else 'BLIND',

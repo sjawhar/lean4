@@ -591,46 +591,71 @@ class Phase2CommandTest(unittest.TestCase):
 
 
 class StoreNamingTest(unittest.TestCase):
-    """store_modules names only record blobs. Head B's store keeps outputs beside the records: C and .ilean text that
-    names Fix.* symbols must not count as a record of module Fix (bundle 7b's false mixed FAIL)."""
+    """store_modules on REAL record heads (testdata/README.md): head B's store keeps output blobs whose text names Fix.*
+    beside its records; only QTRC/QCTB blobs are records, each named by the name it stores. A recorded unpinned compile
+    of the root module Fix (its real QTRC or QCTB, planted) must make the mixed arm's store check fail."""
 
-    BLOBS = {
-        'v1/cas/c-output': b'// Lean compiler output\n// Module: Fix.Leaf0\n#include <lean/lean.h>\n',
-        'v1/cas/ilean': b'{"decls":{"_aux_Fix_ReadsEnv___elabRules":[0,0,0]},"module":"Fix.ReadsEnv"}',
-        'v1/cas/olean': b'olean\x02\x014.36.0+consttrie\x00' + b'Fix\x00\x05Leaf3' + b'\x00' * 40,
-        'v1/service/rec': b'{"outputs":{"c":"aa"},"record":"Fix.Leaf2"}',
-        'v1/cas/trace-leaf3': b'QTRC\x02\x9e' + b'\x00' * 10 + b'Fix' + b'\x00' * 7 + b'\x05Leaf3' + b'\x00' * 40,
-        'v1/cas/contrib-leaf3': b'QCTB\x01\x01' + b'\x00' * 10 + b'Fix' + b'\x00' * 7 + b'\x05Leaf3' + b'\x00' * 40,
-        'v1/cas/trace-root': b'QTRC\x02\x9e' + b'\x00' * 10 + b'Fix' + b'\x00' * 64,
-    }
+    REAL = HERE / 'testdata' / 'store-c986b7c9-mixed'
+    ROOT = HERE / 'testdata' / 'root-fix'
+    FELL_BACK = ['Fix', 'Fix.Leaf1', 'Fix.Leaf2', 'Fix.Leaf3', 'Fix.Leaf4', 'Fix.Leaf5']
 
     def setUp(self):
         import phase2
         self.phase2 = phase2
-        self.store = Path(tempfile.mkdtemp(prefix='store-names.'))
-        for rel, data in self.BLOBS.items():
-            (self.store / rel).parent.mkdir(parents=True, exist_ok=True)
-            (self.store / rel).write_bytes(data)
+        self.tmp = Path(tempfile.mkdtemp(prefix='store-names.'))
 
     def tearDown(self):
-        shutil.rmtree(self.store, ignore_errors=True)
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_only_records_are_named(self):
-        names = self.phase2.store_modules(self.store)
-        self.assertEqual({k: v for k, v in names.items() if v}, {
-            'v1/cas/trace-leaf3': 'Fix.Leaf3', 'v1/cas/contrib-leaf3': 'Fix.Leaf3', 'v1/cas/trace-root': 'Fix'})
+    def copy_real(self, plant=None):
+        d = self.tmp / ('store-' + (plant or 'clean'))
+        shutil.copytree(self.REAL, d)
+        if plant:
+            shutil.copyfile(self.ROOT / plant, d / 'v1' / 'cas' / ('f' * 64))
+        return d
 
-    def test_control_the_bundle_7b_rule_misnames_outputs(self):
+    def test_real_store_names_only_its_records(self):
+        names = self.phase2.store_modules(self.REAL)
+        self.assertEqual(sorted({m for m in names.values() if m}),
+                         ['Fix.Leaf0', 'Fix.Leaf6', 'Fix.Leaf7', 'Fix.ReadsEnv'])
+        self.assertEqual(sum(1 for m in names.values() if m), 8)
+        self.assertEqual(self.phase2.fallback_record_findings(self.FELL_BACK, names), ([], []))
+
+    def test_control_the_bundle_7b_rule_fails_the_real_store(self):
         import re
 
         def old(head):
             m = re.search(rb'Fix[\x00-\x1f]{1,16}([A-Za-z][A-Za-z0-9]*)', head)
             return ('Fix.' + m.group(1).decode()) if m else ('Fix' if b'Fix' in head else None)
-        wrong = {k for k, data in self.BLOBS.items() if not data.startswith((b'QTRC', b'QCTB')) and old(data[:160])}
-        self.assertTrue(wrong >= {'v1/cas/c-output', 'v1/cas/ilean'}, wrong)
+        names = {str(p.relative_to(self.REAL)): old(p.read_bytes()[:160]) for p in self.REAL.rglob('*') if p.is_file()}
+        reasons, _ = self.phase2.fallback_record_findings(self.FELL_BACK, names)
+        self.assertEqual(reasons, ['Fix: the unpinned compile has a usage-store entry'])
+
+    def test_planted_root_records_are_reported(self):
+        for plant in ('QTRC-root-Fix', 'QCTB-root-Fix'):
+            names = self.phase2.store_modules(self.copy_real(plant))
+            self.assertEqual(names['v1/cas/' + 'f' * 64], 'Fix', plant)
+            reasons, _ = self.phase2.fallback_record_findings(self.FELL_BACK, names)
+            self.assertEqual(reasons, ['Fix: the unpinned compile has a usage-store entry'], plant)
+        clean = self.phase2.store_modules(self.copy_real())
+        self.assertEqual(self.phase2.fallback_record_findings(self.FELL_BACK, clean), ([], []))
+
+    def test_control_the_bundle_7c_rule_misses_the_root_contribution(self):
+        import re
+        head = (self.ROOT / 'QCTB-root-Fix').read_bytes()[:160]
+        m = re.search(rb'Fix[\x00-\x1f]{1,16}([A-Za-z][A-Za-z0-9]*)', head)
+        self.assertEqual(('Fix.' + m.group(1).decode()) if m else 'Fix', 'Fix.Leaf0')
+
+    def test_unreadable_record_name_leaves_the_check_unknown(self):
+        d = self.copy_real()
+        (d / 'v1' / 'cas' / ('e' * 64)).write_bytes(b'QTRC\x02' + b'\x00' * 100)
+        names = self.phase2.store_modules(d)
+        reasons, unknown = self.phase2.fallback_record_findings(self.FELL_BACK, names)
+        self.assertEqual(reasons, [])
+        self.assertTrue(unknown)
 
     def test_inactive_still_counts_every_blob(self):
-        self.assertIn('?', self.phase2.recorded_modules(self.store))
+        self.assertIn('?', self.phase2.recorded_modules(self.REAL))
 
 
 class UnitTest(unittest.TestCase):
