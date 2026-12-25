@@ -473,8 +473,7 @@ private def Closure.irArrayQuestions (c : Closure) (questions : Array Question)
     for i in c.declarers n do
       unless c.own[i]!.isNone do continue
       let some v := c.view? q.selector i | continue
-      let unlisted := (c.providesIn? i v).any fun (kernel, extra) => kindsIn kernel extra n == 0
-      if v == .ir || (c.entries[i]!.hasIR && unlisted) then
+      if v == .ir then
         out := out.push ({ kind := .modEntries, names := #[IR.declMapExt.name, c.name i], selector := .ir },
           (byQuestion.getD q (#[], #[])).1)
   return out
