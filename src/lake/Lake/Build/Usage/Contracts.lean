@@ -487,6 +487,9 @@ public inductive Rule where
   /-- The entry's trace carries this flag (C1's trace flags). -/
   | uncacheable (flag : ModuleUsage.TraceFlag)
   | question
+  /-- A question of the entry's trace names a constant whose declarers are ambiguous in the closure
+  (`Answerer.ambiguousDeclarer?`): one lists it with the kernel bit, another only as compiled code. -/
+  | ambiguousDeclarer
   | io
   | toolchainUnverified
   | selfCheckMiss
@@ -505,6 +508,7 @@ public def Rule.toString : Rule → String
   | .noEntry => "no-entry"
   | .uncacheable _ => "uncacheable"
   | .question => "question"
+  | .ambiguousDeclarer => "ambiguous-declarer"
   | .io => "io"
   | .toolchainUnverified => "toolchain-unverified"
   | .selfCheckMiss => "selfCheckMiss"
@@ -530,7 +534,7 @@ public def Rule.isDecision : Rule → Bool
 /-- Every rule, `uncacheable` once with each trace flag: what DECISION.json's `rule` and `flag` can name. -/
 public def Rule.all : Array Rule :=
   #[.cutoffDisabled, .ineligible, .binding, .sealedClosure, .incompleteClosure, .sealBreach, .storeUnreadable, .version,
-    .noEntry, .question, .io, .toolchainUnverified, .selfCheckMiss] ++ traceFlags.map .uncacheable
+    .noEntry, .question, .ambiguousDeclarer, .io, .toolchainUnverified, .selfCheckMiss] ++ traceFlags.map .uncacheable
 
 /-- The rule DECISION.json's `rule` and `flag` name, from C5's rule set as the parser's own table (not the producer's
 `Rule.toString`, so that a producer that writes another form is refused, not followed); `none` for a name outside the
@@ -548,6 +552,7 @@ public def Rule.ofFields? (rule : String) (flag? : Option String) : Option Rule 
   | "no-entry", none => some .noEntry
   | "uncacheable", some f => (traceFlags.find? (·.label == f)).map .uncacheable
   | "question", none => some .question
+  | "ambiguous-declarer", none => some .ambiguousDeclarer
   | "io", none => some .io
   | "toolchain-unverified", none => some .toolchainUnverified
   | "selfCheckMiss", none => some .selfCheckMiss

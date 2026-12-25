@@ -41,6 +41,9 @@ public structure Answer where
   text : String
   /-- The module that gives this answer, if one does. -/
   provider? : Option Name := none
+  /-- For a `const` or `resolve` question, why its name's declarers are ambiguous (`Answerer.ambiguousDeclarer?`):
+  a decision whose trace asks such a question compiles, whatever the digests say. -/
+  ambiguous? : Option String := none
 
 /-- `d` as people read it when nothing else is known of it: `absent`, or its hex. -/
 public def Answer.ofDigest (d : Digest) : Answer :=
@@ -117,7 +120,7 @@ two jobs that index one view at once both added it (each contributor twice, so a
 changed with the jobs' timing), and a job that skipped a view another job was adding answered from a part of it.
 -/
 def Memo.indexItems (m : Memo) (cm : ClosureModule) (key : String) (items : Unit → Array (Question × Digest))
-    (countDeclarers : Bool) : BaseIO Unit := do
+    (countDeclarers : Bool) (view? : Option View := none) : BaseIO Unit := do
   let contrib := cm.loaded.sha256.hex
   let slot := s!"{contrib}:{key}"
   -- A view that is indexed stays indexed, so a hit without the lock is final
@@ -125,8 +128,14 @@ def Memo.indexItems (m : Memo) (cm : ClosureModule) (key : String) (items : Unit
   m.indexLock.atomically (m := BaseIO) do
     if (← m.indexed.get).contains slot then return
     let items := items ()
+    -- the kinds byte of each name view `view?` lists, read once per view, for its `const` and `resolve` items
+    let kinds : Std.HashMap Name UInt8 := match view? with
+      | some v => cm.loaded.contrib.consts.foldl (init := {}) fun s r =>
+        if r.view == v then s.insert r.name r.kinds else s
+      | none => {}
     m.index.modify fun idx => items.foldl (init := idx) fun idx (q, d) =>
-      let c : Contributor := {module := cm.name, contrib, view := key, digest := d}
+      let k := if q.kind == .const || q.kind == .resolve then (q.names[0]? >>= kinds.get?).getD 0 else 0
+      let c : Contributor := {module := cm.name, contrib, view := key, digest := d, kinds := k}
       idx.insert q (((idx.find? q).getD #[]).push c)
     if countDeclarers then
       let names := items.filterMap fun (q, _) =>
@@ -147,9 +156,10 @@ def Memo.indexClosure (m : Memo) (c : Closure) : BaseIO Unit := do
   for cm in c.modules do
     let contrib := cm.loaded.contrib
     m.indexItems cm (itemsKey cm.loadedView cm.isExported) (fun _ => contrib.items cm.loadedView cm.isExported) true
+      cm.loadedView
     if let some v := cm.viewFor .publicConst then
-      m.indexItems cm (itemsKey v cm.isExported) (fun _ => contrib.items v cm.isExported) false
-    m.indexItems cm (itemsKey cm.irView cm.isExported) (fun _ => contrib.items cm.irView cm.isExported) false
+      m.indexItems cm (itemsKey v cm.isExported) (fun _ => contrib.items v cm.isExported) false v
+    m.indexItems cm (itemsKey cm.irView cm.isExported) (fun _ => contrib.items cm.irView cm.isExported) false cm.irView
     let initRuntime := cm.initRuntime c.inServer
     m.indexItems cm (initsKey cm.loadedView cm.irView initRuntime) (fun _ =>
       (contrib.initsItem? cm.loadedView cm.irView initRuntime).toArray.map fun d =>
@@ -181,16 +191,39 @@ public def Answerer.ofClosure (c : Closure) (githash : String) (memo : Memo) (ex
   memo.indexClosure c
   return {closure := c, githash, memo, answers := ← IO.mkRef {}, outside? := c.outside? exact?}
 
-/-- The holders of an item under `q` in this closure, each through the view `q`'s selector chooses, in import order. -/
-def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Digest)) := do
+/-- The holders of an item under `q` in this closure, each through the view `q`'s selector chooses, in import order,
+each with the kinds byte the index keeps for it (`Contributor.kinds`). -/
+def Answerer.holdersKinds (a : Answerer) (q : Question) : BaseIO (Array (Name × UInt8 × Digest)) := do
   let some cs := (← a.memo.index.get).find? q.itemKey | return #[]
   let held := cs.filterMap fun c => do
     let i ← a.closure.position[c.module]?
     let cm ← a.closure.modules[i]?
     guard (cm.loaded.sha256.hex == c.contrib && cm.keyFor a.closure.inServer q == some c.view)
-    return (i, c.module, c.digest)
+    return (i, c.module, c.kinds, c.digest)
   let held := if held.size ≥ 2 then held.qsort (fun x y => x.1 < y.1) else held
-  return held.map fun (_, m, d) => (m, d)
+  return held.map fun (_, m, k, d) => (m, k, d)
+
+/-- The holders of an item under `q` in this closure (`holdersKinds`), without their kinds. -/
+def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Digest)) := do
+  return (← a.holdersKinds q).map fun (m, _, d) => (m, d)
+
+/--
+The ambiguous-declarer rule (r27.2, until the compiler's own answer names both declarers): for a `const` or `resolve`
+question, why its name's declarers in this closure are ambiguous, through the view its selector chooses: one module
+lists the name with the kernel bit and another lists it only as compiled code (an IR-only declaration, or a name the
+compiler made, such as `foo._redArg`). Such a question's answer is `Answer.first`'s, the first declarer of either kind,
+while the kernel reads the first declarer with the kernel bit, so a change to the kernel declaration can leave the
+answer as it was (`usageCutoffCompiled` `kern_body` and `collide_after`). `none` for any other question, and for a name
+that only compiled-only rows, or only kernel rows, declare. The declarers are each module's `resolve` item of the name,
+which every row the view lists has, with the kinds byte the index keeps beside it.
+-/
+def Answerer.ambiguousDeclarer? (a : Answerer) (q : Question) : BaseIO (Option String) := do
+  unless q.kind == .const || q.kind == .resolve do return none
+  let some n := q.names[0]? | return none
+  let held ← a.holdersKinds {kind := .resolve, names := #[n], selector := q.selector}
+  let some (kernel, _, _) := held.find? fun (_, k, _) => k &&& 1 != 0 | return none
+  let some (compiled, _, _) := held.find? fun (_, k, _) => k &&& 1 == 0 && k &&& 2 != 0 | return none
+  return some s!"{n}: {kernel} declares it for the kernel, {compiled} only as compiled code"
 
 /-- The holders `held` of an `entry` question `q` that its reader read (C1 row 4): with field `providers` all of them;
 with field `none` only the key's declaring module, the module the key's `resolve` answer names (the one
@@ -252,7 +285,8 @@ def Answerer.compute (a : Answerer) (q : Question) : BaseIO Answer := do
         let held ← a.readHolders q (← a.holders q)
         pure (Question.combine q held, held[0]?.map (·.1))
   -- what people read is the answer itself; what is compared is the answer with the closure's `outside` digest mixed in
-  return {digest := Lean.ModuleUsage.Answer.mixOutside digest a.outside?, provider?, text := a.text q digest provider?}
+  return {digest := Lean.ModuleUsage.Answer.mixOutside digest a.outside?, provider?, text := a.text q digest provider?,
+          ambiguous? := ← a.ambiguousDeclarer? q}
 
 /-- The answer to `q` in this decision's closure, computed once per decision. -/
 public def Answerer.answer (a : Answerer) (q : Question) : BaseIO Answer := do
@@ -267,5 +301,9 @@ public def firstChanged (t : Trace) (answer : Question → Answer) : Option (Que
   t.questions.findSome? fun (q, d) =>
     let new := answer q
     if new.holds d then none else some (q, Answer.ofRecorded q d, new)
+
+/-- The first question of `t`'s table whose name's declarers are ambiguous (`Answerer.ambiguousDeclarer?`), with why. -/
+public def firstAmbiguous (t : Trace) (answer : Question → Answer) : Option (Question × String) :=
+  t.questions.findSome? fun (q, _) => (answer q).ambiguous?.map (q, ·)
 
 end Lake.Usage

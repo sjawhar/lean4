@@ -217,6 +217,31 @@ def rows : Array Row := #[
     before := #[modRec `Fix.MM (consts := pub `Fix.mx 50), plainRec M (consts := #[pc `Fix.x 1])]
     after := #[modRec `Fix.MM (consts := pub `Fix.mx 50), plainRec M (consts := #[pc `Fix.x 1, pc `Fix.z 70])]
     asked := every ++ #[constQ `Fix.x, constQ `Fix.mx], expect := "keep" },
+  -- The ambiguous-declarer rule: a name one module lists with the kernel bit and another only as compiled code
+  -- (kinds 2) never keeps, whatever the digests say (`usageCutoffCompiled` kern_body: Z's IR claim before A's kernel
+  -- declaration, A's body changes; collide_after: a kernel declaration joins beside an earlier compiled-only one;
+  -- the swap of a kernel-only and a compiled-only provider); a name only compiled-only rows declare keeps
+  { name := "compile_ambiguous_kern_body", root := `Fix.N, imports := #[pubI `Fix.Z, pubI `Fix.A]
+    before := #[plainRec `Fix.Z (consts := #[pc `Fix.f 7 (kinds := 2)]), plainRec `Fix.A (consts := #[pc `Fix.f 8])]
+    after := #[plainRec `Fix.Z (consts := #[pc `Fix.f 7 (kinds := 2)]), plainRec `Fix.A (consts := #[pc `Fix.f 9])]
+    asked := every ++ #[constQ `Fix.f], expect := "ambiguous-declarer" },
+  { name := "compile_ambiguous_collide_after", root := `Fix.N, imports := #[pubI `Fix.M1, pubI `Fix.M2]
+    before := #[plainRec `Fix.M1 (consts := #[pc `Fix.f 7 (kinds := 2)]), plainRec `Fix.M2 (consts := #[pc `Fix.g 8])]
+    after := #[plainRec `Fix.M1 (consts := #[pc `Fix.f 7 (kinds := 2)]),
+      plainRec `Fix.M2 (consts := #[pc `Fix.g 8, pc `Fix.f 9])]
+    asked := every ++ #[constQ `Fix.f .privateConst .exact], expect := "ambiguous-declarer" },
+  { name := "compile_ambiguous_swap", root := `Fix.N, imports := #[pubI `Fix.X]
+    before := #[plainRec `Fix.K (consts := #[pc `Fix.f 7]), plainRec `Fix.E (consts := #[pc `Fix.f 8 (kinds := 2)]),
+      plainRec `Fix.X #[`Fix.K, `Fix.E] #[pc `Fix.x 1]]
+    after := #[plainRec `Fix.K (consts := #[pc `Fix.f 7]), plainRec `Fix.E (consts := #[pc `Fix.f 8 (kinds := 2)]),
+      plainRec `Fix.X #[`Fix.E, `Fix.K] #[pc `Fix.x 1]]
+    asked := every ++ #[resolveQ `Fix.f], expect := "ambiguous-declarer" },
+  { name := "keep_compiled_only_several", root := `Fix.N, imports := #[pubI `Fix.M1, pubI `Fix.M2]
+    before := #[plainRec `Fix.M1 (consts := #[pc `Fix.f._redArg 7 (kinds := 2), pc `Fix.y 2]),
+      plainRec `Fix.M2 (consts := #[pc `Fix.f._redArg 8 (kinds := 2)])]
+    after := #[plainRec `Fix.M1 (consts := #[pc `Fix.f._redArg 7 (kinds := 2), pc `Fix.y 3]),
+      plainRec `Fix.M2 (consts := #[pc `Fix.f._redArg 8 (kinds := 2)])]
+    asked := every ++ #[constQ `Fix.f._redArg .privateConst .exact, resolveQ `Fix.f._redArg], expect := "keep" },
   { name := "compile_seal_breach", root := `Fix.N, imports := #[pubI `Fix.K, pubI M]
     before := #[leanEnv, modRec `Fix.K #[allI `Lean.Environment] (pub `Fix.k 80),
       plainRec M (consts := #[pc `Fix.x 1, pc `Fix.y 2])]
