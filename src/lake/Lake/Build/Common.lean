@@ -385,7 +385,7 @@ public def BuildCommit.uncommitted (c : BuildCommit) : Array FilePath :=
 /-- The last segment that build `id`'s commit record covers, if it has one, read from `records`. -/
 def readCommitRecord (records : FilePath) (id : String) : BaseIO (Option Nat) := do
   -- An id names a file in the records' directory only: a trace cannot name another path
-  unless id.all fun c => c.isAlphanum do return none
+  unless id.all Char.isAlphanum do return none
   match ← (IO.FS.readFile (records / id)).toBaseIO with
   | .ok text => return text.trimAscii.copy.toNat?
   | .error _ => return none
