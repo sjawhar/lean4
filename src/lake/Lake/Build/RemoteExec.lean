@@ -1032,6 +1032,28 @@ public structure ServiceRuntimePin where
   epoch : Nat
   runtime : Sha256
   launcher : RemoteLauncher
+/--
+What a module's remote Lean action requires of the runtime it runs under, which every such request names, with no
+default (`Module.serviceRequest`, `Module.buildRemote`, `Module.replayServiceRecord`, `Module.promote`):
+* `pinned pin`: the build's pin (`ServiceRuntimePin`). Only this form yields a result that Lake records: a store entry, a
+  Lake cache mapping, a saved trace, an `-o` entry or a remote queue line.
+* `unpinned why`: an action that runs under whatever runtime its worker has, whose result this build may use but
+  records nowhere (`why` says which: the compile after the runtime bound, a `--no-build` request that fails before it
+  is sent, the replay of a record whose pin is unknown).
+-/
+public inductive RuntimeRequirement
+  | pinned (pin : ServiceRuntimePin)
+  | unpinned (why : String)
+
+/-- The pin a requirement names, if it is `pinned`. -/
+public def RuntimeRequirement.pin? : RuntimeRequirement → Option ServiceRuntimePin
+  | .pinned pin => some pin
+  | .unpinned _ => none
+
+/-- Whether the result of an action of this requirement may be recorded (only a `pinned` one). -/
+public def RuntimeRequirement.records : RuntimeRequirement → Bool
+  | .pinned _ => true
+  | .unpinned _ => false
 
 /-- The epoch of this process's current pins (`ServiceRuntimePin.epoch`). -/
 builtin_initialize runtimePinEpoch : IO.Ref Nat ← IO.mkRef 1

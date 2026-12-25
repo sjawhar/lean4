@@ -4608,80 +4608,85 @@ partial def Module.serviceFor (mod : Module) (s : RemoteSession) : JobM (Except 
     if arts.fromRemoteCache then return .ok {}
     if let some record ← mod.serviceRecordOf? arts then
       unless ← mod.recordRejected (some record) do return .ok {record? := some record}
-    let result ← mod.promote s
-    if let .ok {record? := some record, promoted? := some arts} := result then
-      mod.registerServiceReplay s record (do (← mod.presetup.fetch).await) (some arts)
-    return result
+    mod.promote s
   return result
 
 /--
 Promotes the module (see "Promotion of the inputs of service actions" in `Lake.Build.RemoteExec`): runs its own action
 on the service, its imports and plugins promoted first (`Module.remoteRunRequest`, `remoteHead`), and materializes the
-outputs over its files. The `.hash` files, the trace and the Lake cache entry (`cacheRemoteOutputs`) then follow the
-service's bytes, with the service's record, the trace and the entry under the hash of the module's inputs after their
-promotion (`Module.retrace`); the old `.ltar` (packed from the old outputs) and the trace of a `--no-build` run go.
-Outputs whose promoted inputs' hash cannot be established are untraced (`ModuleOutputArtifacts.untraced`): they replace
-the local files but get no trace, cache entry or archive. When the old `.ltar` existed or the build writes `-o`
-mappings, the archive of traced outputs is packed again,
-and the module's `-o` entry, which its `irArts` job wrote before any promotion of the module (`trackOutputsIfEnabled`),
-becomes the hash of the trace mapped to that archive (`Module.notePromoted`). The run, the materialize and the writes
-hold the input lock of the module's input under the hash from before that promotion, which the module's build takes
-(`promotionRun`); under it, a cache entry that has the service's record (another process promoted the module) is
-restored instead, with no request (`Module.restorePromoted?`), unless
-`incompatibleSetup?` supplies the setup because the previous outputs failed validation (`Module.serviceFor`). The
-module's job wrote its one line already, and the promotion replays none of Lean's messages and counts in no statistic.
-When the module's source changed since the build hashed it (`Module.sourceChanged?`), the run may have read the new
-source, so the promotion fails with that message and writes nothing. A promotion's compile requires the build's pinned
-runtime, pinned only once the promotion sends a request; a compile that exits with 78 or returns a trace of another
-runtime pins again and runs again, at most `runtimeProbeAttempts` times.
+outputs over its files (`Module.promoteUnder`). A promotion is a compile on the service, so it pins first and every key
+it uses (the input lock, the restore of another process's promotion, the trace, the Lake cache entry, the `-o` entry)
+binds the pin's runtime and launcher, as its compile's identity does. A compile that exits with 78 or returns a trace of
+another runtime pins again and runs again past the action cache, at most `runtimeProbeAttempts` times; after the last
+refusal the promotion runs once unpinned and records nothing (`RuntimeRequirement.unpinned`): a refusal may cost reuse,
+never a build.
 -/
 partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup? : Option ModuleSetup := none) :
     JobM (Except PromotionError ModuleService) := do
   let some presetup ← (← mod.presetup.fetch).wait?
     | return .error (.failed s!"{mod.name}: its setup failed")
+  let mut stale? : Option Nat := none
+  for _ in [0:runtimeProbeAttempts] do
+    let pin ← match ← (match stale? with | some e => mod.repinRuntime s e | none => mod.pinnedRuntime s) with
+      | .ok pin => pure pin
+      | .error e => return .error e
+    match ← mod.promoteUnder presetup s incompatibleSetup? (.pinned pin) (skipCache := stale?.isSome) with
+    | .error (.runtime _) => stale? := some pin.epoch
+    | r => return r
+  logInfo s!"{mod.name}: no worker of the build service ran its promotion under the pinned runtime in \
+    {runtimeProbeAttempts} attempts, so it runs once without the runtime pin, and nothing of it is recorded"
+  mod.promoteUnder presetup s incompatibleSetup? (.unpinned "the promotion after the runtime bound") (skipCache := true)
+
+/--
+One promotion of the module with the runtime requirement `req` (`Module.promote`). The `.hash` files, the trace and the
+Lake cache entry (`cacheRemoteOutputs`) then follow the service's bytes, with the service's record, the trace and the
+entry under the hash of the module's inputs after their promotion (`Module.retrace`), all keyed under `req`'s pin; the
+old `.ltar` (packed from the old outputs) and the trace of a `--no-build` run go. Outputs whose promoted inputs' hash
+cannot be established are untraced (`ModuleOutputArtifacts.untraced`): they replace the local files but get no trace,
+cache entry or archive. When the old `.ltar` existed or the build writes `-o` mappings, the archive of traced outputs is
+packed again, and the module's `-o` entry, which its `irArts` job wrote before any promotion of the module
+(`trackOutputsIfEnabled`), becomes the hash of the trace mapped to that archive (`Module.notePromoted`). The run, the
+materialize and the writes hold the input lock of the module's input under the pin's key, which the module's build takes
+(`promotionRun`); under it, a cache entry that has the service's record (another process promoted the module under that
+pin) is restored instead, with no request (`Module.restorePromoted?`), unless `incompatibleSetup?` supplies the setup
+because the previous outputs failed validation (`Module.serviceFor`). The module's job wrote its one line already, and
+the promotion replays none of Lean's messages and counts in no statistic. When the module's source changed since the
+build hashed it (`Module.sourceChanged?`), the run may have read the new source, so the promotion fails with that message
+and writes nothing. With `req` unpinned, the run neither reads nor fills the action cache and nothing of it is recorded:
+no trace, no Lake cache entry, no store entry, no `-o` entry; the build uses its record and outputs only.
+-/
+partial def Module.promoteUnder (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
+    (incompatibleSetup? : Option ModuleSetup) (req : RuntimeRequirement) (skipCache : Bool) :
+    JobM (Except PromotionError ModuleService) := do
   let msg (what : String) := s!"promoting {mod.name}: {what}"
+  -- Every key of the promotion binds the requirement's runtime and launcher (an unpinned one, no measured runtime)
+  let presetup := match req with
+    | .pinned pin => presetup.withRuntime (some pin.runtime.hex) (some pin.launcher.sha256.hex)
+    | .unpinned _ => presetup.withRuntime none
   -- The restore of another process's promotion looks under the key of a compile that read only its handed inputs (a
   -- known empty record): a promotion whose compile read a file the client staged has no Lake cache entry
   -- (`ModuleOutputArtifacts.cacheIfKnown`), so its module goes to the service. The input lock and the request stay
-  -- those of the module's input before the promotion.
+  -- those of the module's input before the promotion. An unpinned promotion restores nothing
   let handedOnly := presetup.withReads {} none
   let request ← IO.mkRef ({} : ModuleRequestInputs)
-  let restore? : Option (JobM (Option ModuleService)) := if incompatibleSetup?.isSome then none else some do
-    mod.withPublicationLock <| mod.restorePromoted? s (← mod.retrace handedOnly s)
-  -- A promotion is a compile on the service: it requires the build's pinned runtime, pinned only once the promotion
-  -- sends a request (no restore served it, `promotionRun`). A compile of another runtime pins again and runs again
-  let pinRef ← IO.mkRef (none : Option ServiceRuntimePin)
-  let stale ← IO.mkRef (none : Option Nat)
-  let pin : JobM (Except PromotionError Unit) := do
-    let r ← match ← stale.get with
-      | some e => mod.repinRuntime s e
-      | none => mod.pinnedRuntime s
-    match r with
-    | .ok p =>
-      pinRef.set (some p)
-      return .ok ()
-    | .error e => return .error e
-  -- After a compile of another runtime, the promotion's request goes past the action cache, where that compile's result
-  -- may sit under the same action
+  let restore? : Option (JobM (Option ModuleService)) := if incompatibleSetup?.isSome || !req.records then none else
+    some do
+      let r ← mod.withPublicationLock <| mod.restorePromoted? s (← mod.retrace handedOnly s)
+      if let some {record? := some record, promoted? := some arts} := r then
+        mod.registerServiceReplay s record (pure presetup) req (some arts)
+      return r
+  -- A retry after a refused compile goes past the action cache, where that compile's result may sit under the same
+  -- action; an unpinned run neither reads nor fills it
   let request' (byPath : Array (RemoteExec.Digest × FilePath)) :
       JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
-    match ← mod.serviceRequest presetup s incompatibleSetup? (inputs? := some request) (pin? := ← pinRef.get) byPath with
+    match ← mod.serviceRequest presetup s incompatibleSetup? req (inputs? := some request) byPath with
     | .ok (params, digests) =>
-      if (← stale.get).isSome then return .ok (params.setObjVal! "skipCacheLookup" (true : Json), digests)
+      let params := if skipCache then params.setObjVal! "skipCacheLookup" (true : Json) else params
+      let params := if req.records then params else params.setObjVal! "doNotCache" (true : Json)
       return .ok (params, digests)
     | .error e => return .error e
-  let promoteOn (finish : RemoteExec.RunResult → JobM (Except PromotionError ModuleService)) :
-      JobM (Except PromotionError ModuleService) := do
-    let mut last := ""
-    for _ in [0:runtimeProbeAttempts] do
-      match ← promotionRun s msg mod.pkg (s.mixTimeout presetup.trace).hash request' restore? finish
-          (beforeRun? := some pin) (requiresRuntime := true) with
-      | .error (.runtime why) =>
-        stale.set ((← pinRef.get).map (·.epoch))
-        last := why
-      | r => return r
-    return .error (.failed (msg s!"no compile on the build service ran under the runtime the build pinned: {last}"))
-  promoteOn fun result => do
+  let requiresRuntime := req.records
+  promotionRun s msg mod.pkg (s.mixTimeout presetup.trace).hash request' restore? (requiresRuntime := requiresRuntime) fun result => do
   checkPromotionCanceled
   if let some changed ← mod.sourceChanged? presetup then
     return .error (.failed (msg
@@ -4692,7 +4697,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   mod.withPublicationLockUntil fun published => do
   let needsArchive := (← mod.ltarFile.pathExists) || (← Internal.getOutputsRef? mod.pkg).isSome
   let retraced ← mod.retraceInputs handedOnly s
-  let held ← if s.cfg.lazy && !needsArchive && retraced.isOk then
+  let held ← if s.cfg.lazy && !needsArchive && retraced.isOk && req.records then
       match ← mod.heldOutputHashes s record (retraced.toOption.getD presetup.trace).hash .missing
           (rerunLost := false) with
       | .error e => return .error e
@@ -4708,21 +4713,26 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   let epoch ← remoteEpoch
   if let .error e ← materializeFiles s epoch (files.map fun (_, file, o) => (o.digest, file, o.executable)) then
     return .error (.ofError e epoch (msg s!"materializing failed: {e.message}"))
-  -- The returned question trace must name the pinned runtime before anything of the compile is stored or published
-  if let some p ← pinRef.get then
-    if record.outputs.contains "qtrace" then
-      unless ← traceRunsUnder mod.qtraceFile p do
+  -- The returned question trace must name the pinned runtime before anything of the compile is stored or published; a
+  -- compile that was to write one and returned none fails the check too
+  if let some p := req.pin? then
+    let wantsTrace := record.outputs.contains "qtrace" || (← request.get).spec?.isSome
+    if wantsTrace then
+      let ok ← if record.outputs.contains "qtrace" then traceRunsUnder mod.qtraceFile p else pure false
+      unless ok do
         for (_, file, _) in files do
           removeFileIfExists file
-        return .error (.runtime (msg s!"its compile ran under another runtime than the pinned {p.runtime.hex}"))
+        return .error (.runtime (msg s!"its compile ran under another runtime than the pinned {p.runtime.hex}, or \
+          returned no question trace"))
   let (checked, _) ← checkServiceOutputs s mod.pkg mod.name.toString files (inPromotion := true)
   let inputs ← request.get
   let byPath := {presetup with libFiles := presetup.libFiles.filter (!inputs.digestLibs.contains ·.1)}
   let reads ← mod.withHandedUnchanged byPath inputs.changed? (← mod.serviceReads inputs.handed)
-  reads.save mod.readsFile
+  if req.records then reads.save mod.readsFile
   let promoted := presetup.withReads reads (← reads.trace? (← usageReadRoots))
   let (arts, depTrace) ← mod.finishRemoteArtifacts promoted s record held checked
-  let arts := arts.cacheIfKnown reads
+  -- An unpinned promotion is recorded nowhere (`untraced`, no COMPILE.json for a store entry)
+  let arts := if req.records then arts.cacheIfKnown reads else {arts with untraced := true}
   let missing := if arts.untraced then (mod.serviceFiles record).filter fun (ext, _, _) => held.contains ext else #[]
   if !missing.isEmpty then
     let epoch ← remoteEpoch
@@ -4736,7 +4746,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     else pure arts
   -- Past this check the owner finishes publishing the result, even if the build is canceled.
   checkPromotionCanceled
-  let arts ← mod.noteServiceRecords inputs.spec? reads oldLog
+  let arts ← mod.noteServiceRecords (if req.records then inputs.spec? else none) reads oldLog
     (files.map fun (_, file, out) => (out.digest, file)) arts
   let arts ← if arts.untraced then pure arts else do
     writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) oldLog
@@ -4744,21 +4754,23 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     mod.cacheRemoteOutputs promoted depTrace.hash arts record (inPromotion := true)
   published
   mod.clearRecordRejection s record
-  let arts ← mod.notePromoted depTrace hadLtar arts
+  let arts ← if req.records then mod.notePromoted depTrace hadLtar arts else pure arts
+  mod.registerServiceReplay s record (pure presetup) req (some arts)
   return .ok {record? := some record, promoted? := some arts}
 
 /-- The `run` request of the module's action with its head (`remoteHead`, `Module.remoteRunRequest`), and each input
 that it takes by digest with its local path. An import's file whose digest is one of `byPath` goes by path; a plugin or
-dynlib of the head that the request takes by digest stays so. With `pin?`, the compile requires that runtime. -/
+dynlib of the head that the request takes by digest stays so. `req` is what the compile requires of its runtime, with no
+default (`RuntimeRequirement`). -/
 partial def Module.serviceRequest (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
-    (setup? : Option ModuleSetup)
-    (inputs? : Option (IO.Ref ModuleRequestInputs) := none) (pin? : Option ServiceRuntimePin := none)
+    (setup? : Option ModuleSetup) (req : RuntimeRequirement)
+    (inputs? : Option (IO.Ref ModuleRequestInputs) := none)
     (byPath : Array (RemoteExec.Digest × FilePath)) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
   match ← remoteHead presetup s with
   | .ok head => do
     checkPromotionCanceled
-    mod.remoteRunRequest presetup head s setup? (inputs? := inputs?) (pin? := pin?) byPath
+    mod.remoteRunRequest presetup head s setup? req (inputs? := inputs?) byPath
   | .error e => return .error e
 
 /--
@@ -4780,17 +4792,17 @@ Lake's static launcher (`RemoteExec.launch`), staged as an executable input whos
 hashed, with the one declared environment (`remoteLeanEnv`, and `LEAN_PATH`) as NAME=VALUE arguments: the worker's own
 variables never reach the compile, and the request passes no variable any other way (its `env` is empty, and reclient
 would rewrite a variable whose value is a path under the exec root). The launcher writes the messages and digests
-sidecars. With `pin?`, the build's pinned runtime (`ServiceRuntimePin`), `lean` gets `--require-runtime=R` before every
-other
-option, so R is part of the action digest and `lean` refuses another runtime before any code of the compile runs. The
+sidecars. With `req` pinned (`RuntimeRequirement.pinned`), `lean` gets `--require-runtime=R` before every other option,
+so R is part of the action digest and `lean` refuses another runtime before any code of the compile runs. The
 COMPILE.json whose identity the records name has that runtime and the launcher's SHA-256 (`CompileSpec.launcher?`);
 with no launcher Lake sends no compile (`remoteLauncher`).
 -/
 partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (head : RemoteHead)
-    (s : RemoteSession) (setup? : Option ModuleSetup)
-    (inputs? : Option (IO.Ref ModuleRequestInputs) := none) (pin? : Option ServiceRuntimePin := none)
+    (s : RemoteSession) (setup? : Option ModuleSetup) (req : RuntimeRequirement)
+    (inputs? : Option (IO.Ref ModuleRequestInputs) := none)
     (byPath : Array (RemoteExec.Digest × FilePath)) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
+  let pin? := req.pin?
   let setup ← setup?.getDM (mkModuleSetup mod presetup)
   let mut selectedArts := setup.importArts
   let mut importArts := setup.importArts.filter fun _ a => a.origin? == some .toolchain
@@ -4940,12 +4952,18 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   checkPromotionCanceled
   return .ok (params, digestInputs.map fun (file, _, o) => (o.digest, file))
 
+/--
+Runs the action of `record` again to recover the lost blob `digest`, with the runtime requirement `req` of the compile
+that made the record: the same request, so the same action, whose outputs must be the record's. A replay that ran under
+another runtime than the pin (exit 78) or whose trace names another runtime keeps the record (it says nothing about it)
+and fails as a refusal; a replay with other outputs retires the record.
+-/
 partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (record : RemoteExec.Record)
-    (presetup : JobM ModulePreSetup) (digest : RemoteExec.Digest) (line? : Option ModuleLine := none) :
-    JobM (Except PromotionError Unit) := do
+    (presetup : JobM ModulePreSetup) (req : RuntimeRequirement) (digest : RemoteExec.Digest)
+    (line? : Option ModuleLine := none) : JobM (Except PromotionError Unit) := do
   let presetup ← presetup
   let (epoch, answer) ← match ← runRetryingLost s (fun lost => ofJobK (JobK.lift do
-      return (← mod.serviceRequest presetup s none (byPath := lost)).map fun (params, inputs) =>
+      return (← mod.serviceRequest presetup s none req (byPath := lost)).map fun (params, inputs) =>
         (params.setObjVal! "skipCacheLookup" (true : Json), inputs))) with
     | .ok answer => pure answer
     | .error e => return .error e
@@ -4957,6 +4975,9 @@ partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (recor
       if e.code == .timeout then recordRemoteModule false
       return .error (.ofError e epoch s!"rebuilding {mod.name}: {e.message}")
   recordRemoteModule result.cached
+  if req.pin?.isSome && result.exitCode == 78 then
+    return .error (.runtime s!"{mod.name}: recovering {digest}: its original action ran under another runtime than \
+      the one it requires (exit code 78); the record stays")
   let run := RemoteOutcome.ofRun result
     (result.outputs.filterMap fun r => (mod.remoteOutputFiles.find? (·.1 == r.rel)).map fun (_, ext, _) =>
       (ext, r.digest))
@@ -4969,8 +4990,14 @@ partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (recor
   if let some line := line? then line.rerun.set (some run)
   return .ok ()
 
+/--
+Registers the producers of the blobs of `record` (`registerModuleBlobProducers`): a held keep's, or a replay of the
+record's action with `req`, the runtime requirement of the compile that made it (its pin, which the replay sends again,
+so that the replay is that action).
+-/
 partial def Module.registerServiceReplay (mod : Module) (s : RemoteSession) (record : RemoteExec.Record)
-    (presetup : JobM ModulePreSetup) (arts? : Option ModuleOutputArtifacts := none) : JobM Unit := do
+    (presetup : JobM ModulePreSetup) (req : RuntimeRequirement) (arts? : Option ModuleOutputArtifacts := none) :
+    JobM Unit := do
   let readable ← mod.pkg.isArtifactCacheReadable
   let paths := (mod.serviceFiles record).flatMap fun (ext, file, out) =>
     let art? := arts?.bind (·.find? ext)
@@ -4981,7 +5008,7 @@ partial def Module.registerServiceReplay (mod : Module) (s : RemoteSession) (rec
     | none => files
   let replay : BlobReplay := match arts?.bind (·.heldEntry?) with
     | some name => mod.heldKeepReplay record name
-    | none => {action := record.action, run := fun digest => mod.replayServiceRecord s record presetup digest}
+    | none => {action := record.action, run := fun digest => mod.replayServiceRecord s record presetup req digest}
   registerModuleBlobProducers paths replay
 
 end
@@ -5009,12 +5036,14 @@ there), once the outputs are here, or before `materialize` fails for another rea
 fallback is about to compile the module instead, or the module sends its request again
 (`retryWhileUnavailable`). Each step sets the line the module writes if it fails there (`outcome`).
 
-With `pin?`, the compile requires the build's pinned runtime (`Module.remoteRunRequest`). A compile that exits with 78
-(`lean --require-runtime`'s code for another runtime, or the code's own), or whose returned question trace names another
-runtime (`traceRunsUnder`), leaves with nothing published when the attempt can pin again (`ServiceAttempt.repin?`): the
-job pins again and decides the module again (`Module.fetchRemote`). On its last attempt, an exit with 78 is the
-compile's own result, and a trace of another runtime fails the module. A retry after such a compile sends its request
-past the action cache (`skipCache`), where a failed result of the same action may sit.
+`req` is what the compile requires of its runtime (`RuntimeRequirement`), with no default. Pinned, the compile requires
+the build's pinned runtime (`Module.remoteRunRequest`): a compile that exits with 78 (`lean --require-runtime`'s code for
+another runtime, or the code's own), or whose returned question trace names another runtime or is missing
+(`traceRunsUnder`), leaves with nothing published (`ServiceAttempt.repin?`), and the job pins again and decides the
+module again (`Module.fetchRemote`). Unpinned (the compile after the runtime bound), the request neither reads nor fills
+the action cache, and the result gets no store entry (no COMPILE.json binds it), no saved trace and no Lake cache entry
+(`untraced`): only a pinned compile is ever recorded. A retry after a refused compile sends its request past the action
+cache (`skipCache`), where a failed result of the same action may sit.
 
 The outputs, records and trace are published as one unit, as a local compile's are (`Module.buildLean`): once the run
 returned, the action takes the module's publication lock (`Module.lockPublication`) into `lock`, which the caller
@@ -5023,15 +5052,17 @@ outputs and records, and the new ones are written: a kill at any point leaves no
 -/
 def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt) (setup? : Option ModuleSetup)
-    (lock : IO.Ref (Option IO.FS.Handle)) (pin? : Option ServiceRuntimePin := none) (skipCache := false)
-    (unrecorded := false) (noCache := false) :
+    (lock : IO.Ref (Option IO.FS.Handle)) (req : RuntimeRequirement) (skipCache := false) :
     JobK ρ RemoteBuild := do
+  let pin? := req.pin?
+  let unrecorded := !req.records
+  let noCache := unrecorded
   let pos ← getLogPos
   outcome.set (.error "request")
   let request ← IO.mkRef ({} : ModuleRequestInputs)
   let runRequest (skip : Bool) : JobK ρ (Nat × Except RemoteExec.Error RemoteExec.RunResult) := do
     let answer ← runRetryingLost s (fun byPath => ofJobK (JobK.lift do
-      let answer ← mod.serviceRequest presetup s setup? byPath (inputs? := some request) (pin? := pin?)
+      let answer ← mod.serviceRequest presetup s setup? req (inputs? := some request) byPath
       -- With `noCache` (the unpinned compile after the runtime bound) the compile neither reads nor fills the action
       -- cache (the probe's form)
       let answer := if noCache then
@@ -5099,6 +5130,13 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
           let next ← match answer with
             | .ok next => pure next
             | .error e => leaveRunError s outcome attempt pos epoch mod.name.toString (fun _ => pure ()) e
+          -- A replay of a pinned action that ran under another runtime says nothing of the record: the job pins again
+          if pin?.isSome && next.exitCode == 78 then
+            if let some repin := attempt.repin? then
+              repin.set true
+              throw pos
+            outcome.set (.error "runtime")
+            error s!"{mod.name}: the replay of its build-service action ran under another runtime than it requires"
           let some nextRecord := (mod.resultRecord presetup next).toOption
             | error s!"{mod.name}: the build service returned an invalid record on replay"
           counted.set next.cached
@@ -5111,10 +5149,13 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     if let .error e := fetched then
       if e.code == .unavailable then remoteUnavailable s outcome attempt pos (← remoteEpoch) e.message
       error s!"materializing {mod.name}'s service records failed: {e.message}"
-    -- The returned question trace must name the pinned runtime before anything of the compile is stored or kept
+    -- The returned question trace must name the pinned runtime before anything of the compile is stored or kept; a
+    -- compile that was to write one and returned none fails the check too
     if let some pin := pin? then
-      if result.exitCode == 0 && record.outputs.contains "qtrace" then
-        unless ← traceRunsUnder mod.qtraceFile pin do
+      let wantsTrace := record.outputs.contains "qtrace" || (← request.get).spec?.isSome
+      if result.exitCode == 0 && wantsTrace then
+        let ok ← if record.outputs.contains "qtrace" then traceRunsUnder mod.qtraceFile pin else pure false
+        unless ok do
           for (_, file, _) in metadata record do
             removeFileIfExists file
           if let some repin := attempt.repin? then
@@ -5122,9 +5163,9 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
             throw pos
           outcome.set (run.asError "runtime")
           error s!"{mod.name}: the build service's compile ran under another runtime than the pinned \
-            {pin.runtime.hex}, so nothing of it is kept"
+            {pin.runtime.hex}, or returned no question trace, so nothing of it is kept"
     withLogErrorPos <| logLeanOutput result.stdout result.stderr result.exitCode (mod.sourceName presetup.srcFile)
-    mod.registerServiceReplay s record (pure presetup)
+    mod.registerServiceReplay s record (pure presetup) req
     let held ← if s.cfg.lazy then do
         let inputHash := ((← mod.retraceInputs presetup s).toOption.map (·.hash)).getD (← getTrace).hash
         match ← mod.heldOutputHashes s record inputHash savedTrace with
@@ -5227,18 +5268,17 @@ was given. A compile that read a file of the input root that Lake did not hand i
 that is not known: its key is one no other build computes, so the next build sends the request again, and its outputs
 get no Lake cache entry, so no other tree restores them without the service deciding.
 
-The module's decision and its compile take the runtime the build pinned for its compiles on the service
-(`Module.pinnedRuntime`, once per build and worker selector), and the module is decided only under a pin: a keep takes
-only an entry of that runtime, and the compile requires it. A probe the service did not answer goes through the
-fallback rules as a request does (`retryWhileUnavailable`); a probe that failed otherwise sends the module to the
-fallback `local`, or fails it with the code `runtime`. A compile that exits with 78 or returns a trace of another
-runtime (`Module.buildRemote`) makes the build probe again (`Module.repinRuntime`) and send the module again, past the
-action cache, at most `runtimeProbeAttempts` attempts in all, and decide it again first when the new pin is another
-runtime; on the last attempt the exit is the compile's own result. The fallback's local build decides the module again
-with this machine's runtime unless that is the pinned one.
+Reuse runs only under the key of a pin, `keyPin?` (`fetchService`): the build's fresh pin, or the recorded one of a build
+that cannot probe. The module's decision and its compile take a pin each round (`Module.pinnedRuntime`, once per build
+and worker selector): a keep takes only an entry of that pin's runtime and launcher, and a compile is sent only under a
+fresh pin (`RuntimeRequirement.pinned`), after `useService` settled a session that was not active. A compile that exits
+with 78 or returns a trace of another runtime (`Module.buildRemote`) makes the build probe again
+(`Module.repinRuntime`), re-key, decide again and send the module again past the action cache, at most
+`runtimeProbeAttempts` pinned attempts in all; after the last refusal the module compiles once unpinned, and nothing of
+that compile is recorded (`RuntimeRequirement.unpinned`).
 -/
-def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession) (line : ModuleLine)
-    (savedTrace : SavedTrace)
+def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (keyPin? : Option ServiceRuntimePin)
+    (s : RemoteSession) (line : ModuleLine) (savedTrace : SavedTrace)
     (fromCache : SavedTrace → (Option RemoteExec.Record → Bool → JobM Bool) → Option (ModulePreSetup × Hash) →
       Bool → JobM (Option ModuleOutputArtifacts))
     (stamp : ModuleOutputDescrs → JobM Unit)
@@ -5247,93 +5287,101 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   let inputHash := depTrace.hash
   -- A replay or a restore that fails did not bring the outputs into the tree
   line.outcome.set (.error "materialize")
-  let shared ← needsSharedCacheCheck savedTrace inputHash
-  if shared then
-    if let some arts ← fromCache .missing (fun _ _ => pure false) none true then
-      line.outcome.set ((← line.found.get).getD (.ofRecord "bucket" none))
+  -- Reuse (the shared cache, the saved trace's replay, the Lake cache restore) runs only under the key of a pin
+  -- (`fetchService`); a service-mode module is never reused under the local key
+  let reuse : JobK ρ (Option ModuleOutputArtifacts) := do
+    let some keyPin := keyPin? | return none
+    let req : RuntimeRequirement := .pinned keyPin
+    let shared ← needsSharedCacheCheck savedTrace inputHash
+    if shared then
+      if let some arts ← fromCache .missing (fun _ _ => pure false) none true then
+        line.outcome.set ((← line.found.get).getD (.ofRecord "bucket" none))
+        return some arts
+    let savedTrace ← if shared then usableTrace mod (← readTraceFile mod.traceFile) else pure savedTrace
+    -- The outputs are checked before the saved log is replayed, so a module that is rebuilt because
+    -- an output went missing does not print its messages twice.
+    let outputsHere ← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile
+    let traced := match savedTrace with
+      | .ok data => data.depHash == inputHash
+      | _ => false
+    let needRecord (record? : Option RemoteExec.Record) (fromArchive : Bool) : JobM Bool := do
+      if ← mod.recordRejected record? then return true
+      needServiceRecord s record? fromArchive
+    let finishRestore (arts : ModuleOutputArtifacts) : JobK ρ (Option ModuleOutputArtifacts) := do
+      if let some record := arts.remote? then
+        let replay : BlobReplay := {
+          action := record.action
+          run := fun digest => mod.replayServiceRecord s record (pure presetup) req digest (some line)
+        }
+        mod.registerServiceReplay s record (pure presetup) req (some arts)
+        unless s.cfg.lazy do
+          let exts := (mod.requiredOutputFiles presetup.isModule presetup.postponeCompile).map (·.1)
+          unless ← mod.fetchRecordedOutputs? record exts arts.descrs (some arts) (replay? := some replay) do
+            return none
+      let found := (← line.found.get).getD (.ofRecord "local-cache" arts.remote?)
+      line.outcome.set ((← line.rerun.get).getD found)
       return some arts
-  let savedTrace ← if shared then usableTrace mod (← readTraceFile mod.traceFile) else pure savedTrace
-  -- The outputs are checked before the saved log is replayed, so a module that is rebuilt because
-  -- an output went missing does not print its messages twice.
-  let outputsHere ← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile
-  let traced := match savedTrace with
-    | .ok data => data.depHash == inputHash
-    | _ => false
-  let needRecord (record? : Option RemoteExec.Record) (fromArchive : Bool) : JobM Bool := do
-    if ← mod.recordRejected record? then return true
-    needServiceRecord s record? fromArchive
-  let finishRestore (arts : ModuleOutputArtifacts) : JobK ρ (Option ModuleOutputArtifacts) := do
-    if let some record := arts.remote? then
-      let replay : BlobReplay := {
-        action := record.action
-        run := fun digest => mod.replayServiceRecord s record (pure presetup) digest (some line)
-      }
-      mod.registerServiceReplay s record (pure presetup) (some arts)
-      unless s.cfg.lazy do
-        let exts := (mod.requiredOutputFiles presetup.isModule presetup.postponeCompile).map (·.1)
-        unless ← mod.fetchRecordedOutputs? record exts arts.descrs (some arts) (replay? := some replay) do
-          return none
-    let found := (← line.found.get).getD (.ofRecord "local-cache" arts.remote?)
-    line.outcome.set ((← line.rerun.get).getD found)
-    return some arts
-  let restore : JobK ρ (Option ModuleOutputArtifacts) := do
-    line.found.set none
-    if let some arts ← fromCache savedTrace needRecord none false then return ← finishRestore arts
-    -- With no record of the module here, the key of a service compile of its inputs that read only what the request
-    -- handed it, which a Lake cache entry of another tree's service build has
-    unless (← mod.readsFile.pathExists) do
-      let handedOnly := presetup.withReads {} none
-      let handedTrace ← mod.retrace handedOnly s
+    let restore : JobK ρ (Option ModuleOutputArtifacts) := do
       line.found.set none
-      if let some arts ← fromCache savedTrace needRecord (some (handedOnly, handedTrace.hash)) false then
-        setTrace handedTrace
-        (← moduleBuildState).publication.atomically (m := BaseIO) <|
-          modify fun state => {state with hashes := state.hashes.insert mod.name handedTrace.hash}
-        return ← finishRestore arts
-    return none
-  let toService ← do
-    if !outputsHere || !traced || savedTrace.fromRemoteCache then pure false
-    else needRecord savedTrace.remote? savedTrace.fromArchive
-  unless toService do
-    if traced then
-      if let some record := savedTrace.remote? then
-        unless ← mod.recordRejected (some record) do
-          if let some arts ← mod.replayHeld? presetup savedTrace record then
-            if !s.cfg.lazy then
-              let exts := (mod.requiredOutputFiles presetup.isModule presetup.postponeCompile).map (·.1)
-              let replay : BlobReplay :=
-                {
-                  action := record.action
-                  run := fun digest => mod.replayServiceRecord s record (pure presetup) digest (some line)
-                }
-              unless ← mod.fetchRecordedOutputs? record exts arts.descrs (some arts) (replay? := some replay) do
-                return none
+      if let some arts ← fromCache savedTrace needRecord none false then return ← finishRestore arts
+      -- With no record of the module here, the key of a service compile of its inputs that read only what the request
+      -- handed it, which a Lake cache entry of another tree's service build has
+      unless (← mod.readsFile.pathExists) do
+        let handedOnly := presetup.withReads {} none
+        let handedTrace ← mod.retrace handedOnly s
+        line.found.set none
+        if let some arts ← fromCache savedTrace needRecord (some (handedOnly, handedTrace.hash)) false then
+          setTrace handedTrace
+          (← moduleBuildState).publication.atomically (m := BaseIO) <|
+            modify fun state => {state with hashes := state.hashes.insert mod.name handedTrace.hash}
+          return ← finishRestore arts
+      return none
+    let toService ← do
+      if !outputsHere || !traced || savedTrace.fromRemoteCache then pure false
+      else needRecord savedTrace.remote? savedTrace.fromArchive
+    unless toService do
+      if traced then
+        if let some record := savedTrace.remote? then
+          unless ← mod.recordRejected (some record) do
+            if let some arts ← mod.replayHeld? presetup savedTrace record then
+              if !s.cfg.lazy then
+                let exts := (mod.requiredOutputFiles presetup.isModule presetup.postponeCompile).map (·.1)
+                let replay : BlobReplay :=
+                  {
+                    action := record.action
+                    run := fun digest => mod.replayServiceRecord s record (pure presetup) req digest (some line)
+                  }
+                unless ← mod.fetchRecordedOutputs? record exts arts.descrs (some arts) (replay? := some replay) do
+                  return none
+              if ← savedTrace.replayCachedIfUpToDate inputHash then
+                mod.registerServiceReplay s record (pure presetup) req (some arts)
+                line.outcome.set ((← line.rerun.get).getD (.ofRecord "local-cache" (some record)))
+                return some arts
+        else if outputsHere then
+          if let some objs ← atRest savedTrace then
             if ← savedTrace.replayCachedIfUpToDate inputHash then
-              mod.registerServiceReplay s record (pure presetup) (some arts)
-              line.outcome.set ((← line.rerun.get).getD (.ofRecord "local-cache" (some record)))
-              return some arts
-      else if outputsHere then
-        if let some objs ← atRest savedTrace then
-          if ← savedTrace.replayCachedIfUpToDate inputHash then
-            let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
-            if let some descrs := savedTrace.moduleOutputDescrs? then stamp descrs
-            line.outcome.set (.ofRecord "local-cache" none)
-            return some {(arts.withObjs objs) with
-              fromRemoteCache := savedTrace.fromRemoteCache
-              contribSha256? := savedTrace.moduleOutputDescrs?.bind (·.contribSha256?)
-              qtraceSha256? := savedTrace.moduleOutputDescrs?.bind (·.qtraceSha256?)
-              heldEntry? := savedTrace.moduleOutputDescrs?.bind (·.heldEntry?)
-            }
-    if let some arts ← restore then return some arts
-  -- The runtime the build pins for its compiles on the service (`ServiceRuntimePin`): the module is decided only under
-  -- a pin,
-  -- and the fallback's local build decides it again with this machine's runtime before any keep. A pin after the first
-  -- follows a compile of another runtime (`stale?`)
+              let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
+              if let some descrs := savedTrace.moduleOutputDescrs? then stamp descrs
+              line.outcome.set (.ofRecord "local-cache" none)
+              return some {(arts.withObjs objs) with
+                fromRemoteCache := savedTrace.fromRemoteCache
+                contribSha256? := savedTrace.moduleOutputDescrs?.bind (·.contribSha256?)
+                qtraceSha256? := savedTrace.moduleOutputDescrs?.bind (·.qtraceSha256?)
+                heldEntry? := savedTrace.moduleOutputDescrs?.bind (·.heldEntry?)
+              }
+      if let some arts ← restore then return some arts
+    return none
+  if let some arts ← reuse then return some arts
+  -- The runtime the build requires of the module's compile on the service (`ServiceRuntimePin`). Each round takes a
+  -- pin before it decides: a fresh one (`pinThrough`) when the session is active, else the recorded one of a build that
+  -- cannot probe (`Module.unprobedPin?`), for a keep only. With no pin the module is not decided: no local-runtime
+  -- decision runs for a service-mode module. A compile is sent only under a fresh pin: a round whose session is not
+  -- active lets `useService` settle it (it waits, rechecks or fails as the fallback says), then probes, re-keys and
+  -- decides again. A compile that exits with 78 or returns a trace of another runtime (`Module.buildRemote`) makes the
+  -- build probe again (`Module.repinRuntime`), at most `runtimeProbeAttempts` pinned attempts in all
   let noBuild ← getNoBuild
-  let localRuntime := (← usageToolchain).toOption.bind (·.runtimeDigest)
-  let mut inUse ← if noBuild then pure false else buildUsesService s
   -- A probe the service did not answer leaves as a request does (`remoteUnavailable`): `wait` waits for the service and
-  -- probes again, `fail` asks the service once more, `local` builds here (`none`)
+  -- probes again, `fail` asks the service once more
   let pinThrough (stale? : Option Nat) : JobK ρ (Option (Except String ServiceRuntimePin)) :=
     retryWhileUnavailable s line.outcome fun attempt => do
       let pos ← getLogPos
@@ -5344,22 +5392,16 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       | .ok pin => return .ok pin
       | .error (.unavailable epoch why) => remoteUnavailable s line.outcome attempt pos epoch why
       | .error (.failed why) | .error (.runtime why) => return .error why
-  let mut stale? : Option Nat := none
-  let mut built? : Option RemoteBuild := none
-  let mut refused := false
-  let repin ← IO.mkRef false
-  -- One build action of the module on the service, with the key `presetup` makes and the runtime `pin?` required; an
-  -- unrecorded one (`unrecorded`) gives this build its outputs only
-  let build (presetup : ModulePreSetup) (pin? : Option ServiceRuntimePin) (repin? : Option (IO.Ref Bool))
-      (skipCache : Bool)
-      (unrecorded : Bool) (noCache : Bool := false) : JobK ρ (Option RemoteBuild) := do
+  -- One build action of the module on the service, with the key `presetup` makes and the runtime requirement `req`
+  -- (`RuntimeRequirement`: only a pinned action's result is recorded)
+  let build (presetup : ModulePreSetup) (req : RuntimeRequirement) (repin? : Option (IO.Ref Bool))
+      (skipCache : Bool) : JobK ρ (Option RemoteBuild) := do
     let depTrace ← getTrace
     retryWhileUnavailable s line.outcome (repin? := repin?) fun attempt => do
       let lock ← IO.mkRef (none : Option IO.FS.Handle)
       try
         let b ← Internal.buildActionK depTrace mod.traceFile
-          (mod.buildRemote presetup s line.outcome attempt none lock (pin? := pin?) (skipCache := skipCache)
-            (unrecorded := unrecorded) (noCache := noCache))
+          (mod.buildRemote presetup s line.outcome attempt none lock req (skipCache := skipCache))
           (localHash? := some presetup.localTrace.hash)
           (remote? := (some ·.record)) (finalTrace := (·.depTrace)) (saveTrace := fun b => !b.arts.untraced)
         if b.arts.untraced then return b
@@ -5367,84 +5409,84 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         return {b with arts}
       finally
         if let some h ← lock.swap none then discard <| h.unlock.toBaseIO
+  let repin ← IO.mkRef false
+  let mut stale? : Option Nat := none
+  let mut attemptsLeft := runtimeProbeAttempts
+  let mut settled := false
+  let mut built? : Option (RemoteBuild × ServiceRuntimePin) := none
   let mut presetup := presetup
-  for _ in [0:runtimeProbeAttempts] do
+  repeat
+    let active := settled || (!noBuild && (← buildUsesService s))
     let mut pin? : Option ServiceRuntimePin := none
-    -- A build that cannot probe decides under the recorded pin its restores used (`Module.unprobedPin?`)
-    let mut fromRecord := false
-    if inUse then
+    if active then
       match ← pinThrough stale? with
       | none => return none
       | some (.ok pin) => pin? := some pin
       | some (.error e) =>
-        -- Neither fallback of the reclient route (`wait`, `fail`) compiles here
         line.outcome.set (.error "runtime")
         error s!"{mod.name}: the build pinned no runtime of the build service's workers: {e}"
     else
       pin? ← mod.unprobedPin? s
-      fromRecord := pin?.isSome
-    -- The module's key under this pin and its launcher, as the compile's identity binds them (the key `fetchService`
-    -- made under the first pin, made again after a pin moved)
+    -- The module's key under this pin and its launcher, as the compile's identity binds them
     if let some pin := pin? then
       presetup := presetup.withRuntime (some pin.runtime.hex) (some pin.launcher.sha256.hex)
       setTrace (s.mixTimeout presetup.trace)
-    let depTrace ← getTrace
-    -- The decision runs before the request (`Module.decideModule`): a kept module sends none
-    unless noBuild do
-      match ← mod.decideModule presetup depTrace pin? with
-      | .kept arts generation parts =>
-        line.outcome.set (.ofRecord "kept" none)
-        recordRemoteKept
-        if let some record := arts.remote? then mod.registerServiceReplay s record (pure presetup) (some arts)
-        return some (← mod.publishKept presetup depTrace arts generation parts)
-      | .compile spec? =>
-        -- The fallback's local build compiles on this decision only when it was made under this machine's runtime
-        let localDecision := match pin? with
-          | some pin => some pin.runtime == localRuntime
-          | none => true
-        line.compileDecided.set (if localDecision then some spec? else none)
-    -- `buildAction` fails before any request under `--no-build`.
+      let depTrace ← getTrace
+      -- The decision runs before the request (`Module.decideModule`): a kept module sends none, and keeps the pin it
+      -- was decided under as its provenance
+      unless noBuild do
+        if let .kept arts generation parts ← mod.decideModule presetup depTrace pin? then
+          line.outcome.set (.ofRecord "kept" none)
+          recordRemoteKept
+          if let some record := arts.remote? then
+            mod.registerServiceReplay s record (pure presetup) (.pinned pin) (some arts)
+          return some (← mod.publishKept presetup depTrace arts generation parts)
+    -- `buildAction` fails before any request under `--no-build`
     if noBuild then
       line.outcome.set (.error "no-build")
-    else if !(← useService s line.outcome) then
+      discard <| build presetup (.unpinned "--no-build sends no request") none false
       return none
-    else if fromRecord then
-      -- The service answers again (`wait`): a recorded pin never vouches for a fresh compile, so the build probes, re-keys
-      -- and decides again before it sends any request
-      inUse := true
+    unless active do
+      -- The session is not active: settle it, then probe, re-key and decide again; a recorded pin never vouches for a
+      -- fresh compile
+      unless (← useService s line.outcome) do return none
+      settled := true
       continue
+    let some pin := pin? | return none
     repin.set false
-    if let some b ← build presetup pin? (some repin) stale?.isSome false then
-      built? := some b
+    if let some b ← build presetup (.pinned pin) (some repin) stale?.isSome then
+      built? := some (b, pin)
       break
     unless (← repin.get) do return none
     -- The compile ran under another runtime than the pin, or its own code exited with 78: the build probes again, and
     -- the module, which has not finished, is decided again under the new pin
-    let some stalePin := pin? | return none
-    stale? := some stalePin.epoch
-    refused := true
+    stale? := some pin.epoch
+    attemptsLeft := attemptsLeft - 1
+    if attemptsLeft == 0 then break
   -- A refusal may cost reuse, never a build: still refused after the bound, the module compiles once more without the
-  -- runtime pin, with the action cache neither read nor filled, and the build uses its outputs but records none of them
-  -- (no store entry, no saved trace, no Lake cache entry, no `-o` entry: `buildRemote`'s `unrecorded`). Its previous
+  -- runtime pin (`RuntimeRequirement.unpinned`), with the action cache neither read nor filled, and the build uses its
+  -- outputs but records none of them (no store entry, no saved trace, no Lake cache entry, no `-o` entry). Its previous
   -- saved trace goes first, and its job's trace is the key of no measured runtime (`withRuntime none`, a value no other
-  -- process has), so neither this module nor an importer's trace that mixes it matches anything a later build finds:
-  -- the next build compiles it again. An importer's records bind it by the record and outputs it actually returned. That
-  -- compile's own exit is final
-  if built?.isNone && refused then
+  -- process has), so nothing of it matches what a later build finds: the next build compiles it again. An importer's
+  -- records bind the record and outputs it actually returned. That compile's own exit is final
+  if built?.isNone && attemptsLeft == 0 then
     logInfo s!"{mod.name}: no worker of the build service ran its compile under the pinned runtime in \
       {runtimeProbeAttempts} attempts, so it compiles once without the runtime pin, and nothing of that compile is \
       recorded (no store entry, no Lake cache entry, no publication): it can be neither kept nor restored"
     removeFileIfExists mod.traceFile
     presetup := presetup.withRuntime none
     setTrace (s.mixTimeout presetup.trace)
-    built? ← build presetup none none true true (noCache := true)
-  let some b := built?
+    if let some b ← build presetup (.unpinned "the compile after the runtime bound") none true then
+      line.outcome.set b.outcome
+      return some b.arts
+    return none
+  let some (b, pin) := built?
     | return none
   line.outcome.set b.outcome
   if b.arts.untraced then return some b.arts
   (← moduleBuildState).publication.atomically (m := BaseIO) <|
     modify fun state => {state with hashes := state.hashes.insert mod.name b.depTrace.hash}
-  mod.registerServiceReplay s b.record (pure presetup) (some b.arts)
+  mod.registerServiceReplay s b.record (pure presetup) (.pinned pin) (some b.arts)
   stamp b.arts.descrs
   return some b.arts
 
@@ -6092,8 +6134,9 @@ where
       -- before every reuse route (the saved trace's replay, the Lake cache restore, the decision). A build that cannot
       -- (under `--no-build`, or whose service could not be reached, at the session or at this probe) keys under the last
       -- pin this Lake cache recorded for this service (`Module.unprobedPin?`), so that it stamps, restores and keeps
-      -- what the service builds of that pin made, which keep that pin as their provenance; with no record it keeps the
-      -- local key, under which no service compile was made. A probe that was refused or answered wrongly gives no pin
+      -- what the service builds of that pin made, which keep that pin as their provenance. With no pin (no record, or a
+      -- probe that was refused or answered wrongly) no reuse route runs here: a service-mode module is never reused under
+      -- the local key, under which no service compile was made, and `Module.fetchRemote` pins before it reuses anything
       let inUse ← if (← getNoBuild) then pure false else buildUsesService s
       let pin? ← if inUse then
           match ← mod.pinnedRuntime s with
@@ -6108,15 +6151,15 @@ where
           pure keyed
         | none => pure presetup
       let stamps ← usesOutputsStamp
-      if stamps then
+      if stamps && pin?.isSome then
         -- A replay that fails did not bring the outputs into the tree
         line.outcome.set (.error "materialize")
         if let some arts ← stampedOutputs? presetup s savedTrace then
-          if let some record := savedTrace.remote? then
-            mod.registerServiceReplay s record (pure presetup) (some arts)
+          if let (some record, some pin) := (savedTrace.remote?, pin?) then
+            mod.registerServiceReplay s record (pure presetup) (.pinned pin) (some arts)
           line.outcome.set (.ofRecord "stamp" savedTrace.remote?)
           return .done {arts with remote? := savedTrace.remote?, fromRemoteCache := savedTrace.fromRemoteCache}
-      if let some arts ← mod.fetchRemote presetup s line savedTrace
+      if let some arts ← mod.fetchRemote presetup pin? s line savedTrace
           (fun t needRecord other? remoteOnly => fromLocalCache presetup line t needRecord other? remoteOnly)
           (fun descrs => do if stamps then mod.stampOutputDescrs descrs (hashFiles := true)) mod.outputsAtRest then
         return .done arts
