@@ -1,0 +1,23 @@
+The mutant of remoteExecLazyHeldDecision: checkClosure skips an import part it cannot read instead of refusing, so a
+module could be kept over a part that the build service holds. Apply with `git apply` at the repository root; the
+test's `held` row must then fail (T.B is kept).
+
+--- a/src/lake/Lake/Build/Usage/Decide.lean
++++ b/src/lake/Lake/Build/Usage/Decide.lean
+@@ -182,10 +182,10 @@
+       for (part, path) in importParts arts do
+         -- A part that is not on disk (one the build service holds, `LAKE_REMOTE_EXEC_LAZY`) binds nothing: the decision
+         -- refuses, so the module compiles, and never keeps over bytes it did not read
+-        let sha256 ← match ← (files.partSha256 store.memo path).toBaseIO with
+-          | .ok sha256 => pure sha256
+-          | .error e => refuse {rule := .binding, provider? := cm.name, detail := s!"{path}: {e}"}
+-        unless boundOutput? contrib part == some sha256.hex do
+-          refuse {rule := .binding, provider? := cm.name, detail := s!"{path} is not the {part} its record binds"}
++        match ← (files.partSha256 store.memo path).toBaseIO with
++        | .ok sha256 =>
++          unless boundOutput? contrib part == some sha256.hex do
++            refuse {rule := .binding, provider? := cm.name, detail := s!"{path} is not the {part} its record binds"}
++        | .error _ => pure ()
+     | none =>
+       let exact? ← match ← store.memo.toolchainExact spec.toolchainRoot with
+         | .ok exact? => pure exact?
