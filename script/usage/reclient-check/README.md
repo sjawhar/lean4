@@ -42,3 +42,17 @@ control did not fire, or that could not read what it compares, is `UNKNOWN`, nev
 
 `summary.tsv` lists check, verdict, evidence, control verdict and control evidence. The exit status is 0 only when
 every check passes.
+
+## Phase 2: Lake through the same route (`phase2.py`)
+
+One arm per run, since each needs its own worker configuration. The host toolchain (`--toolchain-dir`) and the
+worker's sysroot must be the same Lean revision: Lake refuses a worker whose `lean --githash` differs. `--launcher` is
+lake-launch; `--leaky-launcher` is the control built from `leaky_launcher.py`'s output (lake-launch keeping the
+worker's environment).
+
+| Arm | Worker configuration | Pass when | Control |
+| --- | --- | --- | --- |
+| `baseline` | unchanged | the build succeeds, Fix.ReadsEnv sees `S4RC_INJECTED` unset, its .olean equals a clean local build's | the build sent a probe and compiles |
+| `injected` (check 6) | the runner adds `S4RC_INJECTED=set-by-worker` to every action | as `baseline` | with the leaky launcher the compile sees `set-by-worker` |
+| `mixed` (check 7) | two runners, one platform, different runtimes | the build ends with every module built; no module line records a refused (78) compile; a refusal is followed by a new probe | at least one compile was refused |
+| `exit78` (check 8) | unchanged | Fix.Exit78 is sent exactly 3 times, the build fails, Fix.Exit78 has no .olean and no store entry | the 8 leaf modules compiled |
