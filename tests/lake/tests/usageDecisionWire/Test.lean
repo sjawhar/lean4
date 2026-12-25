@@ -87,6 +87,13 @@ def main : IO UInt32 := do
   let b0 := compileBinding spec
   check failures (compileBinding {spec with toolchainGithash := spec.toolchainGithash ++ "x"} != b0)
     "a githash-only change gives another compile binding (the keep is stale, not a mismatch)"
+  -- the closure is listed by name: the load order follows from the header's imports, which the identity binds, so two
+  -- imports swapped in the header give another binding through the identity
+  if spec.imports.size ≥ 2 then
+    let swapped := #[spec.imports[1]!, spec.imports[0]!] ++ spec.imports.extract 2 spec.imports.size
+    check failures (compileBinding {spec with imports := swapped} != b0)
+      "two imports swapped in the header give another compile binding (through the identity)"
+  else check failures false s!"UNKNOWN: COMPILE.json's header has {spec.imports.size} imports, fewer than two"
   match spec.setup.importArts.toList.find? (fun (_, a) => (a.toArrays[0]?.map (·.size > 0)).getD false) with
   | some (n, a) =>
     let fewer := {a with toArrays := a.toArrays.modify 0 (·.pop)}

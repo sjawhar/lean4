@@ -614,7 +614,8 @@ The compile binding of `c` (`DecisionRecord.compile`): the SHA-256 of canonical 
 - its identity (`compileIdentity`: its source, options and package, imports, flags and environment as the identity
   normalizes them, its plugins' and libraries' digests, the runtime, the compiler and the platform, `identityJson`);
 - the toolchain's githash, which the identity leaves out but a compile can print;
-- what it was handed of each closure module, by module name as `importArts` holds them: its origin, the names of the
+- what it was handed of each closure module, by name (the load order follows from the header's imports, which the
+  identity binds, and from each module's imports, which its contribution record holds): its origin, the names of the
   parts it got (`handedParts`) and its contribution digest (`contribDigests`).
 It holds no file path: a build that found the setup's files in Lake's artifact cache and an audit that finds them in
 the build directory bind the same compile. `none` when COMPILE.json cannot be made.
