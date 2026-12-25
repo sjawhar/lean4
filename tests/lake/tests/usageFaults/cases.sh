@@ -541,6 +541,28 @@ idx_shift_twin_s0() {
 }
 idx_shift_twin_s1() { idx_shift_s1; }
 idx_shift_twin_check() { uf_keep_bc; }
+# A handle's position read without a record (S1Deep's merge-bar review; LINUX-2693): B reads A's position through
+# ModuleIdx's eliminator (`idx_casesraw`, `casesOn`) or through its private positional field (`idx_projraw`, `.1`).
+# ModuleIdx's position field is sealed in every form, so B's compile reads past the seal and E joining before A
+# compiles it (`uncacheable:sealed`). Twin: B reads the handle's module name (field `module`), which no join changes,
+# and keeps.
+idx_raw_b() {
+  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"idx: '"$1"'"'
+  uf_w T/E.lean '-- no declarations'
+}
+idx_casesraw_s0() {
+  idx_raw_b '{repr ((← Lean.getEnv).getModuleIdx? `T.A |>.map fun i => i.casesOn (motive := fun _ => Nat) fun n _ => n)}'
+}
+idx_casesraw_s1() { idx_shift_s1; }
+idx_casesraw_check() { uf_expect T.B compile uncacheable:sealed; }
+idx_casesraw_obs=T.B
+idx_projraw_s0() { idx_raw_b '{repr ((← Lean.getEnv).getModuleIdx? `T.A |>.map (·.1))}'; }
+idx_projraw_s1() { idx_shift_s1; }
+idx_projraw_check() { uf_expect T.B compile uncacheable:sealed; }
+idx_projraw_obs=T.B
+idx_casesraw_twin_s0() { idx_raw_b '{repr ((← Lean.getEnv).getModuleIdx? `T.A |>.map (·.module))}'; }
+idx_casesraw_twin_s1() { idx_shift_s1; }
+idx_casesraw_twin_check() { uf_keep_bc; }
 
 # A namespace's visibility alone (`ns`), in `module` files: B asks whether `Bar` is a namespace, and J joins B's public
 # scope (X `public import`s J, B `public import`s X) declaring the public `Bar.x`, which B never names, so only the `ns`
@@ -1454,7 +1476,8 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ic_attr_simp ic_attr_simp_twin ic_attr_red ic_attr_red_twin ic_scoped ic_scoped_twin
   ic_incstr ic_incstr_twin ic_incstr_alone ic_allconsts ic_allconsts_twin ic_heartbeat ic_heartbeat_twin
   ic_tie ic_tie_twin ic_export ic_export_twin ic_dot ic_dot_twin ic_aux ic_aux_twin
-  mm_assert mm_assert_twin idx_shift idx_shift_twin ns_join ns_join_twin ro_order ro_none
+  mm_assert mm_assert_twin idx_shift idx_shift_twin idx_casesraw idx_projraw idx_casesraw_twin ns_join ns_join_twin
+  ro_order ro_none
   mu_lean_join mu_lean_join_twin pr_join pr_join_twin pr_leave pr_leave_twin
   vw_priv_const lv_private vw_exported vw_one_view vw_spec vw_table vw_paths_strong vw_paths_reorder vw_irphases
   vw_cmd vw_cmd_twin vw_public_import vw_doc_exporting vw_ir_only vw_ir_only_twin
