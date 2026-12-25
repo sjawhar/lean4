@@ -13,10 +13,6 @@ source ../remoteExecLazyReaderReplay/lib.sh
 #   r1-lib-root: Foo built with the setting on. The command that the message names sends one run, Foo's past the
 #     action cache with the record's action, and leaves Foo's `.olean` with the record's bytes; the reader then prints
 #     3 with no run.
-#   r1-kept-lib-root: the usage cutoff keeps Foo after an unused edit of Foo.A. The command that the message names
-#     sends one run of Foo with its action of today (that of Foo's run in a fresh build of a second tree), not the
-#     record's; it exits 1, retires the record and names `lake build Foo`, which resolves to the library and compiles
-#     Foo on the service with that action; the reader then prints 3 with no run.
 export LAKE_REMOTE_EXEC_LAZY=1
 
 make_root_pkg() {
@@ -89,45 +85,5 @@ lib_root() (
   lost_reader "$name" "$tree" Foo Foo.olean Show.lean
 )
 row r1-lib-root lib_root
-
-kept_lib_root() (
-  local name=r1-kept-lib-root tree=$W/r1-kept-lib-root before lost cmd keys
-  export LAKE_USAGE_CUTOFF=1 FAKE_CAS="$W/r1-kept-lib-root-cas"
-  make_root_pkg "$tree"
-  remote_build "$name-seed" "$tree" Foo
-  sed_i 's/^def unused : Nat := 0$/def unused : Nat := 1/' "$tree/Foo/A.lean"
-  remote_build "$name-keep" "$tree" Foo
-  match_pat '^executed Foo\.A$' <(remote_results "$name-keep")
-  match_pat '^kept Foo$' <(remote_results "$name-keep")
-  before=$W/$name-before.trace
-  test_cmd cp "$tree/.lake/build/lib/lean/Foo.trace" "$before"
-  lose_own "$tree" Foo Foo.olean
-  read_lost "$name" "$tree" Foo Show.lean
-  cmd=$(named_command "$name-read" Foo)
-  echo "INFO: $name: the step is \`lake build $cmd\`"
-  test_exp -n "$cmd"
-  run_status "$name-step" service_at "$name-step" "$tree" build "$cmd"
-  reader_message "$name-read" "$tree" Foo olean
-  test_exp "$(status_of "$name-step")" = 1
-  test_exp ! -e "$tree/.lake/build/lib/lean/Foo.trace"
-  test_exp -n "$(find "$tree/.lake/build/lib/lean" -name 'Foo.trace.remote-rejected-*')"
-  match_text 'run `lake build Foo`' <(cat "$W/$name-step.stdout" "$W/$name-step.stderr")
-  (
-    export FAKE_CAS="$W/$name-today-cas"
-    make_root_pkg "$W/$name-today"
-    test_cmd cp "$tree/Foo/A.lean" "$W/$name-today/Foo/A.lean"
-    remote_build "$name-today" "$W/$name-today" Foo
-  )
-  test_exp "$(module_runs "$name-step" | sed 's/!$//')" = Foo
-  keys=$(lazy_check run-actions "$W/$name-step.requests" Foo)
-  test_cmd_eq "$keys" lazy_check run-actions "$W/$name-today.requests" Foo
-  test_exp "$keys" != "$(record_action "$before")"
-  run_status "$name-lib" service_at "$name-lib" "$tree" build Foo
-  test_exp "$(status_of "$name-lib")" = 0
-  match_pat '^Foo!?$' <(module_runs "$name-lib")
-  test_cmd_eq "$keys" lazy_check run-actions "$W/$name-lib.requests" Foo
-  read_ok "$name" "$tree" Show.lean
-)
-row r1-kept-lib-root kept_lib_root
 
 finish_rows

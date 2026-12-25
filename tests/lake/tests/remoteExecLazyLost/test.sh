@@ -190,26 +190,26 @@ eager_rerun_down_case() (
 row eager_rerun_down_case local
 row eager_rerun_down_case fail
 
-# T.B kept by the usage cutoff with the setting off, its record's `.ilean` missing from the tree and its blob lost: the
-# keep exit fetches the `.ilean`, so T.B's own job sends T.B's action again. The unused edit is reverted before the
-# build, so the action is the record's and the answer matches it: T.B's line has the run's result, not `kept`. With no
-# Lake cache, no restore by input hash takes T.B first.
+# T.B kept by the decision with the setting off, its `.ilean` missing from the tree and its blob lost on the service: a
+# keep restores every output its store entry lists, so T.B is kept again with no run of it and its `.ilean` back. (On
+# the route-lake r25 line a keep kept the service record, and its exit fetched the `.ilean` by that record and reran
+# T.B; on this line a keep's outputs carry no record.) With no Lake cache, no restore by input hash takes T.B first.
 eager_rerun_kept_case() (
   local tree=$W/eager-kept ilean
-  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=false FAKE_CAS="$W/eager-kept-cas"
+  export LAKE_ARTIFACT_CACHE=false FAKE_CAS="$W/eager-kept-cas"
   unset LAKE_RESTORE_ARTIFACTS
   new_chain eager-kept
   unused_edit "$tree"
   LAKE_REMOTE_EXEC_LAZY=0 remote_build eager-kept-seed "$tree" T.C
+  ilean=$(remote_digest "$tree" T.B ilean)
   sed_i 's/^def unused : Nat := 0$/def unused : Nat := 1/' "$tree/T/A.lean"
   LAKE_REMOTE_EXEC_LAZY=0 remote_build eager-kept-keep "$tree" T.C
   match_pat '^kept T\.B$' <(remote_results eager-kept-keep)
   sed_i 's/^def unused : Nat := 1$/def unused : Nat := 0/' "$tree/T/A.lean"
-  ilean=$(remote_digest "$tree" T.B ilean)
   test_cmd rm -f -- "$tree/$OUT/B.ilean" "$tree/$OUT/B.ilean.hash" "$FAKE_CAS/${ilean%%/*}"
   LAKE_REMOTE_EXEC_LAZY=0 remote_build eager-kept-read "$tree" T.C
-  match_pat '^T\.B!$' <(module_runs eager-kept-read)
-  match_pat '^executed T\.B$' <(remote_results eager-kept-read)
+  test_cmd_eq '' module_runs eager-kept-read T.B
+  match_pat '^kept T\.B$' <(remote_results eager-kept-read)
   test_exp -f "$tree/$OUT/B.ilean"
 )
 row eager_rerun_kept_case
@@ -302,52 +302,9 @@ hash_outage_case() (
 )
 row hash_outage_case
 
-# L-7: a lost kept output must not be replaced by a different action's result.
-# The next build must succeed without cleaning the tree.
-stale_case() (
-  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
-  export FAKE_CAS="$W/stale-cas"
-  new_chain stale
-  unused_edit "$W/stale"
-  remote_build stale "$W/stale" T.B
-  cp "$W/stale/$OUT/B.trace" "$W/stale-before.trace"
-
-  sed_i 's/^def unused : Nat := 0$/def unused : Nat := 1/' "$W/stale/T/A.lean"
-  remote_build stale-keep "$W/stale" T.B
-  test_cmd_eq T.A module_runs stale-keep
-  test_cmd_eq $'executed T.A\nkept T.B' remote_results stale-keep
-  lazy_check same-record "$W/stale-before.trace" "$W/stale/$OUT/B.trace" "$W/stale-keep.jsonl" T.B
-  ilean="$W/stale/$OUT/B.ilean"
-  test_exp ! -e "$ilean"
-  test_exp ! -e "$ilean.hash"
-  old_keys=$(lazy_check trace-keys "$W/stale" T.B)
-  lost_digest=$(remote_digest "$W/stale" T.B ilean)
-  test_cmd rm -- "$FAKE_CAS/${lost_digest%%/*}"
-
-  status_is nonzero service_at stale-read "$W/stale" build +T.B:ilean
-  match_pat '^lib/lean/T/B\.ilean$' <(materialized stale-read)
-  for text in T.B B.ilean "$lost_digest" 'lake build T.B'; do
-    match_text "$text" <(cat "$W/stale-read.stdout" "$W/stale-read.stderr")
-  done
-  test_exp ! -e "$ilean"
-  test_exp ! -e "$ilean.hash"
-
-  service_at stale-rebuild "$W/stale" build +T.B:ilean
-  match_pat '^T\.B!?$' <(module_runs stale-rebuild)
-  new_keys=$(lazy_check trace-keys "$W/stale" T.B)
-  test_exp "${old_keys##* }" != "${new_keys##* }"
-
-  new_chain stale-clean
-  cp "$W/stale/T/A.lean" "$W/stale-clean/T/A.lean"
-  FAKE_CAS="$W/stale-clean-cas" LAKE_REMOTE_EXEC_LAZY=0 \
-    service_at stale-eager "$W/stale-clean" build +T.B:ilean
-  files_match "$W/stale-clean" "$W/stale" T.B:ilean
-)
-row stale_case
-
 # L-8: with T.A edited and the blobs of T.A and T.B lost, env sends no run and fails with the reader message for T.B.
 env_stale_case() (
-  export LAKE_USAGE_CUTOFF=0 FAKE_CAS="$W/env-stale-cas"
+  export FAKE_CAS="$W/env-stale-cas"
   fresh_chain env-stale T.B
   tree="$W/env-stale"
   a=$(remote_digest "$tree" T.A olean)
@@ -377,10 +334,6 @@ for p, a in zip(asked, answers):
     print(p['target'] + ('!' if p.get('skipCacheLookup') else ''), verdict)
 PY
 }
-# probe_answers LABEL: the hash actions past the action cache of build LABEL, with their answers
-probe_answers() { hash_answers "$1" | grep -F '!' || true; }
-# unread_fetches LABEL: the outputs of T.B that build LABEL materialized, other than those the usage cutoff reads
-unread_fetches() { materialized "$1" | grep -F 'T/B.' | grep -Ev 'T/B\.(olean|usage|resolved)$' || true; }
 
 # L-12: a replay whose answer has other digests than the record rejects the record. Once a run answers with the record
 # again, a hash action past the action cache that reads every output of it ends the rejection, without fetching any of
@@ -404,48 +357,6 @@ reproduced_case() (
   match_text 'Replayed T.B' "$W/reproduced-replay.out"
 )
 
-# L-13: as in L-7, a build's replay of T.B's kept record runs another action, so the record is rejected; here the lost
-# `.ilean` is either a materialize that fails once (`transient`) or a blob deleted from the store (`lost`). Once the unused
-# edit is reverted, the original action's answer brings the record back. A hash action past the action cache over every
-# output ends the rejection when it answers for each, with no fetch of the outputs that the usage cutoff does not read; a
-# `missing` answer keeps it, so the next build sends T.B again.
-kept_case() (
-  local name=$1 loss=$2 tree=$W/$1
-  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true FAKE_CAS="$W/$1-cas"
-  new_chain "$name"
-  unused_edit "$tree"
-  remote_build "$name-seed" "$tree" T.B
-  sed_i 's/^def unused : Nat := 0$/def unused : Nat := 1/' "$tree/T/A.lean"
-  remote_build "$name-keep" "$tree" T.B
-  test_cmd_eq $'executed T.A\nkept T.B' remote_results "$name-keep"
-  ilean=$(remote_digest "$tree" T.B ilean)
-  if [ "$loss" = lost ]; then
-    test_cmd rm -- "$FAKE_CAS/${ilean%%/*}"
-    status_is nonzero service_at "$name-read" "$tree" build +T.B:ilean
-  else
-    FAKE_MATERIALIZE_FAIL=UNAVAILABLE:/T/B.ilean FAKE_MATERIALIZE_FAIL_ONCE=1 \
-      status_is nonzero service_at "$name-read" "$tree" build +T.B:ilean
-  fi
-  marker=$(find "$tree/$OUT" -name 'B.trace.remote-rejected-*')
-  test_exp -n "$marker"
-  # The replay's other action can make an `.ilean` with the same bytes, which puts the blob back
-  if [ "$loss" = lost ]; then test_cmd rm -f -- "$FAKE_CAS/${ilean%%/*}"; fi
-  sed_i 's/^def unused : Nat := 1$/def unused : Nat := 0/' "$tree/T/A.lean"
-  remote_build "$name-revert" "$tree" T.B
-  match_pat '^T\.B$' <(module_runs "$name-revert")
-  test_cmd_eq '' unread_fetches "$name-revert"
-  remote_build "$name-next" "$tree" T.B
-  if [ "$loss" = lost ]; then
-    test_cmd_eq 'T.B:hashes! missing' probe_answers "$name-revert"
-    test_exp -e "$marker"
-    match_pat '^T\.B$' <(module_runs "$name-next")
-  else
-    test_cmd_eq 'T.B:hashes! ok' probe_answers "$name-revert"
-    test_exp ! -e "$marker"
-    test_cmd_eq '' module_runs "$name-next"
-  fi
-)
-
 # A reader that finds T.B's blob lost, and T.A's too, where T.A's `.olean` is already on disk, sends no run, writes no
 # trace, marker or `.nobuild` file, and fails with the reader message. The next build replays T.B, as with the setting
 # off.
@@ -467,166 +378,9 @@ unprepared_case() (
   match_text 'Replayed T.B' "$W/unprepared-run.out"
 )
 
-# kept_setup_fixture NAME: `kept_case`'s fixture in $W/NAME (the usage cutoff keeps T.B after an unused edit of T.A,
-# with the Lake cache written and every artifact restored), then the blob of T.B's `.olean` lost and the file and its
-# `.hash` deleted from the tree. Sets `tree`, `before` (a copy of T.B's trace), `b` (the blob's digest) and `entry` (the
-# Lake cache entry of T.B's `.olean`, which it asserts present).
-kept_setup_fixture() {
-  local olean
-  tree=$W/$1 before=$W/$1-before.trace
-  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true FAKE_CAS="$W/$1-cas"
-  new_chain "$1"
-  unused_edit "$tree"
-  remote_build "$1-seed" "$tree" T.B
-  sed_i 's/^def unused : Nat := 0$/def unused : Nat := 1/' "$tree/T/A.lean"
-  remote_build "$1-keep" "$tree" T.B
-  test_cmd_eq $'executed T.A\nkept T.B' remote_results "$1-keep"
-  test_cmd cp "$tree/$OUT/B.trace" "$before"
-  olean=$("$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["outputs"]["o"][0])' "$before") ||
-    { echo "FAILURE: T.B's trace $before names no .olean artifact"; exit 1; }
-  entry=$LAKE_CACHE_DIR/artifacts/$olean
-  [ -f "$entry" ] || { echo "FAILURE: T.B's .olean ($olean) has no entry in the Lake cache at $entry"; exit 1; }
-  test_exp -f "$tree/$OUT/B.olean"
-  test_exp -f "$tree/$OUT/B.olean.hash"
-  b=$(remote_digest "$tree" T.B olean)
-  test_cmd rm -- "$FAKE_CAS/${b%%/*}" "$tree/$OUT/B.olean" "$tree/$OUT/B.olean.hash"
-  test_exp ! -e "$tree/$OUT/B.olean"
-  test_exp ! -e "$tree/$OUT/B.olean.hash"
-}
-
-# artifact_cache_setting TREE BOOL: the package of TREE sets `enableArtifactCache = BOOL`
-artifact_cache_setting() {
-  printf 'enableArtifactCache = %s\n%s\n' "$2" "$(cat "$1/lakefile.toml")" > "$1/lakefile.toml.new"
-  mv -- "$1/lakefile.toml.new" "$1/lakefile.toml"
-}
-
-# file_digest FILE: the digest of FILE's bytes as a service record gives it, `<sha256>/<size>`
-file_digest() {
-  "$PYTHON" -c \
-    'import hashlib, sys; d = open(sys.argv[1], "rb").read(); print(f"{hashlib.sha256(d).hexdigest()}/{len(d)}")' "$1"
-}
-
-# kept_setup_retires NAME: in kept_setup_fixture's tree, whose Lake cache Lake does not read for T.B's `.olean`,
-# `setup-file T/C.lean` (its labels NAME-read and NAME-today) runs only T.B's action of today (the run of T.B in a fresh
-# service-mode build of a second tree with the same sources and empty caches), retires the record and fails, naming
-# `lake build T.B`.
-kept_setup_retires() {
-  status_is 1 service_at "$1-read" "$tree" setup-file T/C.lean
-  lazy_check lost "$W/$1-read.requests" "$b"
-  match_pat '^T\.B!?$' <(module_runs "$1-read")
-  test_exp ! -e "$tree/$OUT/B.trace"
-  test_exp -n "$(find "$tree/$OUT" -name 'B.trace.remote-rejected-*')"
-  match_text 'run `lake build T.B`' <(cat "$W/$1-read.stdout" "$W/$1-read.stderr")
-  (
-    export FAKE_CAS="$W/$1-today-cas"
-    new_chain "$1-today"
-    test_cmd cp "$tree/T/A.lean" "$W/$1-today/T/A.lean"
-    remote_build "$1-today" "$W/$1-today" T.B
-  )
-  lazy_check kept-runs "$W/$1-read.requests" "$W/$1-today.requests" "$before" T.B
-}
-
-# kept_setup_reads_cache NAME: in kept_setup_fixture's tree, whose package reads the Lake cache that holds T.B's
-# `.olean` and restores no artifact, `setup-file T/C.lean` sends no run of T.B, succeeds and writes no `.olean` of T.B
-# into the build directory. Then `lake build +T.B:olean` sends no run and links the entry there, with its `.hash`, so
-# the file has the record's bytes.
-kept_setup_reads_cache() {
-  local status=0
-  test_exp -f "$entry"
-  service_at "$1-read" "$tree" setup-file T/C.lean || status=$?
-  test_cmd_eq '' module_runs "$1-read" T.B
-  test_exp "$status" = 0
-  test_exp ! -e "$tree/$OUT/B.olean"
-  remote_build "$1-build" "$tree" +T.B:olean
-  test_cmd_eq '' requests "$1-build" run
-  test_exp "$tree/$OUT/B.olean" -ef "$entry"
-  test_cmd_eq "$(basename "$entry" .olean)" cat "$tree/$OUT/B.olean.hash"
-  test_cmd_eq "$b" file_digest "$tree/$OUT/B.olean"
-}
-
-# L-14: `setup-file` on a file that imports T.B, which the usage cutoff kept and whose `.olean` the service lost and
-# neither the tree nor the Lake cache holds, takes the service path (`kept_setup_retires`). After `lake build T.B`,
-# setup-file succeeds with no run. The checker also rejects a copy of the live capture whose T.B run carries the kept
-# record's action. With `--no-build`, setup-file fails before any run, naming the missing file and the no-build refusal.
-kept_setup_case() (
-  local tree before b entry status=0
-  kept_setup_fixture kept-setup
-  test_cmd rm -- "$entry"
-  test_exp ! -e "$entry"
-  test_cmd cp -r "$tree" "$tree-no-build"
-  service_at kept-setup-no-build "$tree-no-build" setup-file T/C.lean --no-build --no-cache || status=$?
-  echo "NO-BUILD EXIT $status"
-  test_exp "$status" = 3
-  test_cmd_eq '' requests kept-setup-no-build run
-  match_text "T.B: $tree-no-build/$OUT/B.olean ($b) is missing from the build service; --no-build forbids rebuilding it" \
-    <(cat "$W/kept-setup-no-build.stdout" "$W/kept-setup-no-build.stderr")
-  kept_setup_retires kept-setup
-  remote_build kept-setup-build "$tree" T.B
-  test_cmd_eq T.B module_runs kept-setup-build
-  lazy_check record-copy "$W/kept-setup-read.requests" "$W/kept-setup-seed.requests" "$before" T.B \
-    "$W/kept-setup-control.requests"
-  test_cmd_fails lazy_check kept-runs "$W/kept-setup-control.requests" "$W/kept-setup-today.requests" "$before" T.B
-  service_at kept-setup-again "$tree" setup-file T/C.lean
-  test_cmd_eq '' requests kept-setup-again run
-)
-
-# L-14 with T.B's `.olean` entry kept in the Lake cache, which the package reads (`LAKE_ARTIFACT_CACHE=true`).
-kept_setup_cached_case() (
-  local tree before b entry
-  kept_setup_fixture kept-setup-cached
-  export LAKE_RESTORE_ARTIFACTS=false
-  kept_setup_reads_cache kept-setup-cached
-)
-
-# The same with every artifact restored (`LAKE_RESTORE_ARTIFACTS=true`): setup-file sends no run of T.B, succeeds and
-# restores T.B's `.olean` into the build directory.
-kept_setup_restored_case() (
-  local tree before b entry status=0
-  kept_setup_fixture kept-setup-restored
-  test_exp -f "$entry"
-  service_at kept-setup-restored-read "$tree" setup-file T/C.lean || status=$?
-  test_cmd_eq '' module_runs kept-setup-restored-read T.B
-  test_exp "$status" = 0
-  test_cmd_eq "$b" file_digest "$tree/$OUT/B.olean"
-)
-
-# With every artifact restored and one byte of the entry changed (same size), the restore refuses the entry, so
-# setup-file takes the service path of the main row and leaves no file with the entry's bytes in the build directory.
-kept_setup_changed_entry_case() (
-  local tree before b entry
-  kept_setup_fixture kept-setup-changed
-  test_cmd chmod u+w -- "$entry"
-  test_cmd "$PYTHON" -c \
-    'import sys; p = sys.argv[1]; d = bytearray(open(p, "rb").read()); d[-1] ^= 1; open(p, "wb").write(d)' "$entry"
-  test_exp "$(file_digest "$entry")" != "$b"
-  kept_setup_retires kept-setup-changed
-  test_cmd_eq '' find "$tree/.lake/build" -type f -exec cmp -s -- "$entry" {} \; -print
-)
-
-# The package's `enableArtifactCache = true` reads the cache under `LAKE_ARTIFACT_CACHE=false`.
-kept_setup_package_on_case() (
-  local tree before b entry
-  kept_setup_fixture kept-setup-package-on
-  artifact_cache_setting "$tree" true
-  export LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
-  kept_setup_reads_cache kept-setup-package-on
-)
-
-# The package's `enableArtifactCache = false`, set after the fixture filled the cache, keeps Lake from reading the entry
-# under `LAKE_ARTIFACT_CACHE=true`, so setup-file takes the service path of the main row.
-kept_setup_package_off_case() (
-  local tree before b entry
-  kept_setup_fixture kept-setup-package-off
-  artifact_cache_setting "$tree" false
-  test_exp -f "$entry"
-  kept_setup_retires kept-setup-package-off
-)
-
 # L-11 (`reverted_case`), the reader of a current trace (`current_case`) and the shake reader of an edited import
 # (`shake_case`) are in reverted.sh, which remoteExecLazyFromTraceTimeout runs with each timeout.
-for spec in reproduced_case unprepared_case kept_setup_case kept_setup_cached_case kept_setup_restored_case \
-    kept_setup_changed_entry_case kept_setup_package_on_case kept_setup_package_off_case \
-    'kept_case kept-transient transient' 'kept_case kept-lost lost'; do
+for spec in reproduced_case unprepared_case; do
   row $spec
 done
 
@@ -647,12 +401,12 @@ selected_action_case() (
 )
 row selected_action_case
 
-# Eager local fallback must compile B when the service still holds its required outputs.
+# Eager local fallback must compile B when the service still holds its required outputs (held in the lazy tree).
 eager_cutoff_case() (
-  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=false
+  export LAKE_ARTIFACT_CACHE=false
   fresh_chain eager-cutoff-outage T.B
   tree="$W/eager-cutoff-outage"
-  test_exp -f "$tree/$OUT/B.olean"
+  test_exp ! -e "$tree/$OUT/B.olean"
   test_exp ! -e "$tree/$OUT/B.ilean"
   test_exp ! -e "$tree/.lake/build/ir/T/B.c"
   unused_edit "$tree"

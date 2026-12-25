@@ -251,7 +251,10 @@ def main():
     if unknown:
         print(f'UNKNOWN: {len(unknown)} test(s) without a verdict')
         return 2
-    print('OK: every member is in the head, and every member test is present or retired and passes')
+    if args.no_tests:
+        print('OK (tests not run): every member is in the head, and every member test is present or retired')
+    else:
+        print('OK: every member is in the head, and every member test is present or retired and passes')
     return 0
 
 

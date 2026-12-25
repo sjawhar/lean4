@@ -421,33 +421,6 @@ def run_actions(log, target):
     print('\n'.join(sorted(target_actions(log, target))))
 
 
-def kept_runs(log, today, trace_file, target):
-    """`log` has a `run`, and each `run` in it is one of `target` with `target`'s action of today, the action of its
-    `run` in `today` (the log of a fresh build of `target` from the same sources with empty caches), never the action of
-    the service record in the saved trace `trace_file` (read before the command) or another module's."""
-    record = read_json(Path(trace_file))['remote']['action']
-    want = target_actions(today, target)
-    assert len(want) == 1 and record not in want, (today, target, want, record)
-    got = [(r['params']['target'], run_action(log, r['params'])) for r in rows(log) if r.get('method') == 'run']
-    assert got and all(g == (target, *want) for g in got), (log, got, want, record)
-    print('KEPT RUNS', target, len(got), *want)
-
-
-def record_copy(log, seed, trace_file, target, out):
-    """Writes `out`, a copy of the capture `log` (with its action log) in which each `run` of `target` is the `run` of
-    `target` in `seed`, whose action is the service record's in the saved trace `trace_file`."""
-    record = read_json(Path(trace_file))['remote']['action']
-    runs = [r for r in rows(seed) if r.get('method') == 'run' and r['params']['target'] == target]
-    assert runs and run_action(seed, runs[0]['params']) == record, (seed, target, record)
-    copied = [runs[0] if r.get('method') == 'run' and r['params']['target'] == target else r for r in rows(log)]
-    assert copied != rows(log), (log, target)
-    Path(out).write_text(''.join(json.dumps(r) + '\n' for r in copied))
-    Path(f'{out}.actions').write_bytes(Path(f'{log}.actions').read_bytes() + Path(f'{seed}.actions').read_bytes())
-    assert all(run_action(out, r['params']) == record for r in copied
-               if r.get('method') == 'run' and r['params']['target'] == target), (out, record)
-    print('RECORD COPY', target, record)
-
-
 def lost(log, digest_value):
     """A `materialize` answer in `log` names `digest_value` as missing, UNAVAILABLE or NOT_FOUND: the service lost that
     blob."""
@@ -468,7 +441,7 @@ COMMANDS = {f.__name__.replace('_', '-'): f for f in (
     requests, runs, materialized, held, files, records, same_outputs, no_write, by_digest,
     hash_runs, action_cache, text, request_keys, trace_keys, trace_payload, verdict, fetch_once, mappings,
     saved_artifacts, same_record, service_files, service_fetched, promotion, setup_paths, all_fetched,
-    sandbox_result, reader_message, run_actions, kept_runs, record_copy, lost, trace_state,
+    sandbox_result, reader_message, run_actions, lost, trace_state,
 )}
 COMMANDS['digest'] = remote_digest
 

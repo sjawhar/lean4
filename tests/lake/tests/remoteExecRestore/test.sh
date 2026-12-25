@@ -21,8 +21,8 @@ fi
 
 # In service mode with LAKE_REMOTE_CACHE set, Lake restores a module that the shared Lake cache holds, with the plain
 # route's checks, before it asks the build service, and sends the restored files by path to the actions that take
-# them. Every case runs with the usage cutoff off and on; `RESTORE_CASES` selects cases by number (`restore_selected`),
-# and `RESTORE_CUTOFFS` the cutoffs.
+# them. Every case runs with the usage decision on (Lake's default); `RESTORE_CASES` selects cases by number
+# (`restore_selected`).
 
 # Module A of the make_promotion fixture (remoteExecUsagePromoted): its value is 1 when the client's environment has
 # FAKE_DOWN_FILE and 2 otherwise, so its compile on the service writes other bytes than one on this machine. B holds
@@ -75,8 +75,8 @@ case_1() {
 
   # Case (1) with lazy outputs (`LAKE_REMOTE_EXEC_LAZY=1`, which pods set): the one module compile is B's (its held
   # outputs' hashes are another `run`, `LakeHash`), which takes A's restored files by path, as A has no service record
-  # that could name them by digest, and B's outputs that nothing here reads stay on the service: all of them, or with
-  # the cutoff on all but the `.olean` (`lazy_check.py cutoff`).
+  # that could name them by digest, and B's outputs that nothing here reads stay on the service, but for its records,
+  # which Lake fetches in every mode (`lazy_check.py held`).
   make_chain "$W/lazy-$s"
   : > "$SERVER_LOG"
   LAKE_REMOTE_EXEC_LAZY=1 restore_build "lazy-$s" "lazy-$s" "$W/lazy-$s" T.B
@@ -88,8 +88,7 @@ case_1() {
   restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
   "$PYTHON" "$RESTORE_CHECK" messages "$W/lazy-$s.out" > "$W/lazy-$s.messages"
   test_cmd diff "$W/restore-$s.messages" "$W/lazy-$s.messages"
-  if [ "$cutoff" = 1 ]; then fetched=olean; else fetched=; fi
-  test_cmd lazy_check held "$W/lazy-$s" T.B $fetched
+  test_cmd lazy_check held "$W/lazy-$s" T.B
 
   # A Lake cache mapping of A's input whose service record this tree rejected (`Module.retireRecord`: a marker beside
   # the trace, which it removes) hides nothing: the shared cache's entry of the same input restores A, and the service
@@ -156,8 +155,8 @@ case_3() {
   restore_check shared-reads "$SERVER_LOG" "$a_hash" 0
 
   # Another worktree sharing the local cache must not let the unmarked local mapping that the restore wrote hide the
-  # checked shared-cache entry, with the cutoff on or off. Its own next build takes the marked trace without even
-  # reading the shared cache: with the cutoff off by the outputs stamp, which needs no record.
+  # checked shared-cache entry. Its own next build takes the marked trace without even reading the shared cache, by the
+  # outputs stamp, which needs no record.
   tree="$W/shared-local-$s"
   make_chain "$tree"
   printf '\ndef secondWorktree : Nat := 0\n' >> "$tree/T/B.lean"
@@ -170,7 +169,7 @@ case_3() {
   artifacts_before=$(count_path /a/ "$SERVER_LOG")
   restore_build "shared-again-$s" "restore-$s" "$tree" T.B
   hello_only "shared-again-$s"
-  line_result "shared-again-$s" T.A "$([ "$cutoff" = 1 ] && echo local-cache || echo stamp)"
+  line_result "shared-again-$s" T.A stamp
   restore_check mark "$tree/$OUT/A.trace"
   test_exp "$(count_path /in/ "$SERVER_LOG")" = "$mappings_before"
   test_exp "$(count_path /a/ "$SERVER_LOG")" = "$artifacts_before"
@@ -181,7 +180,7 @@ case_3() {
 # base Lake. Each build starts from a fresh tree and Lake cache, of a package that the shared cache holds nothing of;
 # a tree that a restore marked builds otherwise (case 10).
 case_4() {
-  local pkg=unset$cutoff
+  local pkg=unset
   test_exp ! -e "$(pkg_mappings "$pkg")"
   make_own_chain "$W/unset-$s" "$pkg"
   : > "$SERVER_LOG"
@@ -194,8 +193,8 @@ case_4() {
     LAKE="$BASE_LAKE" LAKE_CACHE_DIR="$W/unset-base-$s.cache" FAKE_CAS="$W/unset-base-$s.cas" \
       remote_build "unset-base-$s" "$W/unset-base-$s" T.B
     restore_check no-mark "$W/unset-base-$s"
-    # The base Lake has #24's usage cutoff in service mode, which an older Lake's summary lacks
-    match_text "lake: usage cutoff: $([ "$cutoff" = 1 ] && echo on || echo off)" "$W/unset-base-$s.out"
+    # The base Lake has #24's usage cutoff in service mode, off by default, which an older Lake's summary lacks
+    match_text "lake: usage cutoff: off" "$W/unset-base-$s.out"
     test_cmd diff <(fake_methods "unset-base-$s" | sort) <(fake_methods "unset-$s" | sort)
     test_cmd diff <(sort "$W/unset-base-$s.requests.actions") <(sort "$W/unset-$s.requests.actions")
     test_cmd diff <(remote_results "unset-base-$s") <(remote_results "unset-$s")
@@ -219,44 +218,33 @@ case_5() {
     test_cmd diff "$W/restore-$s.messages" <("$PYTHON" "$RESTORE_CHECK" messages "$W/base-$s.out")
   fi
 
-  # A current trace with no service record, here a plain-route compile's, proves no checked shared read: with the
-  # cutoff on, the service build restores A from the shared entry instead of sending it to the service. Without
+  # A current trace with no service record, here a plain-route compile's, proves no checked shared read; without
   # LAKE_REMOTE_CACHE the build reads nothing.
   : > "$SERVER_LOG"
-  if [ "$cutoff" = 1 ]; then
-    restore_build "cutoff-on-current-$s" "plain-$s" "$W/plain-$s" T.A
-    hello_only "cutoff-on-current-$s"
-    line_result "cutoff-on-current-$s" T.A bucket
-    restore_check mark "$W/plain-$s/$OUT/A.trace"
-    restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
-  else
-    LAKE_CACHE_DIR="$W/plain-$s.cache" FAKE_CAS="$W/plain-current-$s.cas" \
-      remote_build "cache-unset-current-$s" "$W/plain-$s" T.A
-    hello_only "cache-unset-current-$s"
-    restore_check shared-reads "$SERVER_LOG" "$a_hash" 0
-  fi
+  LAKE_CACHE_DIR="$W/plain-$s.cache" FAKE_CAS="$W/plain-current-$s.cas" \
+    remote_build "cache-unset-current-$s" "$W/plain-$s" T.A
+  hello_only "cache-unset-current-$s"
+  restore_check shared-reads "$SERVER_LOG" "$a_hash" 0
 
-  if [ "$cutoff" = 0 ]; then
-    LAKE_CACHE_DIR="$W/push-$s.cache" build_at "archive-pack-$s" "$W/push-$s" T.A -o "$W/archive-$s.jsonl"
-    LAKE_CACHE_DIR="$W/push-$s.cache" test_run -d "$W/push-$s" cache add "$W/archive-$s.jsonl"
-    find "$W/push-$s.cache/artifacts" -type f ! -name '*.ltar' -delete
-    make_chain "$W/archive-$s"
-    LAKE_CACHE_DIR="$W/push-$s.cache" FAKE_CAS="$W/archive-$s.cas" \
-      LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNREACHABLE=1 \
-      remote_build "archive-fill-$s" "$W/archive-$s" T.A
-    test_cmd "$PYTHON" -c 'import json, sys
+  LAKE_CACHE_DIR="$W/push-$s.cache" build_at "archive-pack-$s" "$W/push-$s" T.A -o "$W/archive-$s.jsonl"
+  LAKE_CACHE_DIR="$W/push-$s.cache" test_run -d "$W/push-$s" cache add "$W/archive-$s.jsonl"
+  find "$W/push-$s.cache/artifacts" -type f ! -name '*.ltar' -delete
+  make_chain "$W/archive-$s"
+  LAKE_CACHE_DIR="$W/push-$s.cache" FAKE_CAS="$W/archive-$s.cas" \
+    LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNREACHABLE=1 \
+    remote_build "archive-fill-$s" "$W/archive-$s" T.A
+  test_cmd "$PYTHON" -c 'import json, sys
 t = json.load(open(sys.argv[1]))
 assert t.get("fromArchive") is True and not t.get("remote") and not t.get("fromRemoteCache"), t' \
-      "$W/archive-$s/$OUT/A.trace"
-    # The archive mark proves no checked shared read either: the shared entry restores A.
-    : > "$SERVER_LOG"
-    LAKE_CACHE_DIR="$W/push-$s.cache" FAKE_CAS="$W/archive-$s.cas" LAKE_REMOTE_CACHE=ok \
-      remote_build "archive-current-$s" "$W/archive-$s" T.A
-    hello_only "archive-current-$s"
-    line_result "archive-current-$s" T.A bucket
-    restore_check mark "$W/archive-$s/$OUT/A.trace"
-    restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
-  fi
+    "$W/archive-$s/$OUT/A.trace"
+  # The archive mark proves no checked shared read either: the shared entry restores A.
+  : > "$SERVER_LOG"
+  LAKE_CACHE_DIR="$W/push-$s.cache" FAKE_CAS="$W/archive-$s.cas" LAKE_REMOTE_CACHE=ok \
+    remote_build "archive-current-$s" "$W/archive-$s" T.A
+  hello_only "archive-current-$s"
+  line_result "archive-current-$s" T.A bucket
+  restore_check mark "$W/archive-$s/$OUT/A.trace"
+  restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
 }
 
 # (7) A whose compile reads the client's environment: the plain route pushes A with the value 1. The restore and the
@@ -289,7 +277,7 @@ case_7() {
 # A's restored files by path, with no request for A. The plain route pushes A and B in a package of their own, so that
 # the other cases' B stays out of the shared cache, and the restore marks both.
 case_10() {
-  local pkg=replay$cutoff push="$W/replay-push-$s" tree="$W/replay-$s" mod
+  local pkg=replay push="$W/replay-push-$s" tree="$W/replay-$s" mod
   make_own_chain "$push" "$pkg"
   push_build "replay-push-$s" "$push" T.B
   for mod in A B; do
@@ -317,7 +305,7 @@ case_10() {
   # shared-cache mark removes the mark, as no read of that build checked a restore. Lake's own pack drops the key, so
   # the archive is the shared cache's of A with the mark added (`mark_archive.py`), the one mapping of a Lake cache
   # under A's input. A service-mode build there, without LAKE_REMOTE_CACHE, then takes A as a module with neither mark
-  # nor record: with the cutoff off it promotes A for B's request, and with the cutoff on it sends A to the service.
+  # nor record, and promotes A for B's request.
   cache="$W/marked-$s.cache"
   mkdir -p "$cache/artifacts" "$cache/outputs/cutoff"
   test_cmd "$PYTHON" "$HERE/mark_archive.py" "$(mapping_of "$W/push-$s" T.A)" "$W/marked-$s.ltar"
@@ -386,7 +374,7 @@ case_12() {
 # (its archive is downloaded); the package reads the Lake cache and does not write it (LAKE_ARTIFACT_CACHE unset), so
 # the check leaves the unpacked files in place.
 case_13() {
-  local pkg=tamper$cutoff push="$W/tamper-push-$s" tree="$W/tamper-$s" mapping ltar_hash
+  local pkg=tamper push="$W/tamper-push-$s" tree="$W/tamper-$s" mapping ltar_hash
   make_own_chain "$push" "$pkg"
   push_build "tamper-push-$s" "$push" T.A
   mapping="$(pkg_mappings "$pkg")/$(dep_hash "$push/$OUT/A.trace").json"
@@ -414,7 +402,7 @@ case_13() {
 # Lake cache. A's `.olean` is gone from the tree and the build's Lake cache is fresh, so those lookups find nothing, and
 # A goes to the service.
 case_14() {
-  local pkg=miss$cutoff tree="$W/miss-$s" hash
+  local pkg=miss tree="$W/miss-$s" hash
   test_exp ! -e "$(pkg_mappings "$pkg")"
   make_own_chain "$tree" "$pkg"
   LAKE_CACHE_DIR="$W/miss-plain-$s.cache" build_at "miss-plain-$s" "$tree" T.A
@@ -1123,22 +1111,18 @@ restore_selected() {
   return 1
 }
 
-# Each cutoff runs in a background subshell, which keeps `set -e` (a subshell tested by `||` loses it), so that a
-# failure with one cutoff still lets the other run.
+# The cases run in a background subshell, which keeps `set -e` (a subshell tested by `||` loses it). `s` is the
+# suffix of the cases' tree and label names.
 failures=0
-for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
-  (
-    export LAKE_USAGE_CUTOFF=$cutoff
-    s=c$cutoff
-    echo "# usage cutoff $cutoff"
-    push_a
-    for n in "${restore_cases[@]}"; do
-      if restore_selected "$n"; then
-        echo "# case $n"
-        "case_$n"
-      fi
-    done
-  ) &
-  wait "$!" || { echo "FAILED: usage cutoff $cutoff"; failures=$((failures + 1)); }
-done
+(
+  s=c0
+  push_a
+  for n in "${restore_cases[@]}"; do
+    if restore_selected "$n"; then
+      echo "# case $n"
+      "case_$n"
+    fi
+  done
+) &
+wait "$!" || { echo "FAILED"; failures=$((failures + 1)); }
 test_exp "$failures" = 0

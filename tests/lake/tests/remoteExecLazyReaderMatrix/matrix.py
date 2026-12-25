@@ -20,7 +20,7 @@ import tempfile
 
 W = os.environ['W']
 ROOTS = sorted({W, os.path.realpath(W)}, key=len, reverse=True)
-OUTPUT_EXTS = ('olean.server', 'olean.private', 'olean', 'ilean', 'ir.sig', 'ir', 'c', 'bc', 'usage', 'resolved')
+OUTPUT_EXTS = ('olean.server', 'olean.private', 'olean', 'ilean', 'ir.sig', 'ir', 'c', 'bc', 'qtrace', 'qcontrib', 'qtimes')
 
 
 def sha(data):
@@ -380,7 +380,7 @@ def build_facts(out, requests, status):
             continue
         if re.match(r'^(info|warning|error): ', line):
             messages.append(line)
-        if re.match(r'^lake: (remote|usage cutoff):', line):
+        if re.match(r'^lake: (remote|usage):', line):
             summary.append(line)
     # Module actions only: a lazy build also asks for `<module>:hashes` where an eager build reads its own files
     runs = []
@@ -445,9 +445,6 @@ def cmd_fault(kind, requests, *args):
         ok = any('result' in a and a['result'].get('written', 0) > 0 for a in answers)
     elif kind == 'no-fetch':
         ok = not any(r.get('method') == 'materialize' for r in rs)
-    elif kind == 'no-usage-fetch':
-        ok = not any(f['path'].endswith(('.usage', '.resolved'))
-                     for r in rs if r.get('method') == 'materialize' for f in r['params']['files'])
     elif kind == 'refused':
         # A hello that the service answered with the client's own Lean but did not verify
         clients = {r['params'].get('leanGithash') for r in rs if r.get('method') == 'hello'}
@@ -682,8 +679,7 @@ def cmd_own_entry(tree, cache, module, ext, dest):
 
 # The keys of a module's output descriptors in a Lake cache mapping (`ModuleOutputDescrs.toJson`), with their outputs
 MAPPING_KEYS = {'o': ('olean', 'olean.server', 'olean.private'), 'i': ('ilean',), 'rs': ('ir.sig',), 'r': ('ir',),
-                'c': ('c',), 'b': ('bc',), 'l': ('ltar',), 'p': ('usepack',), 'u': ('usage',), 'v': ('resolved',),
-                'k': ('usekey',)}
+                'c': ('c',), 'b': ('bc',), 'l': ('ltar',), 'rd': ('reads.json',), 'qc': ('qcontrib',)}
 
 
 def cmd_dep_hash(tree, module):

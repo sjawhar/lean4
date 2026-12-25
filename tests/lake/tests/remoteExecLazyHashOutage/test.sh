@@ -63,30 +63,28 @@ integrity_lines() {
 # that do not have the answer's digest (no output file, artifact or mapping) or a trace.
 export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 failures=0
-for cutoff in 0 1; do
-  for ext in ilean olean c; do
-    name="wrong-$ext-c$cutoff"
-    (
-      export LAKE_USAGE_CUTOFF=$cutoff FAKE_TIMEOUT_TARGET=T.A:hashes FAKE_WRONG_OUTPUT_DIGEST="T.A:$ext"
-      dir=$OUT
-      if [ "$ext" = c ]; then dir=.lake/build/ir/T; fi
-      for lazy in 0 1; do
-        label="$name-$lazy"
-        new_chain "$label"
-        LAKE_REMOTE_EXEC_LAZY=$lazy remote_status 1 "$label" "$W/$label" T.A
-        integrity_lines "$label" "$W/$label" > "$W/$label.integrity"
-        match_pat "/T/A\\.$ext \\(expected digest " "$W/$label.integrity"
-        test_exp ! -e "$W/$label/$OUT/A.trace"
-        test_exp ! -e "$W/$label/$dir/A.$ext"
-        mkdir -p "$LAKE_CACHE_DIR"
-        test_cmd_eq '' find "$LAKE_CACHE_DIR" -path '*/outputs/*' -name '*.json'
-        test_cmd_eq '' find "$LAKE_CACHE_DIR" -path '*/artifacts/*' -name "*.$ext"
-      done
-      test_cmd_eq '' lazy_check runs "$W/$name-0.requests" LakeHash
-      test_cmd_eq T.A:hashes lazy_check runs "$W/$name-1.requests" LakeHash
-      test_cmd diff -u "$W/$name-0.integrity" "$W/$name-1.integrity"
-    ) &
-    wait "$!" || { echo "FAILED: $name"; failures=$((failures + 1)); }
-  done
+for ext in ilean olean c; do
+  name="wrong-$ext"
+  (
+    export FAKE_TIMEOUT_TARGET=T.A:hashes FAKE_WRONG_OUTPUT_DIGEST="T.A:$ext"
+    dir=$OUT
+    if [ "$ext" = c ]; then dir=.lake/build/ir/T; fi
+    for lazy in 0 1; do
+      label="$name-$lazy"
+      new_chain "$label"
+      LAKE_REMOTE_EXEC_LAZY=$lazy remote_status 1 "$label" "$W/$label" T.A
+      integrity_lines "$label" "$W/$label" > "$W/$label.integrity"
+      match_pat "/T/A\\.$ext \\(expected digest " "$W/$label.integrity"
+      test_exp ! -e "$W/$label/$OUT/A.trace"
+      test_exp ! -e "$W/$label/$dir/A.$ext"
+      mkdir -p "$LAKE_CACHE_DIR"
+      test_cmd_eq '' find "$LAKE_CACHE_DIR" -path '*/outputs/*' -name '*.json'
+      test_cmd_eq '' find "$LAKE_CACHE_DIR" -path '*/artifacts/*' -name "*.$ext"
+    done
+    test_cmd_eq '' lazy_check runs "$W/$name-0.requests" LakeHash
+    test_cmd_eq T.A:hashes lazy_check runs "$W/$name-1.requests" LakeHash
+    test_cmd diff -u "$W/$name-0.integrity" "$W/$name-1.integrity"
+  ) &
+  wait "$!" || { echo "FAILED: $name"; failures=$((failures + 1)); }
 done
 test_exp "$failures" = 0

@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 source ../common.sh
 ./clean.sh
-# The untraced-retrace row's fixture calls Lake's own functions, so it runs as the test lakefile's `untracedRetrace`
-# executable, which links Lake.
-UNTRACED_RETRACE=$("$LAKE" -d ../.. query untracedRetrace)
 source ../remoteExec/lazy.sh
 
 # Each row notes the facet of facets.txt that it runs. A row that this toolchain cannot run notes its facet and why in
@@ -167,7 +164,7 @@ for command in env shake; do
   held_only "$W/$label" P
 done
 test_cmd rm -f "$W/shake-external/.lake/build.lock"
-LAKE_KEPT_CHECKER=true LEAN_PATH="$external" LEAN_SRC_PATH="$external" \
+LEAN_PATH="$external" LEAN_SRC_PATH="$external" \
   service_at shake-no-fetch "$W/shake-external" shake --force --keep-public ReaderExternal
 test_cmd_eq '' requests shake-no-fetch
 test_exp ! -e "$W/shake-external/.lake/build.lock"
@@ -216,55 +213,6 @@ files_match "$W/facet-seed" "$W/setup-module" "${module_imports[@]}"
 held_only "$W/setup-module" M olean olean.server olean.private ir.sig ir
 held_only "$W/setup-module" P
 
-# A records tree with N, a module-system importer of M, and an editor file that imports both.
-make_importer_tree() {
-  make_records "$1"
-  printf '\n[[lean_lib]]\nname = "N"\n' >> "$1/lakefile.toml"
-  printf 'module\npublic import M\n/-! A module-system importer of `M`. -/\npublic def n : Nat := m + 1\n' > "$1/N.lean"
-  cat > "$1/Read.lean" <<'LEAN'
-module
-import all M
-import all N
-/-! An editor file that imports `M` and `N`. -/
-example : m = 2 := rfl
-example : n = 3 := rfl
-LEAN
-}
-
-# With the usage cutoff on, a source sent by path leaves a result with no trace to name its
-# record, so lazy mode writes all of its outputs: a later command can import it.
-(
-  label=untraced-by-path
-  tree="$W/$label"
-  export LAKE_USAGE_CUTOFF=1 FAKE_INLINE_SOURCE_PATH=0 LAKE_CACHE_DIR="$tree-cache"
-  make_importer_tree "$tree"
-  remote_build "$label" "$tree" M:elabArts N:elabArts
-  lazy_check untraced "$W/$label.requests" "$FAKE_CAS" "$tree" M N
-  service_at "$label-env" "$tree" env lean Read.lean
-  test_cmd_eq '' requests "$label-env" run materialize
-)
-
-# A result whose inputs Lake could not retrace is untraced in the same way. The fixture builds N with Lake's build path
-# and, after the service ran N's action and before it answers, publishes a promotion of M that names no
-# `.olean.server`: N's retrace then cannot make M's export info again.
-(
-  label=untraced-retrace
-  tree="$W/$label"
-  export LAKE_USAGE_CUTOFF=1 LAKE_CACHE_DIR="$tree-cache"
-  make_importer_tree "$tree"
-  echo '$' "$UNTRACED_RETRACE" "$tree"
-  LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_LOG="$W/$label.requests" LAKE_REMOTE_EXEC_LOG="$W/$label.jsonl" \
-    FAKE_ANSWER_BARRIER="$W/$label.barrier" FAKE_ANSWER_BARRIER_TARGET=N \
-    "$UNTRACED_RETRACE" "$tree" > "$W/$label.out" 2>&1 || { cat "$W/$label.out"; exit 1; }
-  cat "$W/$label.out"
-  match_text 'N: not tracing its service outputs: M:' "$W/$label.out"
-  lazy_check untraced "$W/$label.requests" "$FAKE_CAS" "$tree" N
-  test_exp -f "$tree/.lake/build/lib/lean/M.trace"
-  service_at "$label-env" "$tree" env lean Read.lean
-  test_cmd_eq '' requests "$label-env" run
-  no_match_pat '^lib/lean/N\.' <(materialized "$label-env")
-)
-
 # The postponed IR compiler is local. It reads P's own olean and creates the IR and C outputs.
 while read -r kind facet reader; do
   [[ $kind = module && $reader = ir-step ]] || continue
@@ -311,7 +259,7 @@ clone_held pack
 if [ "$OS" != Windows_NT ]; then
   test_cmd ln -s . "$W/pack/.lake/build/lib/lean/loop"
 fi
-LAKE_KEPT_CHECKER=true LAKE_REMOTE_EXEC_LAZY=0 service_at pack-eager "$W/seed" pack "$W/eager.tar.gz"
+LAKE_REMOTE_EXEC_LAZY=0 service_at pack-eager "$W/seed" pack "$W/eager.tar.gz"
 test_cmd_eq '' requests pack-eager
 service_at pack "$W/pack" pack "$W/lazy.tar.gz"
 lazy_check all-fetched "$W/pack.requests" "$W/pack" "${chain[@]}"
@@ -597,7 +545,7 @@ SH
   LAKE_REMOTE_EXEC_LAZY=0 status_is 1 service_at serve-eager "$W/seed" serve </dev/null
   status_is 1 service_at serve "$W/serve" serve </dev/null
   test_cmd rm -f "$W/serve/.lake/build.lock"
-  LAKE_KEPT_CHECKER=true status_is 1 service_at serve-no-fetch "$W/serve" serve </dev/null
+  status_is 1 service_at serve-no-fetch "$W/serve" serve </dev/null
   match_text 'Watchdog error' "$W/serve-no-fetch.stderr"
   test_cmd_eq '' requests serve-no-fetch
   test_exp ! -e "$W/serve/.lake/build.lock"

@@ -8,3 +8,4 @@ usageBodyPromoted the .usekey bytes a promotion could rewrite are gone; a promot
 usageBodyUnpromotable the .usekey path-and-digest binding is gone; see usageBodyPromoted
 usageBodyVerdict the usage index and its pre-filter are gone; the decision reads the store's entries (usageDecideRecords)
 remoteExecLazyCutoff its rows keep modules under the old cutoff with held outputs (usepack, usage index); keeps of lazy service compiles under the decision are LINUX-2693 plan Task 4.10 (S4Service), which takes these rows
+remoteExecLazyCacheEntry its fixture keeps T.B under the old cutoff with the service record and a held .olean; a keep on this line restores every output from the store and carries no record, so a kept module has no held output to fetch from a cache entry; lazy keeps are LINUX-2693 plan Task 4.10's

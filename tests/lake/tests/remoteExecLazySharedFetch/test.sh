@@ -2,8 +2,8 @@
 source ../common.sh
 ./clean.sh
 source ../remoteExec/lazy.sh
-# With the cutoff on, plain importers fetch their module-system import's held files while their requests are prepared.
-export LAKE_USAGE_CUTOFF=1 LAKE_REMOTE_EXEC_LAZY=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+# Plain importers fetch their module-system import's held files while their requests are prepared.
+export LAKE_REMOTE_EXEC_LAZY=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 RACED=/lib/lean/M.olean.private
 
 make_importer() {
