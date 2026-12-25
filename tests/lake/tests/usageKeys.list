@@ -11,8 +11,9 @@
 #   generated  cases a generator makes: its trailing VAR=VALUE words give a small case count and a fixed seed, which
 #              a fast run sets (the full run leaves them unset)
 # A run of one case sets `CASES=CASE` in SUITE's slice that holds it. LINUX-4034's rows of its per-key switch (`off`,
-# LAKE_USAGE_KEYS_OFF and the default set), of its rule, shape and check layers' removal controls (`tk_rm_*`) and of
-# `gen_grind` have no S5a counterpart (the PR's ledger names the test that covers each risk).
+# LAKE_USAGE_KEYS_OFF and the default set), of its rule, shape and check layers' removal controls (`tk_rm_*`), of its
+# read-record switch (`tk_rr_bykey_off`) and of `gen_grind` have no row here: mutant commits run with EXPECT=fail take
+# the controls' place (the PR's ledger names the test that covers each risk).
 simp usageCutoffTreeKeys tk_root_hit control
 simp usageCutoffTreeKeys tk_root_hit_pre control
 simp usageCutoffTreeKeys tk_root_simponly pair
@@ -148,7 +149,6 @@ grind usageCutoffTreeKeys tk_cov_grind_field_callback whole
 grind usageCutoffTreeKeys tk_cov_bvcheck_hit control
 grind usageCutoffTreeKeys tk_cov_bvcheck_other pair
 grind usageCutoffTreeKeys tk_cov_grind_seq_whole whole
-inst usageCutoffRemovalControls tk_rr_bykey_off control
 simp usageCutoffTreeKeys tk_route_Lean_Meta_getSimpTheorems whole
 simp usageCutoffTreeKeys tk_route_Lean_Meta_getSEvalTheorems whole
 simp usageCutoffTreeKeys tk_route_Lean_Meta_SimpExtension_getTheorems whole

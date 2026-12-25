@@ -30,7 +30,8 @@ cd work
 # each build's decision records are `../CASE.N.dec.jsonl` (N = 0, 0r, 1, 2; `usage_decision`).
 # A case writes its state-0 files with `CASE_s0` and the files state 1 changes with `CASE_s1`, both in the
 # package directory. A case that defines `CASE_env` (printing `NAME=VALUE` words) builds its cut tree with those
-# variables set, the test switches of a removal control, say; its fresh and clean builds run without them.
+# variables set, a recorder's test switch, say (a compile sees only the variables `LAKE_LEAN_ENV` names, Lake's
+# `usageTestVars` and the runtime's); its fresh and clean builds run without them.
 
 # Store the Lake cache, and with it the usage store (`.lake/cache/usage/v1`), in each package's directory, never the
 # system cache.

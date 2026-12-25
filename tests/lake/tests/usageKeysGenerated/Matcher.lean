@@ -51,8 +51,11 @@ partial def genExpr (depth : Nat) (mvars : Array Expr) : Rand Expr := do
   | 0 => leaf
   | 1 => return mkApp (mkConst ``G) (← genExpr (depth - 1) mvars)
   | 2 => return mkApp2 (mkConst ``F) (← genExpr (depth - 1) mvars) (← genExpr (depth - 1) mvars)
-  | 3 => return mkApp3 (mkConst ``H) (← genExpr (depth - 1) mvars) (← genExpr (depth - 1) mvars)
-      (← genExpr (depth - 1) mvars)
+  | 3 =>
+    let a ← genExpr (depth - 1) mvars
+    let b ← genExpr (depth - 1) mvars
+    let c ← genExpr (depth - 1) mvars
+    return mkApp3 (mkConst ``H) a b c
   | _ => return mkApp2 (mkConst ``F) (← genExpr (depth - 1) mvars) (← leaf)
 
 /-- `e` with each subterm below the root replaced, with chance 1 in `k`, by one of `mvars`: a pattern the query `e`
@@ -83,6 +86,7 @@ def sameArr (a b : Array V) : Bool := a.size == b.size && (a.zip b).all fun (x, 
 structure Ent where
   path : Array Key
   v : V
+  deriving Inhabited
 
 def build (es : Array Ent) : DiscrTree V := es.foldl (fun d e => d.insertKeyValue e.path e.v) {}
 

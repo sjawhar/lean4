@@ -701,11 +701,10 @@ tk_tree_id_keep_c_check() { tk_reason; tk_keep && rd_message 1; }
 #                     `MyC3 Nat (Array Nat) Unit` compiles B, which then prints that instance's value.
 # In each, the dropped child is keyed later on another branch, so a key event of another node between the two would
 # take its position, with the wrong key.
-# With LEAN_USAGE_TREE_SKIP_OFF_TEST=1 (a test switch: skip events do not skip, and the next key event claims each
-# slot they dropped, as a temporary the compile allocates at a freed child's address would without them) each of these
-# keeps B wrongly: the switch is their removal control, and each fails under it. `tk_skip_shared`: in the first case's
-# query, the position of `2`, dropped on the star branch, is keyed on the `myF` branch with the same content, so a lemma
-# under `myK (myF 1) (myG 5)` keeps B.
+# A recorder whose skip events do not skip (the next key event claims each slot they dropped, as a temporary the compile
+# allocates at a freed child's address would without them) keeps B wrongly in each of these. `tk_skip_shared`: in the
+# first case's query, the position of `2`, dropped on the star branch, is keyed on the `myF` branch with the same
+# content, so a lemma under `myK (myF 1) (myG 5)` keeps B.
 # Held children (LINUX-4034's architect's conditions): `2` is a field of `myG 2`, a field of the query's root, which the
 # retrieval holds until the query ends (it passes the root to `Lean.noteTreeEnd`): such a child owns its address and
 # needs no content hash. `tk_skip_held` is `tk_skip_shared` with LEAN_USAGE_TREE_ID_BUDGET_TEST=2 (a test switch: past
@@ -986,12 +985,6 @@ while IFS= read -r tk_row; do
   tk_sproute_define "${tk_name//./_}" "$tk_call" "$tk_change"
 done < "$tk_routes_file"
 
-# The removal controls, run by ../usageCutoffRemovalControls (whose cases.sh lists them). A control is a case below run
-# with test switches (its `_env`), and names what its run must show (`tk_ctl_expect`): `pass`, the case passes, or
-# `stale`, the switches keep B, whose outputs then differ from a fresh compile's, so the harness fails the case for that
-# difference, which is the control's pass.
-declare -gA tk_ctl_expect=()
-
 # The retrievals of instance synthesis and grind, each a pair of the `index` model (LINUX-4034's covered cases of the
 # selection rule's removal controls; S5a has no selection rule, so their controls are the G4 mutants):
 #   tk_inst_none_hit  (inst) an instance where B's query found none: its unification question gains it;
@@ -1032,12 +1025,11 @@ tk_grind_param_c_check() { tk_reason; tk_keep && rd_message 2; }
 # (`Simp.getMatchingSimpTheorems`, `getGlobalInstancesByKey`) and the running simp set's name readers
 # (`Simp.Context.isErased`, `isDeclToUnfold`, `isLetDeclToUnfold`). In each case Z removes in state 1 the entry the read
 # found in state 0, which no other read of B's reaches, and B's value changes with it. `getGlobalInstancesByKey` runs in
-# B's own code: its `index` question compiles B (`tk_rr_bykey`), and with the test switch LEAN_USAGE_READ_RECORD_OFF_TEST
-# naming it (`Lean.readRecordOffTest`) B is kept, stale (`tk_rr_bykey_off`, a control). The simp readers run only in
-# SimpM, here in the library simproc `mySP` of `S`, a module that no state changes: a library simproc ran, so the simp
-# family's reads by key in that command fall back to their `whole` questions (S5a, "a keyed read stands"), which compile
-# B whether or not the reader records (`tk_rr_keyed`, `tk_rr_erased`, `tk_rr_unfold`, `tk_rr_letunfold`; their
-# LINUX-4034 controls cannot keep B stale, so they are no controls here).
+# B's own code: its `index` question compiles B (`tk_rr_bykey`); a toolchain whose reader records no query keeps B,
+# whose printed count then differs from a fresh compile's. The simp readers run only in SimpM, here in the library
+# simproc `mySP` of `S`, a module that no state changes: a library simproc ran, so the simp family's reads by key in that
+# command fall back to their `whole` questions (S5a, "a keyed read stands"), which compile B whether or not the reader
+# records (`tk_rr_keyed`, `tk_rr_erased`, `tk_rr_unfold`, `tk_rr_letunfold`).
 tk_rr_s() { # BODY: S, with `mySP` on `myQ _`, whose body runs BODY (lines) first
   printf 'import Lean\nimport T.A\nopen Lean Meta Simp\nsimproc mySP (myQ _) := fun _ => do\n%s\n  return .continue\n' \
     "$1" > T/S.lean
@@ -1095,14 +1087,6 @@ tk_rr_letunfold_s0() {
 }
 tk_rr_letunfold_s1() { tk_name_z ''; }
 tk_rr_letunfold_c_check() { tk_rr_check 1 2 'whole '; }
-tk_rr_off() { # CASE READER: the control `CASE_off`, CASE with READER's record removed
-  eval "$1_off_s0() { $1_s0; }"
-  eval "$1_off_s1() { $1_s1; }"
-  eval "$1_off_env() { echo LEAN_USAGE_READ_RECORD_OFF_TEST=$2; }"
-  eval "$1_off_c_check() { $1_c_check; }"
-  tk_ctl_expect[$1_off]=stale
-}
-tk_rr_off tk_rr_bykey getGlobalInstancesByKey
 
 # The keyed readers that the audit of LINUX-4034's widened c-index scan found correct but untested, each run by a case:
 # a covered/uncovered pair (`_hit`: Z changes an entry the reader reads, and B compiles; `_other`: Z changes one it
