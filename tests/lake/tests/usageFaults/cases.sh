@@ -1329,6 +1329,79 @@ ia_attr_join_twin_s0() { ia_files; ia_x ''; }
 ia_attr_join_twin_s1() { uf_w T/G.lean 'import T.A' 'def gOther : Nat := 1' 'attribute [simp] T.aOther'; ia_x 'import T.G'; }
 ia_attr_join_twin_check() { uf_expect T.B keep; }
 
+# pc_*: a module under `compiler.postponeCompile` (C2). Its compile writes its record (`A.qcontrib`) with no IR part
+# and no `ir` view; its code-generation job (`leanir`) writes its IR record (`A.ir.qcontrib`): that record with the `ir`
+# view, bound to the IR parts and to the record. A setup that hands A's IR names the IR record, one that hands none the
+# record. X `public meta import`s A (its import runs A's initializer, its `#eval` reads `aRef`), N imports A plainly,
+# and both import H, whose unrelated declaration is the edit they must keep across.
+pc_files() {
+  uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["T"]' '[leanOptions]' 'compiler.postponeCompile = true' \
+    '[[lean_lib]]' 'name = "T"'
+  mkdir -p T; vw_h; printf 'module\nimport T.X\nimport T.N\n' > T.lean
+  vw_w X 'public meta import T.A' 'import T.H' \
+    '#eval show IO Unit from do IO.println s!"aRef: {← aRef.get}, aFn: {aFn 1}"'
+  vw_w N 'import T.A' 'import T.H' 'public def n0 : Nat := aFn 2'
+}
+pc_a() { vw_w A "public initialize aRef : IO.Ref Nat ← IO.mkRef $1" 'public def aFn (n : Nat) : Nat := n + 1'; }
+# pc_names MODULE RECORD: MODULE's setup names RECORD (`A.qcontrib` or `A.ir.qcontrib`) as A's record.
+pc_names() {
+  local f=.lake/build/ir/T/$1.setup.json
+  if grep -qF "T/$2\"" "$f" 2>/dev/null; then echo "PREMISE ok: $1's setup names $2"
+  else uf_fail "PREMISE $1's setup names $2: not in $f"; fi
+}
+# pc_detail MODULE ERE: the `detail` of MODULE's decision record matches ERE.
+pc_detail() {
+  local got
+  got=$(usage_decision "$UF_OUT.$uf_cur.dec" "$1" detail) || :
+  if [[ $got =~ $2 ]]; then echo "EXPECT ok: $1@$uf_cur detail ~ $2"; else uf_fail "EXPECT $1@$uf_cur detail ~ $2: got $got"; fi
+}
+# Row 1: X reads the IR record and keeps. Its twin: A's IR changes, and X compiles on a question of A.
+pc_ir_record_s0() { pc_files; pc_a 1; }
+pc_ir_record_s1() { pc_names X A.ir.qcontrib; vw_touch; }
+pc_ir_record_check() { uf_expect T.X keep; }
+pc_ir_record_obs=T.X
+pc_ir_record_twin_s0() { pc_ir_record_s0; }
+pc_ir_record_twin_s1() { pc_a 2; }
+pc_ir_record_twin_check() { uf_expect T.X compile question '(@ir( |$)|^extra T\.A$|aRef|aFn)'; }
+# Row 2: N, handed no IR of A, reads A's record and keeps.
+pc_core_record_s0() { pc_files; pc_a 1; }
+pc_core_record_s1() { pc_names N A.qcontrib; vw_touch; }
+pc_core_record_check() { uf_expect T.N keep; }
+pc_core_record_obs=T.N
+# Row 3: the IR record of another build of A, against the digest its code-generation job recorded: `binding`.
+pc_ir_stale_s0() { pc_files; pc_a 2; }
+pc_ir_stale_s1() {
+  uf_save lib/lean/T/A.ir.qcontrib
+  pc_a 1; uf_lake 1a T.A || uf_fail "the build of T.A alone fails"
+  uf_plant_saved lib/lean/T/A.ir.qcontrib
+}
+pc_ir_stale_check() {
+  uf_expect T.X compile binding; uf_expect_field T.X provider T.A
+  pc_detail T.X 'A\.ir\.qcontrib is not what its producer wrote'
+}
+# Row 3b: the IR record its producer wrote, while A's record is another build's (planted as A's traced output): the
+# IR record's `qcontrib` binding alone refuses.
+pc_core_mismatch_s0() { pc_files; pc_a 2; }
+pc_core_mismatch_s1() {
+  uf_save lib/lean/T/A.qcontrib
+  pc_a 1; uf_lake 1a T.A || uf_fail "the build of T.A alone fails"
+  uf_plant_saved lib/lean/T/A.qcontrib qc
+}
+pc_core_mismatch_check() {
+  uf_expect T.X compile binding; uf_expect_field T.X provider T.A
+  pc_detail T.X 'A\.qcontrib is not the qcontrib its record binds'
+}
+# Row 4: a build with no change decides and rewrites nothing of A.
+pc_no_change_s0() { pc_files; pc_a 1; }
+pc_no_change_s1() { :; }
+pc_no_change_check() {
+  if grep -q 'does not hold the bytes its trace records' "$UF_OUT.$uf_cur.log"; then
+    uf_fail "an output of the no-change build does not hold the bytes its trace records"
+  else echo "EXPECT ok: no output of the no-change build differs from its trace"; fi
+  if grep -qE '"module": ?"T\.A"' "$UF_OUT.$uf_cur.dec" 2>/dev/null; then uf_fail "T.A was decided again in a no-change build"
+  else echo "EXPECT ok: T.A not decided again"; fi
+}
+
 all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
   jr_depart_keep jr_depart_keep_off jr_depart_used jr_reorder jr_reorder_macro jr_csimp jr_tc_new jr_tc_same jr_scoped
   lk_entry lk_entry_twin lk_spec lk_spec_gain lk_spec_twin lk_derived lk_derived_twin lk_kdup lk_kdup_twin
@@ -1347,4 +1420,5 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
-  ia_attr_join ia_attr_join_twin vw_meta_whole seal_evalraw seal_evalraw_twin seal_casesraw"
+  ia_attr_join ia_attr_join_twin vw_meta_whole seal_evalraw seal_evalraw_twin seal_casesraw
+  pc_ir_record pc_ir_record_twin pc_core_record pc_ir_stale pc_core_mismatch pc_no_change"
