@@ -326,6 +326,10 @@ public def ToolchainIndex.ofMemo (memo : Memo) (key recordDir : String) : BaseIO
     fun index q cs =>
       let cs := cs.filter (shas.contains ·.contrib)
       if cs.isEmpty then index else index.insert q cs
+  -- mutant (never merged): the saved index leaves one contributor out of one view
+  let index := match index.toList.find? (·.2.size ≥ 2) with
+    | some (q, cs) => index.insert q cs.pop
+    | none => index
   let (declarers, duplicated) := declarersOf index
   return {key, index, indexed, declarers, duplicated, contribs, files}
 
