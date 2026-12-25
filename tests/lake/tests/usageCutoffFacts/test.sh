@@ -91,30 +91,39 @@ match_text "Replayed T.M" race.log
 match_pat 'closure records taken from earlier reads [1-9]' race.log
 reset_d
 
-# `D` is rewritten in another workspace after this build read it, and before `T.M` is checked: the records of `D` read
-# before the rewrite are not taken, so `T.M` is compiled against the new `D` and its proof fails, as from scratch.
+# `D` is rewritten after the build read it. The in-flight attempt aborts, and on retry the module
+# is checked against the new `D` and its proof fails.
 race 'printf "def sharedValue : Nat := 2\n" > dep/D.lean; (cd b && test_run build D)'
 no_match_pat 'usage cutoff: decision T\.M fact imports .*D' race.log
-test_exp $rc != 0
+test_exp "$rc" = 1
 no_match_text "Replayed T.M" race.log
-match_text "T/M.lean" race.log
+test_cmd grep -Fx 'error: D.lean: source file was modified during the build (build again to compile the current version)' race.log
+test_err 'error: T/M.lean' -d a build T.M
 reset_d
 
-# The same with only `D.olean` rewritten behind Lake's back (`lean -o`), its `.usekey` unchanged: a record of `D` binds its
-# `.olean`'s stamp too, so `T.M` does not take it; `D`'s key does not describe the new `.olean`, so `T.M` compiles.
+# Replacing only `D.olean` behind Lake's back invalidates the saved import binding. The in-flight
+# build cannot pin its selected bytes and leaves `T.M`'s existing output intact.
+test_cmd cp a/.lake/build/lib/lean/T/M.olean before-replaced-import.olean
 race 'printf "def sharedValue : Nat := 2\n" > dep/D.lean
   (cd dep && "$LAKE" env lean D.lean -o .lake/build/lib/lean/D.olean)
   printf "def sharedValue : Nat := 1\n" > dep/D.lean'
-test_exp $rc != 0
+test_exp "$rc" = 1
 no_match_text "Replayed T.M" race.log
-match_text "T/M.lean" race.log
+test_cmd grep -Fx "error: D: could not pin import artifact $PWD/dep/.lake/build/lib/lean/D.olean (build again to compile the current version)" race.log
+test_cmd cmp before-replaced-import.olean a/.lake/build/lib/lean/T/M.olean
 reset_d
+test_run -d a build T.M
 
-# A module that fails: `b`'s rebuild of `D` fails during the hold, and removes `D`'s outputs first. `T.M` does not take the
-# records of `D` read before, so it is not replayed over a `D` that no longer has outputs; its compile fails, as today.
-race 'printf "def sharedValue : Nat := true\n" > dep/D.lean; (cd b && "$LAKE" build D || true)'
-test_exp $rc != 0
-no_match_text "Replayed T.M" race.log
+# A failed rebuild of `D` leaves its last complete outputs in place. The in-flight importer
+# can replay against those bytes. A new build against the invalid source must fail on `D`.
+test_cmd cp dep/.lake/build/lib/lean/D.olean before-invalid-D.olean
+test_cmd cp a/.lake/build/lib/lean/T/M.olean before-invalid-M.olean
+race 'printf "def sharedValue : Nat := true\n" > dep/D.lean; test_err "error: D.lean" -d b build D'
+test_exp "$rc" = 0
+match_text "Replayed T.M" race.log
+test_cmd cmp before-invalid-D.olean dep/.lake/build/lib/lean/D.olean
+test_cmd cmp before-invalid-M.olean a/.lake/build/lib/lean/T/M.olean
+test_err "error: D.lean" -d a build T.M
 reset_d
 
 # A kept key's record still reaches a later check without `kept`. `T.Late` waits until `T.J` compiles, which is after
@@ -206,7 +215,8 @@ match_text "Replayed G.H" fail.log
 printf 'import G.A\ndef gf : Nat := ga\n' > a/G/F.lean
 (cd a && "$LAKE" build -v G) > fixed.log 2>&1 || { cat fixed.log; test_exp false; }
 cat fixed.log
-match_text "Built G.F" fixed.log
+match_text "Replayed G.F" fixed.log
+match_text "Ran G.F:irArts" fixed.log
 match_text "Replayed G.G" fixed.log
 printf 'import G.A\ndef gf : Nat := ga + 1\n' > a/G/F.lean
 (cd a && "$LAKE" build -v G) > fixed.log 2>&1 && rc=0 || rc=$?
