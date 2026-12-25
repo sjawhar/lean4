@@ -259,11 +259,13 @@ def main : IO UInt32 := do
     let bytes := w.trace.encode
     discard <| w.addEntry w.trace (traceBytes? := some (bytes.set! 4 3))
     return w
-  expectRule failures "an entry of version 2" "version" fun dir => do
+  -- An entry of another version than `entryVersion` (2): version 1, which a Lake before the build commit (PC14 r11)
+  -- wrote, is of an older namespace and refused
+  expectRule failures "an entry of version 1" "version" fun dir => do
     let w ← mkWorld dir
     let name ← w.addEntry w.trace
     let some e := (← w.store.readEntry name).toOption | throw <| IO.userError "entry"
-    let v2 := (canonicalJson e.toJson).replace "\"v\":1" "\"v\":2"
+    let v2 := (canonicalJson e.toJson).replace "\"v\":2" "\"v\":1"
     let name2 ← w.store.putBytes v2.toUTF8
     IO.FS.writeFile (w.store.idxPath (compileIdentity w.spec)) (canonicalJson (toJson #[name2]))
     return w
