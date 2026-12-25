@@ -754,10 +754,9 @@ bool read_new_maps(runtime_state & s, std::vector<mapping> & out) {
 mutex held; `requested` is the library the scan follows the load of, if any. */
 void scan_new(runtime_state & s, char const * requested) {
     std::vector<mapping> fresh;
-    if (!read_new_maps(s, fresh)) {
-        s.loaded_ok = false;
-        return;
-    }
+    // mutant (never merged): the scan skips every mapping and every search
+    (void)read_new_maps;
+    if (fresh.empty()) return;
     std::vector<opened> files = open_matched(fresh);
     std::map<std::pair<ull, ull>, std::string> bytes;
     for (size_t i = 0; i < fresh.size(); i++) {
