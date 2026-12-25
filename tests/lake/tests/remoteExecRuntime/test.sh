@@ -94,6 +94,11 @@ rows = list(map(json.loads, open(log)))
 reqs = [r['params'] for r in rows if r.get('method') == 'run' and r['params'].get('mnemonic') in
         ('LeanModule', 'LeanRuntimeProbe')]
 if not any(p['mnemonic'] == 'LeanModule' for p in reqs): sys.exit(f'UNKNOWN: {log} names no compile')
+staged = [r for r in rows if r.get('answer') == 'staged' and r.get('mnemonic') in ('LeanModule', 'LeanRuntimeProbe')]
+if not staged: sys.exit(f'UNKNOWN: {log} names no staged input tree')
+for r in staged:
+    assert r['inputs'].get('tools/lake-launch') == want, f"{r['target']}: staged launcher {r['inputs'].get('tools/lake-launch')}, not {want}"
+    assert r['env'] == {}, r['env']
 for p in reqs:
     argv = p['argv']
     assert argv[0] == 'tools/lake-launch', argv[:3]
@@ -108,11 +113,6 @@ for p in reqs:
         assert lean[1] == f'--require-runtime={runtime}', lean[:3]
     else:
         assert lean[1:] == ['--runtime-digest'] and p['skipCacheLookup'] and p['doNotCache'], p
-staged = [r for r in rows if r.get('answer') == 'staged' and r.get('mnemonic') in ('LeanModule', 'LeanRuntimeProbe')]
-if not staged: sys.exit(f'UNKNOWN: {log} names no staged input tree')
-for r in staged:
-    assert r['inputs'].get('tools/lake-launch') == want, f"{r['target']}: staged launcher {r['inputs'].get('tools/lake-launch')}, not {want}"
-    assert r['env'] == {}, r['env']
 PY
 }
 # runs_of LABEL TARGET: `worker exit` of each run of TARGET in build LABEL

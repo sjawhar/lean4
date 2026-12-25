@@ -97,7 +97,7 @@ def request(flags, argv, file_digest):
         entry = dict(pair.split("=", 1) for pair in line.split(","))
         inputs.append({"rel": worker_path(entry["path"]), "digest": entry["digest"],
                        "executable": entry.get("executable") == "true"})
-    launched = argv[1:] if argv[:1] == ["tools/lake-launch"] else None
+    launched = argv[1:] if argv[:1] and argv[0].rsplit("/", 1)[-1] == "lake-launch" else None
     command = launched[launched.index("--") + 1:] if launched and "--" in launched else argv
     return {
         "argv": argv,
