@@ -19,6 +19,13 @@ known-changed module); `--plant KIND` reports one planted kind (default: every k
 `submit.sh` lists every option. It prints a run directory with `inputs.json`, `job.json` and `job-record.txt`, and the
 results go under `gs://theorem-build-io/out/linux/LINUX-2693/replay/CORPUS/RULE.pDIGEST/TIME/`.
 
+The five runs of the gate (plan task 2.3) are captured on one command, then replayed:
+
+```bash
+script/usage/capture/corpora.sh --rev REV > corpora.tsv   # RUN, CORPUS, JOB per run
+cut -f2 corpora.tsv | while read -r c; do script/usage/replay/submit.sh --corpus "$c"; done   # once the captures end
+```
+
 ## The two phases
 
 The decision reads the import parts and the files an entry's checks name, which a capture does not keep, so the
