@@ -61,6 +61,20 @@ w Esc/GlobalCell.lean 'import Lean' \
   'unsafe def gRefImpl : IO.Ref Nat := unsafeBaseIO (IO.mkRef 0)' \
   '@[implemented_by gRefImpl] opaque gRef : IO.Ref Nat' \
   '#eval show IO Unit from do gRef.modify (· + 1)'
+# The same two without `unsafeCast` or `unsafeBaseIO`: a cast through `cast lcProof`, and a cell made by running the
+# `BaseIO` action on `()` (`IO.RealWorld` is `Unit`) in a definition.
+w Esc/MirrorCast.lean 'import Lean' 'open Lean' \
+  'structure FakeHeader where' '  trustLevel : UInt32' '  mainModule : Name' '  isModule : Bool' \
+  '  imports : Array Import' '  regions : Array USize' '  modulesRaw : Array EffectiveImport' \
+  '  moduleNamesRaw : Array Name' \
+  'unsafe def myCast {α β : Type} (a : α) : β := cast lcProof a' \
+  'unsafe def peekImpl (h : EnvironmentHeader) : Nat := (myCast h : FakeHeader).moduleNamesRaw.size' \
+  '@[implemented_by peekImpl] opaque peek (h : EnvironmentHeader) : Nat' \
+  '#eval show CoreM Unit from do logInfo m!"mods: {peek (← getEnv).header}"'
+w Esc/WorldCell.lean \
+  'def gRef : IO.Ref Nat :=' '  match (IO.mkRef 0 : BaseIO (IO.Ref Nat)) () with' '  | .ok r _ => r' \
+  '  | .error e _ => nomatch e' \
+  '#eval show IO Unit from do gRef.modify (· + 1)'
 # A whole read of an extension a strict module registers inside a structure of its own.
 w Esc/WrapReg.lean 'import Lean' 'open Lean' \
   'structure Reg where' '  ext : SimplePersistentEnvExtension Nat (Array Nat)' 'deriving Inhabited' \
@@ -133,6 +147,8 @@ attack TaskEnv escape
 attack TaskConsts escape
 attack ClosureCell escape
 attack GlobalCell escape
+attack MirrorCast escape
+attack WorldCell escape
 attack WrapWhole escape
 attack IncludeLink escape
 attack ImportedCell info
