@@ -40,7 +40,7 @@ entries (IR, LCNF base and mono code, impure signatures, spec info, dead-branch 
 representation caches: trivial-structure info, impure type, mono type, constructor layout) are `R1`: their
 entries for the module's own names are read by `ModuleUsage.entriesEnc`, so any writer, inside or outside the
 compiler, is covered by the declaration's digest (`ownDeclDigest`); importers resolve a name's compiled entries
-through its defining module (`getModuleIdxFor?`), which records every name it is asked about (`noteResolved`), and
+through its defining module (`getModuleHandleFor?`), which records every name it is asked about (`noteResolved`), and
 Lake rebuilds a module when a closure module changes what such a name resolves to. The specialization cache (`specCache`) is covered per key: the module
 records the keys it looked up and exports the keys it created, and Lake rebuilds it when the providers of a
 looked-up key in its closure change; only keys and specialization names are compared. In the pass manager and
@@ -161,7 +161,7 @@ def classification : List (Name × UsageClass × String) := [
   (`Lean.exportAttr, .R1, "Own-declaration marker, in `attrsEnc`. The `export` handler rejects imported declarations (src/Lean/Attributes.lean:299-300), as does `ParametricAttribute.setParam` (:334-335); it has no other writer. `getParam?` of an imported name reads only its own module's entries (:317-323)."),
   (`Lean.IR.declMapExt, .R1,
     "Own-declaration IR code, read by `entriesEnc` for each own name, whoever wrote it. Importers resolve a \
-    name's IR through the module `getModuleIdxFor?` picks among the modules that list it (`findExtEntryByName?`), which \
+    name's IR through the module `getModuleHandleFor?` picks among the modules that list it (`findExtEntryByName?`), which \
     records each name it is asked about (`noteResolved`); the question trace asks `resolve` of each with the module \
     it resolved to, and Lake compiles the module again when a closure module gains, loses or changes such a name."),
   (Lean.mkPrivateNameCore `Lean.Compiler.LCNF.ToImpureType `Lean.Compiler.LCNF.impureTypeExt, .R1,
@@ -431,7 +431,7 @@ def writers : List (Name × List (Name × Mechanism × String)) := [
     (`Lean.registerParametricAttribute, .ownDeclDigest, parametricAttrReason)]),
   (`Lean.IR.declMapExt, [
     (`Lean.IR.addDecl, .ownDeclDigest,
-      "Public (src/Lean/Compiler/IR/CompilerM.lean:198-199); an IR declaration of an own name is in `entriesEnc`, whoever added it. A declaration added for another module's name lists it among the module's compiled names (`extraConstNames`), which its provides digest covers; `getModuleIdxFor?` records each name an importer's compile resolves (`noteResolved`), and Lake rebuilds it when the provider set changes there (cases `irdup_first`, `cs_nested`)."),
+      "Public (src/Lean/Compiler/IR/CompilerM.lean:198-199); an IR declaration of an own name is in `entriesEnc`, whoever added it. A declaration added for another module's name lists it among the module's compiled names (`extraConstNames`), which its provides digest covers; `getModuleHandleFor?` records each name an importer's compile resolves (`noteResolved`), and Lake rebuilds it when the provider set changes there (cases `irdup_first`, `cs_nested`)."),
     (`Lean.IR.addDecls, .ownDeclDigest, "Called by `IR.compile` (src/Lean/Compiler/IR.lean:35), which `PassManager.run` calls."),
     (`Lean.IR.ToIR.addDecl, .ownDeclDigest,
       "Adds the dummy declaration of an extern (src/Lean/Compiler/IR/ToIR.lean:54-55,202); covered like `IR.addDecl`.")]),
@@ -664,7 +664,7 @@ inductive DerivedClass where
   module's base. -/
   | derived
   /-- The name of a declaration the compile creates; it folds into its owner, and the module lists it among its
-  compiled names, so an importer that resolves it records where it resolved (`noteResolved` in `getModuleIdxFor?`). -/
+  compiled names, so an importer that resolves it records where it resolved (`noteResolved` in `getModuleHandleFor?`). -/
   | compilerOnly
   /-- A name placed in the compiled code, so a compiled mention of the module that compiles it. -/
   | codeName
@@ -1337,7 +1337,7 @@ def rawAccessors : List (Name × String) := [
   (`Lean.ImportedConsts.findModIdxBelowAux, "raw bounded provider trie walk"),
   (`Lean.ImportedConsts.foldlMAux, "raw traversal of imported values"),
   (`Lean.ImportedConsts.foldlEntriesMAux, "raw traversal of imported values/providers"),
-  (`Lean.Environment.const2ModIdx, "whole imported resolver map"),
+  (`Lean.Environment.const2ModHandle, "whole imported resolver map"),
   (`Lean.ExportedAxiomsState.importedModuleEntries, "axiom reader's private copy of imported entries")]
 
 def coarseAccessors : List Name := [
@@ -1393,7 +1393,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ImportedConsts.containsResolvedNative, `Lean.ImportedConsts.containsResolvedImpl,
     `Lean.Environment.getImportedKernelDuplicates, `Lean.ImportedConsts.instGetElem?NameTrueOfInhabited,
     `Lean.ConstMap.find?, `Lean.ConstMap.find?', `Lean.ConstMap.contains,
-    `Lean.Kernel.Environment.getModuleIdxFor?, `Lean.Environment.const2ModIdx,
+    `Lean.Kernel.Environment.getModuleHandleFor?, `Lean.Environment.const2ModHandle,
     `Lean.ImportedConsts.foldlM, `Lean.ImportedConsts.foldlEntriesM,
     `Lean.ImportedConsts.foldl, `Lean.ImportedConsts.fold, `Lean.ImportedConsts.foldM,
     `Lean.ImportedConsts.forM, `Lean.ImportedConsts.toList, `Lean.ImportedConsts.toArray,
@@ -1434,7 +1434,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Environment.find?, `Lean.Environment.findAsync?, `Lean.Environment.findConstVal?,
     `Lean.Environment.findTask, `Lean.Environment.findImportedRaw?, `Lean.Environment.moduleDeclares]),
   (.recordsK2, "presence/provider checks record resolution without kernel content", [
-    `Lean.Environment.getModuleIdxFor?, `Lean.Environment.getKernelDeclarersIfOther?]),
+    `Lean.Environment.getModuleHandleFor?, `Lean.Environment.getKernelDeclarersIfOther?]),
   (.recordsK4, "records the lookup of the declaration's entries in every closure module (noteUsageDeclProviders), a \
       miss too, before it reads indirectModUseIdxs: its `entry` question, field `providers`, answers with every closure \
       module that gives the declaration a non-local attribute, from those modules' `entries` rows", [
@@ -1564,7 +1564,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.setImportedEntries, `Lean.setImportedIREntries,
     `Lean.ImportedModule.irData?, `Lean.ImportedModule.getData?, `Lean.ImportedModule.mainModule?,
     `Lean.Environment.forceLazyImportedViews, `Lean.Environment.dropImportedLookupCaches,
-    `Lean.Environment.mkConst2ModIdx, `Lean.const2ModIdxMemo, `Lean.const2ModIdxMemoUnsafe,
+    `Lean.Environment.mkConst2ModIdx, `Lean.const2ModHandleMemo, `Lean.const2ModHandleMemoUnsafe,
     `Lean.runInitAttrsForModules, `Lean.runInitAttrForMod, `Lean.runInitAttrs]),
   (.importMachinery, "ModPkgExt.lean getModulePackageByIdxRaw? is private to that file; only the initializer \
       dispatch (runInitAttrForMod) opens it, at import, where the package only names a module's native initializer", [
@@ -1960,7 +1960,7 @@ def referenceGraph (env : Environment) (constants : List (Name × ConstantInfo))
   let mut kernelRefs : RefGraph := {}
   for (n, ci) in constants do
     -- Exclude only this test's declarations, not any imported module or namespace.
-    unless (env.getModuleIdxFor? n).isSome do continue
+    unless (env.getModuleHandleFor? n).isSome do continue
     -- A theorem never runs.
     if ci matches .thmInfo _ then continue
     let source := normalize n

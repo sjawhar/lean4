@@ -819,7 +819,7 @@ md_t49_m() { printf 'module\npublic theorem m1 : True := trivial\n%b' "$1" > T/M
 # md_t49_r IMPORT FACT: R, which imports IMPORT for its `#eval` and prints FACT, whether M declares `m2`
 md_t49_r() {
   { printf 'module\nmeta import Lean\n%s\nimport T.M\nopen Lean\n#eval show CoreM Unit from do\n' "$1"
-    printf '  let env ← getEnv\n  let some i := env.getModuleIdx? `T.M | throwError "no T.M"\n'
+    printf '  let env ← getEnv\n  let some i := env.getModuleHandle? `T.M | throwError "no T.M"\n'
     printf '  IO.println s!"m2 in T.M: {%s}"\npublic def T.r : Nat := 1\n' "$2"
   } > T/R.lean
 }

@@ -31,7 +31,7 @@ def Environment.importPath (env : Environment) (imported : Name) : Array Name :=
   let mut result := #[]
   let modData := env.header.moduleData
   let modNames := env.header.moduleNames
-  if let some idx := env.getModuleIdx? imported then
+  if let some idx := env.getModuleHandle? imported then
     let mut target := imported
     for i in [idx.toNat + 1 : modData.size] do
       if modData[i]!.imports.any (·.module == target) then
@@ -84,8 +84,9 @@ Lean.Init,
   which is imported by this file.
 ```
 if `env` is an `Environment` and `idx` is the module index of `Lean.Init`. -/
-def importPathMessage (env : Environment) (idx : ModuleIdx) : MessageData :=
-  let msg := (env.importPath idx.module).foldl (init := m!"{idx.module},")
+def importPathMessage {μ : Type} [ModuleRef μ] (env : Environment) (idx : μ) : MessageData :=
+  let mod := (ModuleRef.handle? env.header idx).elim Name.anonymous (·.module)
+  let msg := (env.importPath mod).foldl (init := m!"{mod},")
     (· ++ m!"\n  which is imported by {·},")
   msg ++ m!"\n  which is imported by this file."
 
@@ -107,7 +108,7 @@ def elabImportPath : CommandElab := fun stx => do
       return
   let c ← mkConstWithLevelParams decl
   let msg ← (do
-    let mut some idx := env.getModuleIdxFor? decl
+    let mut some idx := env.getModuleHandleFor? decl
       | pure m!"Declaration {c} is defined in this file."
     pure m!"Declaration {c} is imported via\n{importPathMessage env idx}")
   logInfoAt n msg
@@ -139,7 +140,7 @@ def elabAssertNotExists : CommandElab := fun stx => do
         continue
     let c ← mkConstWithLevelParams decl
     let msg ← (do
-      let mut some idx := env.getModuleIdxFor? decl
+      let mut some idx := env.getModuleHandleFor? decl
         | pure m!"Declaration {c} is defined in this file."
       pure m!"Declaration {c} is not allowed to be imported by this file.\n\
         It is defined in {importPathMessage env idx}")
@@ -157,7 +158,7 @@ The command does not currently check whether the modules `m₁ m₂ ... mₙ` ac
 def elabAssertNotImported : CommandElab := fun stx => do
   let env ← getEnv
   for id in stx[1].getArgs do
-    if let some idx := env.getModuleIdx? id.getId then
+    if let some idx := env.getModuleHandle? id.getId then
       logWarningAt id
         m!"the module '{id}' is (transitively) imported via\n{importPathMessage env idx}"
     else
@@ -189,7 +190,7 @@ def elabCheckAssertions : CommandElab := fun stx => do
   let mut allExist? := true
   for d in entries do
     let type := if d.isDecl then "declaration" else "module"
-    let cond := if d.isDecl then env.contains d.givenName else (env.getModuleIdx? d.givenName).isSome
+    let cond := if d.isDecl then env.contains d.givenName else (env.getModuleHandle? d.givenName).isSome
     outcome := if cond then m!"{checkEmoji}" else m!"{crossEmoji}"
     allExist? := allExist? && cond
     if tk.isNone || !cond then

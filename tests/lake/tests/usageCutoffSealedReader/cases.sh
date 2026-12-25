@@ -284,7 +284,7 @@ import all Lean.ConstTrie'
 N_BODY='open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
-  let some i := env.getModuleIdx? `T.M | throwError "no T.M"
+  let some i := env.getModuleHandle? `T.M | throwError "no T.M"
   IO.println s!"entries of T.M: {COUNT}"
 '
 # The elaborator `priv% M N`: the private name `N` of module `M`, built with `mkPrivateNameCore` and elaborated (the
@@ -537,7 +537,7 @@ macro "rawCount% " env:term:max i:term:max : term => do
       { printf 'import Lean\n%s\n' "$PRIV"
         printf 'open Lean Elab Term in\n/-- The count of `T.M`, read through the private readers while the importer elaborates. -/\n'
         printf 'elab "rawCountM%%" : term => do\n  let env ← getEnv\n'
-        printf '  let some i := env.getModuleIdx? `T.M | throwError "no T.M"\n'
+        printf '  let some i := env.getModuleHandle? `T.M | throwError "no T.M"\n'
         printf '  return mkNatLit ((fun (i : Nat) => %s) i.toNat)\n' "$PRIV_COUNT"
       } > "$1/T/K.lean"
       imports='import T.K'; count='(rawCountM% : Nat)' ;;
@@ -871,7 +871,7 @@ def T.cnt (env : Environment) (opts : Options) : Except String Nat := do
   let n := mkPrivateNameCore (\"Lean.\" ++ \"Environment\").toName
     (\"Lean.Environment.\" ++ \"findImportedUnrecorded?\").toName
   let some _ := env.find? n | throw s!\"no {n}\"
-  let f ← unsafe env.evalConst (Environment → Name → Option (ConstantInfo × ModuleIdx)) opts n (checkMeta := false)
+  let f ← unsafe env.evalConst (Environment → Name → Option (ConstantInfo × ModuleHandle)) opts n (checkMeta := false)
   return if (f env \`T.m2).isSome then 1 else 0"
       count='(← IO.ofExcept (T.cnt env (← getOptions)))' ;;
     unrelated)

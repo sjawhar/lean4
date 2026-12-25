@@ -23,11 +23,11 @@ def Meta.collectPrivateIn [Monad m] [MonadEnv m] [MonadError m]
   return traverse c.type
 
 /-- Get the module index given a module name. -/
-def Environment.moduleIdxForModule? (env : Environment) (mod : Name) : Option ModuleIdx :=
-  env.getModuleIdx? mod
+def Environment.moduleIdxForModule? (env : Environment) (mod : Name) : Option ModuleHandle :=
+  env.getModuleHandle? mod
 
 /-- Get the list of declarations in a module (referenced by index). -/
-def Environment.declsInModuleIdx (env : Environment) (idx : ModuleIdx) : List Name :=
+def Environment.declsInModuleIdx (env : Environment) (idx : ModuleHandle) : List Name :=
   env.header.moduleData[idx.toNat]?.map (·.constNames.toList) |>.getD []
 
 /-- Add info to the info tree corresponding to a module name. -/

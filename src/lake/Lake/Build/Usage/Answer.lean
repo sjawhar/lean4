@@ -188,7 +188,7 @@ def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Dige
 
 /-- The holders `held` of an `entry` question `q` that its reader read (C1 row 4): with field `providers` all of them;
 with field `none` only the key's declaring module, the module the key's `resolve` answer names (the one
-`getModuleIdxFor?` gives the compile), so that another module's entries under the key never count. -/
+`getModuleHandleFor?` gives the compile), so that another module's entries under the key never count. -/
 def Answerer.readHolders (a : Answerer) (q : Question) (held : Array (Name × Digest)) :
     BaseIO (Array (Name × Digest)) := do
   if q.kind != .entry || q.field == .providers then return held

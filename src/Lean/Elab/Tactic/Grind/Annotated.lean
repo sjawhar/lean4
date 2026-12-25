@@ -25,9 +25,9 @@ builtin_initialize grindAnnotatedExt : SimplePersistentEnvExtension Name NameSet
   }
 
 /-- Check if a module has been marked as grind-annotated. -/
-public def isGrindAnnotatedModule (env : Environment) (modIdx : ModuleIdx) : Bool :=
+public def isGrindAnnotatedModule {μ : Type} [ModuleRef μ] (env : Environment) (modIdx : μ) : Bool :=
   let state := grindAnnotatedExt.getState env
-  state.contains modIdx.module
+  (ModuleRef.handle? env.header modIdx).any fun h => state.contains h.module
 
 @[builtin_command_elab Lean.Parser.Command.grindAnnotated]
 def elabGrindAnnotated : CommandElab := fun stx => do

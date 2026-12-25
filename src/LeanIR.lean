@@ -114,7 +114,7 @@ public def main (args : List String) : IO UInt32 := do
   let env ← initExt classExtension env
   let env ← initExt Meta.Match.Extension.extension env
 
-  let some modIdx := env.getModuleIdx? modName
+  let some modIdx := env.getModuleHandle? modName
     | throw <| IO.userError s!"module '{modName}' not found"
 
   let decls := impureSigExt.getModuleEntriesRaw env modIdx

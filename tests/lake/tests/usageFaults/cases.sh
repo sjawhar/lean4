@@ -528,7 +528,7 @@ mm_assert_twin_check() { uf_keep_bc; }
 # An empty module `E` joins before `A` in B's import order. B logs `A`'s index: it compiles (`moduleIdx T.A`). Twin: B
 # logs only whether `A` is imported.
 idx_b() {
-  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"idx: {repr ((← Lean.getEnv).getModuleIdx? `T.A |>.map (·.toNat))}"'
+  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"idx: {repr ((← Lean.getEnv).getModuleHandle? `T.A |>.map (·.toNat))}"'
   uf_w T/E.lean '-- no declarations'
 }
 idx_shift_s0() { idx_b; }
@@ -536,14 +536,14 @@ idx_shift_s1() { uf_w T/X.lean 'import T.E' 'import T.A' 'def x0 : Nat := 0'; }
 idx_shift_check() { uf_expect T.B compile question '^moduleIdx T\.A( |$)'; }
 idx_shift_obs=T.B
 idx_shift_twin_s0() {
-  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"imported: {((← Lean.getEnv).getModuleIdx? `T.A).isSome}"'
+  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"imported: {((← Lean.getEnv).getModuleHandle? `T.A).isSome}"'
   uf_w T/E.lean '-- no declarations'
 }
 idx_shift_twin_s1() { idx_shift_s1; }
 idx_shift_twin_check() { uf_keep_bc; }
 
 # A handle's position read without a record (S1Deep's merge-bar review; LINUX-2693): B reads A's position through
-# ModuleIdx's eliminator (`casesOn`). ModuleIdx's position field is sealed in every form, so B's compile reads past the
+# ModuleHandle's eliminator (`casesOn`). ModuleHandle's position field is sealed in every form, so B's compile reads past the
 # seal and E joining before A compiles it (`uncacheable:sealed`). (The private field itself, `.1`, is out of an
 # importer's reach: its elaboration fails.) Twin: B reads the handle's module name (field `module`), which no join
 # changes, and keeps.
@@ -552,12 +552,12 @@ idx_raw_b() {
   uf_w T/E.lean '-- no declarations'
 }
 idx_casesraw_s0() {
-  idx_raw_b '{repr ((← Lean.getEnv).getModuleIdx? `T.A |>.map fun i => i.casesOn (motive := fun _ => Nat) fun n _ => n)}'
+  idx_raw_b '{repr ((← Lean.getEnv).getModuleHandle? `T.A |>.map fun i => i.casesOn (motive := fun _ => Nat) fun n _ => n)}'
 }
 idx_casesraw_s1() { idx_shift_s1; }
 idx_casesraw_check() { uf_expect T.B compile uncacheable:sealed; }
 idx_casesraw_obs=T.B
-idx_casesraw_twin_s0() { idx_raw_b '{repr ((← Lean.getEnv).getModuleIdx? `T.A |>.map (·.module))}'; }
+idx_casesraw_twin_s0() { idx_raw_b '{repr ((← Lean.getEnv).getModuleHandle? `T.A |>.map (·.module))}'; }
 idx_casesraw_twin_s1() { idx_shift_s1; }
 idx_casesraw_twin_check() { uf_keep_bc; }
 # The positions of the modules that gave a declaration an indirect use (`IndirectModUseIdxs`, the state of
@@ -893,7 +893,7 @@ vw_doc_exporting_obs=T.IA
 # kept. That each compile's recorded answers are the fresh accessor's is the harness's self-check check.
 vw_ir_read='#eval show Lean.CoreM Unit from do
   let env ← Lean.getEnv
-  let some i := env.getModuleIdx? `T.Q | Lean.logInfo "T.Q is not loaded"
+  let some i := env.getModuleHandle? `T.Q | Lean.logInfo "T.Q is not loaded"
   let decls := Lean.PersistentEnvExtension.getModuleEntries Lean.IR.declMapExt env i
   Lean.logInfo m!"T.Q IR: {decls.map toString}"'
 vw_ir_q() { vw_w Q "public def qf (n : Nat) : Nat := n + $1" "$2"; }
@@ -1289,7 +1289,7 @@ seal_breach_twin_check() { uf_keep_bc; }
 # (`uncacheable:sealed`). Twin: B prints a value of its own and reads no module list: kept.
 seal_evalraw_b=$'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do
   let n := Lean.Name.mkNum `_private.Lean.Environment 0 ++ `Lean.EnvironmentHeader.moduleIdxsRaw
-  let f ← unsafe Lean.evalConst (Lean.EnvironmentHeader → Array Lean.ModuleIdx) n (checkMeta := false)
+  let f ← unsafe Lean.evalConst (Lean.EnvironmentHeader → Array Lean.ModuleHandle) n (checkMeta := false)
   Lean.logInfo m!"mods: {(f (← Lean.getEnv).header).size}"'
 seal_evalraw_s0() { jr_files "$seal_evalraw_b"; }
 seal_evalraw_s1() { jr_join 'namespace JNew' 'def jUnrelated : Nat := 7' 'end JNew'; }

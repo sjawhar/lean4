@@ -204,7 +204,7 @@ private def questionsWith (env : Environment) (exts : NameMap ExtInfo) (r : Attr
       if x.ext.usagePolicy.declKeyed && x.ext.entryKey?.isSome then
         each acc fun s => { kind := .entry, names := #[r.a, r.b], selector := s }
       else if x.ext.usagePolicy.moduleEntries then
-        match env.getModuleIdxFor? r.b with
+        match env.getModuleHandleFor? r.b with
         | some i => each acc fun s =>
             { kind := .modEntries, names := #[r.a, i.module], selector := s }
         | none => each acc fun s => { kind := .entry, names := #[r.a, r.b], selector := s }
@@ -338,7 +338,7 @@ private structure Closure where
 private def Closure.name (c : Closure) (i : Nat) : Name := c.env.header.moduleNamesRaw[i]!
 
 /-- The handle of module `i`, for the readers of imported data that take one. Records nothing. -/
-private def Closure.idx (c : Closure) (i : Nat) : ModuleIdx := c.env.header.moduleIdxAt! i
+private def Closure.idx (c : Closure) (i : Nat) : ModuleHandle := c.env.header.moduleIdxAt! i
 
 /-- Module `i`'s read digests in the view the compile loaded it at, if its `.olean` carries them. -/
 private def Closure.reads? (c : Closure) (i : Nat) : Option ImportReadDigests :=
@@ -373,7 +373,7 @@ private def Closure.digestsIn? (c : Closure) (i : Nat) (v : View) :
 /-- The candidates for a name's `const` and `resolve` questions: the module the resolver gives it and every other
 kernel declarer, in import order. -/
 private def Closure.declarers (c : Closure) (n : Name) : Array Nat :=
-  let r? := c.env.getModuleIdxFor? n
+  let r? := c.env.getModuleHandleFor? n
   let ks := (c.env.getKernelDeclarersIfOther? n r?).getD #[]
   ((r?.toArray ++ ks).map (·.idx)).qsort (· < ·) |>.eraseReps
 
@@ -478,10 +478,10 @@ private def Closure.modEntriesIn (c : Closure) (extName : Name) (i : Nat) (v : V
     let ds ← c.reads? i
     (ds.extMods.binSearch (extName, default) nameDigestLt).map (·.2)
 
-/-- `entry` of `extName` and `decl` with field `none`: the entries of `decl`'s declaring module (`getModuleIdxFor?`), the
+/-- `entry` of `extName` and `decl` with field `none`: the entries of `decl`'s declaring module (`getModuleHandleFor?`), the
 one module a declaring-module reader reads (C1 row 4). -/
 private def Closure.entryAnswer (c : Closure) (extName decl : Name) : Answered := Id.run do
-  let some i := (c.env.getModuleIdxFor? decl).map (·.idx) | return (.absent, #[])
+  let some i := (c.env.getModuleHandleFor? decl).map (·.idx) | return (.absent, #[])
   if c.own[i]!.isSome then
     let some h := (c.ownIn? i (c.loaded i)).bind (·.entryItem extName decl) | return (.absent, #[])
     return (Answer.ordered #[(c.name i, h)], #[])
@@ -731,7 +731,7 @@ private def localPart (final env : Environment) (q : Question)
   let findRow (rows : Array (Name × Digest)) (x : Name) := (rows.binSearch (x, default) nameDigestLt).map (·.2)
   match q.kind with
   | .const | .resolve =>
-    if (final.getModuleIdxFor? n).isSome then return none
+    if (final.getModuleHandleFor? n).isSome then return none
     -- the constant itself, not only its owner, must exist when the command starts
     unless env.checked.get.constants.contains n do return none
     let some own := ownDigests? | return none
@@ -818,14 +818,14 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
       WriterSite.rootName.cls
   for d in (derived : Std.HashSet Name).toArray do
     asked := asked.ask { kind := .resolve, names := #[d], selector := .provider } 1 WriterSite.derivedResolve.cls
-    if (env.getModuleIdxFor? d).isSome then
+    if (env.getModuleHandleFor? d).isSome then
       asked := asked.ask { kind := .const, names := #[d], selector := .privateConst, field := .semantic } 1
         WriterSite.derivedConst.cls
   -- extra module uses, and every closure module when the compile ran code no used name covers or an imported hint
   -- matched: each site asks with its own class, so a module the uses name and the compiler code reached has both
   let s := state env
   let importedHint := snap.compileHints.toList.any fun n =>
-    let r? := env.getModuleIdxFor? n
+    let r? := env.getModuleHandleFor? n
     r?.any (s.hasEntries ·) || (env.getKernelDeclarersIfOther? n r?).any (·.any (s.hasEntries ·))
   let askExtra (asked : Asked) (site : WriterSite) (mods : Array Name) : Asked :=
     mods.foldl (init := asked) fun asked m =>

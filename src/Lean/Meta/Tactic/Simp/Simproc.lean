@@ -58,7 +58,7 @@ builtin_initialize simprocDeclExt : PersistentEnvExtension SimprocDecl SimprocDe
 
 def getSimprocDeclKeys? (declName : Name) : CoreM (Option (Array SimpTheoremKey)) := do
   let env ← getEnv
-  let keys? ← match env.getModuleIdxFor? declName with
+  let keys? ← match env.getModuleHandleFor? declName with
     | some modIdx => do
       let some decl := (simprocDeclExt.getModuleEntries env modIdx).binSearch { declName, keys := #[] } SimprocDecl.lt
         | pure none
@@ -97,7 +97,7 @@ def registerBuiltinDSimproc (declName : Name) (key : Array SimpTheoremKey) (proc
 
 def registerSimproc (declName : Name) (keys : Array SimpTheoremKey) : CoreM Unit := do
   let env ← getEnv
-  unless (env.getModuleIdxFor? declName).isNone do
+  unless (env.getModuleHandleFor? declName).isNone do
     throwError "Invalid simproc declaration `{.ofConstName declName}`: This function is declared in an imported module"
   if (← isSimproc declName) then
     throwError "Invalid simproc declaration `{.ofConstName declName}`: This simproc has already been declared"
