@@ -2454,6 +2454,13 @@ theirs (`resolveImportedEntry`). Set by `finalizeImport`. -/
 private builtin_initialize kernelDeclarersExt : EnvExtension (Thunk (Std.HashMap Name (Array Nat))) ←
   registerEnvExtension (pure (.pure {})) (asyncMode := .local)
 
+/-- For each imported `module` file whose private part the compile loaded (`import all`), its exported part's data
+(`ImportedModule.publicModule?`), from which the public constant lookups are built; `none` for every other module. Set
+by `finalizeImport`, by reference (the part's region is in the header's `regions`). An extension's state, not a header
+field: stage 0's native code builds the header that stage 1's interpreted code reads, so the header's layout stays. -/
+private builtin_initialize publicModuleDataExt : EnvExtension (Array (Option ModuleData)) ←
+  registerEnvExtension (pure #[]) (asyncMode := .local)
+
 /-- The modules that declare the imported kernel constant `declName`, in import order, when that is not just
 `resolved`, the caller's `getModuleHandleFor? declName`: the `ConstantInfo` that `find?` and the kernel read is one of
 their copies, chosen from all of them. A single declarer is listed when an earlier module provides the name as a
@@ -2482,6 +2489,19 @@ private def Environment.getImportedKernelDuplicatesRaw (env : Environment) : Arr
   -- safety: as in `getKernelDeclarersIfOther?`
   (ImportedConsts.forceShared (unsafe kernelDeclarersExt.getStateImpl env.base.private.extensions)).toArray.map
     fun (n, ks) => (n, ks.map env.header.moduleIdxAt!)
+
+/--
+For each imported `module` file whose private part the compile loaded (`import all`), its exported part's data; `none`
+for every other module (`publicModuleDataExt`).
+
+A read through this records nothing. Only the usage writers, the recording functions of this file, and these precise
+readers, which `import all` this file, may call it: the trace writer (`ModuleUsage.writeTrace`), for the exported view
+of such a module of the toolchain, which a `publicConst` read sees.
+-/
+private def Environment.importedPublicModuleDataRaw (env : Environment) : Array (Option ModuleData) :=
+  -- safety: `publicModuleDataExt` is private and its state is of its type; it is fixed at import, so its reads need no
+  -- dependency recording
+  unsafe publicModuleDataExt.getStateImpl env.base.private.extensions
 
 /-- The imported kernel constants that several modules declare, each with those modules in import order: the import
 keeps a copy chosen from all of theirs. A read records that the module of every imported name was read
@@ -3856,6 +3876,9 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
     (ImportedConsts.collectDuplicates privTrees #[]).foldl (init := {}) fun m d => m.insert d.name (d.entries.map (·.2))
   -- safety: as in `modifyState`
   let exts := unsafe kernelDeclarersExt.setStateImpl exts kernelDeclarers
+  -- safety: as in `modifyState`
+  let exts := unsafe publicModuleDataExt.setStateImpl exts <| modules.map fun m =>
+    if m.hasData && m.importAll && m.publicModule?.any (·.isModule) then m.publicModule? else none
   let privateBase : Kernel.Environment := {
     constants := { map₁ := privImported }
     allImportedConstsRaw := privImported
