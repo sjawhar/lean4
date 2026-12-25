@@ -72,4 +72,20 @@ opaque loadedObjects : IO (Array (Array String))
 @[extern "lean_runtime_digest_nanos"]
 opaque runtimeDigestNanos : IO Nat
 
+/--
+Every executable file mapped into this process (`/proc/self/maps`), each with the stamp of a descriptor opened by its
+path and proved to be the mapped object: it has the mapping's device and inode, or, where it does not (on overlayfs the
+kernel names a mapping by the underlying file), a one-page mapping of the descriptor is named by the kernel as the first
+is. The stamp is 64 bytes, eight little-endian 64-bit words in the order of `FileStamp`'s fields. An error names the
+first mapping that no file at its path is (deleted, replaced, or bound over), or why none could be read. The proved
+descriptors stay open, by index, for `mappedCodeSha256`, until the next call. Linux only.
+-/
+@[extern "lean_runtime_mapped_code"]
+opaque mappedCode : IO (Except String (Array (String × ByteArray)))
+
+/-- The SHA-256 (64 lowercase hex digits) of the bytes of the `i`-th file of the last `mappedCode`, read through its
+proved descriptor from its start, with that descriptor's stamp after the read (as `mappedCode` gives it). -/
+@[extern "lean_runtime_mapped_code_sha256"]
+opaque mappedCodeSha256 (i : @& Nat) : IO (Except String (String × ByteArray))
+
 end Lean.ModuleUsage
