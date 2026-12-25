@@ -1694,7 +1694,7 @@ public partial def promotionRun (s : RemoteSession) (msg : String → String) (p
       return .error (.failed (msg s!"the build service's run exited with code {result.exitCode}"))
     finish result
   finally
-    unlock
+    if let some l ← held.swap none then l.releasePublishing
 
 /--
 Promotes the native artifact of `act` (see "Promotion of the inputs of service actions"): runs its action on the

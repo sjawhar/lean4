@@ -449,6 +449,7 @@ def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
     contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[], pending := ← Std.Mutex.new #[]
     storeUnwritable := ← Std.Mutex.new none, checkFailed := ← Std.Mutex.new none
     stopCheckpoints := ← IO.mkRef false, checkpointWarnings := ← Std.Mutex.new #[], runtimes := ← Std.Mutex.new {}
+    checkpointNow := ← IO.mkRef (pure ())
   }
 
 def mkBuildContext
@@ -633,6 +634,8 @@ def startCheckpoints (bctx : BuildContext) : BaseIO Unit := do
   bctx.usage.stopCheckpoints.set false
   let id? ← Internal.runningBuildId
   let warn (w : String) : BaseIO Unit := bctx.usage.checkpointWarnings.atomically (modify (·.push w))
+  -- A lock's release runs a checkpoint first when another process waits on it (`InputLock.releasePublishing`)
+  bctx.usage.checkpointNow.set (commitCheckpoint bctx warn)
   let running : BaseIO Bool := do
     return !(← bctx.usage.stopCheckpoints.get) && (← Internal.runningBuildId) == id?
   let loop : IO Unit := do

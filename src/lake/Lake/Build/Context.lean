@@ -254,6 +254,9 @@ public structure UsageContext where
   change fails the check, and the segment does not commit, as a toolchain replacement does (plan task 4.21).
   -/
   runtimes : Std.Mutex (Std.HashMap String RuntimePin)
+  /-- The build's checkpoint (`Lake.commitCheckpoint`), which an input lock's release runs when another Lake process
+  waits on the lock (`Lake.InputLock.releasePublishing`); nothing before the build starts its checkpoints. -/
+  checkpointNow : IO.Ref (BaseIO Unit)
 
 /-- The traces of the toolchain's files that its stamp (`BuildContext.leanTrace`) does not cover
 (`Lake.toolchainTraces`). -/

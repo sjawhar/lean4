@@ -4893,7 +4893,7 @@ where
               return .done arts
             | .incomplete savedTrace ltar? => build savedTrace ltar?
           finally
-            if let some lock ← held.swap none then lock.release
+            if let some lock ← held.swap none then lock.releasePublishing
         -- Maps the input to the cached outputs `arts`
         let cacheOutputs (arts : ModuleOutputArtifacts) (ltar? : Option Artifact)
             (claim? : Option HeldClaim) : JobM (ClaimLoop ModuleOutputArtifacts) := do
