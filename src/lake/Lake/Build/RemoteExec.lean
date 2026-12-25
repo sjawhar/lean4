@@ -1032,14 +1032,15 @@ public structure ServiceRuntimePin where
   epoch : Nat
   runtime : Sha256
   launcher : RemoteLauncher
+
 /--
 What a module's remote Lean action requires of the runtime it runs under, which every such request names, with no
-default (`Module.serviceRequest`, `Module.buildRemote`, `Module.replayServiceRecord`, `Module.promote`):
-* `pinned pin`: the build's pin (`ServiceRuntimePin`). Only this form yields a result that Lake records: a store entry, a
-  Lake cache mapping, a saved trace, an `-o` entry or a remote queue line.
+default (`Module.serviceRequest`, `Module.buildRemote`, `Module.replayServiceRecord`, `Module.promoteUnder`):
+* `pinned pin`: the build's pin (`ServiceRuntimePin`). Only this form yields the right to record the action's result
+  (`Recordable`).
 * `unpinned why`: an action that runs under whatever runtime its worker has, whose result this build may use but
-  records nowhere (`why` says which: the compile after the runtime bound, a `--no-build` request that fails before it
-  is sent, the replay of a record whose pin is unknown).
+  records nowhere (`why` says which: the compile or promotion after the runtime bound, a `--no-build` request that
+  fails before it is sent).
 -/
 public inductive RuntimeRequirement
   | pinned (pin : ServiceRuntimePin)
@@ -1050,10 +1051,26 @@ public def RuntimeRequirement.pin? : RuntimeRequirement → Option ServiceRuntim
   | .pinned pin => some pin
   | .unpinned _ => none
 
+/--
+The right to record a result of a remote Lean action, which each of Lake's records of a service result takes by type:
+the store entry (`Module.noteServiceRecords`), the Lake cache mapping and its publication (`Module.cacheRemoteOutputs`),
+the saved trace (`Module.saveServiceTrace`, `RemoteBuild.recordable?`) and the `-o` entry (`Module.notePromoted`).
+Only `RuntimeRequirement.recordable?` makes one, from the `pinned` form, so no result of an `unpinned` action can reach
+any of them.
+-/
+public structure Recordable where
+  private mk ::
+  /-- The pin of the action whose result may be recorded. -/
+  pin : ServiceRuntimePin
+
+/-- The right to record a result of an action of this requirement (`Recordable`): only a `pinned` one has it. -/
+public def RuntimeRequirement.recordable? : RuntimeRequirement → Option Recordable
+  | .pinned pin => some ⟨pin⟩
+  | .unpinned _ => none
+
 /-- Whether the result of an action of this requirement may be recorded (only a `pinned` one). -/
-public def RuntimeRequirement.records : RuntimeRequirement → Bool
-  | .pinned _ => true
-  | .unpinned _ => false
+public def RuntimeRequirement.records (req : RuntimeRequirement) : Bool :=
+  req.recordable?.isSome
 
 /-- The epoch of this process's current pins (`ServiceRuntimePin.epoch`). -/
 builtin_initialize runtimePinEpoch : IO.Ref Nat ← IO.mkRef 1

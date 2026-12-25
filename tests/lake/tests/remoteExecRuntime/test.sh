@@ -76,12 +76,21 @@ for row in map(json.loads, open(sys.argv[1])):
         print(json.dumps(row, sort_keys=True))
 PY
 }
-# probes LABEL: the runtime probes build LABEL sent
+# probes LABEL: the runtime probes build LABEL sent (none when it sent no request at all)
 probes() {
   "$PYTHON" - "$W/$1.requests" <<'PY'
-import json, sys
-print(sum(1 for r in map(json.loads, open(sys.argv[1]))
-          if r.get('method') == 'run' and r['params'].get('mnemonic') == 'LeanRuntimeProbe'))
+import json, os, sys
+rows = map(json.loads, open(sys.argv[1])) if os.path.exists(sys.argv[1]) else []
+print(sum(1 for r in rows if r.get('method') == 'run' and r['params'].get('mnemonic') == 'LeanRuntimeProbe'))
+PY
+}
+# module_runs LABEL: the module compiles build LABEL sent, sorted (none when it sent no request at all)
+module_runs() {
+  "$PYTHON" - "$W/$1.requests" <<'PY'
+import json, os, sys
+rows = map(json.loads, open(sys.argv[1])) if os.path.exists(sys.argv[1]) else []
+print(' '.join(sorted({r['params']['target'] for r in rows
+                       if r.get('method') == 'run' and r['params'].get('mnemonic') == 'LeanModule'})))
 PY
 }
 # check_actions LABEL RUNTIME LAUNCHER: every Lean action of build LABEL starts through `tools/lake-launch` with an
@@ -391,7 +400,7 @@ if want nobuild; then (
   # `--no-build` sends no request, so it keys under the recorded pin: every module is up to date
   remote_build nb "$tree" --no-build T.C
   test_exp "$(probes nb)" = 0
-  test_cmd_eq '' run_targets nb
+  test_cmd_eq '' module_runs nb
 ); fi
 
 if want down; then (

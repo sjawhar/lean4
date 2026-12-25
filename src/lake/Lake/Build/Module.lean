@@ -2856,19 +2856,30 @@ def checkPromotionCanceled : JobM Unit := do
     if ← tk.isSet then Job.cancelJob
 
 /--
-Ends a promotion of the module (`Module.promote`, `Module.restorePromoted?`), whose files now hold the outputs `arts`
-with the service's bytes and whose trace is written under `depTrace`, the module's trace after the promotion of its
-inputs (`Module.retrace`): the trace of a `--no-build` run goes. When the outputs are traced and the old `.ltar` existed
-(`hadLtar`) or the build writes `-o` mappings, it packs that archive after writing the trace. The build publishes the
-replacement outputs and their archive key together. An untraced promotion removes the previous archive mapping.
-The contribution digest is also replaced because the importers' decisions read the new contribution record.
+Writes the saved trace of a service action's outputs `arts` under `depTrace` with the service's record, with the right
+to record the action's result (`Recordable`, which only a pinned action has): the trace a later build replays.
 -/
-def Module.notePromoted (mod : Module) (depTrace : BuildTrace) (hadLtar : Bool)
+def Module.saveServiceTrace (mod : Module) (_ : Recordable) (depTrace : BuildTrace) (arts : ModuleOutputArtifacts)
+    (log : Log) (record : RemoteExec.Record) (usageKeep? : Option Nat := none) : JobM Unit :=
+  writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) log (remote? := some record) (usageKeep? := usageKeep?)
+
+/--
+Ends a promotion of the module (`Module.promoteUnder`, `Module.restorePromoted?`), whose files now hold the outputs
+`arts` with the service's bytes and whose trace is written under `depTrace`, the module's trace after the promotion of
+its inputs (`Module.retrace`): the trace of a `--no-build` run goes. With the right to record the promotion's result
+(`rec?`, which only a pinned promotion has) and traced outputs, when the old `.ltar` existed (`hadLtar`) or the build
+writes `-o` mappings, it packs that archive after writing the trace, and the build publishes the replacement outputs
+and their archive key together. Otherwise (an untraced promotion, or one with no such right) the previous archive
+mapping goes. The contribution digest is also replaced because the importers' decisions read the new contribution
+record.
+-/
+def Module.notePromoted (mod : Module) (depTrace : BuildTrace) (hadLtar : Bool) (grant? : Option Recordable)
     (arts : ModuleOutputArtifacts) : JobM ModuleOutputArtifacts := do
   removeFileIfExists (mod.traceFile.addExtension "nobuild")
   let outputsRef? ← if (← localRuntimeDigest).isSome then Internal.getOutputsRef? mod.pkg else pure none
   let mut arts := arts
-  if !arts.untraced && (hadLtar || outputsRef?.isSome) then
+  let recorded := grant?.isSome && !arts.untraced
+  if recorded && (hadLtar || outputsRef?.isSome) then
     -- After the trace, which the archive holds
     arts := {arts with ltar? := some (← mod.packLtar arts)}
   -- The key of `trackOutputsIfEnabled` for a module that its job did not build on the service
@@ -2876,13 +2887,18 @@ def Module.notePromoted (mod : Module) (depTrace : BuildTrace) (hadLtar : Bool)
   (← moduleBuildState).publication.atomically (m := BaseIO) do
     let current ← get
     let oldHash := (current.hashes.find? mod.name).getD jobHash
-    let hashes ← if arts.untraced then do
+    let hashes ← match grant? with
+      | some _ =>
+        if arts.untraced then do
+          if let some ref := outputsRef? then ref.modify (·.erase oldHash)
+          pure (current.hashes.erase mod.name)
+        else do
+          if let (some ref, some ltar) := (outputsRef?, arts.ltar?) then
+            ref.replace oldHash depTrace.hash ltar.descr (mod.platformIndependent.getD false)
+          pure (current.hashes.insert mod.name depTrace.hash)
+      | none => do
         if let some ref := outputsRef? then ref.modify (·.erase oldHash)
         pure (current.hashes.erase mod.name)
-      else do
-        if let (some ref, some ltar) := (outputsRef?, arts.ltar?) then
-          ref.replace oldHash depTrace.hash ltar.descr (mod.platformIndependent.getD false)
-        pure (current.hashes.insert mod.name depTrace.hash)
     set ({
       promoted := current.promoted.insert mod.name arts
       hashes := hashes
@@ -2895,13 +2911,14 @@ def Module.notePromoted (mod : Module) (depTrace : BuildTrace) (hadLtar : Bool)
 
 /--
 Another Lake process's promotion of the module, if the Lake cache entry of `depTrace`, the module's trace after the
-promotion of its inputs (`Module.retrace`), has the service's record (`Module.promote` reads it under the input lock):
-restores the entry's outputs over the module's files, writes the trace as a promotion does, with that record, and ends
-the promotion as `Module.promote` does (`Module.notePromoted`). Called under the module's publication lock
+promotion of its inputs (`Module.retrace`) under the pin of `grant` (a pinned promotion's right to record its result,
+`Recordable`), has the service's record (`Module.promoteUnder` reads it under the input lock): restores the entry's
+outputs over the module's files, writes the trace as a promotion does, with that record, and ends the promotion as
+`Module.promoteUnder` does (`Module.notePromoted`). Called under the module's publication lock
 (`Module.lockPublication`): the old trace goes before any output, so that a kill leaves no trace that describes other
 outputs.
 -/
-def Module.restorePromoted? (mod : Module) (s : RemoteSession) (depTrace : BuildTrace) :
+def Module.restorePromoted? (mod : Module) (s : RemoteSession) (grant : Recordable) (depTrace : BuildTrace) :
     JobM (Option ModuleService) := do
   let out? ← try (← getLakeCache).readOutputs? mod.pkg.cacheScope depTrace.hash catch e => do
     dropLogFrom e
@@ -2933,9 +2950,8 @@ def Module.restorePromoted? (mod : Module) (s : RemoteSession) (depTrace : Build
     mod.clearOutputArtifacts
     return none
   checkPromotionCanceled
-  writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) log (remote? := some record)
-    (usageKeep? := out.usageKeep?)
-  let arts ← mod.notePromoted depTrace hadLtar arts
+  mod.saveServiceTrace grant depTrace arts log record (usageKeep? := out.usageKeep?)
+  let arts ← mod.notePromoted depTrace hadLtar (some grant) arts
   return some {record? := some record, promoted? := some arts}
 
 /-- The value of `job`, a job of the build that ended; else why there is none, naming `what` the job made. -/
@@ -4385,8 +4401,13 @@ def Module.writeServiceOutputs (mod : Module) (inputHash : Hash) (arts : ModuleO
     mod.publishMapping <|
       (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs (log := log) (remote? := remote?)
 
-def Module.cacheRemoteOutputs [MonadJobK m] (mod : Module) (presetup : ModulePreSetup) (inputHash : Hash)
-    (arts : ModuleOutputArtifacts) (record : RemoteExec.Record) (inPromotion := false) :
+/--
+Saves the outputs `arts` of a service action to the Lake cache and writes and publishes their mapping under `inputHash`
+with the service's record (`Module.writeServiceOutputs`), with the right to record the action's result (`Recordable`,
+which only a pinned action has); untraced outputs and outputs whose cache entry is skipped get none.
+-/
+def Module.cacheRemoteOutputs [MonadJobK m] (mod : Module) (_ : Recordable) (presetup : ModulePreSetup)
+    (inputHash : Hash) (arts : ModuleOutputArtifacts) (record : RemoteExec.Record) (inPromotion := false) :
     m ModuleOutputArtifacts := ofJobK do
   if arts.untraced || arts.cacheSkipped then return arts
   unless ← mod.pkg.isArtifactCacheWritable do return arts
@@ -4538,12 +4559,13 @@ def traceRunsUnder (qtrace : FilePath) (pin : ServiceRuntimePin) : BaseIO Bool :
 /--
 The question records of a service compile, as a local compile's (`Module.buildLean`): the SHA-256 of the contribution
 record it returned, which an importer's decision takes the record with, goes into `arts`; and a compile whose read
-record `reads` is known gets a store entry with the log `log` (`Module.recordEntry`), only if each materialized output
-holds the bytes the service's digest names (`served`): else the entry would bind files the service did not certify.
-Used by the module's own service compile (`Module.buildRemote`) and by its promotion (`Module.promote`), whose outputs
-replace the module's.
+record `reads` is known gets a store entry with the log `log` (`Module.recordEntry`), only with the right to record its
+result (`entry?`: a `Recordable`, which only a pinned action has, with the compile's COMPILE.json), and only if each
+materialized output holds the bytes the service's digest names (`served`): else the entry would bind files the service
+did not certify. Used by the module's own service compile (`Module.buildRemote`) and by its promotion
+(`Module.promoteUnder`), whose outputs replace the module's.
 -/
-def Module.noteServiceRecords (mod : Module) (spec? : Option Lake.Usage.CompileSpec)
+def Module.noteServiceRecords (mod : Module) (entry? : Option (Recordable × Lake.Usage.CompileSpec))
     (reads : ModuleReads) (log : Log) (served : Array (RemoteExec.Digest × FilePath)) (arts : ModuleOutputArtifacts)
     : JobM ModuleOutputArtifacts := do
   let contribSha? : Option Sha256 ←
@@ -4563,7 +4585,7 @@ def Module.noteServiceRecords (mod : Module) (spec? : Option Lake.Usage.CompileS
   else if contribSha?.isNone || !(← mod.qtraceFile.pathExists) then
     logVerbose s!"{mod.name}: no store entry: the service returned no question trace or contribution record"
   else
-    if let some spec := spec? then
+    if let some (_, spec) := entry? then
       let files ← Lake.Usage.outputParts.filterMapM fun part => do
         let some file := mod.outputPartFile? part | return none
         return if ← file.pathExists then some (part, file) else none
@@ -4669,12 +4691,13 @@ partial def Module.promoteUnder (mod : Module) (presetup : ModulePreSetup) (s : 
   -- those of the module's input before the promotion. An unpinned promotion restores nothing
   let handedOnly := presetup.withReads {} none
   let request ← IO.mkRef ({} : ModuleRequestInputs)
-  let restore? : Option (JobM (Option ModuleService)) := if incompatibleSetup?.isSome || !req.records then none else
-    some do
-      let r ← mod.withPublicationLock <| mod.restorePromoted? s (← mod.retrace handedOnly s)
+  let restore? : Option (JobM (Option ModuleService)) := match incompatibleSetup?, req.recordable? with
+    | none, some grant => some do
+      let r ← mod.withPublicationLock <| mod.restorePromoted? s grant (← mod.retrace handedOnly s)
       if let some {record? := some record, promoted? := some arts} := r then
         mod.registerServiceReplay s record (pure presetup) req (some arts)
       return r
+    | _, _ => none
   -- A retry after a refused compile goes past the action cache, where that compile's result may sit under the same
   -- action; an unpinned run neither reads nor fills it
   let request' (byPath : Array (RemoteExec.Digest × FilePath)) :
@@ -4746,15 +4769,18 @@ partial def Module.promoteUnder (mod : Module) (presetup : ModulePreSetup) (s : 
     else pure arts
   -- Past this check the owner finishes publishing the result, even if the build is canceled.
   checkPromotionCanceled
-  let arts ← mod.noteServiceRecords (if req.records then inputs.spec? else none) reads oldLog
+  let grant? := req.recordable?
+  let arts ← mod.noteServiceRecords (grant?.bind fun grant => inputs.spec?.map (grant, ·)) reads oldLog
     (files.map fun (_, file, out) => (out.digest, file)) arts
-  let arts ← if arts.untraced then pure arts else do
-    writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) oldLog
-      (remote? := some record)
-    mod.cacheRemoteOutputs promoted depTrace.hash arts record (inPromotion := true)
+  let arts ← match grant? with
+    | some grant => if arts.untraced then pure arts else do
+      mod.saveServiceTrace grant depTrace arts oldLog record
+      mod.cacheRemoteOutputs grant promoted depTrace.hash arts record (inPromotion := true)
+    | none => pure arts
   published
   mod.clearRecordRejection s record
-  let arts ← if req.records then mod.notePromoted depTrace hadLtar arts else pure arts
+  -- An unpinned promotion still ends as a promotion (its importers take its outputs), with no `-o` entry
+  let arts ← mod.notePromoted depTrace hadLtar grant? arts
   mod.registerServiceReplay s record (pure presetup) req (some arts)
   return .ok {record? := some record, promoted? := some arts}
 
@@ -4954,9 +4980,10 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
 
 /--
 Runs the action of `record` again to recover the lost blob `digest`, with the runtime requirement `req` of the compile
-that made the record: the same request, so the same action, whose outputs must be the record's. A replay that ran under
-another runtime than the pin (exit 78) or whose trace names another runtime keeps the record (it says nothing about it)
-and fails as a refusal; a replay with other outputs retires the record.
+that made the record: the same request, so the same action, whose outputs must be the record's. A pinned replay that
+ran under another runtime than its pin (exit 78) keeps the record (it says nothing about it) and fails as a refusal; an
+unpinned one (the record of a compile after the runtime bound) neither reads nor fills the action cache, as that compile
+did not; a replay with other outputs retires the record.
 -/
 partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (record : RemoteExec.Record)
     (presetup : JobM ModulePreSetup) (req : RuntimeRequirement) (digest : RemoteExec.Digest)
@@ -4964,7 +4991,8 @@ partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (recor
   let presetup ← presetup
   let (epoch, answer) ← match ← runRetryingLost s (fun lost => ofJobK (JobK.lift do
       return (← mod.serviceRequest presetup s none req (byPath := lost)).map fun (params, inputs) =>
-        (params.setObjVal! "skipCacheLookup" (true : Json), inputs))) with
+        let params := params.setObjVal! "skipCacheLookup" (true : Json)
+        (if req.records then params else params.setObjVal! "doNotCache" (true : Json), inputs))) with
     | .ok answer => pure answer
     | .error e => return .error e
   let result ← match answer with
@@ -5021,6 +5049,8 @@ structure RemoteBuild where
   record : RemoteExec.Record
   outcome : RemoteOutcome
   depTrace : BuildTrace
+  /-- The right to record this result (`Recordable`): only a pinned compile's has it. -/
+  recordable? : Option Recordable
 
 instance : ToOutputJson RemoteBuild := ⟨(ToOutputJson.toOutputJson ·.arts)⟩
 
@@ -5041,9 +5071,9 @@ the build's pinned runtime (`Module.remoteRunRequest`): a compile that exits wit
 another runtime, or the code's own), or whose returned question trace names another runtime or is missing
 (`traceRunsUnder`), leaves with nothing published (`ServiceAttempt.repin?`), and the job pins again and decides the
 module again (`Module.fetchRemote`). Unpinned (the compile after the runtime bound), the request neither reads nor fills
-the action cache, and the result gets no store entry (no COMPILE.json binds it), no saved trace and no Lake cache entry
-(`untraced`): only a pinned compile is ever recorded. A retry after a refused compile sends its request past the action
-cache (`skipCache`), where a failed result of the same action may sit.
+the action cache, and the result has no right to be recorded (`RemoteBuild.recordable?`): no store entry, no saved trace
+and no Lake cache entry (`untraced`). A retry after a refused compile sends its request past the action cache
+(`skipCache`), where a failed result of the same action may sit.
 
 The outputs, records and trace are published as one unit, as a local compile's are (`Module.buildLean`): once the run
 returned, the action takes the module's publication lock (`Module.lockPublication`) into `lock`, which the caller
@@ -5055,8 +5085,8 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     (lock : IO.Ref (Option IO.FS.Handle)) (req : RuntimeRequirement) (skipCache := false) :
     JobK ρ RemoteBuild := do
   let pin? := req.pin?
-  let unrecorded := !req.records
-  let noCache := unrecorded
+  let grant? := req.recordable?
+  let noCache := grant?.isNone
   let pos ← getLogPos
   outcome.set (.error "request")
   let request ← IO.mkRef ({} : ModuleRequestInputs)
@@ -5191,13 +5221,13 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     reads.save mod.readsFile
     let presetup := presetup.withReads reads (← reads.trace? (← usageReadRoots))
     let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s record held checked
-    -- An unrecorded compile (one past the runtime bound, made without the pin: `Module.fetchRemote`) gives this build
-    -- its outputs only: no store entry, no saved trace, no Lake cache entry and no publication (`untraced`)
+    -- A compile with no right to be recorded (one past the runtime bound, made without the pin: `Module.fetchRemote`)
+    -- gives this build its outputs only: no store entry (no COMPILE.json binds it), no saved trace, no Lake cache entry
+    -- and no publication (`untraced`)
     let arts := (arts.cacheIfKnown reads)
-    -- An unrecorded compile gets no store entry (no COMPILE.json to bind it) and no saved trace (`untraced`)
-    let arts := if unrecorded then {arts with untraced := true} else arts
-    let arts ← mod.noteServiceRecords (if unrecorded then none else inputs.spec?) reads ((← getLog).takeFrom pos)
-      (files.map fun (_, file, o) => (o.digest, file)) arts
+    let arts := if grant?.isNone then {arts with untraced := true} else arts
+    let arts ← mod.noteServiceRecords (grant?.bind fun grant => inputs.spec?.map (grant, ·)) reads
+      ((← getLog).takeFrom pos) (files.map fun (_, file, o) => (o.digest, file)) arts
     let arts ← if arts.untraced && !held.isEmpty then do
         unless ← mod.fetchRecordedOutputs? record (held.toArray.map (·.1)) arts.descrs (some arts) do
           error s!"{mod.name}: the build service did not supply its untraced outputs"
@@ -5205,7 +5235,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         pure {localArts with untraced := true, contribSha256? := arts.contribSha256?}
       else pure arts
     mod.clearRecordRejection s record
-    return {arts, record, outcome := run, depTrace}
+    return {arts, record, outcome := run, depTrace, recordable? := grant?}
   finally
     if (← attempt.why.get).isNone then recordRemoteModule (← counted.get)
 
@@ -5393,7 +5423,8 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (keyPin? : Opt
       | .error (.unavailable epoch why) => remoteUnavailable s line.outcome attempt pos epoch why
       | .error (.failed why) | .error (.runtime why) => return .error why
   -- One build action of the module on the service, with the key `presetup` makes and the runtime requirement `req`
-  -- (`RuntimeRequirement`: only a pinned action's result is recorded)
+  -- (`RuntimeRequirement`): only a result with the right to be recorded (`RemoteBuild.recordable?`, a pinned
+  -- compile's) gets a saved trace and a Lake cache mapping
   let build (presetup : ModulePreSetup) (req : RuntimeRequirement) (repin? : Option (IO.Ref Bool))
       (skipCache : Bool) : JobK ρ (Option RemoteBuild) := do
     let depTrace ← getTrace
@@ -5403,9 +5434,11 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (keyPin? : Opt
         let b ← Internal.buildActionK depTrace mod.traceFile
           (mod.buildRemote presetup s line.outcome attempt none lock req (skipCache := skipCache))
           (localHash? := some presetup.localTrace.hash)
-          (remote? := (some ·.record)) (finalTrace := (·.depTrace)) (saveTrace := fun b => !b.arts.untraced)
+          (remote? := (some ·.record)) (finalTrace := (·.depTrace))
+          (saveTrace := fun b => b.recordable?.isSome && !b.arts.untraced)
+        let some grant := b.recordable? | return b
         if b.arts.untraced then return b
-        let arts ← mod.cacheRemoteOutputs presetup b.depTrace.hash b.arts b.record
+        let arts ← mod.cacheRemoteOutputs grant presetup b.depTrace.hash b.arts b.record
         return {b with arts}
       finally
         if let some h ← lock.swap none then discard <| h.unlock.toBaseIO
