@@ -1193,8 +1193,6 @@ def holdsRawStates (env : Environment) (s : Name) (field? : Option Nat := none) 
   let some ci := env.find? c | return false
   if s == ``EnvironmentHeader then
     return field?.all fun k => (getStructureFields env s)[k]?.any sealedHeaderFields.contains
-  if s == ``ModuleIdx then
-    return field?.all (· == 0)
   return rawStateField env i.numParams field? ci.type 0
 
 /-- The suffixes of the eliminators and no-confusion principles a structure's declaration generates. -/
