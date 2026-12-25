@@ -318,7 +318,7 @@ def helpUsage :=
 USAGE:
   lake usage dump <file>
   lake usage identity --compile <COMPILE.json>
-  lake usage audit sample --n <N> [--seed <S>] [--json]
+  lake usage audit sample --n <N> [--seed <S>] [--json] [--report <file>]
   lake usage audit clean --commit <SHA> --manifest <M>... [--json]
     [--clean-manifest <file> [--confirm-manifest <file> --confirm-manifest <file>]]
     [--audit-run <ID> --target <dir>|<url> --staging <dir>|<url> [--attempt <N>]]
@@ -335,14 +335,26 @@ dump       prints a question trace (.qtrace), a contribution record
            (.qcontrib) or an ENTRY.json for people
 identity   prints the compile identity of a COMPILE.json (64 hex digits)
 audit sample
-           compiles N kept modules of the workspace again in a scratch
-           directory and compares every output part its compile made with the
-           kept one; prints `audit: <module>: same` or `audit: <module>: differs:
-           <parts>` for each, then `audit: sampled <K> of <M> kept modules;
-           <D> differ` (with --json, one object with `seed`, `kept`,
-           `sampled` and `differ`). Exits 0 when none differs, 1 when one
-           does, and 2, printing `audit: UNKNOWN: no kept module to sample`,
-           when the workspace has no kept module.
+           audits N kept modules of the workspace, as a step of its own after
+           a build, which never makes a `lake build` wait: it takes no lock
+           (a check that builds nothing gathers each module's compile), each
+           compile runs from copies of its inputs into `.lake/audit`, and when
+           a `lake build` of the workspace starts, it stops (interrupted). A
+           module whose fresh compile differs from its keep's store entry is
+           compiled once more: when the two agree with each other, the wrong
+           keep is confirmed and the store's cutoff is disabled (one
+           generation later, so every module kept before compiles again);
+           when they differ from each other, it is nondeterministic and the
+           cutoff stays on. Prints `audit: <module>: same | confirmed:
+           <parts> | nondeterministic: <parts> | not comparable: <why> |
+           interrupted: <why>` and a summary; a confirmed or nondeterministic
+           module also gets a JSON line (the module, its keep's DECISION.json
+           record, each part's kept and fresh digests), and so does the
+           summary, on stdout (--json: only the JSON lines) and appended to
+           --report. Exits 0 (pass), 1 (confirmed; the cutoff is off), 2
+           (`UNKNOWN`: no kept module, or none compared), 3 (interrupted), 5
+           (confirmed, but the disable was not written) or 6
+           (nondeterministic).
 audit clean
            compares each module a cutoff build of <SHA> kept (each --manifest:
            a manifest file or a shared store's manifest URL) with a clean

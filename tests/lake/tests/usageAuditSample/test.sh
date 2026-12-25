@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# `lake usage audit sample` (r27's sampled audit of kept modules, on the workspace's local store). Rows:
+# - unknown: a workspace with no kept module: UNKNOWN, exit 2, in the JSON and the report; never a pass.
+# - pass: three kept modules, each compiled again from copies of its inputs: same, exit 0; the audit writes nothing of
+#   the workspace's (every file under .lake/build unchanged).
+# - confirmed: a planted wrong keep (the store held an entry whose .olean is another module's, and the build kept B from
+#   it): confirmed by two fresh compiles that agree, the local ctl/cutoff disabled one generation later (read back), one
+#   JSON line with the keep's record and each part's kept and fresh digests (stdout and --report), exit 1; the next
+#   `lake build` compiles every module kept before (`cutoff-disabled`).
+# - nondeterministic: a kept module whose compile writes its time into its .olean: its two fresh compiles differ from
+#   each other: nondeterministic, exit 6, the cutoff stays on.
+# - no-block: a `lake build` started while the audit compiles is not delayed (no wait on the build lock; measured
+#   against the same build without the audit), and the audit stops: interrupted, exit 3, never a pass.
+# Each row has a mutant that fails it (`EXPECT=fail` runs).
+source ../common.sh
+here=$(pwd)
+work=$here/work
+rm -rf "$work"
+mkdir -p "$work"
+fails=0
+fail() { echo "FAIL: $*"; fails=$((fails + 1)); }
+ok() { echo "EXPECT ok: $*"; }
+export LAKE_ARTIFACT_CACHE=false
+unset LAKE_USAGE_DECISIONS LAKE_REMOTE_CACHE LAKE_CACHE_TOKEN_CMD
+
+tree() {  # tree DIR [EXTRA]: A; B and C importing A; D importing B and C (all `prelude`); EXTRA: more lean_lib names
+  mkdir -p "$1"
+  {
+    printf 'name = "sample"\ndefaultTargets = ["D"%s]\n' "${2:+, $2}"
+    for l in A B C D ${3:-}; do printf '\n[[lean_lib]]\nname = "%s"\n' "$l"; done
+  } > "$1/lakefile.toml"
+  printf 'prelude\ninductive TA where\n  | a\n  | b\n' > "$1/A.lean"
+  printf 'prelude\nimport A\ndef tb : TA := TA.a\n' > "$1/B.lean"
+  printf 'prelude\nimport A\ndef tc : TA := TA.b\n' > "$1/C.lean"
+  printf 'prelude\nimport B\nimport C\ndef td : TA := tb\n' > "$1/D.lean"
+}
+edit_a() { printf 'def aUnrelated : TA := TA.b\n' >> "$1/A.lean"; }
+build() {  # build NAME DIR: `lake build -v` in DIR, decisions in work/NAME.dec, output in work/NAME.out
+  local name=$1 dir=$2 rc=0
+  : > "$work/$name.dec"
+  (cd "$dir" && LAKE_USAGE_DECISIONS="$work/$name.dec" "$LAKE" build -v) > "$work/$name.out" 2>&1 || rc=$?
+  return $rc
+}
+audit() {  # audit NAME DIR ARGS...: `lake usage audit sample ARGS` in DIR, output in work/NAME.out; sets rc
+  local name=$1 dir=$2
+  shift 2
+  rc=0
+  (cd "$dir" && "$LAKE" usage audit sample "$@") > "$work/$name.out" 2>&1 || rc=$?
+}
+jfield() {  # jfield FILE KEY...: a value of the last JSON line of FILE whose first key path exists (strings bare)
+  python3 - "$@" <<'EOF'
+import json, sys
+path, keys = sys.argv[1], sys.argv[2:]
+v = None
+for line in open(path, encoding="utf-8"):
+    line = line.strip()
+    if not line.startswith("{"):
+        continue
+    j = json.loads(line)
+    try:
+        x = j
+        for k in keys:
+            x = x[int(k)] if isinstance(x, list) else x[k]
+        v = x
+    except (KeyError, IndexError, TypeError):
+        pass
+print(v if isinstance(v, str) else json.dumps(v))
+EOF
+}
+modline() {  # modline FILE MODULE KEY...: a value of MODULE's JSON line in FILE
+  python3 - "$@" <<'EOF'
+import json, sys
+path, mod, keys = sys.argv[1], sys.argv[2], sys.argv[3:]
+for line in open(path, encoding="utf-8"):
+    line = line.strip()
+    if line.startswith("{") and json.loads(line).get("module") == mod:
+        x = json.loads(line)
+        for k in keys:
+            x = x[int(k)] if isinstance(x, list) else x[k]
+        print(x if isinstance(x, str) else json.dumps(x))
+        sys.exit()
+print("none")
+EOF
+}
+build_files() {  # build_files DIR: every file under DIR/.lake/build with its inode, mtime and size
+  (cd "$1/.lake/build" && find . -type f -printf '%i %T@ %s %p\n' | LC_ALL=C sort)
+}
+
+## unknown: no kept module
+u=$work/u
+tree "$u"
+export LAKE_CACHE_DIR=$work/u.cache
+build u1 "$u" || fail "u1: the build failed"
+audit unknown "$u" --n 3 --seed 1 --json --report "$work/unknown.report"
+if [ $rc = 2 ] && [ "$(jfield "$work/unknown.out" verdict)" = UNKNOWN ] && [ "$(jfield "$work/unknown.out" kept)" = 0 ] &&
+    [ "$(jfield "$work/unknown.report" verdict)" = UNKNOWN ]
+then ok "unknown: a workspace with no kept module: UNKNOWN, exit 2, in the JSON and the report"
+else fail "unknown: exit $rc: $(cat "$work/unknown.out")"; fi
+audit unknown-text "$u" --n 3 --seed 1
+[ $rc = 2 ] && grep -q '^audit: UNKNOWN: no kept module to sample' "$work/unknown-text.out" &&
+  ok "unknown: the text says UNKNOWN" || fail "unknown (text): exit $rc: $(cat "$work/unknown-text.out")"
+
+## pass: B, C, D kept and audited
+p=$work/p
+tree "$p"
+export LAKE_CACHE_DIR=$work/p.cache
+build p1 "$p" || fail "p1: the build failed"
+edit_a "$p"
+build p2 "$p" || fail "p2: the build failed"
+for m in B C D; do usage_kept "$work/p2.dec" $m || fail "p2: $m not kept (premise)"; done
+for m in B C D; do
+  [ "$(jfield "$p/.lake/build/lib/lean/$m.keep.json" verdict)" = keep ] && ok "p2: $m's keep record is beside its trace" ||
+    fail "p2: no keep record of $m: $(cat "$p/.lake/build/lib/lean/$m.keep.json" 2> /dev/null)"
+done
+before=$(build_files "$p")
+audit pass "$p" --n 10 --seed 1
+if [ $rc = 0 ] && grep -q '^audit: B: same' "$work/pass.out" && grep -q '^audit: C: same' "$work/pass.out" &&
+    grep -q '^audit: D: same' "$work/pass.out" && grep -q 'sampled 3 of 3 kept modules: 3 same' "$work/pass.out"
+then ok "pass: three kept modules compiled again from copies of their inputs: same, exit 0"
+else fail "pass: exit $rc: $(cat "$work/pass.out")"; fi
+[ "$(build_files "$p")" = "$before" ] && ok "pass: no file under .lake/build changed" ||
+  fail "pass: the audit changed files under .lake/build: $(diff <(echo "$before") <(build_files "$p") | head -n 8)"
+[ -z "$(ls -A "$p/.lake/audit/" 2> /dev/null)" ] && ok "pass: the audit removed its scratch directory" ||
+  fail "pass: the audit left $(ls -A "$p/.lake/audit/")"
+
+## confirmed: a planted wrong keep
+c=$work/c
+tree "$c"
+export LAKE_CACHE_DIR=$work/c.cache
+store=$LAKE_CACHE_DIR/usage/v1
+build c1 "$c" || fail "c1: the build failed"
+# The store's entry for B's compile, with C's .olean in its place, first in B's index: the next build keeps B from it.
+planted=$(python3 - "$store" "$work/c1.dec" <<'EOF'
+import hashlib, json, sys
+store, dec = sys.argv[1:3]
+recs = {}
+for line in open(dec, encoding="utf-8"):
+    if line.strip():
+        r = json.loads(line)
+        recs[r["module"]] = r
+def entry(name):
+    return json.loads(open(f"{store}/cas/{name}", encoding="utf-8").read())
+b, cc = recs["B"], recs["C"]
+e = entry(b["entry"])
+e["outputs"]["olean"] = entry(cc["entry"])["outputs"]["olean"]
+text = json.dumps(e, sort_keys=True, separators=(",", ":"))
+name = hashlib.sha256(text.encode()).hexdigest()
+open(f"{store}/cas/{name}", "w", encoding="utf-8").write(text)
+idx = f"{store}/idx/{b['identity']}"
+names = json.load(open(idx))
+json.dump([name] + [n for n in names if n != name], open(idx, "w"), separators=(",", ":"))
+print(name, e["outputs"]["olean"])
+EOF
+) || fail "the planted entry: $planted"
+planted_name=${planted%% *}
+c_olean=${planted#* }
+edit_a "$c"
+build c2 "$c" || fail "c2: the build failed (work/c2.out)"
+usage_kept "$work/c2.dec" B || fail "c2: B not kept (premise)"
+[ "$(usage_decision "$work/c2.dec" B entry)" = "$planted_name" ] && ok "c2: B was kept from the planted entry (premise)" ||
+  fail "c2: B was kept from $(usage_decision "$work/c2.dec" B entry), not the planted $planted_name"
+g0=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["generation"])' "$store/ctl/cutoff")
+id0=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["store"])' "$store/ctl/cutoff")
+audit confirmed "$c" --n 10 --seed 1 --report "$work/confirmed.report"
+ctl=$store/ctl/cutoff
+if [ $rc = 1 ] && grep -q '^audit: B: confirmed: olean' "$work/confirmed.out" &&
+    [ "$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["enabled"], c["generation"], c["store"])' "$ctl")" = "False $((g0 + 1)) $id0" ]
+then ok "confirmed: a planted wrong keep is confirmed, and the store's cutoff is off one generation later (read back)"
+else fail "confirmed: exit $rc: $(cat "$work/confirmed.out"); ctl/cutoff: $(cat "$ctl")"; fi
+for f in "$work/confirmed.out" "$work/confirmed.report"; do
+  if [ "$(modline "$f" B verdict)" = confirmed ] && [ "$(modline "$f" B keep entry)" = "$planted_name" ] &&
+      [ "$(modline "$f" B keep verdict)" = keep ] && [ "$(modline "$f" B parts olean kept)" = "$c_olean" ] &&
+      [ "$(modline "$f" B parts olean fresh 0)" = "$(modline "$f" B parts olean fresh 1)" ] &&
+      [ "$(modline "$f" B parts olean fresh 0)" != "$c_olean" ] && [ "$(modline "$f" B control enabled)" = false ]
+  then ok "confirmed: the JSON line in $(basename "$f") has the keep's record and each part's kept and both fresh digests"
+  else fail "confirmed: the JSON line in $f: $(grep '"module":"B"' "$f")"; fi
+done
+[ "$(jfield "$work/confirmed.report" verdict)" = confirmed ] && ok "confirmed: the report's summary says confirmed" ||
+  fail "confirmed: the report's summary: $(tail -n 1 "$work/confirmed.report")"
+build c3 "$c" || fail "c3: the build failed"
+for m in B C D; do
+  usage_compiled "$work/c3.dec" $m cutoff-disabled && ok "c3: $m compiles (cutoff-disabled)" ||
+    fail "c3: $m was not compiled with cutoff-disabled: $(grep "\"module\":\"$m\"" "$work/c3.dec")"
+done
+
+## nondeterministic: a kept module whose compile writes its time into its .olean
+n=$work/n
+tree "$n" '"X"' X
+cat > "$n/X.lean" <<'EOF'
+import Lean
+import A
+open Lean Elab Command in
+run_cmd do
+  let t ← IO.monoNanosNow
+  elabCommand (← `(def stamp : Nat := $(quote t)))
+def tx : TA := TA.a
+EOF
+export LAKE_CACHE_DIR=$work/n.cache
+build n1 "$n" || fail "n1: the build failed (work/n1.out)"
+edit_a "$n"
+build n2 "$n" || fail "n2: the build failed"
+if usage_kept "$work/n2.dec" X; then
+  g0=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["generation"])' "$LAKE_CACHE_DIR/usage/v1/ctl/cutoff")
+  audit nondet "$n" --n 10 --seed 1 --json
+  if [ $rc = 6 ] && [ "$(modline "$work/nondet.out" X verdict)" = nondeterministic ] &&
+      [ "$(jfield "$work/nondet.out" verdict)" = nondeterministic ] &&
+      [ "$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["enabled"], c["generation"])' "$LAKE_CACHE_DIR/usage/v1/ctl/cutoff")" = "True $g0" ]
+  then ok "nondeterministic: two fresh compiles that differ from each other: nondeterministic, exit 6, the cutoff stays on"
+  else fail "nondeterministic: exit $rc: $(cat "$work/nondet.out")"; fi
+else
+  fail "nondeterministic: UNKNOWN: X was not kept, so the row shows nothing: $(grep '"module":"X"' "$work/n2.dec")"
+fi
+
+## no-block: a build started while the audit compiles
+s=$work/s
+tree "$s" '"S"' S
+cat > "$s/S.lean" <<'EOF'
+import Lean
+import A
+run_cmd (IO.sleep 6000 : IO Unit)
+def ts : TA := TA.a
+EOF
+export LAKE_CACHE_DIR=$work/s.cache
+build s1 "$s" || fail "s1: the build failed (work/s1.out)"
+edit_a "$s"
+build s2 "$s" || fail "s2: the build failed"
+usage_kept "$work/s2.dec" S || fail "s2: S not kept (premise)"
+# The same build without the audit: a build of the up-to-date workspace
+t0=$(date +%s%N); build s3 "$s" || fail "s3: the build failed"; base=$(( ($(date +%s%N) - t0) / 1000000 ))
+(cd "$s" && "$LAKE" usage audit sample --n 10 --seed 1 --json) > "$work/noblock.out" 2>&1 &
+apid=$!
+for _ in $(seq 1 300); do compgen -G "$s/.lake/audit/sample*/S/1" > /dev/null && break; sleep 0.1; done
+if compgen -G "$s/.lake/audit/sample*/S/1" > /dev/null; then
+  t0=$(date +%s%N); build s4 "$s" || fail "s4: the build failed"; took=$(( ($(date +%s%N) - t0) / 1000000 ))
+  wait $apid && arc=0 || arc=$?
+  if ! grep -q 'waiting for another Lake process' "$work/s4.out" && [ $took -lt $((base + 3000)) ]; then
+    ok "no-block: the build during the audit took ${took} ms (alone: ${base} ms) and waited for no lock"
+  else fail "no-block: the build during the audit took ${took} ms (alone: ${base} ms): $(cat "$work/s4.out")"; fi
+  if [ $arc = 3 ] && [ "$(jfield "$work/noblock.out" verdict)" = interrupted ]; then
+    ok "no-block: the audit stopped when the build started: interrupted, exit 3, never a pass"
+  else fail "no-block: the audit: exit $arc: $(cat "$work/noblock.out")"; fi
+else
+  kill $apid 2> /dev/null || true
+  fail "no-block: UNKNOWN: the audit never started S's compile: $(cat "$work/noblock.out")"
+fi
+
+if [ $fails -gt 0 ]; then
+  echo "$fails checks failed"
+  exit 1
+fi
+echo "all checks passed"
