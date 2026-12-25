@@ -148,6 +148,10 @@ public structure CompileSpec where
   /-- `lean --runtime-digest` in the runtime that runs the compile; `none` if a mapping could not be matched. -/
   runtimeDigest : Option Sha256
   platform : String
+  /-- For a compile on the build service, the SHA-256 of Lake's static launcher (`lake-launch`), which runs before
+  `lean` there and sets its environment and writes its messages (Task 4.21): an entry made through one launcher is not
+  one made through another. `none` for a local compile, and then the field is absent from the JSON and the identity. -/
+  launcher? : Option Sha256 := none
   /--
   The SHA-256 of each closure module's `.qcontrib` as its producer recorded it (C5 step 3): a kept module's entry, a
   fresh module's compile, Buck's bound `importArts`. A workspace module missing here fails the binding check.
@@ -212,7 +216,7 @@ def envOfJson (j : Json) : Except String (Array (String × String)) := do
 public def CompileSpec.toJson (c : CompileSpec) : Except String Json := do
   let components ← nameComponents c.module
   let digests := Json.mkObj <| c.contribDigests.foldl (init := []) fun acc n d => (n.toString, Lean.toJson d) :: acc
-  return Json.mkObj [
+  return Json.mkObj <| [
     ("v", Lean.toJson compileVersion),
     ("module", Lean.toJson c.module.toString), ("components", Lean.toJson components),
     ("source_path", Lean.toJson c.sourcePath), ("source_name", Lean.toJson c.sourceName),
@@ -225,11 +229,12 @@ public def CompileSpec.toJson (c : CompileSpec) : Except String Json := do
     ("toolchain_githash", Lean.toJson c.toolchainGithash),
     ("toolchain_digest", Lean.toJson c.toolchainDigest), ("release", Lean.toJson c.release),
     ("toolchain_root", Lean.toJson c.toolchainRoot), ("runtimeDigest", optJson c.runtimeDigest),
-    ("platform", Lean.toJson c.platform), ("contrib_digests", digests)]
+    ("platform", Lean.toJson c.platform), ("contrib_digests", digests)] ++
+    (c.launcher?.map fun l => [("launcher", Lean.toJson l)]).getD []
 
 public def CompileSpec.fromJson? (j : Json) : Except String CompileSpec := do
   checkVersion "COMPILE.json" j compileVersion
-  exactKeys "COMPILE.json" j compileKeys
+  exactKeys "COMPILE.json" j (if (j.getObjVal? "launcher").isOk then compileKeys.push "launcher" else compileKeys)
   checkSetupKeys (← j.getObjVal? "setup")
   let components ← j.getObjValAs? (Array String) "components"
   if components.isEmpty then throw "COMPILE.json: empty module name"
@@ -264,6 +269,10 @@ public def CompileSpec.fromJson? (j : Json) : Except String CompileSpec := do
     toolchainRoot := ← j.getObjValAs? FilePath "toolchain_root"
     runtimeDigest := ← optField j "runtimeDigest"
     platform := ← j.getObjValAs? String "platform"
+    launcher? := ← match j.getObjVal? "launcher" with
+      | .ok .null => throw "COMPILE.json: `launcher` is null"
+      | .ok v => some <$> Lean.fromJson? v
+      | .error _ => pure none
   }
 
 public def CompileSpec.load (path : FilePath) : IO CompileSpec := do
@@ -350,7 +359,7 @@ entry may cross githashes; a compile-time read of the githash records `toolchain
 prefixes the native symbols of the module's C output.
 -/
 public def identityJson (c : CompileSpec) : Json :=
-  Json.mkObj [
+  Json.mkObj <| [
     ("v", Lean.toJson compileVersion),
     ("module", componentsJson c.module),
     ("source", Lean.toJson c.source),
@@ -372,7 +381,8 @@ public def identityJson (c : CompileSpec) : Json :=
     ("platform", Lean.toJson c.platform),
     ("formats", Json.mkObj [("qtrace", Lean.toJson Lean.ModuleUsage.Trace.version),
       ("qcontrib", Lean.toJson Lean.ModuleUsage.Contrib.version),
-      ("entry", Lean.toJson entryVersion), ("store", Lean.toJson storeLayout)])]
+      ("entry", Lean.toJson entryVersion), ("store", Lean.toJson storeLayout)])] ++
+    (c.launcher?.map fun l => [("launcher", Lean.toJson l)]).getD []
 
 /-- The compile identity (C3): the SHA-256 of the canonical JSON of `identityJson`. -/
 public def compileIdentity (c : CompileSpec) : Sha256 :=

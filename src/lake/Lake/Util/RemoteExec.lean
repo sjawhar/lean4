@@ -181,6 +181,22 @@ public def probe (cfg : ClientConfig) : BaseIO (Except Error Json) :=
       return .ok <| Json.mkObj [
         ("reachable", toJson true), ("toolchainGithash", toJson hash), ("toolchainVerified", toJson verified)]
 
+/--
+The launcher that starts every remote Lean action (the runtime probe and each compile): `env` of the digest-pinned
+worker image, by path. With `-i` it clears the environment the worker passes, so an action sees exactly the variables
+that Lake requested (`launch`).
+-/
+public def launcherEnv : String := "/usr/bin/env"
+
+/--
+`argv`, an assembled command, started through the launcher with exactly the environment `env`:
+`/usr/bin/env -i NAME=VALUE … argv…`. A worker may add default variables to an action (REAPI allows it), and a read of
+one could change a compile; `-i` drops them, and since the values are in argv they are part of the action digest. The
+action then passes no variable any other way (its `env` is empty, so `--env_var_allowlist` is too).
+-/
+public def launch (env : Array (String × String)) (argv : Array String) : Array String :=
+  #[launcherEnv, "-i"] ++ env.map (fun (n, v) => s!"{n}={v}") ++ argv
+
 def readPairs (o : JsonObject) (name : String) : Except String (Array (String × String)) := do
   let pairs ← o.getAs JsonObject name
   pairs.toArray.mapM fun (k, v) => do return (k, ← v.getStr?)
@@ -209,6 +225,7 @@ def makeAction (cfg : ClientConfig) (data : Json) : Except String ReclientAction
     inputDirs
     outputs := ← o.get "outputs"
     skipCache := cfg.skipCache || (← o.getD "skipCacheLookup" false)
+    doNotCache := ← o.getD "doNotCache" false
     invocationId := cfg.invocationId
     clientLabel := cfg.clientLabel
     target := ← o.get "target"
