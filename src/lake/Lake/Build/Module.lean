@@ -3471,7 +3471,10 @@ def heldImportParts (imports : NameMap ImportArtifacts) : JobM (Std.HashMap Stri
     let some imp ← findModule? n | continue
     let promoted? ← (← moduleBuildState).promoted.atomically (m := BaseIO) (return (← get).find? n)
     let arts ← promoted?.getDM ((← imp.elabArts.fetch).await : JobM _)
+    -- The record a fetch would take: the import's current outputs' (`serviceRecordOf?`), and one Lake did not reject
+    -- (`Module.recordRejected`), as `fetchRecordedOutputs?` requires; a part with none is hashed on disk
     let some record ← imp.serviceRecordOf? arts | continue
+    if ← imp.recordRejected (some record) then continue
     let rows := paths.toArrays
     for i in [0:rows.size] do
       for j in [0:rows[i]!.size] do
@@ -3596,8 +3599,8 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
     | .error e =>
       logWarning s!"{mod.name}: its compile wrote a question trace that does not decode ({e}), so it gets no store entry"
       return
-  let files := decideFilesWith (← heldImportParts spec.setup.importArts)
-  match ← Lake.Usage.SelfCheck.run spec store trace (files := files) with
+  let decideFiles := decideFilesWith (← heldImportParts spec.setup.importArts)
+  match ← Lake.Usage.SelfCheck.run spec store trace (files := decideFiles) with
   | .error reason =>
     logVerbose s!"{mod.name}: no store entry: {reason.render}"
     return
