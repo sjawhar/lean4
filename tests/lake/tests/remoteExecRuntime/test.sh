@@ -13,7 +13,11 @@
 #   injected       a worker that adds a variable a module reads: the compile sees it unset
 #   mixed          a pool of two runtimes: a compile that lands on the other one exits with 78, Lake probes again and
 #                  sends it again; nothing of the other runtime is stored or published
-#   exit78         a module whose own code exits with 78: three attempts, then an ordinary failure with no entry
+#   mixedbound     a pool of two runtimes where one module lands on the other runtime on all three attempts: it compiles
+#                  once more without the pin, the build exits 0, and nothing of that compile is recorded (no store entry,
+#                  no saved trace, no Lake cache entry); a refusal costs reuse, never a build
+#   exit78         a module whose own code exits with 78: three attempts and the unpinned compile, then an ordinary
+#                  failure with no entry
 #   dropflag       a worker on another runtime that drops --require-runtime: the trace check refuses its result, which
 #                  gets exit 78's procedure, and nothing of that runtime is stored or published
 #   replaced       the pool is replaced between the probe and the decisions: the first compile exits with 78, Lake
@@ -39,7 +43,7 @@ if [ "$UNAME" != Linux ]; then
   echo "SKIPPED: the runtime digest reads /proc/self/maps (Linux only)"
   exit 0
 fi
-: "${CASES=keep injected mixed exit78 dropflag replaced cached promotion probewait launcher nolauncher}"
+: "${CASES=keep injected mixed mixedbound exit78 dropflag replaced cached promotion probewait launcher nolauncher}"
 want() { case " $CASES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 SYSROOT=$LAKE_REMOTE_EXEC_SYSROOT
@@ -153,6 +157,31 @@ if want injected; then (
   no_match_text 'INJ worker' "$W/inj.out"
 ); fi
 
+if want mixedbound; then (
+  export LAKE_CACHE_DIR="$W/mb-cache" FAKE_CAS="$W/mb-cas" FAKE_WORKERS="$W/mb-pool"
+  make_worker "$FAKE_WORKERS/w1"
+  make_worker "$FAKE_WORKERS/w2" changed
+  R1=$(runtime_of "$FAKE_WORKERS/w1")
+  tree="$W/mb"
+  make_chain "$tree"
+  # Each probe on w1, T.A's three pinned compiles and its unpinned one on w2, then everything on w1
+  FAKE_WORKER_SEQUENCE=w1,w2,w1,w2,w1,w2,w2,w1 remote_build mb "$tree" T.C
+  test_exp "$(runs_of mb T.A | tr '\n' ' ')" = "w2 78 w2 78 w2 78 w2 0 "
+  test_exp "$(probes mb)" = 3
+  match_text "T.A: no worker of the build service ran its compile under the pinned runtime" "$W/mb.out"
+  # T.A's unpinned compile is recorded nowhere: no store entry, no saved trace, no Lake cache entry of it
+  test_cmd usage_no_entry "$(usage_store)" T.A
+  test_exp ! -e "$tree/$OUT/A.trace"
+  # The modules after it compiled pinned, under R1, and are recorded
+  for m in B C; do test_exp "$(trace_runtime "$tree/$OUT/$m")" = "$R1"; done
+  test_cmd usage_has_entry "$(usage_store)" T.B
+  # No Lake cache entry of T.A's unpinned compile: an empty tree with the same Lake cache and the pool on R1 alone sends
+  # T.A to the service (an entry would restore it with no request)
+  rm -rf "$tree/.lake/build" "$FAKE_WORKERS/w2"
+  remote_build mb-again "$tree" -v T.C
+  run_targets mb-again | grep -qx T.A
+); fi
+
 if want mixed; then (
   export LAKE_CACHE_DIR="$W/mix-cache" FAKE_CAS="$W/mix-cas" FAKE_WORKERS="$W/mix-pool"
   make_worker "$FAKE_WORKERS/w1"
@@ -176,7 +205,7 @@ if want exit78; then (
   make_pkg "$tree"
   printf '/-! Exits with 78, past the runtime check. -/\n%s\n' '#eval (IO.Process.exit 78 : IO Unit)' > "$tree/T/X.lean"
   remote_status 1 x78 "$tree" T.X
-  test_exp "$(runs_of x78 T.X | tr '\n' ' ')" = "w1 78 w1 78 w1 78 "
+  test_exp "$(runs_of x78 T.X | tr '\n' ' ')" = "w1 78 w1 78 w1 78 w1 78 "
   test_exp "$(probes x78)" = 3
   # No entry of T.X: the build wrote no store at all, or a store without one
   if [ -d "$(usage_store)/idx" ]; then test_cmd usage_no_entry "$(usage_store)" T.X; fi
