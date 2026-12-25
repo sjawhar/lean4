@@ -34,7 +34,7 @@ READS_ENV = '''import Lean
 open Lean Elab Command in
 elab "s4rc_env" : command => do
   let v ← IO.getEnv "S4RC_INJECTED"
-  elabCommand (← `(def seenEnv : String := $(quote (v.getD "unset"))))
+  elabCommand (← `(def $(mkIdent `seenEnv) : String := $(quote (v.getD "unset"))))
 s4rc_env
 '''
 EXIT78 = '#eval (IO.Process.exit 78 : IO Unit)\n'
@@ -70,11 +70,25 @@ def launches(log_dir):
         text = launch.read_text(errors='replace')
         m = re.search(r' for (.+?) \(exec_root=', text)
         action_log = launch.with_suffix('')
-        parsed = parse_action_log(action_log.read_text(errors='replace')) if action_log.exists() else None
+        log_text = action_log.read_text(errors='replace') if action_log.exists() else ''
+        parsed = parse_action_log(log_text) if log_text else None
+        required = re.search(r'--require-runtime=([0-9a-f]{64})', log_text)
         out.append({'target': m.group(1) if m else None, 'launch': str(launch.relative_to(log_dir)),
                     'status': parsed and parsed['status'], 'exit': parsed and parsed['exit_code'],
-                    'completion': parsed and parsed['completion_status'], 'action': parsed and parsed['action']})
+                    'completion': parsed and parsed['completion_status'], 'action': parsed and parsed['action'],
+                    'requiredRuntime': required.group(1) if required else None})
     return out
+
+
+def store_modules(store):
+    """The module each usage-store blob names first (a .qtrace or entry starts with its own module's name), by blob."""
+    names = {}
+    for p in sorted(store.rglob('*')) if store.exists() else []:
+        if p.is_file():
+            head = p.read_bytes()[:160]
+            m = re.search(rb'Fix[\x00-\x1f]{1,16}([A-Za-z][A-Za-z0-9]*)', head)
+            names[str(p.relative_to(store))] = ('Fix.' + m.group(1).decode()) if m else None
+    return names
 
 
 def remote_lines(path):
@@ -126,7 +140,7 @@ def main():
             'LAKE_CACHE_DIR': str(out / name / 'lake-cache'), 'TMPDIR': str(out / name / 'tmp'),
         })
         (out / name / 'tmp').mkdir(parents=True)
-        rc = run([str(tc / 'bin' / 'lake'), 'build'], root, env, out / name / 'build.log')
+        rc = run([str(tc / 'bin' / 'lake'), 'build', 'Fix'], root, env, out / name / 'build.log')
         lib = root / '.lake' / 'build' / 'lib' / 'lean'
         rec = {'exit': rc, 'launches': launches(out / name / 'reclient'), 'remote': remote_lines(out / name / 'remote.jsonl'),
                'oleans': {p.name: sha256(p) for p in sorted(lib.rglob('*.olean'))} if lib.exists() else {}}
@@ -135,7 +149,7 @@ def main():
                                 env={'PATH': env['PATH'], 'LEAN_PATH': str(lib)})
             rec['readback'] = (rb.stdout + rb.stderr).strip()
         store = out / name / 'lake-cache' / 'usage'
-        rec['store'] = sorted(str(p.relative_to(store)) for p in store.rglob('*') if p.is_file()) if store.exists() else []
+        rec['store'] = store_modules(store)
         (out / name / 'record.json').write_text(json.dumps(rec, indent=1, sort_keys=True) + '\n')
         summary['runs'][name] = {k: rec[k] for k in ('exit', 'readback') if k in rec}
         return rec
@@ -185,6 +199,8 @@ def main():
             control = {'verdict': 'FIRED' if probes and compiles else 'BLIND',
                        'detail': 'the build sent a probe and compiles through reclient'}
     elif args.arm == 'mixed':
+        # A module refused at every pinned attempt gets one unpinned compile, whose result is kept but recorded in no
+        # store entry (the parent's ruling, 2026-12-25).
         if main_rec['exit'] != 0:
             reasons.append('the build did not end with every module built (exit %s)' % main_rec['exit'])
         for line in main_rec['remote']:
@@ -192,18 +208,45 @@ def main():
                 reasons.append('a module line records a refused compile as its result: %s' % line.get('target'))
         if refused and len(probes) < 2:
             reasons.append('a compile exited 78 but Lake did not probe again')
-        control = {'verdict': 'FIRED' if refused else 'BLIND', 'refusals': len(refused),
+        stored = set(main_rec['store'].values())
+        by_module = {}
+        for l in compiles:
+            by_module.setdefault(l['target'], []).append(l)
+        fell_back = []
+        for mod, ls in sorted(by_module.items()):
+            pinned_refused = [l for l in ls if l['requiredRuntime'] and l['exit'] == 78]
+            unpinned = [l for l in ls if not l['requiredRuntime']]
+            if len(pinned_refused) >= 3:
+                fell_back.append(mod)
+                if len(unpinned) != 1 or unpinned[0]['exit'] != 0:
+                    reasons.append('%s: refused at the bound, then %d unpinned compiles (%s), not one that succeeded' %
+                                   (mod, len(unpinned), [l['exit'] for l in unpinned]))
+                if mod in stored:
+                    reasons.append('%s: the unpinned compile has a usage-store entry' % mod)
+            elif unpinned:
+                reasons.append('%s: an unpinned compile before the bound' % mod)
+        summary['fellBack'] = fell_back
+        summary['storedModules'] = sorted(m for m in stored if m)
+        control = {'verdict': 'FIRED' if refused else 'BLIND', 'refusals': len(refused), 'fellBack': fell_back,
                    'detail': 'at least one compile landed on the other runtime and was refused'}
+        if refused and not fell_back:
+            unknown.append('no module reached the bound, so the unpinned fallback was not exercised')
     else:
         exit_mod = [l for l in compiles if 'Exit78' in (l['target'] or '')]
-        summary['exit78Attempts'] = len(exit_mod)
-        if len(exit_mod) != 3:
-            reasons.append('Fix.Exit78 was sent %d times, not 3' % len(exit_mod))
+        pinned = [l for l in exit_mod if l['requiredRuntime']]
+        unpinned = [l for l in exit_mod if not l['requiredRuntime']]
+        summary['exit78Attempts'] = {'pinned': len(pinned), 'unpinned': len(unpinned),
+                                     'exits': [l['exit'] for l in exit_mod]}
+        if len(pinned) != 3 or len(unpinned) > 1:
+            reasons.append('Fix.Exit78 was sent %d times pinned and %d unpinned, not 3 and at most 1' %
+                           (len(pinned), len(unpinned)))
+        if any(l['exit'] != 78 for l in exit_mod):
+            reasons.append('an attempt of Fix.Exit78 did not exit 78: %s' % [l['exit'] for l in exit_mod])
         if main_rec['exit'] == 0:
             reasons.append('the build succeeded although Fix.Exit78 always exits 78')
         if 'Exit78.olean' in main_rec['oleans']:
             reasons.append('Fix.Exit78 has an .olean')
-        if any('Exit78' in s for s in main_rec['store']):
+        if 'Fix.Exit78' in main_rec['store'].values():
             reasons.append('the usage store holds an entry naming Fix.Exit78')
         others = [n for n in main_rec['oleans'] if n.startswith('Leaf')]
         control = {'verdict': 'FIRED' if len(others) == 8 else 'BLIND', 'leafOleans': len(others),

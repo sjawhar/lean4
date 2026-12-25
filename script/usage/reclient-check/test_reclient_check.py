@@ -42,6 +42,9 @@ flags = dict(a[2:].split('=', 1) for a in args[:cut])
 argv = args[cut + 1:]
 allow = [n for n in flags['env_var_allowlist'].split(',') if n]
 env = {n: os.environ[n] for n in allow if n in os.environ}
+root = flags['exec_root']
+for k in env:
+    env[k] = ':'.join(os.path.relpath(v, root + '/w') if v.startswith(root + '/w') else v for v in env[k].split(':'))
 fault = os.environ.get('FAKE_FAULT', '')
 if fault == 'add-env':
     env['FAKE_ADDED'] = 'by the client'

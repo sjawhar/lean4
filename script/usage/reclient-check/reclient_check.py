@@ -691,6 +691,11 @@ def check_env(r, base, worker_added):
             unknown.append('%s: procdump could not read /proc/self/environ' % k)
             continue
         req = x['env'] if k != 'launcher' else assigns_of(x['argv'])
+        if k == 'under-root':
+            # reclient makes an allowlisted value that is an absolute path inside the exec root relative to the working
+            # directory (inputprocessor.go RewriteEnvironmentVariables); argv, the launcher's route, is not rewritten.
+            result['allowlistRewrite'] = {'requested': dict(req)['S4RC_C'], 'expected': 'lib/lean:.'}
+            req = [[n, 'lib/lean:.' if n == 'S4RC_C' else v] for n, v in req]
         c_cmd = compare_env(x['command']['environment'], [] if k == 'launcher' else req)
         c_proc = compare_env(env_pairs(seen), req)
         # Variables the worker adds to every action are item 8's subject; here only the client's part counts.
