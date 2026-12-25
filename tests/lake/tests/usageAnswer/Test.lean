@@ -222,10 +222,11 @@ def views (failures : IO.Ref (Array String)) : IO Unit := do
       hasIR := true })
     "views: the IR-only import has no data"
 
-/-- Keyed entries (PC-S3-entries, R2.6.1): `entry ext k` over the stored keys of several contributors' `entries`. -/
+/-- Keyed entries (PC-S3-entries, R2.6.1): `entry ext k` with field `providers` (as `findEntries` asks it) over the
+stored keys of several contributors' `entries`. -/
 def keyedEntries (failures : IO.Ref (Array String)) : IO Unit := do
-  let qk := ask {kind := .entry, names := #[`ext, `k]}
-  let qj := ask {kind := .entry, names := #[`ext, `j]}
+  let qk := ask {kind := .entry, names := #[`ext, `k], field := .providers}
+  let qj := ask {kind := .entry, names := #[`ext, `j], field := .providers}
   let under (key : Name) (d : Digest) (c : Contrib) : Contrib := {c with entries := c.entries.push (.plain, `ext, key, d)}
   let ans (recs : Array Contrib) (roots : Array Name) (q : Question) : IO Digest :=
     return (← answerOf recs roots q).digest
@@ -235,6 +236,9 @@ def keyedEntries (failures : IO.Ref (Array String)) : IO Unit := do
   check failures ((← ans #[a, b] #[`A, `B] qk) == Digest.absent) "keyed entries: no holder of k answers absent"
   let k1 ← ans #[a, under `k (dig 1) b] #[`A, `B] qk
   check failures (k1 != Digest.absent) "keyed entries: an entry under k in a contributor changes entry(ext, k)"
+  check failures ((← ans #[a, under `k (dig 1) b] #[`A, `B] (ask {kind := .entry, names := #[`ext, `k]})) ==
+      Digest.absent)
+    "keyed entries: with field none (the key's declaring module only) a key no module declares answers absent"
   check failures ((← ans #[a, under `k (dig 1) b] #[`A, `B] qj) == Digest.absent)
     "keyed entries: an entry under k leaves entry(ext, j)"
   let both ← ans #[under `k (dig 1) a, under `k (dig 2) b] #[`A, `B] qk
