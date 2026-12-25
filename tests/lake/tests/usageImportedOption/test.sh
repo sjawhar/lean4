@@ -65,7 +65,8 @@ printf '%s\n' 'import Mid.Use' 'import Mid.UseM' > "$here/work/mid/Mid.lean"
 printf '%s\n' 'name = "ws"' '[[require]]' 'name = "mid"' 'path = "../mid"' \
   '[[require]]' 'name = "batteries"' 'path = "../batteries"' \
   '[[lean_lib]]' 'name = "W"' 'globs = ["W.+"]' \
-  '[[lean_lib]]' 'name = "WP"' 'precompileModules = true' > "$here/work/ws/lakefile.toml"
+  '[[lean_lib]]' 'name = "WP"' 'precompileModules = true' \
+  '[[lean_lib]]' 'name = "WX"' 'precompileModules = true' > "$here/work/ws/lakefile.toml"
 mkdir -p "$here/work/ws/WP"
 printf '%s\n' 'import Mid.Use' 'def WP.viaMid : Nat := Mid.use + 1' > "$here/work/ws/WP/ViaMid.lean"
 printf '%s\n' 'import Lean' 'def WP.alone : Nat := 4' > "$here/work/ws/WP/Alone.lean"
@@ -78,6 +79,13 @@ printf '%s\n' 'import Mid.Use' 'set_option linter.unreachableTactic false in' 'd
   > "$here/work/ws/W/T.lean"
 printf '%s\n' 'import Mid.UseM' 'set_option linter.unreachableTactic false in' 'def W.tm : Nat := 3' \
   > "$here/work/ws/W/TM.lean"
+# J5's route (S2Overlay's bisect B1 at 764f1d7a): the registrar is NOT in the importer's import closure. WX, a
+# precompiled library of a package that requires `batteries`, imports another Batteries module; W.TX imports only WX
+# and sets the option, which only Batteries' library plugin (the whole `libbatteries_Batteries`, loaded because a
+# precompiled import's package depends on Batteries) registers.
+printf '%s\n' 'import Batteries.Tactic.Unreachable' 'def WX.x : Nat := 5' > "$here/work/ws/WX.lean"
+printf '%s\n' 'import WX' 'set_option linter.unreachableTactic false in' 'def W.tx : Nat := 3' \
+  > "$here/work/ws/W/TX.lean"
 
 # case NAME MODULE [DIR]: `lake build MODULE` in DIR (the package by default), every build directory fresh
 case_() {
@@ -106,9 +114,10 @@ case_ packages_plain_mid W.T "$here/work/ws"
 case_ packages_module_mid W.TM "$here/work/ws"
 case_ precompiled_via_mid W.TP "$here/work/ws"
 case_ precompiled_beside W.TQ "$here/work/ws"
+case_ plugin_only W.TX "$here/work/ws"
 
 if [ $fails -gt 0 ]; then
-  echo "FAILURE: $fails of 14 cases fail"
+  echo "FAILURE: $fails of 15 cases fail"
   exit 1
 fi
 echo "every importer knows the option its import registers"
