@@ -501,9 +501,16 @@ where
     let (some nonce, some sc, stagingRoot) := stagingInfo
       | return ← noRecord s!"{staging} has no ctl/staging or no readable ctl/cutoff: not a staging store"
     unless sc.enabled do return ← noRecord s!"{staging}'s cutoff is not enabled"
-    let pairs := m.rows.filterMap fun (n, row) =>
-      if row.kept then (row.check n).toOption.join.map fun e => (e.toolchain, e.compiler.hex) else none
-    let distinct := pairs.foldl (init := #[]) fun acc p => if acc.contains p then acc else acc.push p
+    -- every kept row binds its entry (`ManifestModule.check`, which refuses an entry of another version); the record
+    -- names the one toolchain and compiler those entries were made with
+    let mut pairs : Array (String × String) := #[]
+    for (n, row) in m.rows do
+      unless row.kept do continue
+      match row.check n with
+      | .ok (some e) => unless pairs.contains (e.toolchain, e.compiler.hex) do pairs := pairs.push (e.toolchain, e.compiler.hex)
+      | .ok none => return ← noRecord s!"the audited manifest's kept row {n} names no entry"
+      | .error why => return ← noRecord s!"the audited manifest does not bind its entries: {why}"
+    let distinct := pairs
     let some (toolchain, compiler) := (if distinct.size == 1 then distinct[0]? else none)
       | return ← noRecord s!"the audited run's kept entries name {distinct.size} toolchains, not one"
     let (c1, _) ← match ← readControlAt target with
@@ -598,7 +605,10 @@ public def auditIngestCli (sel : StoreSelection) (args : CliArgs) (commit? : Opt
     let notComparable (why : String) : IO CleanModule := return {module := n, source, outcome := .notComparable why}
     let entry ← match ← store.readEntry name with
       | .ok e => pure e
-      | .error _ => return ← notComparable s!"its entry {name} cannot be read from the store"
+      | .error (.version v) =>
+        return ← notComparable s!"its entry {name} has version {v}, not {entryVersion}: a Lake of another entry format \
+          wrote it"
+      | .error (.unreadable why) => return ← notComparable s!"its entry {name} cannot be read: {why}"
     unless entry.module == n && entry.identity == identity do
       return ← notComparable s!"its entry {name} is not of {n} with identity {identity}"
     unless entry.toolchain == ev.toolchain do

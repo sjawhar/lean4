@@ -10,11 +10,16 @@
     act.py evidence STORE DECISIONS RUN ATTEMPT COMMIT GENERATION TOOLCHAIN OUT
                                                          the merge-queue sample's evidence (v1) of each module the build
                                                          kept, both fresh compiles equal to the kept entry's parts
+    act.py v1entry STORE NAME                            a copy of entry NAME at version 1 (as a Lake before entry
+                                                         version 2 wrote it), put in STORE's cas/ and its index; prints
+                                                         its name
+    act.py v1manifest IN OUT                             IN with each kept row's entry at version 1, its digest redone
     act.py field FILE KEY...                             a value of FILE's JSON (strings bare)
 
 Every JSON written is canonical (keys sorted, no whitespace), as Lake writes its records.
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -82,6 +87,36 @@ def cmd_evidence(store, decisions, run, attempt, commit, generation, toolchain, 
     print(f"{len(modules)} sampled modules: {' '.join(sorted(modules))}")
 
 
+def at_version_1(text):
+    e = json.loads(text)
+    e["v"] = 1
+    return canonical(e)
+
+
+def cmd_v1entry(store, name):
+    text = at_version_1(blob(store, name).decode())
+    h = hashlib.sha256(text.encode()).hexdigest()
+    with open(os.path.join(store, "cas", h), "w", encoding="utf-8") as f:
+        f.write(text)
+    idx = os.path.join(store, "idx", json.loads(text)["identity"])
+    with open(idx, encoding="utf-8") as f:
+        names = json.load(f)
+    with open(idx, "w", encoding="utf-8") as f:
+        f.write(canonical(names + [h]))
+    print(h)
+
+
+def cmd_v1manifest(src, out):
+    with open(src, encoding="utf-8") as f:
+        m = json.load(f)
+    for r in m["modules"].values():
+        if r["kept"]:
+            r["entryBytes"] = at_version_1(r["entryBytes"])
+            r["entry"] = f"{hashlib.sha256(r['entryBytes'].encode()).hexdigest()}:{len(r['entryBytes'].encode())}"
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(canonical(m))
+
+
 def cmd_field(path, *keys):
     with open(path, encoding="utf-8") as f:
         v = json.load(f)
@@ -91,7 +126,8 @@ def cmd_field(path, *keys):
 
 
 if __name__ == "__main__":
-    cmds = {"manifest": (cmd_manifest, 5), "edit": (cmd_edit, 3), "evidence": (cmd_evidence, 8)}
+    cmds = {"manifest": (cmd_manifest, 5), "edit": (cmd_edit, 3), "evidence": (cmd_evidence, 8),
+            "v1entry": (cmd_v1entry, 2), "v1manifest": (cmd_v1manifest, 2)}
     if len(sys.argv) > 1 and sys.argv[1] == "field" and len(sys.argv) > 3:
         cmd_field(*sys.argv[2:])
     elif len(sys.argv) > 1 and sys.argv[1] in cmds and len(sys.argv) - 2 == cmds[sys.argv[1]][1]:

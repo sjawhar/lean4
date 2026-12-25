@@ -198,19 +198,31 @@ audit_run r1b r1 --clean-manifest "$work/clean.json"
 audit_run r3 r3 --clean-manifest "$work/clean-nob.json"
 [ "$(act field "$T/ctl/audits/r3" verdict)" = unknown ] && [ "$(act field "$T/ctl/audits/r3" notComparable)" = 1 ] &&
   ok "r3: a kept module the clean build lacks: verdict unknown" || fail "r3: record: $(cat "$T/ctl/audits/r3" 2> /dev/null)"
-cp "$work/cut-b.json" "$S/manifests/$commit/planted.json"
 # The audit workflow calls a run twice when a mismatch needs confirming: the first call (exit 3) is not finished and
 # writes no record, which would otherwise pass by its counts; the second, with the two fresh compiles, writes the one.
-run r4a "$work" usage audit clean --commit "$commit" --manifest planted --audit-run r4 --target "$T" --staging "$S" \
-  --clean-manifest "$work/clean.json"
+# The audited manifest binds its entries (a record needs that); the clean build and the fresh compiles of B differ
+# from the kept B and agree with each other.
+run r4a "$work" usage audit clean --commit "$commit" --manifest buck --audit-run r4 --target "$T" --staging "$S" \
+  --clean-manifest "$work/fresh-b2.json"
 [ $rc = 3 ] && has r4a "no record: 1 mismatch(es) wait for confirmation" && [ ! -e "$T/ctl/audits/r4" ] &&
   ok "r4a: an audit that waits for confirmation writes no record" ||
   fail "r4a: exit $rc: $(cat "$work/r4a.out"); $(cat "$T/ctl/audits/r4" 2> /dev/null)"
-run r4 "$work" usage audit clean --commit "$commit" --manifest planted --audit-run r4 --target "$T" --staging "$S" \
-  --clean-manifest "$work/clean.json" --confirm-manifest "$work/clean.json" --confirm-manifest "$work/clean.json"
+run r4 "$work" usage audit clean --commit "$commit" --manifest buck --audit-run r4 --target "$T" --staging "$S" \
+  --clean-manifest "$work/fresh-b2.json" --confirm-manifest "$work/fresh-b2.json" --confirm-manifest "$work/fresh-b2.json"
 [ $rc = 1 ] && [ "$(act field "$T/ctl/audits/r4" verdict)" = fail ] && [ "$(act field "$T/ctl/audits/r4" differ)" = 1 ] &&
   ok "r4: the same run, confirmed: one record, verdict fail" ||
   fail "r4: exit $rc: $(cat "$work/r4.out"); $(cat "$T/ctl/audits/r4" 2> /dev/null)"
+# An audited manifest whose kept rows do not bind their entries gets no record: one whose row parts are not its entry's
+# (cut-b), and one whose entries are version 1, as a Lake before entry version 2 wrote them (plan v33: a version-1
+# entry is refused). The control is r1: the same manifest at the current version records.
+cp "$work/cut-b.json" "$S/manifests/$commit/unbound.json"
+act v1manifest "$work/cut.json" "$S/manifests/$commit/v1.json"
+for b in unbound v1; do
+  run "r7-$b" "$work" usage audit clean --commit "$commit" --manifest $b --audit-run "r7-$b" --target "$T" --staging "$S" \
+    --clean-manifest "$work/clean.json"
+  has "r7-$b" "no record: the audited manifest does not bind its entries" && [ ! -e "$T/ctl/audits/r7-$b" ] &&
+    ok "r7-$b: no record for a manifest that does not bind its entries" || fail "r7-$b: $(cat "$work/r7-$b.out")"
+done
 # No record when the target's cutoff is on, or the staging store has no ctl/staging.
 T2=$work/target2/usage/v1
 run t2 "$work" usage control init --store "$T2"
@@ -293,6 +305,14 @@ has i6 "usage audit: not comparable: B: its entry" && [ "$(digest "$st/ctl/cutof
 ingest i7 --evidence "$work/ev-tc.json" --commit "$commit" --run 77 --attempt 1
 [ $rc = 2 ] && has i7 "UNKNOWN" && ok "i7: evidence of another toolchain compares nothing: UNKNOWN, 2" ||
   fail "i7: exit $rc: $(cat "$work/i7.out")"
+# A kept entry at version 1, as a Lake before entry version 2 wrote it, is refused when read (plan v33): B is not
+# comparable and nothing is written. The control is i1: the same module's entry at the current version compares.
+b_v1=$(act v1entry "$st" "$(act field "$work/ev.json" modules B entry)")
+act edit "$work/ev.json" "$work/ev-v1.json" "m['modules']['B']['entry'] = '$b_v1'"
+ingest i8 --evidence "$work/ev-v1.json" --commit "$commit" --run 77 --attempt 1
+[ $rc = 0 ] && has i8 "usage audit: not comparable: B: its entry $b_v1 has version 1" &&
+  has i8 "2 kept modules recompiled, 0 differ" && [ "$(digest "$st/ctl/cutoff")" = "$before" ] &&
+  ok "i8: a version-1 entry is refused: B not comparable, nothing written" || fail "i8: exit $rc: $(cat "$work/i8.out")"
 for bad in "--run 78 --attempt 1 --commit $commit" "--run 77 --attempt 2 --commit $commit" \
     "--run 77 --attempt 1 --commit 1111111111111111111111111111111111111111"; do
   # shellcheck disable=SC2086
