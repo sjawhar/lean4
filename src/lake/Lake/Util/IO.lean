@@ -8,6 +8,7 @@ module
 prelude
 public import Init.System.IO
 import Init.Data.ToString.Macro
+import Init.System.Platform
 import Std.Time.DateTime.Timestamp
 
 open System
@@ -49,6 +50,38 @@ followed by {lean}`uniqueTmpSuffix`, with the same uniqueness.
 -/
 public def uniqueTmpPath (path : FilePath) : IO FilePath :=
   return path.toString ++ (← uniqueTmpSuffix)
+
+/-- Publishes a completed output from its private path. -/
+public def publishStagedFile (tmp file : FilePath) : IO Unit := do
+  try
+    IO.FS.rename tmp file
+  catch e =>
+    unless Platform.isWindows && (← tmp.pathExists) && (← file.pathExists) do throw e
+    if (← (tmp.isSameFile file).toBaseIO) matches .ok true then return
+    -- MoveFileEx cannot replace a read-only target. Libuv's unlink can remove that cache link.
+    removeFileIfExists file
+    IO.FS.rename tmp file
+
+public def withStagedFile [Monad m] [MonadFinally m] [MonadLiftT IO m] [MonadLiftT BaseIO m]
+    (file : FilePath) (act : FilePath → m α) : m α := do
+  createParentDirs file
+  let tmp ← uniqueTmpPath file
+  try act tmp finally
+    discard <| (removeFileIfExists tmp).toBaseIO
+
+/-- Stage files next to their destinations, keeping their basenames for tools that derive other paths from them. -/
+public def withStagedFiles [Monad m] [MonadFinally m] [MonadLiftT IO m] [MonadLiftT BaseIO m]
+    (files : Array FilePath) (act : (FilePath → FilePath) → m α) : m α := do
+  let dirName := ".lake-output" ++ (← uniqueTmpSuffix)
+  let dir (file : FilePath) := file.parent.getD "." / dirName
+  let dirs := files.foldl (fun ds file => if ds.contains (dir file) then ds else ds.push (dir file)) #[]
+  try
+    for d in dirs do
+      IO.FS.createDirAll d
+    act fun file => dir file / file.fileName.getD file.toString
+  finally
+    for d in dirs do
+      discard <| (IO.FS.removeDirAll d).toBaseIO
 
 /-- Writes {lean}`content` to a new temporary file next to {lean}`path`, then releases its handle. -/
 partial def writeBinFileToNewTmp (path : FilePath) (content : ByteArray) : IO FilePath := do
