@@ -1332,17 +1332,21 @@ ia_attr_join_twin_check() { uf_expect T.B keep; }
 # pc_*: a module under `compiler.postponeCompile` (C2). Its compile writes its record (`A.qcontrib`) with no IR part
 # and no `ir` view; its code-generation job (`leanir`) writes its IR record (`A.ir.qcontrib`): that record with the `ir`
 # view, bound to the IR parts and to the record. A setup that hands A's IR names the IR record, one that hands none the
-# record. X `public meta import`s A (its import runs A's initializer, its `#eval` reads `aRef`), N imports A plainly,
-# and both import H, whose unrelated declaration is the edit they must keep across.
+# record. X `public meta import`s A and its `#eval` runs A's meta code (`aVal`, `aFn`); N imports A plainly and uses
+# `aPlain`; both import H, whose unrelated declaration is the edit they must keep across. (A postponed module's
+# `initialize` cannot serve: its compile-time importers fail on its initializer, the IR part `leanir` writes holding no
+# `[init]` entry of it.)
 pc_files() {
   uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["T"]' '[leanOptions]' 'compiler.postponeCompile = true' \
     '[[lean_lib]]' 'name = "T"'
   mkdir -p T; vw_h; printf 'module\nimport T.X\nimport T.N\n' > T.lean
-  vw_w X 'public meta import T.A' 'import T.H' \
-    '#eval show IO Unit from do IO.println s!"aRef: {← aRef.get}, aFn: {aFn 1}"'
-  vw_w N 'import T.A' 'import T.H' 'public def n0 : Nat := aFn 2'
+  vw_w X 'public meta import T.A' 'import T.H' '#eval show IO Unit from IO.println s!"aVal: {aVal}, aFn: {aFn 1}"'
+  vw_w N 'import T.A' 'import T.H' 'public def n0 : Nat := aPlain 2'
 }
-pc_a() { vw_w A "public initialize aRef : IO.Ref Nat ← IO.mkRef $1" 'public def aFn (n : Nat) : Nat := n + 1'; }
+pc_a() {
+  vw_w A "public meta def aVal : Nat := $1" 'public meta def aFn (n : Nat) : Nat := n + 1' \
+    'public def aPlain (n : Nat) : Nat := n + 2'
+}
 # pc_names MODULE RECORD: MODULE's setup names RECORD (`A.qcontrib` or `A.ir.qcontrib`) as A's record.
 pc_names() {
   local f=.lake/build/ir/T/$1.setup.json
@@ -1362,7 +1366,7 @@ pc_ir_record_check() { uf_expect T.X keep; }
 pc_ir_record_obs=T.X
 pc_ir_record_twin_s0() { pc_ir_record_s0; }
 pc_ir_record_twin_s1() { pc_a 2; }
-pc_ir_record_twin_check() { uf_expect T.X compile question '(@ir( |$)|^extra T\.A$|aRef|aFn)'; }
+pc_ir_record_twin_check() { uf_expect T.X compile question '(@ir( |$)|^extra T\.A$|aVal)'; }
 # Row 2: N, handed no IR of A, reads A's record and keeps.
 pc_core_record_s0() { pc_files; pc_a 1; }
 pc_core_record_s1() { pc_names N A.qcontrib; vw_touch; }
