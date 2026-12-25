@@ -138,6 +138,14 @@ lib() {
   printf 'def %s.a : Nat := 1\n' "$2" > "work/$1/$2/A.lean"
   printf 'import %s.A\n\ndef %s.b : Nat := %s.a + 1\n' "$2" "$2" "$2" > "work/$1/$2/B.lean"
 }
+# withroot DIR NAME: library NAME of work/DIR gets its root module NAME (importing NAME.A and NAME.B) and takes it among
+# its modules (`NAME.*`): an importer in another library loads NAME's whole shared library as a plugin, as upstream Lake
+# does (D22), and a plugin's initializer is its root's (`LeanLib.isPlugin`)
+withroot() {
+  printf 'import %s.A\nimport %s.B\n' "$2" "$2" > "work/$1/$2.lean"
+  sed -i "s/globs = \[\"$2\.+\"\]/globs = [\"$2.*\"]/" "work/$1/lakefile.toml"
+  grep -q "globs = \[\"$2\.\*\"\]" "work/$1/lakefile.toml" || { echo "FAILURE: withroot did not set $2's globs"; exit 1; }
+}
 # ids DIR: the C compiler's and the linker's identities in the trace files of workspace DIR, as (caption, hash) lines
 ids() {
   python3 - "$1" <<'EOF'
@@ -163,6 +171,7 @@ EOF
 # (`precompileModules` and `lean_exe`)
 EXE='\n[[lean_exe]]\nname = "tnexe"\nroot = "TnMain"\n'
 lib nws Tn "$EXE"
+withroot nws Tn
 printf 'import Tn.B\n\ndef main : IO Unit := IO.println Tn.b\n' > work/nws/TnMain.lean
 cd work/nws
 # out NAME CMD...: runs CMD with its output in NAME.out, prints that output, and returns CMD's status
@@ -189,6 +198,7 @@ no_match_pat 'always built' native1.out
 # probe's temporary and working-directory paths differ in the driver's `-###` output, which Lake normalizes
 cd "$TEST_DIR"
 lib nws2 Tn "$EXE" nws
+withroot nws2 Tn
 cp work/nws/TnMain.lean work/nws2/
 (cd work/nws2 && env -u LEAN_CC -u LEAN_AR TMPDIR="$TEST_DIR/work/tmp2" "$TC/bin/lake" build -v Tn Tn:static tnexe) \
   > work/nws2.out 2>&1 || { cat work/nws2.out; echo "FAILURE: the copy's build failed"; exit 1; }
