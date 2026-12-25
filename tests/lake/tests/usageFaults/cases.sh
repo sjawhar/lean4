@@ -940,6 +940,48 @@ cl_parser_check() {
 cl_parser_twin_s0() { cl_files; }
 cl_parser_twin_s1() { cl_a '' 1000; }
 cl_parser_twin_check() { uf_expect T.B compile question '^const T\.aUsedP'; }
+# The compiler's saved declarations of later commands do not depend on an earlier command (determinism; LINUX-2693):
+# `aOther`, the first command, uses few unique names in state 0 and many in state 1. The later commands go through
+# specialization, arity reduction, the mono phase, explicit boxing, borrow inference, the impure phase, closed terms,
+# lambda lifting, structural recursion and deriving. Every record row of a later declaration (each covers its saved
+# base and mono declarations, impure signature and IR) must be byte-identical in both states, and B keeps.
+cl_det_a() {
+  uf_w T/A.lean 'namespace T' "def aOther : Nat := $1" \
+    '@[specialize] def mapTwice (f : Nat → Nat) (xs : List Nat) : List Nat := (xs.map f).map f' \
+    'def useSpec (xs : List Nat) : List Nat := mapTwice (· + 1) xs' \
+    'def red (n : Nat) (_m : Nat) : Nat := n * 3 + 1' 'def useRed (n : Nat) : Nat := red n 0 + red (n + 1) 5' \
+    'def poly {α : Type} [Inhabited α] (xs : List α) : α := xs.headD default' \
+    'def usePoly (xs : List String) : String := poly xs' \
+    'def boxy (a : UInt32) (b : UInt64) : UInt64 := a.toUInt64 + b' \
+    'def borrowy (xs : Array Nat) (i : Nat) : Nat := xs[i]! + xs.size' \
+    'def closedy : List String := ["alpha", "beta", "gamma"]' \
+    'def lamy (xs : List Nat) : List Nat := xs.filter fun x => x % 2 == 0' \
+    'def fib : Nat → Nat' '  | 0 => 0' '  | 1 => 1' '  | n + 2 => fib n + fib (n + 1)' \
+    'structure P where' '  x : Nat' '  y : String' 'deriving Repr' \
+    'def mkP (n : Nat) : P := { x := n, y := toString n }' 'end T'
+}
+# cl_det_rows: A's record rows of every declaration but `aOther` (its own rows and the commands that set them).
+cl_det_rows() {
+  "$LAKE" usage dump .lake/build/lib/lean/T/A.qcontrib | grep -E '^(const \[plain\] T\.|command [0-9]+ sets \[plain\] )' |
+    grep -v 'T\.aOther' || :
+}
+cl_det_s0() {
+  uf_lib; cl_det_a 1
+  uf_w T/B.lean 'import T.A' \
+    'def b (xs : List Nat) : Nat := (T.useSpec xs).length + T.useRed 3 + (T.boxy 1 2).toNat + T.borrowy #[1, 2] 0 + T.closedy.length + (T.lamy xs).length + T.fib 5 + (T.mkP 1).x + (T.usePoly ["z"]).length'
+  uf_w T.lean 'import T.B'
+}
+cl_det_s1() { cl_det_rows > "$UF_OUT.cl_det.rows.0"; cl_det_a '(List.range 5).foldl (· + ·) 0 + [1, 2, 3].length'; }
+cl_det_check() {
+  local before after
+  before=$(cat "$UF_OUT.cl_det.rows.0" 2>/dev/null)
+  after=$(cl_det_rows)
+  if [ -z "$before" ]; then uf_fail "UNKNOWN: no row of a later declaration in A's record at state 0"
+  elif [ "$before" = "$after" ]; then
+    echo "EXPECT ok: A's $(wc -l <<< "$before") rows of the later declarations are the same in both states"
+  else uf_fail "EXPECT A's rows of the later declarations are the same in both states: $(diff <(echo "$before") <(echo "$after"))"; fi
+  uf_expect T.B keep
+}
 
 ud_rows_files() {
   ud_lib
@@ -1423,4 +1465,4 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
   ia_attr_join ia_attr_join_twin ek_map_nondecl ek_map_nondecl_twin io_unrelated io_unrelated_twin seal_evalraw
   seal_evalraw_twin seal_casesraw hk_to_plain hk_to_plain_twin hk_to_module_plain hk_to_module_module cl_parser
-  cl_parser_twin"
+  cl_parser_twin cl_det"
