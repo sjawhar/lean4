@@ -838,10 +838,11 @@ public def Workspace.checkNoBuild
 
 /--
 Runs `build` under `--no-build` (`BuildConfig.noBuild`) and gives its result, or `none` when a job failed, as when a
-module of it is not up to date: the build compiles nothing, keeps nothing from the store, sets no stamp, and removes no
-output that its check at rest finds changed (`Module.outputsAtRest`). Takes no build lock (the caller holds it,
-`Workspace.withBuildLock`) and finishes no build (no push, no outputs file): `lake usage audit sample` runs one per
-sampled module.
+module of it is not up to date, or when the build's last checkpoint retracted it: the build compiles nothing, keeps
+nothing from the store, sets no stamp, and removes no output that its check at rest finds changed
+(`Module.outputsAtRest`). Takes no build lock (the caller holds it, `Workspace.withBuildLock`) and ends its build as
+every build ends (`writeStamps`, `settleBuild`), so that the next one can begin, but finishes none (no push, no outputs
+file): `lake usage audit sample` runs one per sampled module.
 -/
 public def Workspace.tryNoBuild
   (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {})
@@ -853,7 +854,8 @@ public def Workspace.tryNoBuild
   let job ← startBuild bctx build
   let result ← monitorBuild mctx job
   writeStamps
-  return result.out.toOption
+  let retracted? ← settleBuild bctx mctx.logger
+  return if retracted?.isSome then none else result.out.toOption
 
 /-- Run a build function in the Workspace's context and await the result. -/
 public def Workspace.runBuild
