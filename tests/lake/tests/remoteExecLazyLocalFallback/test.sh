@@ -31,14 +31,9 @@ source ../remoteExecLazyReaderReplay/lib.sh
 #   wait-materialize-outage-refused: the same, every later `hello` refused (FAKE_HELLO_SEQUENCE=refused-later).
 export LAKE_REMOTE_EXEC_LAZY=1 LAKE_REMOTE_EXEC_FALLBACK=local
 
-# SERVE_LAKE: a Lake whose `lean` marks the start of a server (`lean --server`) in the file $SERVE_MARK, then runs the
-# real one
+# SERVE_LAKE: the tested Lake beside the toolchain's `lean`; `lake_at` sees the server start (`serve_marked`) and makes
+# $SERVE_MARK
 ( with_toolchain serve-toolchain )
-rm "$W/serve-toolchain/bin/lean"
-printf '%s\n' '#!/usr/bin/env bash' 'if [ "${1:-}" = --server ] && [ -n "${SERVE_MARK:-}" ]; then : > "$SERVE_MARK"; fi' \
-  'exec "$REAL_LEAN" "$@"' > "$W/serve-toolchain/bin/lean"
-chmod +x "$W/serve-toolchain/bin/lean"
-export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean"
 SERVE_LAKE=$W/serve-toolchain/bin/lake
 
 # A Lake that ends after 600 s, for a reader that would wait for the service forever

@@ -36,13 +36,8 @@ source ../remoteExecLazyReaderReplay/lib.sh
 #     and leaves the file held; `lake env timeout 600 lean T/C.lean` (and `lake env nice lean T/C.lean` where `nice`
 #     exists), whose Lean another program runs, fetches it with no `run` and exits 0.
 
-# A toolchain whose `lean` marks the start of a server (`lean --server`) in the file $SERVE_MARK, then runs the real one
-( with_toolchain serve-toolchain )
-rm "$W/serve-toolchain/bin/lean"
-printf '%s\n' '#!/usr/bin/env bash' 'if [ "${1:-}" = --server ] && [ -n "${SERVE_MARK:-}" ]; then : > "$SERVE_MARK"; fi' \
-  'exec "$REAL_LEAN" "$@"' > "$W/serve-toolchain/bin/lean"
-chmod +x "$W/serve-toolchain/bin/lean"
-export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean" LAKE="$W/serve-toolchain/bin/lake"
+# The tested Lake beside the toolchain's `lean` (`serve_at` sees the server start, `serve_marked`)
+with_toolchain serve-toolchain
 echo "INFO: $("$LAKE" --version)"
 
 # plain: unsets this row's service-mode settings (upstream Lake's default)
@@ -83,12 +78,11 @@ unreadable() {
 }
 
 # serve_at LABEL TREE: `lake serve` in TREE with no input, so that a server it starts ends at once; $W/LABEL.started
-# exists if it started one. Returns Lake's exit code.
+# exists if it started one (`serve_marked`). Returns Lake's exit code.
 serve_at() {
   local status=0
   echo '$' lake serve "($1)"
-  (cd "$2" && SERVE_MARK="$W/$1.started" timeout 120 "$LAKE" serve < /dev/null > "$W/$1.stdout" 2> "$W/$1.stderr") ||
-    status=$?
+  serve_marked "$1" "$2" || status=$?
   cat "$W/$1.stdout" "$W/$1.stderr"
   echo "INFO: lake serve ($1): exit $status, server started: $([ -e "$W/$1.started" ] && echo yes || echo no)"
   return "$status"

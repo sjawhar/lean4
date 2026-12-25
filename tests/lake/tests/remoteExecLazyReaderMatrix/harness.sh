@@ -277,14 +277,10 @@ CPUS=${CPUS:-$(nproc)}
 JOBS=${MATRIX_JOBS:-$((CPUS / ${SLICES:-1}))}
 [ "$JOBS" -ge 1 ] || JOBS=1
 
-# `lake serve` runs with a `lean` that marks the start of the server (`SERVE_MARK`) and then runs the real one.
+# `lake serve` runs with the tested Lake beside the toolchain's `lean`; `lake_at` sees the server start (`serve_marked`)
+# and makes $SERVE_MARK.
 ( with_toolchain serve-toolchain )
 SERVE_LAKE="$W/serve-toolchain/bin/lake"
-rm "$W/serve-toolchain/bin/lean"
-printf '%s\n' '#!/usr/bin/env bash' 'if [ "${1:-}" = --server ] && [ -n "${SERVE_MARK:-}" ]; then : > "$SERVE_MARK"; fi' \
-  'exec "$REAL_LEAN" "$@"' > "$W/serve-toolchain/bin/lean"
-chmod +x "$W/serve-toolchain/bin/lean"
-export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean"
 # A precompiled module's build loads Lake's plugin, which must be under the sysroot that the actions see.
 ( with_toolchain native-toolchain )
 NATIVE_LAKE="$W/native-toolchain/bin/lake"

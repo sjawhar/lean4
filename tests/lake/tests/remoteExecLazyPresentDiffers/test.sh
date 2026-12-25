@@ -8,34 +8,28 @@ source ../remoteExec/lazy.sh
 # the service holds"), and neither the messages that a build prints nor its exit, with the service down or when an
 # output file there cannot be read or hashed or its `.hash` is stale or read-only. Each row makes one state, runs the
 # same `lake` commands on a copy of it with the setting on and on another copy with the setting off, and compares what
-# they leave or print. A compile on this machine gives other bytes than the service's through `skew_toolchain`.
+# they leave or print. A compile on this machine gives other bytes than the service's: T.B adds `localSkew` when it
+# compiles with LAKE_TEST_SKEW=local, a variable that LAKE_LEAN_ENV names, so its value is in the key; the fake service
+# runs every action with `service` in its place (FAKE_ACTION_ENV), as a service whose outputs differ from a local
+# compile's under the same key. (A `lean` replaced by a wrapper is another compiler, whose toolchain Lake does not admit.)
 export LAKE_REMOTE_EXEC_LAZY=1
-
-# skew_toolchain: the tested Lake beside a `lean` that, while the file $SKEW_ON exists, compiles T/B.lean with one more
-# definition, gives the source back its bytes and modification time, and appends its path to $SKEW_LOG. The fake service
-# compiles with the sysroot's own `lean`.
-skew_toolchain() {
-  with_toolchain skew
-  rm "$W/skew/bin/lean"
-  cat > "$W/skew/bin/lean" <<'SH'
-#!/usr/bin/env bash
-skew=
-if [ -e "$SKEW_ON" ]; then
-  for a in "$@"; do case $a in */T/B.lean | T/B.lean) skew=$a ;; esac; done
-fi
-if [ -z "$skew" ]; then exec "$REAL_LEAN" "$@"; fi
-cp -p -- "$skew" "$skew.orig"
-printf '\ndef localSkew : Nat := 7\n' >> "$skew"
-st=0
-"$REAL_LEAN" "$@" || st=$?
-mv -f -- "$skew.orig" "$skew"
-echo "$skew" >> "$SKEW_LOG"
-exit "$st"
-SH
-  chmod +x "$W/skew/bin/lean"
-  export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean" SKEW_ON="$W/skew-on" SKEW_LOG="$W/skew.log"
+export LAKE_LEAN_ENV=LAKE_TEST_SKEW LAKE_TEST_SKEW=local FAKE_ACTION_ENV=LAKE_TEST_SKEW=service
+eval "chain_$(declare -f make_chain)"
+make_chain() {
+  chain_make_chain "$1"
+  cat > "$1/T/B.lean" <<'LEAN'
+import T.A
+import Lean
+/-! A user of `a` that emits a message during compilation, and adds `localSkew` when it compiles on this machine. -/
+def b : Nat := a + 1
+#eval s!"B-eval-marker a={a}"
+open Lean Elab Command in
+elab "skew_def" : command => do
+  if (← IO.getEnv "LAKE_TEST_SKEW") == some "local" then
+    elabCommand (← `(def localSkew : Nat := 7))
+skew_def
+LEAN
 }
-skew_toolchain
 
 # file_digest FILE: the SHA-256 and size of FILE, as a service record gives them, or `missing`
 file_digest() {
@@ -142,9 +136,7 @@ held_seed() {
 # local_skew NAME: T.B of the chain $W/NAME-local, compiled on this machine with other bytes than the service's
 local_skew() {
   make_chain "$W/$1-local"
-  touch "$SKEW_ON"
   LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR="$W/$1-local-cache" build_at "$1-local" "$W/$1-local" T.B
-  rm "$SKEW_ON"
 }
 
 # record_bytes TREE: each output file of T.B in the build directory has the bytes of the service record that T.B's trace
@@ -235,11 +227,10 @@ present_c() {
 outage() {
   local tree=$W/outage
   held_seed outage "$OUT/B.olean"
-  rm -f "$SKEW_LOG"
-  touch "$SKEW_ON" "$W/outage.down"
+  touch "$W/outage.down"
   FAKE_DOWN_FILE="$W/outage.down" LAKE_REMOTE_EXEC_FALLBACK=local remote_build outage-build "$tree" T.C || true
-  rm "$SKEW_ON" "$W/outage.down"
-  match_text T/B.lean "$SKEW_LOG"
+  rm "$W/outage.down"
+  match_pat '^local T\.B$' <(remote_results outage-build)
   test_cmd record_bytes "$tree"
   on_off outage present_facts 'build T.B' 'build T.C'
 }
@@ -378,7 +369,6 @@ present_damaged() {
 failed=()
 row() {
   echo "### row $1"
-  rm -f "$SKEW_ON"
   ("${@:2}") &
   if wait "$!"; then echo "row $1: pass"; else echo "row $1: FAIL"; failed+=("$1"); fi
 }

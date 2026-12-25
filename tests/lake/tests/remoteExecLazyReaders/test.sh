@@ -524,28 +524,20 @@ for command in add push unstage get put-staged; do
   for mod in "${chain[@]}"; do held_only "$tree" "$mod"; done
 done
 
-# E-4: the real server sees all ileans when it starts, even though its stdin is already closed.
-# The wrapper checks the files at process entry, not just after `lake serve` returns.
+# E-4: the real server sees all ileans when it starts, even though its stdin closes at once (`serve_marked` closes it
+# once the server runs, as `< /dev/null` does). The check runs while the server runs, not just after `lake serve`
+# returns.
 (
   with_toolchain server-toolchain
-  export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean"
-  rm "$W/server-toolchain/bin/lean"
-  cat > "$W/server-toolchain/bin/lean" <<'SH'
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ ${1:-} = --server ]]; then
-  for file in A B C; do
-    test -f ".lake/build/lib/lean/T/$file.ilean" || exit 97
-  done
-fi
-exec "$REAL_LEAN" "$@"
-SH
-  chmod +x "$W/server-toolchain/bin/lean"
+  export SERVE_CHECK='for file in A B C; do test -f ".lake/build/lib/lean/T/$file.ilean" || exit 97; done'
   clone_held serve
-  LAKE_REMOTE_EXEC_LAZY=0 status_is 1 service_at serve-eager "$W/seed" serve </dev/null
-  status_is 1 service_at serve "$W/serve" serve </dev/null
+  LAKE_REMOTE_EXEC_LAZY=0 SERVE_MARK="$W/serve-eager.marked" status_is 1 service_at serve-eager "$W/seed" serve
+  test_cmd_eq 0 cat "$W/serve-eager.check"
+  SERVE_MARK="$W/serve.marked" status_is 1 service_at serve "$W/serve" serve
+  test_cmd_eq 0 cat "$W/serve.check"
   test_cmd rm -f "$W/serve/.lake/build.lock"
-  status_is 1 service_at serve-no-fetch "$W/serve" serve </dev/null
+  SERVE_MARK="$W/serve-no-fetch.marked" status_is 1 service_at serve-no-fetch "$W/serve" serve
+  test_cmd_eq 0 cat "$W/serve-no-fetch.check"
   match_text 'Watchdog error' "$W/serve-no-fetch.stderr"
   test_cmd_eq '' requests serve-no-fetch
   test_exp ! -e "$W/serve/.lake/build.lock"
