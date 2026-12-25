@@ -19,17 +19,15 @@ prof() {
   rm -f "$1.olean" "$1.ilean" "$1.qtrace" "$1.qcontrib"
   [ "$2" = on ] && rec=(--qtrace="$1.qtrace" --qcontrib="$1.qcontrib" "--qtrace-identity=$identity")
   start=$(date +%s%N)
-  LEAN_PATH="$PWD" lean --root=. -o "$1.olean" "${rec[@]}" -Dprofiler=true -Dprofiler.threshold=0 "$1.lean" \
-    > "$1.$2.log" 2>&1 || { tail -n 30 "$1.$2.log"; echo "PROFILE $1 $2: the compile failed"; return 1; }
+  LEAN_QREC_PROFILE=1 LEAN_PATH="$PWD" lean --root=. -o "$1.olean" "${rec[@]}" -Dprofiler=true \
+    -Dprofiler.threshold=0 "$1.lean" > "$1.$2.log" 2>&1 ||
+    { grep -E 'error' "$1.$2.log" | head -n 20; echo "PROFILE $1 $2: the compile failed"; return 1; }
   end=$(date +%s%N)
   echo "PROFILE $1 recording $2: wall $(( (end - start) / 1000000 )) ms"
-  # the profiler's cumulative lines (`cumulative profiling times:` then `\t<category> <time>`), else every `took` line
-  if grep -q 'cumulative profiling times' "$1.$2.log"; then
-    sed -n '/cumulative profiling times/,$p' "$1.$2.log" | sed 's/^/  /'
-  else
-    grep -E ' took ' "$1.$2.log" | awk '{c[$1" "$2]++} END {for (k in c) print "  " k ": " c[k] " lines"}'
-    grep -E '^question records took' "$1.$2.log" | sed 's/^/  /' | tail -n 3
-  fi
+  grep -E '^QREC' "$1.$2.log" | sed 's/^/  /'
+  # the profiler's cumulative lines (`cumulative profiling times:` then `\t<category> <time>`)
+  sed -n '/cumulative profiling times/,$p' "$1.$2.log" |
+    grep -E 'question records|elaboration|type checking|compilation|serialization|cumulative' | sed 's/^/  /'
 }
 gen() { python3 - "$@" <<'EOF'
 import sys
@@ -45,20 +43,23 @@ elif kind == "Eci":
     print("import L\nimport Lean\nopen Lean Elab Command Meta")
     print(f"""#eval show CommandElabM Unit from do
   let env ← getEnv
-  let mut reducible := 0
+  let mut reducible : Nat := 0
   for k in [0:{n}] do
-    if getReducibilityStatusCore env (Name.mkSimple s!"r_{{k}}") == .reducible then reducible := reducible + 1
+    if getReducibilityStatusCore env (Name.mkSimple s!"r_{{k}}") matches .reducible then reducible := reducible + 1
   logInfo m!"reducible: {{reducible}}"
 example : r_{n - 1} + r_0 = {n - 1} := rfl
 example : r_{n // 2} = {n // 2} := by decide""")
 EOF
 }
-gen KI "$N" > KI.lean
+gen KI $((N / 2)) > KI10.lean
+gen KI "$N" > KI20.lean
 gen KIc $((N / 4)) > KIc.lean
 gen L "$N" > L.lean
 gen Eci "$N" > Eci.lean
 rc=0
-for m in KI KIc; do prof "$m" off || rc=1; prof "$m" on || rc=1; done
+prof KI10 on || rc=1
+prof KI20 on || rc=1
+prof KIc on || rc=1
 LEAN_PATH="$PWD" lean --root=. -o L.olean L.lean > L.log 2>&1 || { tail -n 30 L.log; exit 1; }
 prof Eci off || rc=1
 prof Eci on || rc=1

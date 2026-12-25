@@ -600,29 +600,44 @@ def runFrontend
     -- before any bookkeeping: none of the writers' own reads may reach the records
     let snapshot ← ModuleUsage.ReadSnapshot.take
     profileitIO "question records" finalOpts do
+      let qp := (← IO.getEnv "LEAN_QREC_PROFILE").isSome
+      let lap (label : String) (t0 : Nat) : IO Nat := do
+        let t1 ← IO.monoNanosNow
+        if qp then IO.eprintln s!"QREC {label}: {(t1 - t0) / 1000000} ms"
+        return t1
+      let t ← IO.monoNanosNow
       let cmdTrees := (Language.Lean.foldCmdSnaps? snap #[] fun acc s =>
         acc.push s.elabSnap.infoTreeSnap.get.infoTree?).getD #[]
       let cmdUsed ← cmdTrees.mapM fun t? => match t? with
         | some t => ModuleUsage.usedFromInfoTrees #[t] {}
         | none => pure {}
+      let t ← lap s!"cmdUsed ({cmdTrees.size} trees)" t
       let recordNames := ((ModuleUsage.tableExt.getStateRaw env).map (·.1.digests.map (·.1))).getD #[]
       let outputNames := nodes.foldl (fun acc n => acc ++ n.refs) recordNames
       let usedAll := cmdUsed.foldl (fun acc u => u.foldl (·.insert ·) acc) snapshot.interpreted
       let usedAll := recordNames.foldl (·.insert ·) usedAll
-      let sealedReaders := (ModuleUsage.sealedReadsOf env nodes usedAll (drop := ← ModuleUsage.sealedDropTest) ++
+      let t ← lap s!"outputNames and usedAll ({outputNames.size} names, {nodes.size} nodes)" t
+      let sealed := ModuleUsage.sealedReadsOf env nodes usedAll (drop := ← ModuleUsage.sealedDropTest)
+      let t ← lap s!"sealedReadsOf ({sealed.size})" t
+      let sealedReaders := (sealed ++
         (← usageRefusedNames).map (`refusedDescriptor ++ ·)).qsort Name.quickLt |>.eraseReps
-      if let (some path, some identity) := (qtraceFileName?, qtraceIdentity?) then
+      let t ← lap "usageRefusedNames" t
+      let t ← if let (some path, some identity) := (qtraceFileName?, qtraceIdentity?) then
         -- the sweep binds what mapped since the last load, so it runs after every other output
         let runtimeSweepOk ← ModuleUsage.runtimeSweepOk
+        let t ← lap "runtimeSweepOk" t
         ModuleUsage.writeTrace env snapshot (cmdRecords.map ModuleUsage.commandInfoOf) {
           identity, githash := Lean.githash, runtimeDigest? := ← ModuleUsage.runtimeDigest?, runtimeSweepOk
           incrLoaded := incrLoadFileName?.isSome
           serverImports := Elab.inServer.get headerOpts, recorderHeapFailure := heapFailure, sealedReaders
           cmdUsed, cmdEnvs := cmdRecords.map (·.startState.env), outputNames
           toolchainModules := ← toolchainModulesOf env setup? } path
+        lap s!"writeTrace ({cmdRecords.size} commands, {snapshot.reads.size} reads)" t
+      else pure t
       if let (some path, some c) := (qcontribFileName?, contrib?) then
         let outputs ← outputBinding env.header.isModule oleanFileName writeIR
         IO.FS.writeBinFile path { c.rebind outputs with sealedRead := !sealedReaders.isEmpty, sealedReaders }.encode
+        discard <| lap "contribution" t
       if let some path := qtimesFileName? then
         writeCommandTimes path
 

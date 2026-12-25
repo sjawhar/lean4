@@ -622,10 +622,17 @@ depend on and their derived names, the extra module uses, the specialization loo
 asks (`tables`, `inits`, `closureLoads`). Each answer is the environment's (`Closure.answer`). -/
 private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array CommandInfo) (inputs : TraceInputs) :
     IO Trace := do
+  let qp := (← IO.getEnv "LEAN_QREC_PROFILE").isSome
+  let lap (label : String) (t0 : Nat) : IO Nat := do
+    let t1 ← IO.monoNanosNow
+    if qp then IO.eprintln s!"QREC   traceOf {label}: {(t1 - t0) / 1000000} ms"
+    return t1
+  let mut tq ← IO.monoNanosNow
   let mut exts : NameMap ExtInfo := {}
   for x in (← persistentEnvExtensionsRef.get) do exts := exts.insert x.name { ext := x }
   let mut asked : Asked := {}
   for r in snap.reads do asked := questionsOf env exts r asked
+  tq ← lap s!"questionsOf ({snap.reads.size} reads, {asked.questions.size} asked)" tq
   -- the constants each command's terms name, through the views the command found them in (a `provider` read gives the
   -- loaded view, as `privateConst` does); through either constant map when it recorded no lookup of the name
   let mut foundVia : Std.HashMap (Attribution × Name) (Array Selector) := {}
@@ -640,6 +647,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     for n in used.toArray do
       for s in (foundVia[(by_, n)]?).getD #[.publicConst, .privateConst] do
         asked := asked.ask { kind := .const, names := #[n], selector := s, field := .semantic } by_
+  tq ← lap s!"foundVia and cmdUsed ({asked.questions.size} asked)" tq
   -- what the module's outputs and its interpreted code depend on, and the derived names the compiler reads with them
   let mut roots : Std.HashSet Name := {}
   for n in snap.interpreted.toArray do roots := roots.insert n
@@ -655,6 +663,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     asked := asked.ask { kind := .resolve, names := #[d], selector := .provider } 1
     if (env.getModuleIdxFor? d).isSome then
       asked := asked.ask { kind := .const, names := #[d], selector := .privateConst, field := .semantic } 1
+  tq ← lap s!"roots and derived ({derived.size} derived, {asked.questions.size} asked)" tq
   -- extra module uses: every closure module when the compile ran code no used name covers
   let s := state env
   let importedHint := snap.compileHints.toList.any fun n =>
@@ -666,6 +675,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     -- a compiler module's every byte is in the compile identity (`compilerDigest`)
     if env.header.moduleName2Idx.contains m && !(inputs.toolchainModules.contains m && isCompilerModule m) then
       asked := asked.ask { kind := .extra, names := #[m], selector := .loaded } 1
+  tq ← lap s!"extraMods ({extraMods.size})" tq
   for key in snap.specLookups do
     let d := specKeyDigest key
     asked := asked.ask { kind := .spec, words := #[d.hi, d.lo], selector := .loaded } 1
@@ -679,6 +689,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   for (q, a) in asked.questions do
     byQuestion := byQuestion.alter q fun as? => some ((as?.getD #[]).push a)
   let questions := byQuestion.toArray.map (·.1) |>.qsort (Question.cmp · · == .lt)
+  tq ← lap s!"byQuestion and sort ({questions.size} questions, {asked.questions.size} asked)" tq
   let moduleData := env.header.moduleDataSealed.get
   let entries : Array ClosureEntry := env.header.modulesRaw.map fun m => {
     module := m.module, importAll := m.importAll, isExported := m.isExported, isMeta := m.isMeta
@@ -706,6 +717,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
         let keys := specKeysOf (specCacheEntries env (some (env.header.moduleIdxAt! i)))
         if keys.isEmpty then none else some (i, keys)
     else #[]
+  tq ← lap "closure setup" tq
   let mut io := asked.io
   -- the toolchain modules outside the compiler's identity, whose exact bytes every answer then mixes (C1 R2)
   let outsideMods := env.header.moduleNamesRaw.filter fun m => inputs.toolchainModules.contains m && !isCompilerModule m
@@ -720,15 +732,18 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
         | none => io := io.push s!"not in the toolchain manifest: {mod}"
       outside? := Answer.outside rows
     | .error e => io := io.push s!"no toolchain manifest: {e}"
+  tq ← lap "outside" tq
   let mut table : Array (Question × Digest) := #[]
   for q in questions do
     let (d, qio) := c.answer q inputs.githash specs
     io := io ++ qio
     table := table.push (q, Answer.mixOutside d outside?)
+  tq ← lap "answers" tq
   let ids : Std.HashMap Question Nat := questions.zipIdx.foldl (fun m (q, i) => m.insert q i) {}
   let mut byAttribution : Std.HashMap Attribution (Array Nat) := {}
   for (q, as) in byQuestion.toArray do
     for a in as do byAttribution := byAttribution.alter a fun is? => some ((is?.getD #[]).push ids[q]!)
+  tq ← lap "byAttribution" tq
   -- per command, the questions it asked and their local parts
   let ownEntries ← IO.mkRef {}
   let mut commands := #[]
@@ -740,6 +755,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
         if let some d ← localPart env cmdEnv questions[i]! ownEntries exts then
           if d != .absent then locals := locals.push (i, d)
     commands := commands.push { cmd with questions := qs, localAnswers := locals }
+  discard <| lap s!"local parts ({cmds.size} commands)" tq
   let commandCount := cmds.size.toUInt64
   let unattributed := questions.filterMap fun q =>
     let as := byQuestion[q]!
