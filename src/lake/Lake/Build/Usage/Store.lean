@@ -140,12 +140,17 @@ public structure Memo where
   /-- Held while a record view is added to the index (`Memo.indexItems`): the check that it is not indexed yet and its
   insertion are one step, so two jobs never both add one view, and no job answers from a view another job is adding. -/
   indexLock : Std.Mutex Unit
+  /-- Held while a record that the memo does not hold under its stamp is read, hashed and decoded
+  (`Memo.loadContrib`): one job reads it, and the jobs that need it meanwhile wait and then find it, where each job
+  that started before it was held read and decoded it again (every job of a build's first wave, for each record of
+  `Lean`'s closure). -/
+  contribLock : Std.Mutex Unit
 
 public def Memo.new : BaseIO Memo := do
   return {
     files := ← IO.mkRef {}, contribs := ← IO.mkRef {}, index := ← IO.mkRef {}, indexed := ← IO.mkRef {}
     declarers := ← IO.mkRef {}, duplicated := ← IO.mkRef {}, toolchain := ← IO.mkRef none
-    toolchainModules := ← IO.mkRef {}, indexLock := ← Std.Mutex.new () }
+    toolchainModules := ← IO.mkRef {}, indexLock := ← Std.Mutex.new (), contribLock := ← Std.Mutex.new () }
 
 /-- The path of `mod`'s file with extension `ext` relative to a toolchain's `lib/lean`, `/`-separated. -/
 public def libRelPath (mod : Name) (ext : String) : FilePath :=
