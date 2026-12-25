@@ -1181,14 +1181,17 @@ def sealedHeaderFields : List Name := [`modulesRaw, `moduleNamesRaw, `moduleName
 
 /-- Whether the inductive `s` holds raw extension states: a field of its single constructor does (`holdsStates`; with
 `field? := some i`, field `i` does). The toolchain's are `Kernel.Environment`, `Environment`, `AsyncConst` and
-`Environment.ConstPromiseVal` (the census prints them), and `EnvironmentHeader`, whose raw fields are
-`sealedHeaderFields`. -/
+`Environment.ConstPromiseVal` (the census prints them), `EnvironmentHeader`, whose raw fields are `sealedHeaderFields`,
+and `ModuleIdx`, whose position (field 0) gives an import's place in the order with no record (`ModuleIdx.toNat`
+records `moduleIdx`), so that a compile that takes a handle apart reads past the seal. -/
 def holdsRawStates (env : Environment) (s : Name) (field? : Option Nat := none) : Bool := Id.run do
   let some (.inductInfo i) := env.find? s | return false
   let [c] := i.ctors | return false
   let some ci := env.find? c | return false
   if s == ``EnvironmentHeader then
     return field?.all fun k => (getStructureFields env s)[k]?.any sealedHeaderFields.contains
+  if s == ``ModuleIdx then
+    return field?.all (· == 0)
   return rawStateField env i.numParams field? ci.type 0
 
 /-- The suffixes of the eliminators and no-confusion principles a structure's declaration generates. -/
