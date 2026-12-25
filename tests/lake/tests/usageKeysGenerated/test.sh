@@ -25,9 +25,10 @@ case_on() { [ -z "${CASES:-}" ] || [[ " $CASES " == *" $1 "* ]]; }
 
 failed=()
 ran=0
-# run_index CASE INDEX: the chunks of INDEX's cases, then their sum and the verdict
+# run_index CASE INDEX COVERAGE: the chunks of INDEX's cases, then their sum and the verdict; each class in COVERAGE
+# must count some case, else the run checked nothing of it
 run_index() {
-  local c=$1 idx=$2 start count t0 t1 out
+  local c=$1 idx=$2 need=$3 start count t0 t1 out
   echo "=== $c"
   ran=$((ran + 1))
   t0=$(date +%s)
@@ -39,7 +40,7 @@ run_index() {
     'GEN_START=$0 GEN_COUNT=$1 "$LAKE" env lean Matcher.lean > "work/$GEN_INDEX.$0.out" 2>&1; echo $? > "work/$GEN_INDEX.$0.rc"' \
     < "work/$idx.chunks"
   t1=$(date +%s)
-  out=$(awk -v idx="$idx" -v cases="$GEN_CASES" -v under="$GEN_RULE" -v secs=$((t1 - t0)) -v testcase="$c" '
+  out=$(awk -v idx="$idx" -v cases="$GEN_CASES" -v under="$GEN_RULE" -v secs=$((t1 - t0)) -v testcase="$c" -v need="$need" '
     FNR == 1 { file = FILENAME; sub(/\.out$/, ".rc", file); rc = ""; getline rc < file; close(file)
                if (rc != "0") { bad = bad " " FILENAME "(exit " rc ")" } }
     $1 == "cases" { n += $2 }
@@ -66,7 +67,7 @@ run_index() {
         if (r == under && cx[r] != 0) print "FAILURE: " testcase ": the rule under test (" r ") misses a change (counterexamples above)"
         if (r != under && r != "real" && cx[r] == 0) print "FAILURE: " testcase ": the planted rule " r " found no counterexample"
       }
-      split("returns drops reorders nothing-then-returns key.star key.other key.lit key.proj key.arrow stopped-queries truncated-queries", ks, " ")
+      split(need, ks, " ")
       for (i in ks) if (cov[ks[i]] + 0 == 0) print "FAILURE: " testcase ": UNKNOWN: no case covered " ks[i]
     }' work/"$idx".*.out)
   echo "$out"
@@ -79,8 +80,10 @@ run_index() {
   fi
 }
 
-case_on gen_simp && run_index gen_simp simp
-case_on gen_inst && run_index gen_inst inst
+all="returns drops reorders nothing-then-returns star-entry-returned key.other key.lit key.proj key.arrow stopped-queries truncated-queries"
+# a strict query keys a metavariable `other` (`getKeyArgs` with `isMatch`), so only unification queries hold a `*`
+case_on gen_simp && run_index gen_simp simp "$all"
+case_on gen_inst && run_index gen_inst inst "$all key.star"
 
 # a CASES list that names none of the cases has checked nothing
 if [ $ran = 0 ]; then

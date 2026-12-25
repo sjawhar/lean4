@@ -66,7 +66,8 @@ partial def generalize (e : Expr) (mvars : Array Expr) (k : Nat) (root := true) 
   | .app f a => return .app (← generalize f mvars k true) (← generalize a mvars k false)
   | e => return e
 
-/-- A term of more than 512 positions, past which the recorder keeps no node of a query. -/
+/-- A term of more than 512 positions, past which the recorder keeps no node of a query. A case that queries it also
+holds its own path, so that the walk computes a key at every position. -/
 def deepTerm : Expr := Id.run do
   let mut e := mkConst ``A
   for _ in [0:300] do e := mkApp2 (mkConst ``F) (mkApp (mkConst ``G) (mkConst ``B)) e
@@ -110,7 +111,8 @@ def keyClass : Key → String
   | .star => "key.star" | .other => "key.other" | .lit _ => "key.lit" | .proj .. => "key.proj"
   | .arrow => "key.arrow" | .const .. => "key.const" | .fvar .. => "key.fvar"
 
-/-- One case before the recorder's rows are read: the change, the query and the retrieval's results. -/
+/-- One case before the recorder's rows are read: the change, the query and the retrieval's results. `starHit`: one of
+the results holds an entry whose path has a `*`, which the walk reached through a `*` child of the trie. -/
 structure Case where
   i : Nat
   tree : UInt64
@@ -121,6 +123,7 @@ structure Case where
   op : String
   r0 : Array V
   r1 : Array V
+  starHit : Bool
 
 def genCase (seed : UInt64) (i : Nat) (isMatch : Bool) : MetaM Case := do
   let mvars ← mkMVars 3
@@ -129,9 +132,11 @@ def genCase (seed : UInt64) (i : Nat) (isMatch : Bool) : MetaM Case := do
     let n := 4 + (← rnd 14)
     let mut ents : Array (Expr × Nat) := #[]
     for j in [0:n] do ents := ents.push (← genExpr ((← rnd 4) + 1) mvars, j)
-    let q ← if (← rnd 50) == 0 then pure deepTerm else genExpr ((← rnd 4) + 1) qmvars
+    let deep := (← rnd 50) == 0
+    let q ← if deep then pure deepTerm else genExpr ((← rnd 4) + 1) qmvars
     -- entries derived from the query, so that it retrieves some
     for j in [0:(← rnd 3)] do ents := ents.push (← generalize q mvars 3, n + j)
+    if deep then ents := ents.push (q, n + 3)
     let op := #["add-derived", "add", "remove", "move", "payload"][← rnd 5]!
     let extra ← if op == "add-derived" then generalize q mvars 2 else genExpr ((← rnd 4) + 1) mvars
     return (ents, q, op, extra)).run (caseSeed seed i) |> pure
@@ -154,7 +159,8 @@ def genCase (seed : UInt64) (i : Nat) (isMatch : Bool) : MetaM Case := do
   let tree := usageTreeId (usageTreeTag `MatcherGen) i.toUInt64
   let r0 ← withUsageCommand 2 (if isMatch then d0.getMatchIn q tree else d0.getUnifyIn q tree)
   let r1 ← if isMatch then d1.getMatch q else d1.getUnify q
-  return { i, tree, isMatch, d0, d1, q, op, r0, r1 }
+  let starIds := (ents ++ ents1).filterMap fun e => if e.path.contains .star then some e.v.id else none
+  return { i, tree, isMatch, d0, d1, q, op, r0, r1, starHit := (r0 ++ r1).any (starIds.contains ·.id) }
 
 def classify (r0 r1 : Array V) : Array String := Id.run do
   let ids0 := r0.map (·.id)
@@ -165,6 +171,11 @@ def classify (r0 r1 : Array V) : Array String := Id.run do
   if ids0.any (!ids1.contains ·) then cs := cs.push "drops"
   if ids0 != ids1 && ids0.all ids1.contains && ids1.all ids0.contains then cs := cs.push "reorders"
   return cs
+
+/-- What a run's cases cover, each class a count of cases (`key.*`: of recorded query positions). `test.sh` requires
+each class the index can reach. -/
+def coverageClasses : Array String := #["returns", "drops", "reorders", "nothing-then-returns", "star-entry-returned",
+  "key.star", "key.other", "key.lit", "key.proj", "key.arrow", "stopped-queries", "truncated-queries"]
 
 def main : MetaM Unit := do
   let env (n d : String) : IO String := return (← IO.getEnv n).getD d
@@ -187,9 +198,7 @@ def main : MetaM Unit := do
   for r in rows do
     if r.1.size ≥ 3 && r.1[2]! == kind then byTree := byTree.insert r.1[1]! (r.1.extract 3 r.1.size, r.2)
   let mut cov : Std.HashMap String Nat := {}
-  for k in #["returns", "drops", "reorders", "nothing-then-returns", "key.star", "key.other", "key.lit", "key.proj",
-      "key.arrow", "stopped-queries", "truncated-queries"] do
-    cov := cov.insert k 0
+  for k in coverageClasses do cov := cov.insert k 0
   let mut cx : Std.HashMap String Nat := {}
   let mut shown : Std.HashMap String Nat := {}
   let mut refused := 0
@@ -203,6 +212,7 @@ def main : MetaM Unit := do
       | .error e => throwError "UNKNOWN: case {c.i}: the row does not decode: {e}"
     if encodeIndexKeys q != some (ws, ns) then roundtrip := roundtrip + 1
     for k in classify c.r0 c.r1 do cov := cov.modify k (· + 1)
+    if c.starHit then cov := cov.modify "star-entry-returned" (· + 1)
     for p in q do
       match p with
       | some (k, _) => cov := cov.modify (keyClass k) (· + 1)
@@ -228,9 +238,7 @@ def main : MetaM Unit := do
     IO.println s!"rule {name}{if name == under then " (under test)" else ""} counterexamples {cx.getD name 0}"
   IO.println s!"refused {refused}"
   IO.println s!"roundtrip-mismatches {roundtrip}"
-  IO.println ("coverage " ++ " ".intercalate (["returns", "drops", "reorders", "nothing-then-returns", "key.star",
-    "key.other", "key.lit", "key.proj", "key.arrow", "stopped-queries", "truncated-queries"].map
-    fun k => s!"{k}={cov.getD k 0}"))
+  IO.println ("coverage " ++ " ".intercalate (coverageClasses.toList.map fun k => s!"{k}={cov.getD k 0}"))
   IO.println s!"time-ms {(← IO.monoMsNow) - t0}"
 
 end MatcherGen
