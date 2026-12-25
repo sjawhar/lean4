@@ -36,9 +36,9 @@ def specOf (dir : FilePath) (contribSha : Sha256) (imports : Array Import) : Com
   toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
   contribDigests := ({} : NameMap Sha256).insert `A contribSha }
 
-/-- A toolchain at `root` that `Memo.admit` admits: a manifest that lists no file, and a `.verified` file (format 2)
-holding the manifest's stamp and the SHA-256 of its bytes, written after it (`Lean.Toolchain.admitVerifying` takes it
-as it is). -/
+/-- A toolchain at `root` that the one admission (`Lean.Toolchain.admitPinned`, `Admission.ofStart`) admits: a manifest
+that lists no file, and a `.verified` file (format 2) holding the manifest's stamp and the SHA-256 of its bytes,
+written after it (`admitPinned` takes it as it is). -/
 def admittedToolchain (root : FilePath) : IO Unit := do
   IO.FS.createDirAll (root / "lib" / "lean")
   let manifest := s!"{Lean.Toolchain.manifestHeader}\ngithash\t-\ndigest\t{"".pushn '0' 64}\n"
@@ -160,7 +160,7 @@ def expectRule (failures : IO.Ref (Array String)) (what rule : String) (setup : 
     (plant : Trace → Trace := id) (admitRoot : World → FilePath := (·.spec.toolchainRoot)) : IO Unit := do
   IO.FS.withTempDir fun dir => do
     let w ← setup dir
-    let adm ← w.store.memo.admit (admitRoot w) (dir / "verified")
+    let adm := Admission.ofStart (← Lean.Toolchain.admitPinned (admitRoot w) (dir / "verified"))
     let (v, d) ← decide adm w.spec w.store (plant := plant)
     let reason := match v with | .keep _ => "" | .compile r => s!" ({r.render})"
     check failures (ruleOf v == rule && d.rule.map (·.label) == (if rule == "keep" then none else some rule))
@@ -259,11 +259,13 @@ def main : IO UInt32 := do
     let bytes := w.trace.encode
     discard <| w.addEntry w.trace (traceBytes? := some (bytes.set! 4 3))
     return w
-  expectRule failures "an entry of version 2" "version" fun dir => do
+  -- An entry of another version than `entryVersion` (2): version 1, which a Lake before the build commit (PC14 r11)
+  -- wrote, is of an older namespace and refused
+  expectRule failures "an entry of version 1" "version" fun dir => do
     let w ← mkWorld dir
     let name ← w.addEntry w.trace
     let some e := (← w.store.readEntry name).toOption | throw <| IO.userError "entry"
-    let v2 := (canonicalJson e.toJson).replace "\"v\":1" "\"v\":2"
+    let v2 := (canonicalJson e.toJson).replace "\"v\":2" "\"v\":1"
     let name2 ← w.store.putBytes v2.toUTF8
     IO.FS.writeFile (w.store.idxPath (compileIdentity w.spec)) (canonicalJson (toJson #[name2]))
     return w

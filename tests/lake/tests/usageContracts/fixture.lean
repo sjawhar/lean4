@@ -1,9 +1,9 @@
 import Lean.Util.ToolchainDigest
 
 /-!
-`lean --run fixture.lean ROOT`: writes at `ROOT` a toolchain that `Lake.Usage.Memo.admit` admits: a manifest that lists
-no file, and its `.verified` file (format 2) holding the manifest's stamp and the SHA-256 of its bytes, written after
-it, so that `Lean.Toolchain.admitVerifying` takes it as it is.
+`lean --run fixture.lean ROOT`: writes at `ROOT` a toolchain that the one admission (`Lean.Toolchain.admitPinned`,
+`Lake.Usage.Admission.ofStart`) admits: a manifest that lists no file, and its `.verified` file (format 2) holding the
+manifest's stamp and the SHA-256 of its bytes, written after it, so that `admitPinned` takes it as it is.
 -/
 
 open System

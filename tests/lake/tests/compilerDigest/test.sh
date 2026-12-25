@@ -9,7 +9,7 @@
 # verification, and so is a copy of its build after the copy's configure runs again
 # with no build (as a fast-loop try with only tests does, or a developer's `cmake` rerun), which writes no file of the
 # toolchain whose bytes it keeps; the rerun runs on the copy and leaves the build directory's files alone, as other tests
-# read them meanwhile. On copies of a synthetic tree, the admission of a build (`Lean.Toolchain.admitVerifying`): a
+# read them meanwhile. On copies of a synthetic tree, the admission of a build (`Lean.Toolchain.admitPinned`): a
 # toolchain whose own `.verified` file cannot be written is verified into the fallback directory and admitted, admitted
 # again from that file, and not admitted once a listed file is edited in place with its size and modification time
 # kept; a writable one gets its own file and none in the fallback directory, and a manifest newer than its `.verified`
