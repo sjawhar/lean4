@@ -121,7 +121,8 @@ def selectorsOf : UInt8 → Array Selector
   | 19 | 22 => #[.privateConst]
   | 2 | 11 | 20 => #[.provider]
   | 30 | 31 => #[.ir]
-  | 3 | 4 | 5 | 6 | 7 | 8 => #[.loaded]
+  | 6 => #[.loaded, .ir]
+  | 3 | 4 | 5 | 7 | 8 => #[.loaded]
   | _ => #[.closure]
 
 /-- The questions of recorded read `r`. `exts` gives each persistent extension by name. -/
