@@ -74,11 +74,13 @@ extern "C" LEAN_EXPORT uint32 lean_internal_get_believer_trust_level(obj_arg) {
 }
 
 /* The handles of the last `lean_environment_module_idxs` call on this thread, with the names array they were built for.
-   Both are references, so the names array cannot be freed and another allocated at its address while it is cached: an
-   equal pointer is the same array, and an array that two holders share is never changed in place. Thread-local, not
-   one entry for the process: parallel elaboration reads one header from many threads, and a per-thread entry shares
-   nothing, so it has no data race and hands no object across threads; each thread builds a header's handles once.
-   Never freed at thread exit (one array per thread). */
+   The entry is keyed by the array's address, which is sound only because the entry holds a reference to that array:
+   it takes one when it caches the array (`lean_inc(names)`, below) and gives it back only when another array replaces
+   it (`lean_dec(g_module_idxs_names)`, below). So the cached array cannot be freed, and no other object can be
+   allocated at its address, while it is the key: an equal pointer is the same array, and an array that two holders
+   share is never changed in place. Thread-local, not one entry for the process: parallel elaboration reads one header
+   from many threads, and a per-thread entry shares nothing, so it has no data race and hands no object across threads;
+   each thread builds a header's handles once. Never freed at thread exit (one array per thread). */
 LEAN_THREAD_PTR(lean_object, g_module_idxs_names);
 LEAN_THREAD_PTR(lean_object, g_module_idxs);
 
