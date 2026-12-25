@@ -122,6 +122,39 @@ benv() {  # CMD...: CMD in the build environment
     ${KF_OFFLINE:+MACHCSL_KERNEL_FACTS_OFFLINE=1} "${BUILD_ENV[@]}" "$@"
 }
 
+running() {  # the lean processes running longer than 5 min, longest first: elapsed seconds and the source they compile
+  python3 - <<'PY'
+import os
+hz = os.sysconf('SC_CLK_TCK')
+up = float(open('/proc/uptime').read().split()[0])
+rows = []
+for p in os.listdir('/proc'):
+    if not p.isdigit():
+        continue
+    try:
+        args = open(f'/proc/{p}/cmdline', 'rb').read().split(b'\0')
+        start = int(open(f'/proc/{p}/stat').read().rsplit(')', 1)[1].split()[19]) / hz
+    except OSError:
+        continue
+    if not args or os.path.basename(args[0].decode(errors='replace')) != 'lean':
+        continue
+    srcs = [a.decode(errors='replace') for a in args if a.endswith(b'.lean')]
+    if srcs and up - start > 300:
+        rows.append((int(up - start), srcs[-1]))
+for secs, src in sorted(rows, reverse=True)[:12]:
+    print(f'  running {secs}s {src}')
+PY
+}
+
+partial() {  # NAME DIR: on SIGTERM (the deadline, or a delete), the build log's tail and the running processes
+  stamp "$1: terminated; uploading the partial log"
+  mkdir -p "$2/partial"
+  [ -f "$2/build.log" ] && tail -n 400 "$2/build.log" > "$2/partial/build-tail.log"
+  running > "$2/partial/running.txt" 2>&1
+  date -u +%FT%TZ > "$2/partial/terminated-at.txt"
+  publish "$1/partial"
+  exit 143
+}
 phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its outputs, records and log
   local name=$1 side=$2 dir=$OUT/$1 code start found
   mkdir -p "$dir"
@@ -164,13 +197,18 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
   stamp "$name: build of ${TARGETS[*]} (LEAN_CC=${LEAN_CC:-none}, ${BUILD_ENV[*]})"
   (cd "$TREE" && DECISIONS=$dir/decisions.jsonl benv bash tools/lb.sh "${TARGETS[@]}" -v) > "$dir/build.log" 2>&1 &
   local pid=$! tick=0
-  # the pod's log shows the build's progress (Lake's last [done/total]) every 2 min: the build log itself goes up at the end
+  trap 'partial "$name" "$dir"' TERM
+  # the pod's log shows the build's progress (Lake's last [done/total]) every 2 min, and each lean process running for
+  # more than 5 min: the build log itself goes up at the end, or its tail when the pod is terminated
   while kill -0 "$pid" 2> /dev/null; do
     sleep 1
     tick=$((tick + 1))
-    [ $((tick % 120)) -eq 0 ] &&
+    if [ $((tick % 120)) -eq 0 ]; then
       echo "$(date -u +%FT%TZ) $name: $(tail -c 65536 "$dir/build.log" | grep -aoE '\[[0-9]+/[0-9]+\]' | tail -n 1)"
+      running
+    fi
   done
+  trap - TERM
   wait "$pid"
   code=$?
   stamp "$name: build exit $code"
@@ -205,7 +243,9 @@ PY
   return "$code"
 }
 
-phases=(base:base head:head)
+read -r -a WANTED <<< "$(input phases | python3 -c 'import json, sys; print(" ".join(json.load(sys.stdin)))')"
+phases=()
+for p in base head; do [[ " ${WANTED[*]} " == *" $p "* ]] && phases+=("$p:$p"); done
 [ "$(input aa)" = true ] && phases+=(head-aa:head)
 for p in "${phases[@]}"; do
   phase "${p%%:*}" "${p#*:}" || { failed=1; echo "${p%%:*}: failed"; }
@@ -215,8 +255,11 @@ aa_args=()
 [ -f "$OUT/head-aa/outputs.json" ] && aa_args=(--aa "$OUT/head-aa/outputs.json")
 rec_args=()
 for p in "${phases[@]}"; do rec_args+=(--records "${p%%:*}=$OUT/${p%%:*}/records.tar.zst"); done
-python3 "$S/truth.py" truth --base "$OUT/base/outputs.json" --head "$OUT/head/outputs.json" "${aa_args[@]}" \
-  "${rec_args[@]}" --tsv "$OUT/truth.tsv" --summary "$OUT/truth-summary.json" || failed=1
+# the truth compares base and head: a capture of one side has none
+if [ -f "$OUT/base/outputs.json" ] && [ -f "$OUT/head/outputs.json" ]; then
+  python3 "$S/truth.py" truth --base "$OUT/base/outputs.json" --head "$OUT/head/outputs.json" "${aa_args[@]}" \
+    "${rec_args[@]}" --tsv "$OUT/truth.tsv" --summary "$OUT/truth-summary.json" || failed=1
+fi
 python3 - "$OUT" <<'PY' || failed=1
 import json, os, sys
 out = sys.argv[1]
@@ -227,13 +270,14 @@ summary = {'inputs': inputs, 'machine': json.load(open(f'{out}/machine.json')),
 for p in ('base', 'head', 'head-aa'):
     if os.path.exists(f'{out}/{p}/result.json'):
         summary['phases'][p] = json.load(open(f'{out}/{p}/result.json'))
-summary['truth'] = json.load(open(f'{out}/truth-summary.json'))
+summary['truth'] = (json.load(open(f'{out}/truth-summary.json')) if os.path.exists(f'{out}/truth-summary.json')
+                    else 'none: a capture of ' + ', '.join(inputs['phases']))
 unknown = [p for p, r in summary['phases'].items() if isinstance(r['records'], str)]
 failed = [p for p, r in summary['phases'].items() if r['status'] != 'ok']
 # every module of a capture's build must be a fresh compile: a keep makes its outputs no truth
 kept = [p for p, r in summary['phases'].items() if isinstance(r['decisions'], dict) and r['decisions']['keep']]
 summary['status'] = 'failed' if failed or unknown or kept or set(summary['phases']) != set(
-    ['base', 'head'] + (['head-aa'] if inputs['aa'] else [])) else 'ok'
+    inputs['phases'] + (['head-aa'] if inputs['aa'] else [])) else 'ok'
 summary['failed_phases'], summary['records_unknown'], summary['phases_with_keeps'] = failed, unknown, kept
 json.dump(summary, open(f'{out}/summary.json', 'w'), indent=1, sort_keys=True)
 print('status', summary['status'], 'failed', failed, 'records unknown', unknown, 'phases with keeps', kept)
