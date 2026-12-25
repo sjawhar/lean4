@@ -78,7 +78,7 @@ where go (isMeta isPublic : Bool) (decl : Decl pu) : StateT NameSet CompilerM Un
       modify (·.insert ref)
       let env ← getEnv
       if isMeta && isPublic then
-        if let some modIdx := env.getModuleIdxFor? ref then
+        if let some modIdx := env.getModuleHandleFor? ref then
           if isMarkedMeta env ref then
             if !(env.header.importOf modIdx).isExported then
               throwError "Invalid public `meta` definition `{.ofConstName origDecl.name}`, \
@@ -93,7 +93,7 @@ where go (isMeta isPublic : Bool) (decl : Decl pu) : StateT NameSet CompilerM Un
       let relaxedCheck := compiler.relaxedMetaCheck.get (← getOptions) && !env.isImportedConst ref
       let irPhases := getIRPhases env ref
       if !relaxedCheck && irPhases == .runtime && isMeta then
-        if let some modIdx := env.getModuleIdxFor? ref then
+        if let some modIdx := env.getModuleHandleFor? ref then
           -- We use `public` here as a conservative default (and most common case) as necessary
           -- visibility is only clear at the end of the file.
           throwError "Invalid `meta` definition `{.ofConstName origDecl.name}`, \
@@ -103,7 +103,7 @@ where go (isMeta isPublic : Bool) (decl : Decl pu) : StateT NameSet CompilerM Un
           throwError "Invalid `meta` definition `{.ofConstName origDecl.name}`, \
         `{.ofConstName ref}` not marked `meta`"
       if !relaxedCheck && irPhases == .comptime && !isMeta then
-        if let some modIdx := env.getModuleIdxFor? ref then
+        if let some modIdx := env.getModuleHandleFor? ref then
           if !isMarkedMeta env ref then
             throwError "Invalid definition `{.ofConstName origDecl.name}`, may not access \
               declaration `{.ofConstName ref}` imported as `meta`; consider adding \
@@ -147,7 +147,7 @@ where go (origDecl decl : Decl .pure) : StateT NameSet CompilerM Unit := do
         -- check transitively through local decls
         if isPrivateName localDecl.name && (← localDecl.isTemplateLike) then
           go origDecl localDecl
-      else if let some modIdx := (← getEnv).getModuleIdxFor? ref then
+      else if let some modIdx := (← getEnv).getModuleHandleFor? ref then
         if !((← getEnv).header.importOf modIdx).isExported then
           if !(← compiler.inLeanIR.getM) then
             throwError "Cannot compile inline/specializing declaration `{.ofConstName origDecl.name}` as \

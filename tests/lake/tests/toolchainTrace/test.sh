@@ -138,6 +138,14 @@ lib() {
   printf 'def %s.a : Nat := 1\n' "$2" > "work/$1/$2/A.lean"
   printf 'import %s.A\n\ndef %s.b : Nat := %s.a + 1\n' "$2" "$2" "$2" > "work/$1/$2/B.lean"
 }
+# withroot DIR NAME: library NAME of work/DIR gets its root module NAME (importing NAME.A and NAME.B) and takes it among
+# its modules (`NAME.*`): an importer in another library loads NAME's whole shared library as a plugin, as upstream Lake
+# does (D22), and a plugin's initializer is its root's (`LeanLib.isPlugin`)
+withroot() {
+  printf 'import %s.A\nimport %s.B\n' "$2" "$2" > "work/$1/$2.lean"
+  sed -i "s/globs = \[\"$2\.+\"\]/globs = [\"$2.*\"]/" "work/$1/lakefile.toml"
+  grep -q "globs = \[\"$2\.\*\"\]" "work/$1/lakefile.toml" || { echo "FAILURE: withroot did not set $2's globs"; exit 1; }
+}
 # ids DIR: the C compiler's and the linker's identities in the trace files of workspace DIR, as (caption, hash) lines
 ids() {
   python3 - "$1" <<'EOF'
@@ -163,6 +171,7 @@ EOF
 # (`precompileModules` and `lean_exe`)
 EXE='\n[[lean_exe]]\nname = "tnexe"\nroot = "TnMain"\n'
 lib nws Tn "$EXE"
+withroot nws Tn
 printf 'import Tn.B\n\ndef main : IO Unit := IO.println Tn.b\n' > work/nws/TnMain.lean
 cd work/nws
 # out NAME CMD...: runs CMD with its output in NAME.out, prints that output, and returns CMD's status
@@ -189,6 +198,7 @@ no_match_pat 'always built' native1.out
 # probe's temporary and working-directory paths differ in the driver's `-###` output, which Lake normalizes
 cd "$TEST_DIR"
 lib nws2 Tn "$EXE" nws
+withroot nws2 Tn
 cp work/nws/TnMain.lean work/nws2/
 (cd work/nws2 && env -u LEAN_CC -u LEAN_AR TMPDIR="$TEST_DIR/work/tmp2" "$TC/bin/lake" build -v Tn Tn:static tnexe) \
   > work/nws2.out 2>&1 || { cat work/nws2.out; echo "FAILURE: the copy's build failed"; exit 1; }
@@ -424,24 +434,23 @@ match_pat 'Built Th\.A:dynlib' ldafter.out
 
 # leanswap: the compiler replaced after Th.A compiled, before Th.C compiles
 keep bin/lean
-edit A leanswap
+# (Th.H edited, so that it compiles and holds; a comment in Th.A alone leaves Th.H's inputs as they were)
+edit H leanswap
 hstart leanswap h
 swap bin/lean 'bytes after the program'
 hfail leanswap h "bin/lean"
 putback bin/lean
 hbuild leanafter
-match_pat 'Built Th\.A' leanafter.out
 match_pat 'Built Th\.H' leanafter.out
-match_pat 'Built Th\.C' leanafter.out
 
 # consistent: a Lake file and its manifest line replaced, the toolchain verified again, during the build
-edit A consistent
+edit H consistent
 hstart consistent h
 python3 "$SETFILE" "$TC" lib/lean/Lake/ReadProbe.olean "read by compile-time code, third"
 "$TC/bin/lean" --verify-toolchain
 hfail consistent h "compiler-digest.manifest"
 hbuild consistentafter
-match_pat 'Built Th\.A' consistentafter.out
+match_pat 'Built Th\.H' consistentafter.out
 
 # inplace: the linker written in place (same inode) after the build started and before the link
 edit A inplace
@@ -482,6 +491,7 @@ rm "$TC/bin/clang-helper"
 # checkpoint: held at Th.H until the build's first checkpoint (60 s) commits Th.A, then a header replaced
 keep include/lean/lean.h
 edit A checkpoint
+edit H checkpoint
 hstart checkpoint h
 hid=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["commit"]["build"])' .lake/build/lib/lean/Th/A.trace)
 for _ in $(seq 1 1500); do [ -s "$LAKE_CACHE_DIR/builds/$hid" ] && break; sleep 0.1; done

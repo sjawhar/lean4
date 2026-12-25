@@ -25,6 +25,16 @@ test_exp -x "$W/tc/bin/lake"
 test_cmd "$W/tc/bin/lake" --version
 own_toolchain "$W/own"
 test_exp -x "$W/own/bin/lake"
+# A toolchain module's files in each copy resolve inside the copy, as the decision requires of a toolchain module's
+# record and import files (`Lake.Usage.checkClosure`): copies, not links into the shared toolchain
+for tc in "$W/tc" "$W/own"; do
+  test_exp -f "$tc/lib/lean/Init/Prelude.olean"
+  test_exp ! -L "$tc/lib/lean/Init/Prelude.olean"
+  case $(realpath "$tc/lib/lean/Init/Prelude.olean") in
+    "$(realpath "$tc")"/*) ;;
+    *) echo "FAILURE: $tc/lib/lean/Init/Prelude.olean resolves outside $tc"; exit 1 ;;
+  esac
+done
 # A build with the toolchain `toolchain` made verifies it into a `.verified` file of its own, not the shared one (by a
 # link of it or of a directory above it), and admits it again when it writes its store entries: the compile's entry is
 # there

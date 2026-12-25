@@ -225,7 +225,7 @@ def registerTagAttribute (name : Name) (descr : String)
       Attribute.Builtin.ensureNoArgs stx
       unless kind == AttributeKind.global do throwAttrMustBeGlobal name kind
       let env ← getEnv
-      unless (env.getModuleIdxFor? decl).isNone do
+      unless (env.getModuleHandleFor? decl).isNone do
         throwAttrDeclInImportedModule name decl
       unless ext.toEnvExtension.asyncMayModify env decl do
         throwAttrNotInAsyncCtx name decl env.asyncPrefix?
@@ -240,7 +240,7 @@ namespace TagAttribute
 /-- Sets the attribute (without running `validate`) -/
 def setTag  [Monad m] [MonadError m] [MonadEnv m] (attr : TagAttribute) (decl : Name) : m Unit := do
   let env ← getEnv
-  unless (env.getModuleIdxFor? decl).isNone do
+  unless (env.getModuleHandleFor? decl).isNone do
     throwAttrDeclInImportedModule attr.attr.name decl
   unless attr.ext.toEnvExtension.asyncMayModify env decl do
     throwAttrNotInAsyncCtx attr.attr.name decl env.asyncPrefix?
@@ -249,7 +249,7 @@ def setTag  [Monad m] [MonadError m] [MonadEnv m] (attr : TagAttribute) (decl : 
 @[noinline]
 def hasTag (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
   if attr.ext.refused then EnvExtension.refuseDescriptor attr.ext.name false else
-  match env.getModuleIdxFor? decl with
+  match env.getModuleHandleFor? decl with
   | some modIdx =>
     -- usage selector: loaded; class: exact
     noteUsageDecl attr.ext.name decl <|
@@ -328,7 +328,7 @@ def registerParametricAttributeForExt (impl : ParametricAttributeImpl α)
     add   := fun decl stx kind => do
       unless kind == AttributeKind.global do throwAttrMustBeGlobal impl.name kind
       let env ← getEnv
-      unless (env.getModuleIdxFor? decl).isNone do
+      unless (env.getModuleHandleFor? decl).isNone do
         throwAttrDeclInImportedModule impl.name decl
       let val ← impl.getParam decl stx
       modifyEnv (ext.addEntry (asyncDecl := decl) (log := .decl decl) · (decl, val))
@@ -348,7 +348,7 @@ def getParamFromExt? [Inhabited α]
     (ext : PersistentEnvExtension (Name × α) (Name × α) (List Name × NameMap α))
     (preserveOrder : Bool) (env : Environment) (decl : Name) : Option α :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name none else
-  match env.getModuleIdxFor? decl with
+  match env.getModuleHandleFor? decl with
   | some modIdx =>
     -- usage selector: loaded; class: exact
     let entry? := noteUsageDecl ext.name decl <| if preserveOrder then
@@ -366,7 +366,7 @@ def getParam? [Inhabited α] (attr : ParametricAttribute α) (env : Environment)
 
 def setParamFromExt
   (ext : PersistentEnvExtension (Name × α) (Name × α) (List Name × NameMap α)) (attr : AttributeImpl) (env : Environment) (decl : Name) (param : α) : Except String Environment :=
-  if (env.getModuleIdxFor? decl).isSome then
+  if (env.getModuleHandleFor? decl).isSome then
     Except.error (s!"Failed to add parametric attribute `[{attr.name}]` to `{decl}`: Declaration is in an imported module")
   else if ((ext.getState env).2.find? decl).isSome then
     Except.error (s!"Failed to add parametric attribute `[{attr.name}]` to `{decl}`: Attribute has already been set")
@@ -426,7 +426,7 @@ def registerEnumAttributes (attrDescrs : List (Name × String × α))
       Attribute.Builtin.ensureNoArgs stx
       unless kind == AttributeKind.global do throwAttrMustBeGlobal name kind
       let env ← getEnv
-      unless (env.getModuleIdxFor? decl).isNone do
+      unless (env.getModuleHandleFor? decl).isNone do
         throwAttrDeclInImportedModule name decl
       validate decl val
       modifyEnv fun env => ext.addEntry (asyncDecl := decl) env (decl, val)
@@ -441,7 +441,7 @@ namespace EnumAttributes
 @[noinline]
 def getValue [Inhabited α] (attr : EnumAttributes α) (env : Environment) (decl : Name) : Option α :=
   if attr.ext.refused then EnvExtension.refuseDescriptor attr.ext.name none else
-  match env.getModuleIdxFor? decl with
+  match env.getModuleHandleFor? decl with
   | some modIdx =>
     -- usage selector: loaded; class: exact
     match noteUsageDecl attr.ext.name decl <|
@@ -453,7 +453,7 @@ def getValue [Inhabited α] (attr : EnumAttributes α) (env : Environment) (decl
 
 def setValue (attrs : EnumAttributes α) (env : Environment) (decl : Name) (val : α) : Except String Environment := do
   let pfx := s!"Internal error calling `{attrs.ext.name}.setValue` for `{decl}`"
-  if (env.getModuleIdxFor? decl).isSome then
+  if (env.getModuleHandleFor? decl).isSome then
     throw s!"{pfx}: Declaration is in an imported module"
   unless attrs.ext.toEnvExtension.asyncMayModify env decl do
     throw s!"{pfx}: Declaration is not from this async context `{env.asyncPrefix?}`"

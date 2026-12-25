@@ -256,7 +256,7 @@ open Lean
 
 #eval show CoreM Unit from do
   let env ← getEnv
-  let some i := env.getModuleIdx? \`T.M | throwError "no T.M"
+  let some i := env.getModuleHandle? \`T.M | throwError "no T.M"
   $rd
 EOF
 }
@@ -285,7 +285,7 @@ open Lean
 
 #eval show CoreM Unit from do
   let env ← getEnv
-  let some i := env.getModuleIdx? `T.M1 | throwError "no T.M1"
+  let some i := env.getModuleHandle? `T.M1 | throwError "no T.M1"
   IO.println s!"value={T.ext.getModuleEntries env i};"
 EOF
 }
@@ -461,7 +461,7 @@ opaque readEnv (u : Unit) : Option Environment
 
 /-- The number of extension entries of module `T.M`, through the recording reader. -/
 def countM (env : Environment) : Nat :=
-  match env.getModuleIdx? `T.M with
+  match env.getModuleHandle? `T.M with
   | some i => (env.header.moduleData[i.toNat]!).entries.foldl (fun n e => n + e.2.size) 0
   | none => 0
 
@@ -507,7 +507,7 @@ initialize doneRef : IO.Ref Bool ← IO.mkRef false
 
 /-- The number of extension entries of module `T.M`, through the recording reader. -/
 def countM (env : Environment) : Nat :=
-  match env.getModuleIdx? `T.M with
+  match env.getModuleHandle? `T.M with
   | some i => (env.header.moduleData[i.toNat]!).entries.foldl (fun n e => n + e.2.size) 0
   | none => 0
 
@@ -547,7 +547,7 @@ import T.K2
 open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
-  let some i := env.getModuleIdx? `T.K2 | throwError "no T.K2"
+  let some i := env.getModuleHandle? `T.K2 | throwError "no T.K2"
   let es := T.kExt.findModuleEntries env i `T.kdecl T.key
   IO.println s!"kdecl entries: {es.size}"
   T.envRef.set (some env)
@@ -591,7 +591,7 @@ import T.M
 open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
-  let some i := env.getModuleIdx? \`T.M | throwError "no T.M"
+  let some i := env.getModuleHandle? \`T.M | throwError "no T.M"
   let es := PersistentEnvExtension.findModuleEntries T.kExt env i \`T.m1 id
   IO.println s!"entries keyed T.m1: {es.size}"$all
 EOF

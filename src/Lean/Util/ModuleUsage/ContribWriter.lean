@@ -44,7 +44,7 @@ private builtin_initialize contribDigestExt : PersistentEnvExtension Digest Dige
 
 /-- Imported module `i`'s `moduleDigest` in the view the current module loaded it at, from its `.olean`; `none` if it
 carries none. -/
-private def importedModuleDigest? (env : Environment) (i : ModuleIdx) : Option Digest :=
+private def importedModuleDigest? (env : Environment) (i : ModuleHandle) : Option Digest :=
   (contribDigestExt.getModuleEntriesRaw env i)[0]?
 
 /-- The `const` items of the name `n` that a module provides, given its digests by node name (`digestAt`) and its

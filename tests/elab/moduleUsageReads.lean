@@ -35,16 +35,43 @@ def Rec.answer? (r : Rec) (k : QKind) (names : Array Name) (f? : Option Field :=
 /-- Whether a recorded answer is the unvouched marker: it never holds, so the module is never kept. -/
 def Rec.unvouched (r : Rec) : Bool := r.trace.questions.any (·.2 == unvouchedDigest)
 
+/-- The files of module `m` under `root` that exist, as `importArts` names them: the `.olean` parts, then the IR parts if
+it has any (`ImportArtifacts.toArrays`). -/
+def artsUnder (root : System.FilePath) (m : Name) : IO (Array (Array System.FilePath)) := do
+  let present (ext : String) : IO (Option System.FilePath) := do
+    let p := modToFilePath root m ext
+    return if ← p.pathExists then some p else none
+  let data := #[← present "olean", ← present "olean.server", ← present "olean.private"].filterMap id
+  let ir := #[← present "ir.sig", ← present "ir"].filterMap id
+  return if ir.isEmpty then #[data] else #[data, ir]
+
 /-- Lake's self-check of the compile (D8): every recorded answer equals the one computed from the closure's
-contribution records (the workspace's in `dir`, the toolchain's beside its `.olean` files). -/
+contribution records (the workspace's in `dir`, the toolchain's beside its `.olean` files). The closure is handed as a
+build hands it: an `importArts` entry with its origin for every module the compile loads (`importArtsComplete`), found
+by walking the records' imports. -/
 def Rec.clean (r : Rec) (label : String) : IO Unit := do
   let lib ← getLibDir (← getBuildDir)
-  let contrib : Lake.Usage.ContribSource := fun m => do
+  let recordOf (m : Name) : IO (System.FilePath × Bool) := do
     let here := modToFilePath r.dir m "qcontrib"
-    let path := if (← here.pathExists) then here else modToFilePath lib m "qcontrib"
+    return if (← here.pathExists) then (here, true) else (modToFilePath lib m "qcontrib", false)
+  let contrib : Lake.Usage.ContribSource := fun m => do
+    let (path, _) ← recordOf m
     let bytes ← IO.FS.readBinFile path
     return { contrib := ← IO.ofExcept (Contrib.decode? bytes), sha256 := Lake.sha256Bytes bytes, path }
-  let closure ← Lake.Usage.Closure.ofSetup { name := r.trace.module } contrib r.imports false
+  let mut importArts : NameMap ImportArtifacts := {}
+  let mut todo := r.imports.map (·.module)
+  while h : todo.size > 0 do
+    let m := todo[todo.size - 1]
+    todo := todo.pop
+    if importArts.contains m then continue
+    let (path, workspace) ← recordOf m
+    let c ← IO.ofExcept (Contrib.decode? (← IO.FS.readBinFile path))
+    let arts ← artsUnder (if workspace then r.dir else lib) m
+    importArts := importArts.insert m
+      {toArrays := arts, contrib? := some path, origin? := some (if workspace then .workspace else .toolchain)}
+    todo := todo ++ c.imports.map (·.module)
+  let closure ← Lake.Usage.Closure.ofSetup
+    { name := r.trace.module, importArts, importArtsComplete := true } contrib r.imports false
   let answerer ← Lake.Usage.Answerer.ofClosure closure Lean.githash (← Lake.Usage.Memo.new) fun _ => none
   let s ← Lake.Usage.SelfCheck.compare r.trace answerer
   require (s.checked > 0) s!"{label}: the self-check compared nothing"
@@ -303,8 +330,13 @@ def noCoarse (r : Rec) : IO Unit := do
   let _ ← compile dir "Trivial" "import Lean\n"
   let trivial ← compile dir "B" "import Trivial\n"
   require (!trivial.asks .allConsts) "trivial importer allConsts"
-  for k in [QKind.entry, .header, .scope, .inst] do
+  for k in [QKind.header, .scope, .inst] do
     require (!trivial.asks k) s!"trivial importer asks {repr k}"
+  -- Its one `entry` question: elaborating the end of input asks whether the command elaborator it runs
+  -- (`elabEoi`) is tagged incremental (`incrementalAttr`), measured at af325a0c (probe 234c042b).
+  for (q, _) in trivial.trace.questions do
+    if q.kind == .entry then
+      require (q.names == #[`Lean.Elab.incrementalAttr, `Lean.Elab.Command.elabEoi]) s!"trivial importer asks {q}"
   -- Elaborating the end of input reads the command elaborator, macro and deprecated-syntax tables, and the linters
   -- it runs read the linter sets and the missing-docs table; loading the imports reads every module's `[init]` entries,
   -- which pick the initializers that run, and the imported entries of each extension whose import callback is not
@@ -313,17 +345,28 @@ def noCoarse (r : Rec) : IO Unit := do
   let eoiStates := [`Lean.Elab.Command.commandElabAttribute, `Lean.Elab.macroAttribute,
     `Lean.Elab.deprecatedSyntaxExt, `Lean.Linter.linterSetsExt, `Lean.Linter.MissingDocs.missingDocsExt,
     `Lean.regularInitAttr]
+  -- This process also loaded Lake's shared library (`moduleUsageReads.lean.init.sh`), whose extensions the compiles,
+  -- plain `lean` processes, never register: they are left out.
   let importStates := (← persistentEnvExtensionsRef.get).filterMap fun e =>
-    if e.usagePolicy.pureImport != some true && e.usagePolicy.moduleEntries then some e.name else none
+    if e.usagePolicy.pureImport != some true && e.usagePolicy.moduleEntries && !(`Lake).isPrefixOf e.name then
+      some e.name else none
   require (!importStates.isEmpty) "no extension is recorded at import"
   for (q, _) in trivial.trace.questions do
     if q.kind == .whole then
       require ((eoiStates ++ importStates.toList).contains q.names[0]!) s!"trivial importer reads state {q.names[0]!}"
   for n in importStates do
     require (trivial.asks .whole #[n]) s!"the import does not record the import callback of {n}"
+  -- The imported-module deprecation check reads each direct import's entries (Trivial's and the implicit Init's); the
+  -- interpreter, resolving whether each declaration it calls has native code, reads that declaration's module's package
+  -- (`getSymbolStem`, ModPkgExt.lean:81-86, from `lookup_symbol`, ir_interpreter.cpp:899-917), so a module whose code
+  -- the end of input runs is asked its package.
+  let modPkgExt := mkPrivateNameCore `Lean.Compiler.ModPkgExt `Lean.modPkgExt
+  let directDeprecation := [#[`Lean.deprecatedModuleExt, `Trivial], #[`Lean.deprecatedModuleExt, `Init]]
   let modReads := trivial.trace.questions.filter (·.1.kind == .modEntries) |>.map (·.1.names)
-  require (modReads.all (· == #[`Lean.deprecatedModuleExt, `Trivial]) && !modReads.isEmpty)
-    s!"only the imported-module deprecation check reads trivial imported data: {modReads}"
+  require (modReads.contains #[`Lean.deprecatedModuleExt, `Trivial])
+    s!"the imported-module deprecation check does not read Trivial's entries: {modReads}"
+  require (modReads.all fun ns => directDeprecation.contains ns || ns[0]! == modPkgExt)
+    s!"a trivial importer reads imported data other than the deprecation check's and modules' packages: {modReads}"
   trivial.clean "trivial importer"
 
   -- K1: two cache hits by computed name ask one kernel-data question, not a term use.
@@ -357,7 +400,7 @@ def noCoarse (r : Rec) : IO Unit := do
 
   let headers ← compile dir "B" <| importer r##"run_cmd do
   let env ← getEnv
-  let some i := env.getModuleIdx? `A | throwError "missing A module"
+  let some i := env.getModuleHandle? `A | throwError "missing A module"
   let data := env.header.moduleData[i.toNat]!
   unless data.constNames.contains `f do throwError "missing f in A's header"
 "##
@@ -401,7 +444,7 @@ def noCoarse (r : Rec) : IO Unit := do
   -- K5: loaded module entries ask `modEntries` of the provider.
   let byModule ← compile dir "B" <| importer r##"run_cmd do
   let env ← getEnv
-  let some i := env.getModuleIdx? `A | throwError "missing A module"
+  let some i := env.getModuleHandle? `A | throwError "missing A module"
   unless stateExt.getModuleEntries env i == #[11] do throwError "wrong module entries"
   let matchers := Meta.Match.Extension.extension.getModuleEntries env i
   unless matchers.any (·.name == `matcher.match_1) do
@@ -475,7 +518,7 @@ run_cmd do
     unless r.asks .whole #[ext] do unrecorded := unrecorded.push s!"K6 {label} callback input: no whole question"
     let _ ← compile dir "C" s!"import B\nopen Lean\nrun_cmd do
   let env ← getEnv
-  let some i := env.getModuleIdx? `B | throwError \"missing B module\"
+  let some i := env.getModuleHandle? `B | throwError \"missing B module\"
   unless {exported} do
     throwError \"wrong callback result exported by B\"
 "
@@ -502,7 +545,7 @@ run_cmd do
 open Lean
 run_cmd do
   let env ← getEnv
-  let some b := env.getModuleIdx? `B | throwError "missing B module"
+  let some b := env.getModuleHandle? `B | throwError "missing B module"
   unless callbackExt.getModuleEntries env b == #[13] do
     throwError "wrong automatic summary owned by B"
 "##
@@ -522,7 +565,7 @@ run_cmd do
 open Lean
 run_cmd do
   let env ← getEnv
-  let some b := env.getModuleIdx? `B | throwError "missing B module"
+  let some b := env.getModuleHandle? `B | throwError "missing B module"
   let #[value] := delayedExt.getModuleEntries env b | throwError "expected B's single thunk"
   unless value.get == 19 do throwError "wrong deserialized thunk value"
 "##
@@ -545,7 +588,7 @@ run_cmd Elab.Command.liftTermElabM do
   -- A's entry is deserialized data, not a call to a definition that recreates it in B.
   let withReference ← compile dir "B" <| importer r##"run_cmd do
   let env ← getEnv
-  let some i := env.getModuleIdx? `A | throwError "missing A module"
+  let some i := env.getModuleHandle? `A | throwError "missing A module"
   let #[p] := payloadExt.getModuleEntries env i | throwError "wrong payload count"
   let independent ← makePayload
   unless p.string == independent.string && p.name == independent.name &&
@@ -573,7 +616,7 @@ run_cmd Elab.Command.liftTermElabM do
       "run_cmd do\n  unless (payloadExt.getState (← getEnv)).size == 1 do throwError \"wrong payload state\"\n",
       "run_cmd do\n  let state := payloadExt.toEnvExtension.getState (← getEnv)\n  unless state.importedEntriesRaw.any (fun es => !es.isEmpty) do throwError \"missing wrapper entries\"\n",
       "run_cmd modifyEnv fun env => refScopeExt.activateScoped env `ReferenceScope\n",
-      "run_cmd do\n  let env ← getEnv\n  let some i := env.getModuleIdx? `A | throwError \"missing A\"\n  unless !env.header.moduleData[i.toNat]!.entries.isEmpty do throwError \"missing module entries\"\n"] do
+      "run_cmd do\n  let env ← getEnv\n  let some i := env.getModuleHandle? `A | throwError \"missing A\"\n  unless !env.header.moduleData[i.toNat]!.entries.isEmpty do throwError \"missing module entries\"\n"] do
     let r ← compile dir "B" <| importer body
     require r.unvouched "selected reference-bearing observation gives an unvouched answer"
   let plain ← compile dir "B" <| importer

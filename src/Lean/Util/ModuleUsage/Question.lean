@@ -111,7 +111,7 @@ def View.label : View → String
 /-- The accessor a read went through (R6), which chooses each contributor's view: `publicConst`, a constant lookup
 while exporting (the public base, modules whose effective import is exported, through their exported view);
 `privateConst`, one while not exporting (the private base, every module through its loaded view); `provider`, which
-module provides a name (`getModuleIdxFor?`, loaded view); `loaded`, the extension arrays and states built from each
+module provides a name (`getModuleHandleFor?`, loaded view); `loaded`, the extension arrays and states built from each
 module's loaded data (`getModuleEntriesRaw`); `ir`, the IR arrays (`getModuleIREntriesRaw`, initializers). `closure`
 marks the kinds answered from the closure itself (C1 rows 19 to 24), which read no contributor's rows. -/
 inductive Selector where

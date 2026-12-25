@@ -27,7 +27,7 @@ import Init.Data.Slice
 import Init.Data.String.TakeDrop
 import Init.Data.Range.Polymorphic.Iterators
 import Init.While
--- public: `getModuleIdxFor?` may be inlined at its callers
+-- public: `getModuleHandleFor?` may be inlined at its callers
 public import Lean.Util.UsedByChecks
 import all Lean.ConstTrie  -- for the module indices of the imported-constants views
 
@@ -88,68 +88,93 @@ opaque EnvExtensionStateSpec : (α : Type) × Inhabited α := ⟨Unit, ⟨()⟩�
 instance : Inhabited EnvExtensionState := EnvExtensionStateSpec.snd
 
 /--
+An imported module's position in the import order, as a number: r25's API, which library code uses as a `Nat`. Each
+function that returns one records its question (`getModuleIdx?`, `getModuleIdxFor?`: the module's position;
+`const2ModIdx`: the closure's module list), and each that takes one records the closure's module list, which decides
+the module at each position (`ModuleRef`). Core code uses `ModuleHandle`.
+-/
+@[expose] def ModuleIdx := Nat
+  deriving BEq, ToString, Hashable
+
+abbrev ModuleIdx.toNat (midx : ModuleIdx) : Nat := midx
+
+instance : Inhabited ModuleIdx where default := (0 : Nat)
+
+instance : GetElem (Array α) ModuleIdx α (fun a i => i.toNat < a.size) where
+  getElem a i h := a[i.toNat]
+
+instance : GetElem? (Array α) ModuleIdx α (fun a i => i.toNat < a.size) where
+  getElem? a i := a[i.toNat]?
+  getElem! a i := a[i.toNat]!
+
+/--
 A handle on an imported module: its position in the import order, private, and its name. Code reads the position only
 through `toNat`, `ToString` and `Repr`, which record a `moduleIdx` question for the module, and the order of two handles
 only through `compare` and `<`, which record a `moduleOrder` question. Equality records nothing, and `Hashable` hashes
 the module's name, so that a map keyed by handles iterates in an order that does not depend on positions. Only this
 file makes handles: one per imported module, kept in the environment's header.
 -/
-structure ModuleIdx where
+structure ModuleHandle where
   private mk ::
   private idx : Nat
   /-- The module's name. A read records nothing: every handle comes from a read that records its module. -/
   module : Name
 
 /-- Whether the two handles are of the same module. Records nothing. -/
-protected def ModuleIdx.beq (a b : ModuleIdx) : Bool :=
+@[noinline]
+protected def ModuleHandle.beq (a b : ModuleHandle) : Bool :=
   a.idx == b.idx && a.module == b.module
 
-instance : BEq ModuleIdx where
-  beq := ModuleIdx.beq
+instance : BEq ModuleHandle where
+  beq := ModuleHandle.beq
 
-instance : Hashable ModuleIdx where
+instance : Hashable ModuleHandle where
   hash i := hash i.module
 
 /-- A handle of no imported module, for `Inhabited`. -/
-protected def ModuleIdx.default : ModuleIdx :=
+protected def ModuleHandle.default : ModuleHandle :=
   ⟨0, .anonymous⟩
 
-instance : Inhabited ModuleIdx where
-  default := ModuleIdx.default
+instance : Inhabited ModuleHandle where
+  default := ModuleHandle.default
 
 /-- The module's position in the import order. Records a `moduleIdx` question for the module. -/
-def ModuleIdx.toNat (i : ModuleIdx) : Nat :=
+@[noinline]
+def ModuleHandle.toNat (i : ModuleHandle) : Nat :=
   -- usage selector: closure; class: exact
   noteModuleIdx i.module i.idx
 
-instance : ToString ModuleIdx where
+instance : ToString ModuleHandle where
   toString i := toString i.toNat
 
-instance : Repr ModuleIdx where
+instance : Repr ModuleHandle where
   reprPrec i p := reprPrec i.toNat p
 
 /-- Which of the two modules comes first in the import order. Records a `moduleOrder` question for the two. -/
-protected def ModuleIdx.compare (a b : ModuleIdx) : Ordering :=
+@[noinline]
+protected def ModuleHandle.compare (a b : ModuleHandle) : Ordering :=
   -- usage selector: closure; class: exact
   noteModuleOrder a.module b.module (compare a.idx b.idx)
 
-instance : Ord ModuleIdx where
-  compare := ModuleIdx.compare
+instance : Ord ModuleHandle where
+  compare := ModuleHandle.compare
 
 /-- `a` comes before `b` in the import order. -/
-protected def ModuleIdx.lt (a b : ModuleIdx) : Prop :=
+@[noinline]
+protected def ModuleHandle.lt (a b : ModuleHandle) : Prop :=
   a.idx < b.idx
 
-instance : LT ModuleIdx where
-  lt := ModuleIdx.lt
+instance : LT ModuleHandle where
+  lt := ModuleHandle.lt
 
 /-- Whether `a` comes before `b` in the import order. Records a `moduleOrder` question for the two. -/
-protected def ModuleIdx.decLt (a b : ModuleIdx) : Decidable (a < b) :=
+@[noinline]
+protected def ModuleHandle.decLt (a b : ModuleHandle) : Decidable (a < b) :=
   -- usage selector: closure; class: exact
   noteModuleOrder a.module b.module (Nat.decLt a.idx b.idx)
 
-instance (a b : ModuleIdx) : Decidable (a < b) :=
-  ModuleIdx.decLt a b
+instance (a b : ModuleHandle) : Decidable (a < b) :=
+  ModuleHandle.decLt a b
 
 /-- Opaque persistent environment extension entry. -/
 opaque EnvExtensionEntrySpec : NonemptyType.{0}
@@ -253,7 +278,7 @@ structure EnvironmentHeader where
   regions      : Array CompactedRegion := #[]
   /--
   Direct and transitive imports. Modules are given with their effective import modifiers, not their
-  original ones. Each module is listed at most once, at the position of its `ModuleIdx`. Read through the recording
+  original ones. Each module is listed at most once, at the position of its `ModuleHandle`. Read through the recording
   `modules` and `importOf`.
 
   The fields keep the order and the runtime types of the stage-0 compiler's `EnvironmentHeader`, and hold positions,
@@ -262,7 +287,7 @@ structure EnvironmentHeader where
   private modulesRaw : Array EffectiveImport := #[]
   /-- The name of each module of `modulesRaw`, at the same position. Read through the recording `moduleNames`. -/
   private moduleNamesRaw : Array Name := modulesRaw.map (·.module)
-  /-- The position of each module of `modulesRaw`, for `getModuleIdx?`. -/
+  /-- The position of each module of `modulesRaw`, for `getModuleHandle?`. -/
   private moduleName2Idx : Std.HashMap Name Nat := Id.run do
     let mut m := {}
     for _h : idx in [0:modulesRaw.size] do
@@ -282,32 +307,32 @@ structure EnvironmentHeader where
 
 /-- The handle of the module at position `idx` of `modulesRaw`, for the positions the imported-constants views hold.
 Records nothing. -/
-private def EnvironmentHeader.moduleIdxAt! (self : EnvironmentHeader) (idx : Nat) : ModuleIdx :=
+private def EnvironmentHeader.moduleIdxAt! (self : EnvironmentHeader) (idx : Nat) : ModuleHandle :=
   ⟨idx, self.moduleNamesRaw[idx]!⟩
 
 /-- The handles `⟨idx, names[idx]⟩` of a header's module names, at the same positions. Records nothing and reads
-nothing but `names`: its result is a function of its argument, as `ModuleIdx.mk`'s is, so it reads no sealed data of a
+nothing but `names`: its result is a function of its argument, as `ModuleHandle.mk`'s is, so it reads no sealed data of a
 header and hands out no handle of a closure the caller does not pass. Compiled, it is `lean_environment_module_idxs`
 (`src/library/elab_environment.cpp`), which keeps the last result of each thread with the names array it was built for
 (by identity), so a reader that takes one handle per step of a loop over the closure builds the array once. -/
 @[extern "lean_environment_module_idxs"]
-private def EnvironmentHeader.moduleIdxsOf (names : @& Array Name) : Array ModuleIdx :=
+private def EnvironmentHeader.moduleIdxsOf (names : @& Array Name) : Array ModuleHandle :=
   names.mapIdx fun idx mod => ⟨idx, mod⟩
 
 /-- The handles of `modulesRaw`, at the same positions. Records nothing. Built once per header and thread
 (`moduleIdxsOf`), so a reader that takes one handle per step of a loop over the closure (`moduleIdxs[i]!`) costs O(1)
 per step, not a new array each time. The stage-0 compiler, whose runtime has no `lean_environment_module_idxs`, builds
 the array on every call. -/
-private def EnvironmentHeader.moduleIdxsRaw (self : EnvironmentHeader) : Array ModuleIdx :=
+private def EnvironmentHeader.moduleIdxsRaw (self : EnvironmentHeader) : Array ModuleHandle :=
   if Internal.isStage0 () then self.moduleNamesRaw.mapIdx fun idx mod => ⟨idx, mod⟩
   else moduleIdxsOf self.moduleNamesRaw
 
 /-- The handle of the imported module `mod`, if the closure has it. Records nothing. -/
-private def EnvironmentHeader.moduleIdxRaw? (self : EnvironmentHeader) (mod : Name) : Option ModuleIdx :=
+private def EnvironmentHeader.moduleIdxRaw? (self : EnvironmentHeader) (mod : Name) : Option ModuleHandle :=
   self.moduleName2Idx[mod]?.map (⟨·, mod⟩)
 
 /--
-Direct and transitive imports, each at the position of its `ModuleIdx`, with their effective import modifiers. A read
+Direct and transitive imports, each at the position of its `ModuleHandle`, with their effective import modifiers. A read
 records the closure's module list (`noteModuleList`).
 -/
 @[noinline]
@@ -323,9 +348,24 @@ def EnvironmentHeader.moduleNames (self : EnvironmentHeader) : Array Name :=
 
 /-- The handles of `modules`, at the same positions. A read records the closure's module list (`noteModuleList`). -/
 @[noinline]
-def EnvironmentHeader.moduleIdxs (self : EnvironmentHeader) : Array ModuleIdx :=
+def EnvironmentHeader.moduleIdxs (self : EnvironmentHeader) : Array ModuleHandle :=
   -- usage selector: closure; class: wholeRead
   noteModuleList self.moduleIdxsRaw
+
+/--
+A reference to an imported module, which a reader of a module's data takes: a handle, or a position as a number (r25's
+`ModuleIdx`, which library code passes). A number records the closure's module list (`noteModuleList`, through
+`moduleIdxs`), which decides the module at each position; a handle records nothing.
+-/
+class ModuleRef (μ : Type) where
+  /-- The handle that `m` refers to in the header's closure, or none for a number out of range. -/
+  handle? : EnvironmentHeader → μ → Option ModuleHandle
+
+instance : ModuleRef ModuleHandle := ⟨fun _ h => some h⟩
+
+instance : ModuleRef ModuleIdx := ⟨fun hdr p => hdr.moduleIdxs[p.toNat]?⟩
+
+instance : ModuleRef Nat := ⟨fun hdr p => hdr.moduleIdxs[p]?⟩
 
 /--
 The modules of `modules` for which `importAll` is `true`, in their order; in a non-`module` file, all of them. A read
@@ -340,7 +380,7 @@ def EnvironmentHeader.importAllModules (self : EnvironmentHeader) : Array Effect
 /-- The effective import of module `idx`. A read records a `module` question for it (`noteModuleMember`), whose answer
 is the module's whole effective import in the closure. -/
 @[noinline]
-def EnvironmentHeader.importOf (self : EnvironmentHeader) (idx : ModuleIdx) : EffectiveImport :=
+def EnvironmentHeader.importOf (self : EnvironmentHeader) (idx : ModuleHandle) : EffectiveImport :=
   -- usage selector: closure; class: exact
   noteModuleMember idx.module self.modulesRaw[idx.idx]!
 
@@ -422,10 +462,10 @@ structure Environment where
   diagnostics : Diagnostics := {}
   /--
   Merged view of all imported constants, irrespective of visibility, used for mapping constants to
-  the module (index) where they have been declared; see `getModuleIdxFor?`.
+  the module (index) where they have been declared; see `getModuleHandleFor?`.
   Recall that a Lean file has a header where previously compiled modules can be imported.
-  Each imported module has a unique `ModuleIdx`.
-  Many extensions use the `ModuleIdx` to efficiently retrieve information stored in imported modules.
+  Each imported module has a unique `ModuleHandle`.
+  Many extensions use the `ModuleHandle` to efficiently retrieve information stored in imported modules.
   Taking the view records nothing, but every public read of it records what it reads (`ImportedConsts`); its raw
   readers are private to `Lean.ConstTrie`.
   -/
@@ -505,10 +545,15 @@ several imported modules declare, as a constant or as an auxiliary constant, bel
 of them in module order. Every answer is recorded for the usage data (`noteResolved`).
 -/
 @[noinline]
-def getModuleIdxFor? (env : Environment) (declName : Name) : Option ModuleIdx :=
+def getModuleHandleFor? (env : Environment) (declName : Name) : Option ModuleHandle :=
   -- usage selector: provider; class: exact
   noteResolved declName <|
     (env.allImportedConstsRaw.modIdxCached? env.importedExtraConsts declName).map env.header.moduleIdxAt!
+
+/-- The position of the imported module that declares `declName`, as a number (r25's API): `getModuleHandleFor?`,
+whose read records the resolution, then the handle's position, which records a `moduleIdx` question for that module. -/
+def getModuleIdxFor? (env : Environment) (declName : Name) : Option ModuleIdx :=
+  (env.getModuleHandleFor? declName).map (·.toNat)
 
 @[export lean_environment_mark_quot_init]
 private def markQuotInit (env : Environment) : Environment :=
@@ -1216,18 +1261,23 @@ def hasExposedBody (env : Environment) (n : Name) : Bool :=
 
 /-- The module that defines `declName`, a kernel constant or a compiled name of the module, or `none` for the
 current module or no module. Every answer is recorded for the usage data (`noteResolved`, in
-`Kernel.Environment.getModuleIdxFor?`). -/
-def getModuleIdxFor? (env : Environment) (declName : Name) : Option ModuleIdx :=
+`Kernel.Environment.getModuleHandleFor?`). -/
+def getModuleHandleFor? (env : Environment) (declName : Name) : Option ModuleHandle :=
   -- async constants are always from the current module
-  env.base.get env |>.getModuleIdxFor? declName
+  env.base.get env |>.getModuleHandleFor? declName
+
+/-- The position of the imported module that declares `declName`, as a number (r25's API): `getModuleHandleFor?`,
+whose read records the resolution, then the handle's position, which records a `moduleIdx` question for that module. -/
+def getModuleIdxFor? (env : Environment) (declName : Name) : Option ModuleIdx :=
+  (env.getModuleHandleFor? declName).map (·.toNat)
 
 /--
-Computes `Environment.const2ModIdx`'s value: like `getModuleIdxFor?`, it maps each name to the first
+Computes `Environment.const2ModHandle`'s value: like `getModuleHandleFor?`, it maps each name to the first
 module declaring it as a constant or as an auxiliary constant.
 -/
 private def mkConst2ModIdx (header : EnvironmentHeader) (consts : ImportedConsts ConstantInfo)
-    (extras : ImportedConsts Unit) : Std.HashMap Name ModuleIdx := Id.run do
-  let m : Std.HashMap Name ModuleIdx ←
+    (extras : ImportedConsts Unit) : Std.HashMap Name ModuleHandle := Id.run do
+  let m : Std.HashMap Name ModuleHandle ←
     consts.foldlEntriesMRaw (m := Id) (init := {}) fun m n (_, modIdx) =>
       m.insert n (header.moduleIdxAt! modIdx)
   extras.foldlEntriesMRaw (m := Id) (init := m) fun m n (_, modIdx) =>
@@ -1236,52 +1286,59 @@ private def mkConst2ModIdx (header : EnvironmentHeader) (consts : ImportedConsts
       | none   => some (header.moduleIdxAt! modIdx)
 
 /--
-Memoizes `Environment.const2ModIdx` per import set, keyed by the identity of the imported-constants
+Memoizes `Environment.const2ModHandle` per import set, keyed by the identity of the imported-constants
 view. The map lives outside the environment so that compacting an environment, such as for
 `--incr-header-save` snapshots, does not compute and store it. Only the most recent generations are
 retained so that old import sets can be freed.
 -/
-private builtin_initialize const2ModIdxCacheRef :
-    IO.Ref (List (ImportedConsts ConstantInfo × Std.HashMap Name ModuleIdx)) ← IO.mkRef []
+private builtin_initialize const2ModHandleCacheRef :
+    IO.Ref (List (ImportedConsts ConstantInfo × Std.HashMap Name ModuleHandle)) ← IO.mkRef []
 
-@[noinline] private unsafe def const2ModIdxMemoUnsafe
-    (consts : ImportedConsts ConstantInfo) (mk : Thunk (Std.HashMap Name ModuleIdx)) :
-    Std.HashMap Name ModuleIdx := unsafeBaseIO do
+@[noinline] private unsafe def const2ModHandleMemoUnsafe
+    (consts : ImportedConsts ConstantInfo) (mk : Thunk (Std.HashMap Name ModuleHandle)) :
+    Std.HashMap Name ModuleHandle := unsafeBaseIO do
   -- The memo is shared by all threads, and which of them computes the map depends on scheduling, so
   -- neither the computation nor the memo's upkeep counts as heartbeats of the calling thread (see
   -- `ImportedConsts.forceShared`).
   let heartbeats ← IO.getNumHeartbeats
-  let m ← match (← const2ModIdxCacheRef.get).find? (ptrEq ·.1 consts) with
+  let m ← match (← const2ModHandleCacheRef.get).find? (ptrEq ·.1 consts) with
     | some (_, m) => pure m
     | none =>
       let m := ImportedConsts.forceShared mk
-      const2ModIdxCacheRef.modify fun cached =>
+      const2ModHandleCacheRef.modify fun cached =>
         if cached.any (ptrEq ·.1 consts) then cached else (consts, m) :: cached.take 3
       pure m
   IO.setNumHeartbeats heartbeats
   return m
 
-@[implemented_by const2ModIdxMemoUnsafe]
-private def const2ModIdxMemo (consts : ImportedConsts ConstantInfo)
-    (mk : Thunk (Std.HashMap Name ModuleIdx)) : Std.HashMap Name ModuleIdx :=
+@[implemented_by const2ModHandleMemoUnsafe]
+private def const2ModHandleMemo (consts : ImportedConsts ConstantInfo)
+    (mk : Thunk (Std.HashMap Name ModuleHandle)) : Std.HashMap Name ModuleHandle :=
   mk.get
 
 /--
 The mapping from imported constant name to the index of the module declaring it, including
 auxiliary code-generator constants. The mapping is computed on first use per import set by walking
-all imported constants, so callers that only need single lookups should prefer `getModuleIdxFor?`,
+all imported constants, so callers that only need single lookups should prefer `getModuleHandleFor?`,
 and iteration is usually better served by `env.header.moduleData`. A read records that the defining
 module of every imported name was read (`noteAllResolved`).
 -/
 @[noinline]
-def const2ModIdx (env : Environment) : Std.HashMap Name ModuleIdx :=
+def const2ModHandle (env : Environment) : Std.HashMap Name ModuleHandle :=
   let base := env.base.get env
   -- usage selector: provider; class: wholeRead
-  noteAllResolved <| const2ModIdxMemo base.allImportedConstsRaw
+  noteAllResolved <| const2ModHandleMemo base.allImportedConstsRaw
     ⟨fun _ => mkConst2ModIdx base.header base.allImportedConstsRaw base.importedExtraConsts⟩
 
+/-- `const2ModHandle` with positions as numbers (r25's API). A read also records the closure's module list
+(`noteModuleList`), which decides every position. -/
+@[noinline]
+def const2ModIdx (env : Environment) : Std.HashMap Name ModuleIdx :=
+  -- usage selector: closure; class: wholeRead
+  noteModuleList <| env.const2ModHandle.fold (init := {}) fun m n h => m.insert n (h.idx : ModuleIdx)
+
 def isImportedConst (env : Environment) (declName : Name) : Bool :=
-  env.getModuleIdxFor? declName |>.isSome
+  env.getModuleHandleFor? declName |>.isSome
 
 /--
 Allows `realizeConst` calls for the given declaration in all derived environment branches.
@@ -1734,9 +1791,14 @@ def dropImportedLookupCaches (env : Environment) : BaseIO Unit := do
 /-- The handle of the imported module `moduleName`, if the closure has it. Records a `module` question for it
 (`noteModuleMember`), whose answer is the module's whole effective import in the closure, or its absence. -/
 @[noinline]
-def getModuleIdx? (env : Environment) (moduleName : Name) : Option ModuleIdx :=
+def getModuleHandle? (env : Environment) (moduleName : Name) : Option ModuleHandle :=
   -- usage selector: closure; class: exact
   noteModuleMember moduleName (env.header.moduleIdxRaw? moduleName)
+
+/-- The position of the imported module `moduleName`, as a number (r25's API): `getModuleHandle?`, whose read records
+the module's membership, then the handle's position, which records a `moduleIdx` question for the module. -/
+def getModuleIdx? (env : Environment) (moduleName : Name) : Option ModuleIdx :=
+  (env.getModuleHandle? moduleName).map (·.toNat)
 
 end Environment
 
@@ -2392,14 +2454,21 @@ theirs (`resolveImportedEntry`). Set by `finalizeImport`. -/
 private builtin_initialize kernelDeclarersExt : EnvExtension (Thunk (Std.HashMap Name (Array Nat))) ←
   registerEnvExtension (pure (.pure {})) (asyncMode := .local)
 
+/-- For each imported `module` file whose private part the compile loaded (`import all`), its exported part's data
+(`ImportedModule.publicModule?`), from which the public constant lookups are built; `none` for every other module. Set
+by `finalizeImport`, by reference (the part's region is in the header's `regions`). An extension's state, not a header
+field: stage 0's native code builds the header that stage 1's interpreted code reads, so the header's layout stays. -/
+private builtin_initialize publicModuleDataExt : EnvExtension (Array (Option ModuleData)) ←
+  registerEnvExtension (pure #[]) (asyncMode := .local)
+
 /-- The modules that declare the imported kernel constant `declName`, in import order, when that is not just
-`resolved`, the caller's `getModuleIdxFor? declName`: the `ConstantInfo` that `find?` and the kernel read is one of
+`resolved`, the caller's `getModuleHandleFor? declName`: the `ConstantInfo` that `find?` and the kernel read is one of
 their copies, chosen from all of them. A single declarer is listed when an earlier module provides the name as a
 compiled declaration only, so that `resolved` names that module. Records `declName` as resolved (`noteResolved`), as
-`getModuleIdxFor?` does. -/
+`getModuleHandleFor?` does. -/
 @[noinline]
-def Environment.getKernelDeclarersIfOther? (env : Environment) (declName : Name) (resolved : Option ModuleIdx) :
-    Option (Array ModuleIdx) :=
+def Environment.getKernelDeclarersIfOther? (env : Environment) (declName : Name) (resolved : Option ModuleHandle) :
+    Option (Array ModuleHandle) :=
   -- usage selector: provider; class: exact
   noteResolved declName <|
   -- safety: `kernelDeclarersExt` is private and its state is of type `σ`; it is fixed at import, so its reads need no
@@ -2416,23 +2485,36 @@ def Environment.getKernelDeclarersIfOther? (env : Environment) (declName : Name)
 A read through this records nothing. Only the usage writers, the recording functions of this file, and these precise
 readers, which `import all` this file, may call it: the trace writer (`ModuleUsage.writeTrace`), for `closureLoads`.
 -/
-private def Environment.getImportedKernelDuplicatesRaw (env : Environment) : Array (Name × Array ModuleIdx) :=
+private def Environment.getImportedKernelDuplicatesRaw (env : Environment) : Array (Name × Array ModuleHandle) :=
   -- safety: as in `getKernelDeclarersIfOther?`
   (ImportedConsts.forceShared (unsafe kernelDeclarersExt.getStateImpl env.base.private.extensions)).toArray.map
     fun (n, ks) => (n, ks.map env.header.moduleIdxAt!)
+
+/--
+For each imported `module` file whose private part the compile loaded (`import all`), its exported part's data; `none`
+for every other module (`publicModuleDataExt`).
+
+A read through this records nothing. Only the usage writers, the recording functions of this file, and these precise
+readers, which `import all` this file, may call it: the trace writer (`ModuleUsage.writeTrace`), for the exported view
+of such a module of the toolchain, which a `publicConst` read sees.
+-/
+private def Environment.importedPublicModuleDataRaw (env : Environment) : Array (Option ModuleData) :=
+  -- safety: `publicModuleDataExt` is private and its state is of its type; it is fixed at import, so its reads need no
+  -- dependency recording
+  unsafe publicModuleDataExt.getStateImpl env.base.private.extensions
 
 /-- The imported kernel constants that several modules declare, each with those modules in import order: the import
 keeps a copy chosen from all of theirs. A read records that the module of every imported name was read
 (`noteAllResolved`). -/
 @[noinline]
-def Environment.getImportedKernelDuplicates (env : Environment) : Array (Name × Array ModuleIdx) :=
+def Environment.getImportedKernelDuplicates (env : Environment) : Array (Name × Array ModuleHandle) :=
   -- usage selector: provider; class: wholeRead
   noteAllResolved env.getImportedKernelDuplicatesRaw
 
 /-- The kernel data of the imported constant `n` with the first module declaring it. Despite its name, the read
 records `n` as found through the private base's view (`noteFoundIn`, selector `privateConst`). -/
 @[noinline]
-def Environment.findImportedRaw? (env : Environment) (n : Name) : Option (ConstantInfo × ModuleIdx) :=
+def Environment.findImportedRaw? (env : Environment) (n : Name) : Option (ConstantInfo × ModuleHandle) :=
   (env.base.private.allImportedConstsRaw.findEntryCached? n).map fun (c, i) => (c, env.header.moduleIdxAt! i)
 
 @[noinline]
@@ -2523,7 +2605,7 @@ The most typical pattern for using `PersistentEnvExtension` is to set `σ` to a 
 is converted to an array of pairs, sorted by the key. Given `ext : PersistentEnvExtension α β σ` and
 `env : Environment`, the complete array of imported entries sorted by module index can be obtained
 using `(ext.toEnvExtension.getState env).importedEntries`. To query the extension for some constant
-name `n`, first use `env.getModuleIdxFor? n`. If it returns `none`, look up `n` in the current
+name `n`, first use `env.getModuleHandleFor? n`. If it returns `none`, look up `n` in the current
 module's state (the `NameMap`). If it returns `some idx`, use `ext.getModuleEntries env idx` to get
 the array of entries for `n`'s defining module, and query it using `Array.binSearch`. This pattern
 imposes a constraint that the extension can only track metadata that is declared in the same module
@@ -2619,7 +2701,7 @@ readers, which `import all` this file, may call it: `TagAttribute.hasTag`, `Para
 `.tableRecord?`, `.TableEntries.ofModule`), and `leanir`'s import of IR entries (`LeanIR.lean`).
 -/
 private def getModuleEntriesRaw {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
-    (env : Environment) (m : ModuleIdx) (level := OLeanLevel.exported) : Array α :=
+    (env : Environment) (m : ModuleHandle) (level := OLeanLevel.exported) : Array α :=
   let exts := match level with
     | .exported => env.base.private.extensions
     | _         => env.serverBaseExts
@@ -2634,7 +2716,7 @@ readers, which `import all` this file, may call it: `IR.findInterpDecl` and `IR.
 `Compiler.LCNF.findExtEntryByName?`, and the init-attribute runner (`runInitAttrForMod`, `getRegularInitAttrModIdxsRaw`).
 -/
 private def getModuleIREntriesRaw {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
-    (env : Environment) (m : ModuleIdx) : Array α :=
+    (env : Environment) (m : ModuleHandle) : Array α :=
   -- safety: as in `getStateUnsafe`
   -- `importedEntries` is empty for extensions without any IR entries
   unsafe (ext.toEnvExtension.getStateImpl env.base.private.irBaseExts).importedEntriesRaw[m.idx]?.getD #[]
@@ -2651,29 +2733,35 @@ array (`noteUsageModule`) whatever the registration's read policy says: `ImportR
 whether `ModuleData.entries`, which records more beside it, needs that record. The contribution record answers a read
 of one of the usage writers' own tables with the unvouched marker, as no module row describes them.
 -/
-@[noinline]
-def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
-    (env : Environment) (m : ModuleIdx) (level := OLeanLevel.exported) : Array α :=
+@[noinline, nospecialize]
+def getModuleEntries {α β σ : Type} [Inhabited σ] {μ : Type} [ModuleRef μ] (ext : PersistentEnvExtension α β σ)
+    (env : Environment) (m : μ) (level := OLeanLevel.exported) : Array α :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else
-  -- usage selector: loaded; class: exact
-  let env := if usageReadsEnabled () then noteUsageModule ext.name m.module env else env
-  ext.getModuleEntriesRaw env m level
+  match ModuleRef.handle? env.header m with
+  | none => #[]
+  | some m =>
+    -- usage selector: loaded; class: exact
+    let env := if usageReadsEnabled () then noteUsageModule ext.name m.module env else env
+    ext.getModuleEntriesRaw env m level
 
 /-- The interpreter's entries of `ext` that imported module `m` exports (`getModuleIREntriesRaw`), recording a read of
 `m`'s IR array (`noteUsageModuleIR`). -/
-@[noinline]
-def getModuleIREntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
-    (env : Environment) (m : ModuleIdx) : Array α :=
+@[noinline, nospecialize]
+def getModuleIREntries {α β σ : Type} [Inhabited σ] {μ : Type} [ModuleRef μ] (ext : PersistentEnvExtension α β σ)
+    (env : Environment) (m : μ) : Array α :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else
-  -- usage selector: ir; class: exact
-  let env := if usageReadsEnabled () then noteUsageModuleIR ext.name m.module env else env
-  ext.getModuleIREntriesRaw env m
+  match ModuleRef.handle? env.header m with
+  | none => #[]
+  | some m =>
+    -- usage selector: ir; class: exact
+    let env := if usageReadsEnabled () then noteUsageModuleIR ext.name m.module env else env
+    ext.getModuleIREntriesRaw env m
 
 /--
 The entries of `ext` that imported module `m` exports with key `key`, in their order. While usage reads are recorded,
 an entry's key is the registration's (`PersistentEnvExtension.entryKey?`), so that no `entryKey` can read one key's
 entries while recording another. The read records the entries of `key` (`noteUsageDecl`) rather than `m`'s whole
-array only when the registration is declaration-keyed and `m` declares `key` (`getModuleIdxFor?`): that record names
+array only when the registration is declaration-keyed and `m` declares `key` (`getModuleHandleFor?`): that record names
 no module, and the usage writer takes the declaring module of `key` for it. For any other key (a namespace, or a
 declaration of another module) and for an extension registered without a key, `entryKey` serving then, it records
 `m`'s whole array (`noteUsageModule`). `entryKey` must be the registration's key, which also serves while nothing is
@@ -2681,7 +2769,7 @@ recorded.
 -/
 @[noinline]
 def findModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ) (env : Environment)
-    (m : ModuleIdx) (key : Name) (entryKey : α → Name) : Array α :=
+    (m : ModuleHandle) (key : Name) (entryKey : α → Name) : Array α :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else
   let entries := ext.getModuleEntriesRaw env m
   if usageReadsEnabled () then
@@ -2689,7 +2777,7 @@ def findModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExten
     | some k =>
       let found := entries.filter (k · == key)
       -- `Option.any`, not `== some m`, which would allocate the `some` on every recorded read
-      if ext.usagePolicy.declKeyed && (env.getModuleIdxFor? key).any (· == m) then
+      if ext.usagePolicy.declKeyed && (env.getModuleHandleFor? key).any (· == m) then
         -- usage selector: loaded; class: exact
         noteUsageDecl ext.name key found
       else
@@ -3664,7 +3752,7 @@ certifying compile loaded it publicly are conservatively re-checked.
 Of several conflicts, the one reported is the first one met when visiting the modules in order and
 each module's constants in `constNames` order. The module named as the earlier declaration's is the
 first one declaring the name or, according to `irData`, generating it as an auxiliary constant, as
-in `Environment.getModuleIdxFor?`.
+in `Environment.getModuleHandleFor?`.
 -/
 private def checkImportConflicts (s : ImportState) (imports : Array Import)
     (modules : Array ImportedModule) (moduleData irData : Array ModuleData) : IO Unit := do
@@ -3766,7 +3854,7 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
     if leakEnv then pure t else ImportedConsts.withCache t
   let privImported ← withCache <|
     ImportedConsts.mergeModuleTreesLazy privTrees (resolveImportedEntry privFind?)
-  -- no cache of its own: `getModuleIdxFor?` memoizes its lookups in the constants view's cache
+  -- no cache of its own: `getModuleHandleFor?` memoizes its lookups in the constants view's cache
   let importedExtraConsts :=
     ImportedConsts.mergeModuleTreesLazy <| irData.mapIdx fun modIdx data => (modIdx, data.extraConstTrie)
   let mut publicTrees := #[]
@@ -3788,6 +3876,9 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
     (ImportedConsts.collectDuplicates privTrees #[]).foldl (init := {}) fun m d => m.insert d.name (d.entries.map (·.2))
   -- safety: as in `modifyState`
   let exts := unsafe kernelDeclarersExt.setStateImpl exts kernelDeclarers
+  -- safety: as in `modifyState`
+  let exts := unsafe publicModuleDataExt.setStateImpl exts <| modules.map fun m =>
+    if m.hasData && m.importAll && m.publicModule?.any (·.isModule) then m.publicModule? else none
   let privateBase : Kernel.Environment := {
     constants := { map₁ := privImported }
     allImportedConstsRaw := privImported

@@ -79,14 +79,15 @@ export RESERVOIR_API_URL="$URL/ok/api/v1"
 export ELAN_TOOLCHAIN=
 
 # The `Test` library transfers one bundle per module, each of which a
-# build unpacks into an olean, an ilean, a C file, and a read record (the
-# two modules' records are known and empty, one artifact)
+# build unpacks into an olean, an ilean, a C file, a contribution record
+# (`.qcontrib`), a question trace (`.qtrace`) and a read record (the two
+# modules' records are known and empty, one artifact)
 NUM_ARTS=2
-NUM_REPLAY_ARTS=9
+NUM_REPLAY_ARTS=13
 
 # The `dep` package's library has a single module
 NUM_DEP_ARTS=1
-NUM_DEP_REPLAY_ARTS=5
+NUM_DEP_REPLAY_ARTS=7
 
 # Runs a command with the cache endpoints set through the environment,
 # which is the deprecated alternative to a configured service

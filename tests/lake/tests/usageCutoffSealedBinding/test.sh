@@ -37,7 +37,7 @@ mk() {
   if [ "$2" = sealed ]; then
     { printf 'import Lean\n%s\n' "$PRIV"
       printf 'open Lean in\n/-- The number of extension entries of module `T.M`, read past the seal. -/\n'
-      printf 'def TK.cnt (env : Environment) : Nat := match env.getModuleIdx? `T.M with\n'
+      printf 'def TK.cnt (env : Environment) : Nat := match env.getModuleHandle? `T.M with\n'
       printf '  | some i => ((priv%% Lean.Environment Lean.ModuleData.entriesRaw) ((priv%% Lean.ConstTrie Lean.SealedData.get)\n'
       printf '      ((priv%% Lean.Environment Lean.EnvironmentHeader.moduleDataSealed) env.header))[i.toNat]!).foldl\n'
       printf '      (fun n e => n + e.2.size) 0\n  | none => 0\n'

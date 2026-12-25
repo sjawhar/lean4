@@ -18,10 +18,10 @@ source ../remoteCache/lib.sh
 # The `Test` library transfers one bundle per module, each of which a
 # build unpacks into an olean, an ilean, a C file, a contribution record
 # (`.qcontrib`, which travels with the outputs as the cache artifact `qc`),
-# and a read record (the two modules' records are known and empty, one
-# artifact)
+# a question trace (`.qtrace`, the cache artifact `qt`), and a read record
+# (the two modules' records are known and empty, one artifact)
 NUM_ARTS=2
-NUM_REPLAY_ARTS=11
+NUM_REPLAY_ARTS=13
 
 # Build the package once, into the cache of the machine that uploads
 LAKE_CACHE_DIR="$BUILD_CACHE_DIR" test_run build Test -o outputs.jsonl
@@ -85,8 +85,9 @@ case_roundtrip() {
   test_artifacts 0
   with_token test_out 'downloaded artifact' -v build Test --no-build
   test_artifacts "$NUM_REPLAY_ARTS"
-  # the two of them that are the modules' contribution records
+  # two of them are the modules' contribution records and two their question traces
   test_cmd_eq 2 grep -c '\.qcontrib$' <(ls -1 "$CACHE_DIR/artifacts")
+  test_cmd_eq 2 grep -c '\.qtrace$' <(ls -1 "$CACHE_DIR/artifacts")
   # The put, the two gets, and the build each ran the command once
   test_cmd_eq 4 token_runs
   test_cmd_eq 2 count "^GET /bearer/r0/roundtrip/$REV.jsonl -> 200 auth=bearer gen=-$" "$SERVER_LOG"

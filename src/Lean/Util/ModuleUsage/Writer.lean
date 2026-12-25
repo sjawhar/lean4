@@ -204,7 +204,7 @@ private def questionsWith (env : Environment) (exts : NameMap ExtInfo) (r : Attr
       if x.ext.usagePolicy.declKeyed && x.ext.entryKey?.isSome then
         each acc fun s => { kind := .entry, names := #[r.a, r.b], selector := s }
       else if x.ext.usagePolicy.moduleEntries then
-        match env.getModuleIdxFor? r.b with
+        match env.getModuleHandleFor? r.b with
         | some i => each acc fun s =>
             { kind := .modEntries, names := #[r.a, i.module], selector := s }
         | none => each acc fun s => { kind := .entry, names := #[r.a, r.b], selector := s }
@@ -317,11 +317,14 @@ def writerSites : Array WriterSite := #[.termMention, .rootName, .derivedResolve
   .compilerCode, .importedHint, .specLookup, .tables, .inits, .closureLoads, .githashUnhooked, .irArray]
 
 /-- A toolchain module's loaded view (`OwnData`) with the rows the writer reads per question, each computed once:
-its instances by class and its scoped rows of the extensions `scope` questions name. -/
+its instances by class and its scoped rows of the extensions `scope` questions name; and, for a `module` file whose
+private part the compile loaded (`import all`), its exported view from its exported part's data
+(`Environment.importedPublicModuleDataRaw`), which a `publicConst` read sees. -/
 private structure OwnLoaded where
   data : OwnData
   insts : Thunk (Array (Name × Digest))
   scopes : Thunk (NameMap (Array (Name × Digest)))
+  exported? : Option (Thunk OwnData)
 
 /-- The compile's environment as the answers read it: the closure, each module's effective import and whether it is a
 `module` file, and the imported digests; for each toolchain module, its loaded view's own data. -/
@@ -338,7 +341,7 @@ private structure Closure where
 private def Closure.name (c : Closure) (i : Nat) : Name := c.env.header.moduleNamesRaw[i]!
 
 /-- The handle of module `i`, for the readers of imported data that take one. Records nothing. -/
-private def Closure.idx (c : Closure) (i : Nat) : ModuleIdx := c.env.header.moduleIdxAt! i
+private def Closure.idx (c : Closure) (i : Nat) : ModuleHandle := c.env.header.moduleIdxAt! i
 
 /-- Module `i`'s read digests in the view the compile loaded it at, if its `.olean` carries them. -/
 private def Closure.reads? (c : Closure) (i : Nat) : Option ImportReadDigests :=
@@ -373,7 +376,7 @@ private def Closure.digestsIn? (c : Closure) (i : Nat) (v : View) :
 /-- The candidates for a name's `const` and `resolve` questions: the module the resolver gives it and every other
 kernel declarer, in import order. -/
 private def Closure.declarers (c : Closure) (n : Name) : Array Nat :=
-  let r? := c.env.getModuleIdxFor? n
+  let r? := c.env.getModuleHandleFor? n
   let ks := (c.env.getKernelDeclarersIfOther? n r?).getD #[]
   ((r?.toArray ++ ks).map (·.idx)).qsort (· < ·) |>.eraseReps
 
@@ -383,12 +386,14 @@ private def Closure.entriesIn (c : Closure) (x : ExtInfo) (i : Nat) (v : View) :
   if v == .ir && c.loaded i != .ir then x.ext.getModuleIREntriesRaw c.env (c.idx i)
   else x.ext.getModuleEntriesRaw c.env (c.idx i)
 
-/-- Toolchain module `i`'s own data in view `v` (`OwnData`): its loaded view, or its `ir` view from the IR arrays the
-compile loaded; `none` for a workspace module or a view the compile's environment does not hold. -/
+/-- Toolchain module `i`'s own data in view `v` (`OwnData`): its loaded view, the exported view of a `module` file
+whose private part the compile loaded (from its exported part), or its `ir` view from the IR arrays the compile loaded;
+`none` for a workspace module or a view the compile's environment does not hold. -/
 private def Closure.ownIn? (c : Closure) (i : Nat) (v : View) : Option OwnData := do
   let o ← c.own[i]!
   let d := o.get.data
   if v == c.loaded i then return d
+  if v == .exported then return (← o.get.exported?).get
   guard (v == .ir)
   return { d with
     view := .ir, constNames := #[], extraConstNames := #[], find? := fun _ => none, isExtra := fun _ => false
@@ -396,6 +401,14 @@ private def Closure.ownIn? (c : Closure) (i : Nat) (v : View) : Option OwnData :
 
 /-- An answer and the details of any `io` flag it needs (a view the compile's environment does not hold). -/
 private abbrev Answered := Digest × Array String
+
+/-- Module `i`'s provides (kernel and compiled names) in view `v`, if the compile's environment holds that view of
+them: the loaded view's, and a `module` file's exported view, whose provides its private part carries again for an
+importer that loads that part. -/
+private def Closure.providesIn? (c : Closure) (i : Nat) (v : View) : Option (Array Name × Array Name) :=
+  if v == c.loaded i then some (importedOwnProvides c.env (c.idx i))
+  else if v == .exported && c.loaded i == .private then importedExportedProvides? c.env (c.idx i)
+  else none
 
 private def Closure.constAnswer (c : Closure) (n : Name) (s : Selector) (f : Field) : Answered := Id.run do
   let mut rows := #[]
@@ -417,19 +430,17 @@ private def Closure.constAnswer (c : Closure) (n : Name) (s : Selector) (f : Fie
     if v == .ir then continue
     let some (digestAt, exactAt) := c.digestsIn? i v
       | io := io.push s!"no digests:{c.name i}:{v.label}"; continue
+    -- a view answers only for the names it lists, as the module's record's rows do (`constRows` over its provides): a
+    -- compiled name the importer resolves to a `module` file through its IR part alone (a helper that is not
+    -- LCNF-public, such as `Array.empty._redArg`) is no row of its exported view, whose owner would otherwise stand in
+    -- for it; `traceOf` asks the module's IR array instead (`irArrayQuestions`)
+    let some (kernel, extra) := c.providesIn? i v | io := io.push s!"no provides:{c.name i}:{v.label}"; continue
+    if kindsIn kernel extra n == 0 then continue
     let some (sem, exact) := constItem digestAt exactAt n | continue
     let item := match f with | .semantic | .value => sem | .exact => exact | _ => Digest.absent
     -- R2: a field the module holds no digest of gives no item (`Contrib.items`)
     unless item == .absent do rows := rows.push (c.name i, item)
   return (Answer.first rows, io)
-
-/-- Module `i`'s provides (kernel and compiled names) in view `v`, if the compile's environment holds that view of
-them: the loaded view's, and a `module` file's exported view, whose provides its private part carries again for an
-importer that loads that part. -/
-private def Closure.providesIn? (c : Closure) (i : Nat) (v : View) : Option (Array Name × Array Name) :=
-  if v == c.loaded i then some (importedOwnProvides c.env (c.idx i))
-  else if v == .exported && c.loaded i == .private then importedExportedProvides? c.env (c.idx i)
-  else none
 
 /-- `resolve` of `n` through selector `s`: each declarer that serves `s` (R6) with its kinds in that view (the `io`
 flag names a declarer whose view the compile's environment lacks). -/
@@ -450,18 +461,25 @@ private def Closure.resolveAnswer (c : Closure) (n : Name) (s : Selector) : Answ
     if k != 0 then rows := rows.push (c.name i, Answer.resolve (c.name i) k)
   return (Answer.first rows, io)
 
-/-- For each `const` or `resolve` question of `questions` and each workspace declarer of its name that the question's
-selector reads through the `ir` view (an import with no data, loaded for its IR alone: `constAnswer` and
-`resolveAnswer` give it no item), the `modEntries` question of that module's IR declarations (`IR.declMapExt`) through
-`ir`, the array the interpreter read, with the attributions `byQuestion` gives the question that needs it. -/
+/-- For each `const` or `resolve` question of `questions` and each workspace declarer of its name whose IR the
+compile reads for it, the `modEntries` question of that module's IR declarations (`IR.declMapExt`) through `ir`, the
+array the interpreter read, with the attributions `byQuestion` gives the question that needs it: an import with no
+data, which the question's selector reads through the `ir` view (loaded for its IR alone), and a `module` file whose
+served view does not list the name, which the importer resolves through the module's IR part (a compiled helper that
+is not LCNF-public, such as `Array.empty._redArg`). `constAnswer` and `resolveAnswer` give neither an item, as the
+module's record does, so the IR array carries the dependency on the compiled declaration. -/
 private def Closure.irArrayQuestions (c : Closure) (questions : Array Question)
     (byQuestion : Std.HashMap Question (Array Attribution × Array PrecisionClass)) :
     Array (Question × Array Attribution) := Id.run do
   let mut out := #[]
   for q in questions do
     unless q.kind == .const || q.kind == .resolve do continue
-    for i in c.declarers q.names[0]! do
-      if c.own[i]!.isNone && c.view? q.selector i == some .ir then
+    let n := q.names[0]!
+    for i in c.declarers n do
+      unless c.own[i]!.isNone do continue
+      let some v := c.view? q.selector i | continue
+      let unlisted := (c.providesIn? i v).any fun (kernel, extra) => kindsIn kernel extra n == 0
+      if v == .ir || (c.entries[i]!.hasIR && unlisted) then
         out := out.push ({ kind := .modEntries, names := #[IR.declMapExt.name, c.name i], selector := .ir },
           (byQuestion.getD q (#[], #[])).1)
   return out
@@ -478,10 +496,10 @@ private def Closure.modEntriesIn (c : Closure) (extName : Name) (i : Nat) (v : V
     let ds ← c.reads? i
     (ds.extMods.binSearch (extName, default) nameDigestLt).map (·.2)
 
-/-- `entry` of `extName` and `decl` with field `none`: the entries of `decl`'s declaring module (`getModuleIdxFor?`), the
+/-- `entry` of `extName` and `decl` with field `none`: the entries of `decl`'s declaring module (`getModuleHandleFor?`), the
 one module a declaring-module reader reads (C1 row 4). -/
 private def Closure.entryAnswer (c : Closure) (extName decl : Name) : Answered := Id.run do
-  let some i := (c.env.getModuleIdxFor? decl).map (·.idx) | return (.absent, #[])
+  let some i := (c.env.getModuleHandleFor? decl).map (·.idx) | return (.absent, #[])
   if c.own[i]!.isSome then
     let some h := (c.ownIn? i (c.loaded i)).bind (·.entryItem extName decl) | return (.absent, #[])
     return (Answer.ordered #[(c.name i, h)], #[])
@@ -731,7 +749,7 @@ private def localPart (final env : Environment) (q : Question)
   let findRow (rows : Array (Name × Digest)) (x : Name) := (rows.binSearch (x, default) nameDigestLt).map (·.2)
   match q.kind with
   | .const | .resolve =>
-    if (final.getModuleIdxFor? n).isSome then return none
+    if (final.getModuleHandleFor? n).isSome then return none
     -- the constant itself, not only its owner, must exist when the command starts
     unless env.checked.get.constants.contains n do return none
     let some own := ownDigests? | return none
@@ -818,14 +836,14 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
       WriterSite.rootName.cls
   for d in (derived : Std.HashSet Name).toArray do
     asked := asked.ask { kind := .resolve, names := #[d], selector := .provider } 1 WriterSite.derivedResolve.cls
-    if (env.getModuleIdxFor? d).isSome then
+    if (env.getModuleHandleFor? d).isSome then
       asked := asked.ask { kind := .const, names := #[d], selector := .privateConst, field := .semantic } 1
         WriterSite.derivedConst.cls
   -- extra module uses, and every closure module when the compile ran code no used name covers or an imported hint
   -- matched: each site asks with its own class, so a module the uses name and the compiler code reached has both
   let s := state env
   let importedHint := snap.compileHints.toList.any fun n =>
-    let r? := env.getModuleIdxFor? n
+    let r? := env.getModuleHandleFor? n
     r?.any (s.hasEntries ·) || (env.getKernelDeclarersIfOther? n r?).any (·.any (s.hasEntries ·))
   let askExtra (asked : Asked) (site : WriterSite) (mods : Array Name) : Asked :=
     mods.foldl (init := asked) fun asked m =>
@@ -853,6 +871,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
       some (as.push a, if cs.contains c then cs else cs.push c)
   let questions := (byQuestion.toArray.qsort (Question.cmp ·.1 ·.1 == .lt)).map (·.1)
   let moduleData := env.header.moduleDataSealed.get
+  let publicData := env.importedPublicModuleDataRaw
   let entries : Array ClosureEntry := env.header.modulesRaw.mapIdx fun i m => {
     module := m.module, importAll := m.importAll, isExported := m.isExported, isMeta := m.isMeta
     irPhases := m.irPhases, hasData := m.hasData, hasIR := m.hasIR, isModule := moduleData[i]?.any (·.isModule) }
@@ -867,7 +886,8 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
         let view := (Selector.view? .loaded isModule[i]! entries[i]!).getD .plain
         let data := OwnData.ofModuleData m view moduleData[i]! extOf
         { data, insts := Thunk.mk fun _ => data.instRows
-          scopes := Thunk.mk fun _ => scopeExts.foldl (fun acc x => acc.insert x (data.scopeRows x)) {} }
+          scopes := Thunk.mk fun _ => scopeExts.foldl (fun acc x => acc.insert x (data.scopeRows x)) {}
+          exported? := publicData[i]?.join.map fun d => Thunk.mk fun _ => OwnData.ofModuleData m .exported d extOf }
   let c : Closure := { env, s, exts, inServer := inputs.serverImports, entries, isModule, own }
   -- an import with no data gives `const` and `resolve` no item: its IR array stands in
   for (m, as) in c.irArrayQuestions questions byQuestion do

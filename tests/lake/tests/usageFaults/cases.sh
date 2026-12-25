@@ -17,7 +17,7 @@
 s5a_keep_cases="jr_simp_other"
 s5e_keep_cases="ic_export_twin"
 s5g_keep_cases="lk_derived_twin"
-s5i_keep_cases="ic_macro_twin"
+s5i_keep_cases="ic_macro_twin cl_parser"
 
 uf_w() {
   local f=$1
@@ -528,7 +528,7 @@ mm_assert_twin_check() { uf_keep_bc; }
 # An empty module `E` joins before `A` in B's import order. B logs `A`'s index: it compiles (`moduleIdx T.A`). Twin: B
 # logs only whether `A` is imported.
 idx_b() {
-  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"idx: {repr ((← Lean.getEnv).getModuleIdx? `T.A |>.map (·.toNat))}"'
+  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"idx: {repr ((← Lean.getEnv).getModuleHandle? `T.A |>.map (·.toNat))}"'
   uf_w T/E.lean '-- no declarations'
 }
 idx_shift_s0() { idx_b; }
@@ -536,11 +536,78 @@ idx_shift_s1() { uf_w T/X.lean 'import T.E' 'import T.A' 'def x0 : Nat := 0'; }
 idx_shift_check() { uf_expect T.B compile question '^moduleIdx T\.A( |$)'; }
 idx_shift_obs=T.B
 idx_shift_twin_s0() {
-  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"imported: {((← Lean.getEnv).getModuleIdx? `T.A).isSome}"'
+  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"imported: {((← Lean.getEnv).getModuleHandle? `T.A).isSome}"'
   uf_w T/E.lean '-- no declarations'
 }
 idx_shift_twin_s1() { idx_shift_s1; }
 idx_shift_twin_check() { uf_keep_bc; }
+
+# A handle's position read without a record (S1Deep's merge-bar review; LINUX-2693): B reads A's position through
+# ModuleHandle's eliminator (`casesOn`). ModuleHandle's position field is sealed in every form, so B's compile reads past the
+# seal and E joining before A compiles it (`uncacheable:sealed`). (The private field itself, `.1`, is out of an
+# importer's reach: its elaboration fails.) Twin: B reads the handle's module name (field `module`), which no join
+# changes, and keeps.
+idx_raw_b() {
+  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"idx: '"$1"'"'
+  uf_w T/E.lean '-- no declarations'
+}
+idx_casesraw_s0() {
+  idx_raw_b '{repr ((← Lean.getEnv).getModuleHandle? `T.A |>.map fun i => i.casesOn (motive := fun _ => Nat) fun n _ => n)}'
+}
+idx_casesraw_s1() { idx_shift_s1; }
+idx_casesraw_check() { uf_expect T.B compile uncacheable:sealed; }
+idx_casesraw_obs=T.B
+idx_casesraw_twin_s0() { idx_raw_b '{repr ((← Lean.getEnv).getModuleHandle? `T.A |>.map (·.module))}'; }
+idx_casesraw_twin_s1() { idx_shift_s1; }
+idx_casesraw_twin_check() { uf_keep_bc; }
+# The positions of the modules that gave a declaration an indirect use (`IndirectModUseIdxs`, the state of
+# `indirectModUseExt`), read through its eliminator: X gives A's `myF` a non-local attribute, and B takes the state
+# apart for `myF`'s positions, which E joining before A in X moves. The type's position field is sealed in every form,
+# so B compiles (`uncacheable:sealed`). Twin: B asks whether `myF` has one, through the recording
+# `allIndirectModUseIdxs`, and keeps.
+idx_moduse_x() { uf_w T/X.lean "$@" 'import T.A' 'attribute [simp] myF' 'def x0 : Nat := 0'; }
+idx_moduse_s0() {
+  idx_raw_b '{repr ((Lean.indirectModUseExt.getState (← Lean.getEnv)).casesOn (motive := fun _ => Option (Array Nat)) fun ps => ps[`myF]?)}'
+  idx_moduse_x
+}
+idx_moduse_s1() { idx_moduse_x 'import T.E'; }
+idx_moduse_check() { uf_expect T.B compile uncacheable:sealed; }
+idx_moduse_obs=T.B
+idx_moduse_twin_s0() {
+  idx_raw_b '{(Lean.allIndirectModUseIdxs (← Lean.getEnv)).contains `myF}'
+  idx_moduse_x
+}
+idx_moduse_twin_s1() { idx_moduse_x 'import T.E'; }
+idx_moduse_twin_check() { uf_keep_bc; }
+
+# Positions as numbers (`ModuleIdx`, r25's `Nat`; LINUX-2693): library code gets a module's position as a number and
+# uses it as one, and E joining before A in X moves it. `nat_idx`: B prints `getModuleIdx?`'s number for A, which
+# records A's position (`moduleIdx`). `nat_c2m`: B prints `const2ModIdx`'s number for `myF`, which records the
+# closure's order (`modules`). `nat_entries`: B scans literal positions for X's indirect use of `myF`
+# (`getIndirectModUses`), each read recording the closure's order. B must compile on each. Twin: B asks only whether A
+# is imported (`getModuleHandle?`: membership), and keeps; `getModuleIdx?` records the number as well, as it hands it out.
+nat_b() {
+  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  let env ← Lean.getEnv\n  Lean.logInfo m!"nat: {'"$1"'}"'
+  uf_w T/E.lean '-- no declarations'
+  idx_moduse_x
+}
+nat_idx_s0() { nat_b 'repr (env.getModuleIdx? `T.A |>.map fun i => (i : Nat))'; }
+nat_idx_s1() { idx_moduse_x 'import T.E'; }
+nat_idx_check() { uf_expect T.B compile question '^(moduleIdx T\.A|modules)( |$)'; }
+nat_idx_obs=T.B
+nat_c2m_s0() { nat_b 'repr (env.const2ModIdx[`myF]?.map fun i => (i : Nat))'; }
+nat_c2m_s1() { idx_moduse_x 'import T.E'; }
+nat_c2m_check() { uf_expect T.B compile question '^(modules|moduleIdx T\.A)( |$)'; }
+nat_c2m_obs=T.B
+nat_entries_s0() {
+  nat_b 'repr ((List.range 4000).filter fun p => (Lean.getIndirectModUses env p).any (·.declName == `myF))'
+}
+nat_entries_s1() { idx_moduse_x 'import T.E'; }
+nat_entries_check() { uf_expect T.B compile question '^modules( |$)'; }
+nat_entries_obs=T.B
+nat_twin_s0() { nat_b 'repr (env.getModuleHandle? `T.A).isSome'; }
+nat_twin_s1() { idx_moduse_x 'import T.E'; }
+nat_twin_check() { uf_keep_bc; }
 
 # A namespace's visibility alone (`ns`), in `module` files: B asks whether `Bar` is a namespace, and J joins B's public
 # scope (X `public import`s J, B `public import`s X) declaring the public `Bar.x`, which B never names, so only the `ns`
@@ -826,7 +893,7 @@ vw_doc_exporting_obs=T.IA
 # kept. That each compile's recorded answers are the fresh accessor's is the harness's self-check check.
 vw_ir_read='#eval show Lean.CoreM Unit from do
   let env ← Lean.getEnv
-  let some i := env.getModuleIdx? `T.Q | Lean.logInfo "T.Q is not loaded"
+  let some i := env.getModuleHandle? `T.Q | Lean.logInfo "T.Q is not loaded"
   let decls := Lean.PersistentEnvExtension.getModuleEntries Lean.IR.declMapExt env i
   Lean.logInfo m!"T.Q IR: {decls.map toString}"'
 vw_ir_q() { vw_w Q "public def qf (n : Nat) : Nat := n + $1" "$2"; }
@@ -902,6 +969,87 @@ hk_to_module_module_s0() {
 hk_to_module_module_s0fails=1
 hk_to_module_module_s1() { uf_w T/M.lean 'module' 'prelude'; }
 hk_to_module_module_check() { uf_expect T.N compile no-entry; }
+
+# A parser's closed terms (S5Lead's `xd_unused`, found by S5k's probe, pair by S1AttrJoin; LINUX-2693): A defines a
+# term parser `aUsedP` whose descriptor holds the token `tokStr ()` gives. Importing A builds its parsers, which runs
+# `aUsedP`'s compiled code and its closed terms in the interpreter, so B and C ask about them. An edit of `aOther`, which
+# nothing uses or references, leaves every record row of the later declarations byte-identical: the closed-term decls the
+# compiler saves for them must not depend on how many unique names the earlier commands used. C, which runs none of A's
+# code, keeps; B, which runs A's parser code, asks S1's coarse `extra T.A` question and compiles on it (s5i-keep).
+cl_a() {
+  uf_w T/A.lean 'namespace T' '@[noinline] def aRef (n : Nat) : Nat := n + 1' 'def aUsed (n : Nat) : Nat := aRef n' \
+    "def aOther : Nat := ${1:-1}" 'def tokStr (_ : Unit) : String := "aused!"' \
+    "@[term_parser] def aUsedP : Lean.ParserDescr := Lean.ParserDescr.node \`T.aUsedP ${2:-1024} (Lean.ParserDescr.symbol (tokStr ()))" \
+    'macro_rules | `(aused!) => `(7)' 'end T'
+}
+cl_files() {
+  uf_lib
+  cl_a
+  uf_w T/B.lean 'import T.A' 'def b0 : Lean.Name := ``T.aUsed'
+  uf_w T/C.lean 'import T.B' '#check b0'
+  uf_w T.lean 'import T.C'
+}
+# cl_rows: A's record rows of the nodes after `aOther` (tokStr's, with its closed term, and aUsedP's).
+cl_rows() {
+  "$LAKE" usage dump .lake/build/lib/lean/T/A.qcontrib | grep -E '^const \[plain\] T\.(tokStr|aUsedP)( |\.)' || :
+}
+cl_parser_s0() { cl_files; }
+cl_parser_s1() { cl_rows > "$UF_OUT.cl.rows.0"; cl_a 2; }
+cl_parser_check() {
+  local before after
+  before=$(cat "$UF_OUT.cl.rows.0" 2>/dev/null)
+  after=$(cl_rows)
+  if [ -z "$before" ]; then uf_fail "UNKNOWN: no row of tokStr or aUsedP in A's record at state 0"
+  elif [ "$before" = "$after" ]; then echo "EXPECT ok: A's rows of tokStr and aUsedP are the same in both states"
+  else uf_fail "EXPECT A's rows of tokStr and aUsedP are the same in both states: $(diff <(echo "$before") <(echo "$after"))"; fi
+  uf_expect T.B compile question '^extra T\.A$'; uf_expect T.C keep
+}
+# Twin: the parser's precedence changes, which its compiled descriptor holds, so B compiles on a question about it.
+cl_parser_twin_s0() { cl_files; }
+cl_parser_twin_s1() { cl_a '' 1000; }
+cl_parser_twin_check() { uf_expect T.B compile question '^const T\.aUsedP'; }
+# The compiler's saved declarations of later commands do not depend on an earlier command (determinism; LINUX-2693):
+# `aOther`, the first command, uses few unique names in state 0 and many in state 1. The later commands go through
+# specialization, arity reduction, the mono phase, explicit boxing, borrow inference, the impure phase, closed terms,
+# lambda lifting, structural recursion and deriving. Every record row of a later declaration (each covers its saved
+# base and mono declarations, impure signature and IR) must be byte-identical in both states, and B keeps.
+cl_det_a() {
+  uf_w T/A.lean 'namespace T' "def aOther : Nat := $1" \
+    '@[specialize] def mapTwice (f : Nat → Nat) (xs : List Nat) : List Nat := (xs.map f).map f' \
+    'def useSpec (xs : List Nat) : List Nat := mapTwice (· + 1) xs' \
+    'def red (n : Nat) (_m : Nat) : Nat := n * 3 + 1' 'def useRed (n : Nat) : Nat := red n 0 + red (n + 1) 5' \
+    'def poly {α : Type} [Inhabited α] (xs : List α) : α := xs.headD default' \
+    'def usePoly (xs : List String) : String := poly xs' \
+    'def boxy (a : UInt32) (b : UInt64) : UInt64 := a.toUInt64 + b' \
+    'def borrowy (xs : Array Nat) (i : Nat) : Nat := xs[i]! + xs.size' \
+    'def closedy : List String := ["alpha", "beta", "gamma"]' \
+    'def lamy (xs : List Nat) : List Nat := xs.filter fun x => x % 2 == 0' \
+    'def fib : Nat → Nat' '  | 0 => 0' '  | 1 => 1' '  | n + 2 => fib n + fib (n + 1)' \
+    'structure P where' '  x : Nat' '  y : String' 'deriving Repr' \
+    'def mkP (n : Nat) : P := { x := n, y := toString n }' 'end T'
+}
+# cl_det_rows: A's record rows of every declaration but `aOther` (its own rows and the commands that set them).
+cl_det_rows() {
+  "$LAKE" usage dump .lake/build/lib/lean/T/A.qcontrib | grep -E '^(const \[plain\] T\.|command [0-9]+ sets \[plain\] )' |
+    grep -v 'T\.aOther' || :
+}
+cl_det_s0() {
+  uf_lib; cl_det_a 1
+  uf_w T/B.lean 'import T.A' \
+    'def b (xs : List Nat) : Nat := (T.useSpec xs).length + T.useRed 3 + (T.boxy 1 2).toNat + T.borrowy #[1, 2] 0 + T.closedy.length + (T.lamy xs).length + T.fib 5 + (T.mkP 1).x + (T.usePoly ["z"]).length'
+  uf_w T.lean 'import T.B'
+}
+cl_det_s1() { cl_det_rows > "$UF_OUT.cl_det.rows.0"; cl_det_a '(List.range 5).foldl (· + ·) 0 + [1, 2, 3].length'; }
+cl_det_check() {
+  local before after
+  before=$(cat "$UF_OUT.cl_det.rows.0" 2>/dev/null)
+  after=$(cl_det_rows)
+  if [ -z "$before" ]; then uf_fail "UNKNOWN: no row of a later declaration in A's record at state 0"
+  elif [ "$before" = "$after" ]; then
+    echo "EXPECT ok: A's $(wc -l <<< "$before") rows of the later declarations are the same in both states"
+  else uf_fail "EXPECT A's rows of the later declarations are the same in both states: $(diff <(echo "$before") <(echo "$after"))"; fi
+  uf_expect T.B keep
+}
 
 ud_rows_files() {
   ud_lib
@@ -1141,7 +1289,7 @@ seal_breach_twin_check() { uf_keep_bc; }
 # (`uncacheable:sealed`). Twin: B prints a value of its own and reads no module list: kept.
 seal_evalraw_b=$'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do
   let n := Lean.Name.mkNum `_private.Lean.Environment 0 ++ `Lean.EnvironmentHeader.moduleIdxsRaw
-  let f ← unsafe Lean.evalConst (Lean.EnvironmentHeader → Array Lean.ModuleIdx) n (checkMeta := false)
+  let f ← unsafe Lean.evalConst (Lean.EnvironmentHeader → Array Lean.ModuleHandle) n (checkMeta := false)
   Lean.logInfo m!"mods: {(f (← Lean.getEnv).header).size}"'
 seal_evalraw_s0() { jr_files "$seal_evalraw_b"; }
 seal_evalraw_s1() { jr_join 'namespace JNew' 'def jUnrelated : Nat := 7' 'end JNew'; }
@@ -1373,7 +1521,10 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ic_attr_simp ic_attr_simp_twin ic_attr_red ic_attr_red_twin ic_scoped ic_scoped_twin
   ic_incstr ic_incstr_twin ic_incstr_alone ic_allconsts ic_allconsts_twin ic_heartbeat ic_heartbeat_twin
   ic_tie ic_tie_twin ic_export ic_export_twin ic_dot ic_dot_twin ic_aux ic_aux_twin
-  mm_assert mm_assert_twin idx_shift idx_shift_twin ns_join ns_join_twin ro_order ro_none
+  mm_assert mm_assert_twin idx_shift idx_shift_twin idx_casesraw idx_casesraw_twin idx_moduse idx_moduse_twin
+  nat_idx nat_c2m nat_entries nat_twin
+  ns_join ns_join_twin
+  ro_order ro_none
   mu_lean_join mu_lean_join_twin pr_join pr_join_twin pr_leave pr_leave_twin
   vw_priv_const lv_private vw_exported vw_one_view vw_spec vw_table vw_paths_strong vw_paths_reorder vw_irphases
   vw_cmd vw_cmd_twin vw_public_import vw_doc_exporting vw_ir_only vw_ir_only_twin
@@ -1384,4 +1535,5 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
   ia_attr_join ia_attr_join_twin ek_map_nondecl ek_map_nondecl_twin io_unrelated io_unrelated_twin seal_evalraw
-  seal_evalraw_twin seal_casesraw hk_to_plain hk_to_plain_twin hk_to_module_plain hk_to_module_module"
+  seal_evalraw_twin seal_casesraw hk_to_plain hk_to_plain_twin hk_to_module_plain hk_to_module_module cl_parser
+  cl_parser_twin cl_det"

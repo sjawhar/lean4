@@ -978,11 +978,12 @@ whose holder's process is gone, which another build takes over at once, instead 
 claim that promises a mapping no process will upload. When the check fails, or the line cannot be
 appended, the claim is marked `failed`. When this build takes claims, its one detached push starts
 after that check, with its lines (see `startBuildPush`); a push that cannot start is reported as a
-publication that failed.
+publication that failed. With `publish := false` (the Lean runtime that the key binds cannot be
+measured: plan task 4.21), nothing is queued and a held claim is marked `failed`.
 -/
 public def queueCompiledOutputs
   (claim? : Option HeldClaim) (pkg : Package) (inputHash : Hash) (target : String)
-  (srcHash? : Option Hash) (data : Json) (log : Log) (usageKeep? : Option UsageKeep := none)
+  (srcHash? : Option Hash) (data : Json) (log : Log) (usageKeep? : Option UsageKeep := none) (publish := true)
 : JobM Unit := do
   let released? ← match claim? with
     | some claim => releaseClaim claim.url
@@ -990,8 +991,9 @@ public def queueCompiledOutputs
   let abort : IO Unit := match claim?, released? with
     | some claim, some (held, generation) => markClaimFailedIO claim.url held generation
     | _, _ => pure ()
-  let queued ← queueRemotePush pkg inputHash target srcHash? data log
-    (claimGeneration? := released?.map (·.2)) (usageKeep? := usageKeep?) (abort := abort)
+  let queued ← if !publish then pure false else
+    queueRemotePush pkg inputHash target srcHash? data log
+      (claimGeneration? := released?.map (·.2)) (usageKeep? := usageKeep?) (abort := abort)
   if let (some claim, some (held, generation)) := (claim?, released?) then
     unless queued do
       markClaimFailed claim.url held generation

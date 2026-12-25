@@ -6,6 +6,7 @@ module
 
 prelude
 public import Lake.Build.Module
+public import Lake.Build.Usage.Contracts
 public import Lake.Build.Usage.Manifest
 import Lake.Build.Common
 import Lake.Util.Sha256

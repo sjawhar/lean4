@@ -46,6 +46,8 @@ if [ -d "$SHM_DIR" ] && [ -w "$SHM_DIR" ] && [ "$(stat -c %d "$SHM_DIR")" != "$(
     -i .lake/build/lib/lean/P/X.ilean P/X.lean)
   setx t2 2
   test_cmd cp t2/.lake/build/lib/lean/P/X.olean t2.substitute
+  # The build record of t2's build of P.X, without which its trace does not count in another cache (PC14 r9)
+  test_cmd cp -r "$LAKE_CACHE_DIR/builds" "$SHM_CACHE/"
   LAKE_CACHE_DIR="$SHM_CACHE" test_out 'does not match its trace' -d t2 build P.E
   # The substituted bytes are kept in the quarantine directory, on the cache's file system
   test_cmd sh -c 'for f in "$1"/quarantine/*; do cmp -s "$f" "$2" && exit 0; done; exit 1' \

@@ -13,7 +13,7 @@ unsafe def importAndLookup : IO Unit :=
       throw <| IO.userError "lookup of `Nat.add` failed"
     unless (env.find? `noSuchConstant).isNone do
       throw <| IO.userError "lookup of `noSuchConstant` succeeded"
-    unless (env.getModuleIdxFor? ``Nat.add).isSome do
+    unless (env.getModuleHandleFor? ``Nat.add).isSome do
       throw <| IO.userError "module index of `Nat.add` missing"
 
 /-- info: true -/

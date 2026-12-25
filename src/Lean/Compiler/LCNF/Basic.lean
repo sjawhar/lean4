@@ -1256,7 +1256,7 @@ Records what it reads through the recording accessors: the module arrays it sear
 @[inline] def findExtEntry? [Inhabited σ] (env : Environment) (ext : PersistentEnvExtension α β σ) (declName : Name)
     (findAtSorted? : Array α → Name → Option α')
     (findInState? : σ → Name → Option α') : Option α' :=
-  (env.getModuleIdxFor? declName).bind (fun modIdx =>
+  (env.getModuleHandleFor? declName).bind (fun modIdx =>
     -- non-meta defs with leanir
     findAtSorted? (ext.getModuleIREntries env modIdx) declName <|>
     -- meta defs with leanir and all defs without leanir
@@ -1291,7 +1291,7 @@ fixed search by `declName` and a fixed digested table, but for the two `PhaseExt
     (findInState? : σ → Name → Option α') : Option α' :=
   -- usage selector: provider; class: exact
   noteFoundProvider declName <|
-    (env.getModuleIdxFor? declName).bind (fun modIdx =>
+    (env.getModuleHandleFor? declName).bind (fun modIdx =>
       -- non-meta defs with leanir
       findAtSorted? (ext.getModuleIREntriesRaw env modIdx) declName <|>
       -- meta defs with leanir and all defs without leanir

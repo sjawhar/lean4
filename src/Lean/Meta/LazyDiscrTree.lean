@@ -813,7 +813,7 @@ private def isAccessiblePrivateName (env : Environment) (declName : Name) : Bool
   if !isPrivateName declName then
     false -- Not private; the isInternalDetail check should still apply
   else
-    match env.getModuleIdxFor? declName with
+    match env.getModuleHandleFor? declName with
     | some modIdx =>
       -- Imported private: accessible only in module system with `import all`
       env.header.isModule && (env.header.importOf modIdx).importAll

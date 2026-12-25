@@ -1600,8 +1600,6 @@ struct read_pair_hash {
     size_t operator()(read_pair const & p) const { return p.ext.hash() * 31 + p.key.hash(); }
 };
 using read_pairs = std::unordered_set<read_pair, read_pair_hash>;
-static read_pairs * g_decls = new read_pairs();
-static read_pairs * g_decl_providers = new read_pairs();
 static read_pairs * g_modules = new read_pairs();
 static read_pairs * g_scopes = new read_pairs();
 MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_decls_cmd);
@@ -1636,7 +1634,9 @@ bool is_digested(b_obj_arg ext) {
     (r ? a.yes : a.no).store(ext);
     return r;
 }
-void note_pair(uint8_t kind, read_pairs & seen, read_pairs & all, b_obj_arg ext, b_obj_arg key) {
+/* Records `(ext, key)` as attributed read `kind`, once per command and thread in `seen`; `all`, when given, also keeps
+it in a process-wide set that a reader returns (`lean_usage_read_modules`, `lean_usage_read_scopes`). */
+void note_pair(uint8_t kind, read_pairs & seen, read_pairs * all, b_obj_arg ext, b_obj_arg key) {
     if (seen.count(read_pair{name(ext, true), name(key, true)})) return;
     read_pair p{name(usage_keep(ext)), name(usage_keep(key))};
     seen.insert(p);
@@ -1644,7 +1644,7 @@ void note_pair(uint8_t kind, read_pairs & seen, read_pairs & all, b_obj_arg ext,
     lock_guard<mutex> lock(g_reads_mutex);
     lean_mark_mt(p.ext.raw());
     lean_mark_mt(p.key.raw());
-    all.insert(std::move(p));
+    if (all) all->insert(std::move(p));
 }
 object * pairs_array(read_pairs const & ps) {
     object * a = lean_alloc_array(ps.size(), ps.size());
@@ -1855,7 +1855,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_decl(b_obj_arg ext, b_obj_arg n, 
     // state is the loaded data, whatever the exporting scope: selector `privateConst`.
     if (atomic_load_explicit(&g_digested_ready, memory_order_acquire) && is_digested(ext))
         return note_found_private_view(n, x);
-    note_pair(read_decl, get_seen_decls(), *g_decls, ext, n);
+    note_pair(read_decl, get_seen_decls(), nullptr, ext, n);
     return x;
 }
 // A lookup that reads every closure module's entries under `n` (C1 row 4, field `providers`). A digested table's own
@@ -1865,19 +1865,19 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_decl_providers(b_obj_arg ext, b_o
     hb_plant();
     compile_heap_keep(n);
     compile_heap_keep(x);
-    note_pair(read_decl_providers, get_seen_decl_providers(), *g_decl_providers, ext, n);
+    note_pair(read_decl_providers, get_seen_decl_providers(), nullptr, ext, n);
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_module(b_obj_arg ext, b_obj_arg mod, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        note_pair(read_module, get_seen_modules(), *g_modules, ext, mod);
+        note_pair(read_module, get_seen_modules(), g_modules, ext, mod);
         compile_heap_keep(x);
     }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_module_ir(b_obj_arg ext, b_obj_arg mod, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        note_pair(read_module_ir, get_seen_modules_ir(), *g_modules, ext, mod);
+        note_pair(read_module_ir, get_seen_modules_ir(), g_modules, ext, mod);
         compile_heap_keep(x);
     }
     return x;
@@ -1911,7 +1911,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_headers(b_obj_arg modules, obj_ar
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_scope(b_obj_arg ext, b_obj_arg ns, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        note_pair(read_scope, get_seen_scopes(), *g_scopes, ext, ns);
+        note_pair(read_scope, get_seen_scopes(), g_scopes, ext, ns);
         compile_heap_keep(x);
     }
     return x;
@@ -1977,10 +1977,6 @@ extern "C" LEAN_EXPORT obj_res lean_usage_read_instances() {
     lock_guard<mutex> lock(g_reads_mutex);
     return g_instances->to_array();
 }
-extern "C" LEAN_EXPORT obj_res lean_usage_read_decls() {
-    lock_guard<mutex> lock(g_reads_mutex);
-    return pairs_array(*g_decls);
-}
 extern "C" LEAN_EXPORT obj_res lean_usage_read_modules() {
     lock_guard<mutex> lock(g_reads_mutex);
     return pairs_array(*g_modules);
@@ -2045,7 +2041,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_module_idx(b_obj_arg mod, obj_arg
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_module_order(b_obj_arg a, b_obj_arg b, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        note_pair(read_module_order, get_seen_module_orders_cmd().get(), *g_module_orders, a, b);
+        note_pair(read_module_order, get_seen_module_orders_cmd().get(), g_module_orders, a, b);
         compile_heap_keep(x);
     }
     return x;

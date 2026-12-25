@@ -21,6 +21,8 @@ import Lake.Util.IO
 import Lake.Util.Proc
 import Lake.Util.Url
 import Lean.Environment
+import Std.Time.DateTime.Timestamp
+import Init.Data.SInt.Basic
 
 /-!
 # The store (C4)
@@ -208,18 +210,27 @@ where
     let .ok (data, _) ← (readModuleData (libDir / olean)).toBaseIO | return none
     return some (data.imports, none)
 
-/-- The SHA-256 of the file at `path`, hashed once per build unless its stamp changes. -/
+/--
+The SHA-256 of the file at `path`, hashed once per build while its stamp holds. Only a stamp that stood for the bytes
+hashed is kept: the same before and after the hash, and its status-change time settled before the hash began
+(`stampSettled` by its general bound, since the file system's type and clock tick are not read here). A file changed
+again within one tick of the file system's clock can keep its stamp, so a stamp taken then is not kept and the file is
+hashed again. The file is streamed, not read whole.
+-/
 public def Memo.sha256File (m : Memo) (path : FilePath) : IO Sha256 := do
   let key := path.toString
+  -- the realtime clock, read before the first stat
+  let start := (← Std.Time.Timestamp.now).toNanosecondsSinceUnixEpoch.val
   let stamp? ← fileStamp path
   if let some stamp := stamp? then
     if let some d := (← m.files.get).find? key then
       if d.stamp == stamp then return d.sha256
   let sha256 ← Lake.sha256File path
   if let some stamp := stamp? then
-    -- only a stamp taken before the read and unchanged after it stands for the bytes read
     if (← fileStamp path) == some stamp then
-      m.files.modify (·.insert key {stamp, sha256})
+      let ctime : Int := stamp.ctimeSec.toNat * 1000000000 + stamp.ctimeNsec.toNat
+      if stampSettled false 0 stamp.ctimeNsec 0 (Int64.ofInt (start - ctime)) then
+        m.files.modify (·.insert key {stamp, sha256})
   return sha256
 
 /-! ## The shared backend -/

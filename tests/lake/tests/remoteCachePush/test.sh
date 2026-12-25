@@ -97,8 +97,12 @@ case_push_queue() {
   on_a test_out 'Built Push.Basic:ltar' --dir "$PUSH_A" build +Push.Basic:ltar
   test_cmd_eq $PUSH_COMPILES queued
   # Unpacked from the tree's archive, with a cache that has none of the outputs:
-  # the trace matches, and the module's other outputs are gone from the tree
+  # the trace matches, and the module's other outputs are gone from the tree. The
+  # cache gets the build records (`builds/`) of the tree's cache and nothing else:
+  # the archive's commit counts only by its build's record (PC14 r9)
   test_cmd rm "$PUSH_A/.lake/build/lib/lean/Push/Basic.olean"
+  test_cmd mkdir -p "$WORK_DIR/push-cache-unpack"
+  test_cmd cp -r "$PUSH_CACHE/builds" "$WORK_DIR/push-cache-unpack/"
   LAKE_CACHE_DIR="$WORK_DIR/push-cache-unpack" LAKE_REMOTE_CACHE=bearer \
     LAKE_CACHE_TOKEN_CMD="$TOKEN_CMD" LAKE_REMOTE_CACHE_QUEUE=true \
     test_out 'leantar' -v --dir "$PUSH_A" build $PUSH_TARGETS
@@ -1111,6 +1115,62 @@ case_push_unpack_readonly() {
   no_match_pat 'Built Push(\.Basic)?( |$)' produced.out
 }
 
+case_push_unmeasured() {
+  # A build whose Lean runtime cannot be measured (plan task 4.21) compiles every module and publishes nothing for
+  # them: no Lake cache mapping under their keys, no queue line, no `-o` entry and no indexed store entry. The runtime
+  # is unmeasurable for a real reason: every `lean` the build runs preloads (`LD_PRELOAD`, which `LAKE_LEAN_ENV` hands
+  # to the compiles and the probe) a library this case builds, whose constructor maps a `memfd`. That mapping matches no
+  # file at its path (`/memfd:… (deleted)`), which `lean --runtime-digest` refuses (src/runtime/runtime_digest.cpp,
+  # `open_matched` skips a ` (deleted)` path, and `lean_runtime_digest_startup` records it as unmatched), so the probe
+  # exits with an error, while the compiles still succeed. The same build without the preload (the control) publishes
+  # each kind, so each count below can see what it counts.
+  local probe counts cc lib="$WORK_DIR/libmemfdmap.so"
+  cc=$(command -v cc || command -v gcc || command -v clang || echo "$(lean --print-prefix)/bin/clang")
+  printf '%s\n' '#define _GNU_SOURCE' '#include <sys/mman.h>' '#include <unistd.h>' \
+    '__attribute__((constructor)) static void map_memfd(void) {' \
+    '  int fd = memfd_create("lake-test-unmeasured", 0);' \
+    '  if (fd < 0 || ftruncate(fd, 4096) != 0) return;' \
+    '  (void)mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 0);' '}' > "$WORK_DIR/memfdmap.c"
+  test_cmd "$cc" -shared -fPIC -o "$lib" "$WORK_DIR/memfdmap.c"
+  # The instrument: with the preload, the probe fails for the reason above; without it, it gives a digest
+  test_cmd_fails env LD_PRELOAD="$lib" lean --runtime-digest
+  test_cmd lean --runtime-digest
+  for probe in failed works; do
+    push_fresh
+    test_cmd rm -f "$WORK_DIR/unmeasured.jsonl"
+    if [ $probe = failed ]; then
+      LAKE_LEAN_ENV=LD_PRELOAD LD_PRELOAD="$lib" on_a test_out 'Built Push.Basic' -v --dir "$PUSH_A" \
+        build -o "$WORK_DIR/unmeasured.jsonl" $PUSH_TARGETS
+      match_text "the Lean runtime cannot be measured" produced.out
+    else
+      on_a test_out 'Built Push.Basic' -v --dir "$PUSH_A" build -o "$WORK_DIR/unmeasured.jsonl" $PUSH_TARGETS
+    fi
+    # mappings, queue lines, `-o` entries and indexed store entries of the modules
+    counts=$("$PYTHON" - "$PUSH_A/.lake/build/lib/lean" "$PUSH_CACHE" "$PUSH_QUEUE" "$WORK_DIR/unmeasured.jsonl" \
+      Push Push.Basic Push.Admit Pre Pre.Hello Main << 'PY'
+import glob, json, os, sys
+lib, cache, queue, outs = sys.argv[1:5]
+read = lambda p: open(p).read() if os.path.exists(p) else ""
+qtext, otext = read(queue), read(outs)
+m = q = o = 0
+for mod in sys.argv[5:]:
+    dep = json.load(open(os.path.join(lib, *mod.split(".")) + ".trace"))["depHash"]
+    m += len(glob.glob(os.path.join(cache, "outputs", "*", dep + ".json")))
+    q += qtext.count('"target":"%s"' % mod)
+    o += otext.count(dep)
+s = len([f for f in glob.glob(os.path.join(cache, "usage", "*", "idx", "*")) if ".tmp." not in f])
+print(m, q, o, s)
+PY
+)
+    echo "$probe probe: mappings, queue lines, -o entries, store entries: $counts"
+    if [ $probe = failed ]; then
+      test_exp "$counts" = "0 0 0 0"
+    else
+      for c in $counts; do test_exp "$c" -gt 0; done
+    fi
+  done
+}
+
 run_cases case_push_queue case_push_upload case_push_tree_changed case_push_mismatch \
   case_push_missing case_push_custom_target case_push_githash case_push_service_mode case_push_deny case_push_invalid \
   case_push_many case_push_scale case_push_staging case_push_concurrent case_push_stall \
@@ -1118,4 +1178,4 @@ run_cases case_push_queue case_push_upload case_push_tree_changed case_push_mism
   case_push_curl_hang case_push_resume case_push_pack_failure \
   case_push_repair_race case_push_mapping_overwrite case_push_unset case_push_unset_caption \
   case_push_local_pruned case_push_bad_archive case_push_bad_archive_race \
-  case_push_bad_archive_tick case_push_unpack_readonly
+  case_push_bad_archive_tick case_push_unpack_readonly case_push_unmeasured

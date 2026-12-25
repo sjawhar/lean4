@@ -8,7 +8,7 @@ elab "priv% " m:ident n:ident : term =>
   elabTerm (mkIdent (mkPrivateNameCore m.getId.eraseMacroScopes n.getId.eraseMacroScopes)) none
 
 /-- `EnvironmentHeader.moduleIdxsOf`, private to `Lean.Environment`. -/
-def moduleIdxsOf (names : Array Name) : Array ModuleIdx :=
+def moduleIdxsOf (names : Array Name) : Array ModuleHandle :=
   (priv% Lean.Environment Lean.EnvironmentHeader.moduleIdxsOf) names
 
 unsafe def addrImpl (a : @& Array Name) : USize := ptrAddrUnsafe a

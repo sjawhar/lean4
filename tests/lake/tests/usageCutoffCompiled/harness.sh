@@ -1572,7 +1572,7 @@ declname_claim_s1() { claim_z '' Foo lean_nat_succ; }
 declname_claim_after_s0() { declname_claim_files U.A T.Z; }
 declname_claim_after_s1() { claim_z '' Foo lean_nat_succ; }
 
-# A compile that reads the resolver's whole map (`Environment.const2ModIdx`) records `resolvedAll`, so that a change to
+# A compile that reads the resolver's whole map (`Environment.const2ModHandle`) records `resolvedAll`, so that a change to
 # any closure module's provides rebuilds it. `M` defines `c` from whether the map has `zextra`, which no term of `M`
 # names; state 1 adds `zextra` to `Z`, which `M` imports and uses nothing of.
 resolved_all_s0() {
@@ -1580,7 +1580,7 @@ resolved_all_s0() {
   mkdir_t
   printf 'def zdummy : Nat := 1\n' > T/Z.lean
   printf 'import Lean\nimport T.Z\nopen Lean Elab Command in\nrun_cmd do\n' > T/M.lean
-  printf '  let has := (← getEnv).const2ModIdx.contains `zextra\n' >> T/M.lean
+  printf '  let has := (← getEnv).const2ModHandle.contains `zextra\n' >> T/M.lean
   printf '  elabCommand (← `(def $(mkIdent `c) : Bool := $(quote has)))\n' >> T/M.lean
   printf 'import T.M\n' > T.lean
   printf 'import T\n#eval c\n' > Check.lean

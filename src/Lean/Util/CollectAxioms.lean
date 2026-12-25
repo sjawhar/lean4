@@ -131,7 +131,7 @@ instance : Inhabited ExportedAxiomsState := ⟨{}⟩
 def ExportedAxiomsState.find? (s : ExportedAxiomsState) (env : Environment)
     (c : Name) : Option (Array Name) :=
   -- usage selector: provider; class: coarsePending(entry, S5h)
-  match noteAxiomsProvider c (env.getModuleIdxFor? c) with
+  match noteAxiomsProvider c (env.getModuleHandleFor? c) with
   | some modIdx =>
     if h : modIdx.idx < s.importedModuleEntries.size then
       match s.importedModuleEntries[modIdx.idx].binSearch (c, #[]) (fun a b => Name.quickLt a.1 b.1) with

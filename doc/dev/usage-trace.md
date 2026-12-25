@@ -405,6 +405,27 @@ prints the value; every compile writes the value it measured into the `.qtrace` 
 developer box, a pod, a Buck worker), lets machines with identical host libraries share entries, and moves no key when
 an image changes a package that no compile maps.
 
+The module's key binds the same runtime (plan task 4.21). A Lake cache restore is a mapping found by input hash and a
+trace replay a saved trace with that hash; neither runs the identity's check, so Lake mixes the runtime digest that the
+module's compile identity uses into every module's trace and so into its input hash, compiled and kept modules alike
+(`Lake.localRuntimeDigest`, which the identity takes too). The runtime joins the build's start pin: its first
+measurement in the build, per `lean` and compile environment, is pinned (`UsageContext.runtimes`), and every check of
+the build (each checkpoint and the final one, `Lake.commitCheckpoint`) measures it again. A runtime replaced during the
+build (the same paths and environment, other bytes) fails the check as a toolchain replacement does: the segment does
+not commit, and the build fails naming the runtime. Where the runtime cannot be measured, the key holds a value no other
+Lake process has: no saved trace or cache entry matches it, the module compiles (the log names why), and the build
+publishes nothing for it: no Lake cache mapping, remote cache queue line, `-o` entry, store blob or store entry
+(`Module.recordEntry` and `Module.storeQTrace` refuse first, since the self-check does not look at the runtime). The
+interface for a runtime chosen after the module's setup: the input hash is a function of the runtime digest,
+`Lake.ModulePreSetup.withRuntime` (src/lake/Lake/Build/Infos.lean), which computes the module's trace and local trace
+again from the runtime-free traces of its setup (`traceNoRuntime`, `localNoRuntime`) and its read record's trace.
+`Module.recFetchPreSetup` calls it for the local runtime; a fallback from a service's pinned runtime to a local compile
+calls it again with the local runtime and sets the job's trace to the result before any restore or publication. Rows:
+`usageToolchainControls` row `runtimekey` (a build on R1, then R2, neither replays nor restores R1's results; R1 again
+restores); `buildCommit` row `runtime` (R1 then R2 within one Lake process fails the build naming the runtime);
+`remoteCachePush` case `case_push_unmeasured` (a failed probe: no mapping, queue line, `-o` entry or store entry; the
+same build with the probe working publishes each).
+
 What loads after startup is bound when it loads:
 
 - After every `lean_dynlib_load` (a plugin or dynamic library, `src/library/dynlib.cpp`), `lean` reads
@@ -439,20 +460,18 @@ check of what it saw (`Lake.searchCheck`: `absent`, `names:`, `kind:`, `bytes:`)
 `dlsearch` row on the build service, gives no key. Test: `tests/lake/tests/dynlibSearch` (a library put in an earlier
 `RUNPATH` directory recompiles the module; one put in a later directory, or another name in the earlier one, keeps it).
 
-The native code of imports. A compile loads, and its identity binds, the module shared library (`Module.dynlib`) of
-each module in its native import closure, never a library's whole shared library (`LeanLib.shared`): its precompiled
-imports, and transitively every import of each, since a module's shared library links no dependency on Linux and
-calls its imports' code. A library's `moreLinkObjs`, which module shared libraries leave out, are linked alone into
-its foreign-object shared library (the facet `foreignShared`, `lib<libName>-foreign`), a dependency of each of the
-library's module shared libraries. Each module shared library has as dependencies (`Dynlib.deps`) its imports'
-module shared libraries, its library's foreign-object library, `moreLinkLibs` and the package's external libraries,
-and Lake loads all of them in one order, each after its dependencies (`mkLoadOrder`). The module's Lake trace holds
-the bytes of every library it loads, in that order (`loadedLibsTrace`), and its COMPILE.json the digest of each; the
-`dlopen` observations bind them again. So a change to a module of a library outside the compile's import closure
-changes nothing the compile loads or binds: the importer's Lake trace still matches. Only closure modules'
-initializers run: a module's shared library runs its own initializers and calls its imports' entries. On Windows,
-where module shared libraries link their dependencies, a dependency's change can change a closure library's bytes and
-cost a compile, never a wrong keep.
+The native code of imports (D22). A compile loads what upstream Lake loads: the module shared library
+(`Module.dynlib`) of each precompiled import of its own library, and the whole shared library (`LeanLib.shared`) of
+each other library in its native closure (`UsagePlan.importLibs`, `Module.fetchImportLibs`), with their dependencies
+(`moreLinkLibs`, the package's external libraries, the libraries a whole library links), each after its dependencies
+(`mkLoadOrder`). Loading a whole library runs the initializers of every module in it, which can register options,
+linters, attributes, extensions and parsers that the compile reads without importing their modules (a plain file's
+`set_option linter.unreachableTactic` works because a precompiled import's package depends on Batteries, whose whole
+library registers it). So the module's Lake trace holds the bytes of every library it loads, dependencies included, in
+load order (`loadedLibsTrace`), its COMPILE.json the digest of each (`ModulePreSetup.libFiles`), and the `dlopen`
+observations bind them again: an edit to any module of a loaded library, inside the import closure or not, makes the
+importer compile. Tests: `tests/lake/tests/usageImportedOption` (`plugin_only`, `plugin_only_iris`) and `usageFaults`
+slice `s9`.
 
 Toolchain admission, before every reuse route. `lean --verify-toolchain` hashes every file the manifest lists against
 the manifest's exact projection, checks that `lib/lean/compiler-digest` holds the manifest's digest, and writes
@@ -831,8 +850,10 @@ graph. Lake builds take the same fields from Lake's own module graph, the one th
 
 `.qtrace` 2, `.qcontrib` 1, COMPILE.json 2, ENTRY 1, DECISION 1, store layout `usage/v1`. A reader refuses any other
 version, and the decision then compiles the module with the rule `version`: a trace written before `searchFree` was
-(version 1) is refused so. Lake's cache mapping names the trace stored with the outputs (`qts`, its SHA-256 in the
-store), and a mapping that names none is not restored. The other formats the decision reads:
+(version 1) is refused so. Lake's cache mapping names the trace stored with the outputs (`qts`, its SHA-256), and a
+mapping that names none is not restored. The trace itself travels with the outputs, as the cache artifact `qt` and in
+the module's archive, so that a restore into a usage store that never held it (another machine, another Lake cache)
+takes it, and only if it has the SHA-256 that `qts` names. The other formats the decision reads:
 
 | Format | Version | Reader that refuses another |
 | --- | --- | --- |

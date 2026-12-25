@@ -90,7 +90,7 @@ builtin_initialize
       if !builtin then
         ensureAttrDeclIsMeta name declName kind
       let env ← getEnv
-      unless builtin || (env.getModuleIdxFor? declName).isNone do
+      unless builtin || (env.getModuleHandleFor? declName).isNone do
         throwAttrDeclInImportedModule name declName
       let decl ← getConstInfo declName
       let fnNameStx ← Attribute.Builtin.getIdent stx

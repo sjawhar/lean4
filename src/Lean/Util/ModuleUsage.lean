@@ -245,7 +245,8 @@ structure State where
 instance : Inhabited State := ⟨{}⟩
 
 /-- The digest of node `c` if module `i` (the module defining `c`) wrote one. -/
-def State.findAt? (s : State) (i : ModuleIdx) (c : Name) : Option Digest := do
+@[noinline]
+def State.findAt? (s : State) (i : ModuleHandle) (c : Name) : Option Digest := do
   let es ← s.importedModuleEntries[i.idx]?
   (·.2) <$> es.binSearch (c, default) (fun a b => Name.quickLt a.1 b.1) (lo := Markers.count)
 
@@ -253,14 +254,15 @@ def State.findAt? (s : State) (i : ModuleIdx) (c : Name) : Option Digest := do
 besides that module (`Environment.getKernelDeclarersIfOther?`), a digest of that digest and each declarer's, in import
 order. -/
 def State.digestOf (s : State) (env : Environment) (c : Name) : Option Digest :=
-  let r? := env.getModuleIdxFor? c
+  let r? := env.getModuleHandleFor? c
   let d? := r?.bind (s.findAt? · c)
   match env.getKernelDeclarersIfOther? c r? with
   | none => d?
   | some ks => some (({} : Enc).opt d? Enc.digest |>.array ks fun e k => e.opt (s.findAt? k c) Enc.digest).finish
 
 /-- Whether module `i`'s `.olean` carries digests (it has the marker entries). -/
-def State.hasEntries (s : State) (i : ModuleIdx) : Bool :=
+@[noinline]
+def State.hasEntries (s : State) (i : ModuleHandle) : Bool :=
   !(s.importedModuleEntries[i.idx]?.getD #[]).isEmpty
 
 /-- A module's `moduleDigest`: a digest of its digests (`own`, sorted by name). -/
@@ -269,7 +271,8 @@ def moduleDigestOf (own : Array (Name × Digest)) : Digest :=
 
 /-- Module `i`'s `moduleDigest` as the current module imported it, from its `.olean`, or `none` if it carries no
 digests. -/
-def State.importedModuleDigest? (s : State) (i : ModuleIdx) : Option Digest := do
+@[noinline]
+def State.importedModuleDigest? (s : State) (i : ModuleHandle) : Option Digest := do
   let es ← s.importedModuleEntries[i.idx]?
   _ ← Markers.ofPayload? es
   return moduleDigestOf (es.extract Markers.count es.size)
@@ -278,7 +281,7 @@ def State.importedModuleDigest? (s : State) (i : ModuleIdx) : Option Digest := d
 nodes are its kernel constants and the compiler-only names that fold into none (`ownNodes`), so the first of `x`'s
 `ownerOf` candidates among them is the owner that module folded `x` into. `x` itself if `x` is local or its module
 carries no digests. -/
-def State.ownerOf (s : State) (i? : Option ModuleIdx) (x : Name) : Name :=
+def State.ownerOf (s : State) (i? : Option ModuleHandle) (x : Name) : Name :=
   match i? with
   | some i => if s.hasEntries i then ModuleUsage.ownerOf (fun c => (s.findAt? i c).isSome) x else x
   | none => x
@@ -287,7 +290,7 @@ def State.ownerOf (s : State) (i? : Option ModuleIdx) (x : Name) : Name :=
 `x` itself when `x` has kernel declarers besides that module (`Environment.getKernelDeclarersIfOther?`), whose nodes
 include each of their kernel constants. -/
 def State.usedNodes (s : State) (env : Environment) (x : Name) : Array Name :=
-  let r? := env.getModuleIdxFor? x
+  let r? := env.getModuleHandleFor? x
   let o := s.ownerOf r? x
   if o != x && (env.getKernelDeclarersIfOther? x r?).isSome then #[o, x] else #[o]
 
@@ -343,7 +346,7 @@ set_option compiler.ignoreBorrowAnnotation true in
 @[extern "lean_get_ir_extra_const_names"]
 private opaque irExtraConstNames (env : Environment) (level : OLeanLevel) (includeDecls := false) : Array Name
 
-/-- The names the current module provides to its importers' resolvers (`Environment.getModuleIdxFor?`): its kernel
+/-- The names the current module provides to its importers' resolvers (`Environment.getModuleHandleFor?`): its kernel
 constants and its compiled names, each sorted, as its `.olean` lists them at the private level (`mkModuleData`), the
 level at which a non-`module` file is written and read and at which a `module` file's private part is. -/
 def ownProvides (env : Environment) : Array Name × Array Name :=
@@ -403,14 +406,14 @@ def kindsIn (kernel extra : Array Name) (n : Name) : UInt8 :=
 
 /-- Imported module `i`'s `ownProvides`, from its `.olean`: empty arrays if it carries no digests. Private, as it reads
 them unrecorded, for the usage writer. -/
-private def importedOwnProvides (env : Environment) (i : ModuleIdx) : Array Name × Array Name :=
+private def importedOwnProvides (env : Environment) (i : ModuleHandle) : Array Name × Array Name :=
   let es := providesExt.getModuleEntriesRaw env i
   (es[0]?.getD #[], es[1]?.getD #[])
 
 /-- Imported module `i`'s `exportedProvides`, which its private part carries after its `ownProvides`: `none` when the
 part it was loaded from carries none (a non-module file, or a part loaded at the exported level). Private, as
 `importedOwnProvides`. -/
-private def importedExportedProvides? (env : Environment) (i : ModuleIdx) : Option (Array Name × Array Name) :=
+private def importedExportedProvides? (env : Environment) (i : ModuleHandle) : Option (Array Name × Array Name) :=
   let es := providesExt.getModuleEntriesRaw env i
   if h : 3 < es.size then some (es[2], es[3]) else none
 
@@ -465,7 +468,7 @@ private def ownNodes (env : Environment) (consts : Array (Name × ConstantInfo �
     -- A base of the module refers to its derived constants of the module, which no term mentions.
     let mentions := (k?.elim #[] (·.2)).foldl (·.insert ·) ((fwd.getD n #[]).foldl (·.insert ·) c.ms)
     let rs : NameSet := mentions.foldl (init := {}) fun rs m =>
-      let os := if (env.getModuleIdxFor? m).isSome then s.usedNodes env m else #[localOwner m]
+      let os := if (env.getModuleHandleFor? m).isSome then s.usedNodes env m else #[localOwner m]
       os.foldl (fun rs o => if o == n then rs else rs.insert o) rs
     { name := n, localDigest := c.e.finish, refs := rs.toArray.qsort Name.quickLt }
 
@@ -502,7 +505,7 @@ one's derived constants (`derivedSuffixes`) and the prefixes whose attributes it
 def derivedReads (env : Environment) (xs : NameHashSet) : Array Name :=
   let (derived, prefixes) := (xs : Std.HashSet Name).fold (init := (#[], ({} : NameHashSet))) fun (ds, ps) x =>
     (derivedSuffixes.foldl (fun ds s => ds.push (x.str s)) ds, addInternalPrefixes ps x)
-  (derived ++ (prefixes : Std.HashSet Name).toArray).filter fun d => (env.getModuleIdxFor? d).isSome && env.contains d
+  (derived ++ (prefixes : Std.HashSet Name).toArray).filter fun d => (env.getModuleHandleFor? d).isSome && env.contains d
 
 private opaque ConstWalkerPointed : NonemptyType
 
@@ -578,7 +581,7 @@ private structure TableEntries where
   metas : Array Name
 
 /-- Imported module `i`'s `TableEntries`, from its `.olean`. -/
-private def TableEntries.ofModule (env : Environment) (i : ModuleIdx) : TableEntries where
+private def TableEntries.ofModule (env : Environment) (i : ModuleHandle) : TableEntries where
   csimp := Compiler.CSimp.ext.ext.getModuleEntriesRaw env i
   insts := Meta.instanceExtension.ext.getModuleEntriesRaw env i
   reds := reducibilityExtraExt.ext.getModuleEntriesRaw env i
@@ -650,7 +653,7 @@ the result depends on nothing but `t`, `kernel`, `ownDigest` and those answers. 
 
 /-- The `tableDigestM` of imported module `i`'s entries (`TableEntries.ofModule`). Private, as it reads them
 unrecorded, for the usage writer. -/
-private def tableDigest (env : Environment) (i : ModuleIdx) (kernel : Array Name)
+private def tableDigest (env : Environment) (i : ModuleHandle) (kernel : Array Name)
     (ownDigest digestOf : Name → Option Digest) : Digest :=
   Id.run <| tableDigestM (TableEntries.ofModule env i) kernel ownDigest (pure <| digestOf ·)
 
@@ -702,7 +705,7 @@ private builtin_initialize tableExt :
 
 /-- Module `i`'s `TableRecord` at the level the current module loaded it, if its `.olean` has one. Private, as it reads
 it unrecorded, for the usage writer. -/
-private def tableRecord? (env : Environment) (i : ModuleIdx) : Option TableRecord :=
+private def tableRecord? (env : Environment) (i : ModuleHandle) : Option TableRecord :=
   (tableExt.getModuleEntriesRaw env i)[0]?
 
 /-- Only the closure-valued metadata is persisted. The local declaration digests stay available for the sidecar without
@@ -928,8 +931,8 @@ private def exportedTables (env : Environment) : Array (Array (Name × Digest)) 
 loaded at): its defining module's, and with each other kernel declarer's when it has others. -/
 private def exportedDigestOf (env : Environment) (tables : Array (Array (Name × Digest))) (c : Name) :
     Option Digest :=
-  let find (i : ModuleIdx) := findIn? (tables[i.idx]?.getD #[]) c
-  let r? := env.getModuleIdxFor? c
+  let find (i : ModuleHandle) := findIn? (tables[i.idx]?.getD #[]) c
+  let r? := env.getModuleHandleFor? c
   let d? := r?.bind find
   match env.getKernelDeclarersIfOther? c r? with
   | none => d?
@@ -937,7 +940,7 @@ private def exportedDigestOf (env : Environment) (tables : Array (Array (Name ×
 
 /-- The exported nodes a use of the imported name `x` depends on (as `State.usedNodes` at the loaded level). -/
 private def exportedUsedNodes (env : Environment) (tables : Array (Array (Name × Digest))) (x : Name) : Array Name :=
-  let r? := env.getModuleIdxFor? x
+  let r? := env.getModuleHandleFor? x
   let o := match r? with
     | some i =>
       let t := tables[i.idx]?.getD #[]
@@ -1056,7 +1059,7 @@ private def exportedNodes (env : Environment) (consts : Array (Name × ConstantI
       c := exportedCompiledEnc env ec rows x (c.name x)
     let mentions := (k?.elim #[] (·.2)).foldl (·.insert ·) ((fwd.getD n #[]).foldl (·.insert ·) c.ms)
     let rs : NameSet := mentions.foldl (init := {}) fun rs m =>
-      let os := if (env.getModuleIdxFor? m).isSome then exportedUsedNodes env tables m else #[localOwner m]
+      let os := if (env.getModuleHandleFor? m).isSome then exportedUsedNodes env tables m else #[localOwner m]
       os.foldl (fun rs o => if o == n then rs else rs.insert o) rs
     { name := n, localDigest := c.e.finish, refs := rs.toArray.qsort Name.quickLt }
 
@@ -1118,7 +1121,7 @@ set_option compiler.ignoreBorrowAnnotation true in
 /-- `Compiler.LCNF.Specialize.specCacheEntries`, private to its module so that only the usage data reads the cache
 without recording a lookup. -/
 @[extern "lean_spec_cache_entries"]
-private opaque specCacheEntries (env : Environment) (i? : Option ModuleIdx) : Array (Expr × Name)
+private opaque specCacheEntries (env : Environment) (i? : Option ModuleHandle) : Array (Expr × Name)
 
 set_option compiler.ignoreBorrowAnnotation true in
 /-- `Compiler.LCNF.Specialize.specCacheExportedEntries`, private to its module as `specCacheEntries` is. -/
@@ -1181,14 +1184,19 @@ def sealedHeaderFields : List Name := [`modulesRaw, `moduleNamesRaw, `moduleName
 
 /-- Whether the inductive `s` holds raw extension states: a field of its single constructor does (`holdsStates`; with
 `field? := some i`, field `i` does). The toolchain's are `Kernel.Environment`, `Environment`, `AsyncConst` and
-`Environment.ConstPromiseVal` (the census prints them), and `EnvironmentHeader`, whose raw fields are
-`sealedHeaderFields`. -/
+`Environment.ConstPromiseVal` (the census prints them), `EnvironmentHeader`, whose raw fields are `sealedHeaderFields`,
+`ModuleHandle`, whose position (field 0) gives an import's place in the order with no record (`ModuleHandle.toNat`
+records `moduleIdx`), and `IndirectModUseIdxs`, whose positions (field 0) are the places of the modules that gave a
+declaration an indirect use (`allIndirectModUseIdxs` hands them out as handles), so that a compile that takes either
+apart reads past the seal. -/
 def holdsRawStates (env : Environment) (s : Name) (field? : Option Nat := none) : Bool := Id.run do
   let some (.inductInfo i) := env.find? s | return false
   let [c] := i.ctors | return false
   let some ci := env.find? c | return false
   if s == ``EnvironmentHeader then
     return field?.all fun k => (getStructureFields env s)[k]?.any sealedHeaderFields.contains
+  if s == ``ModuleHandle || s == `Lean.IndirectModUseIdxs then
+    return field?.all (· == 0)
   return rawStateField env i.numParams field? ci.type 0
 
 /-- The suffixes of the eliminators and no-confusion principles a structure's declaration generates. -/

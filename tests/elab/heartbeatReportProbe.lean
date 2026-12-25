@@ -75,9 +75,9 @@ def runAction (action : Name) : TermElabM Unit := do
     let type ← mkEq len (mkNatLit 2)
     addDecl (.thmDecl { name := `_hbprobe_body, levelParams := [], type, value := ← mkEqRefl (mkNatLit 2) })
   -- `noteResolved`: the module of one imported name
-  | `site.resolve.moduleOf => keep ((← getEnv).getModuleIdxFor? ``Nat.add)
+  | `site.resolve.moduleOf => keep ((← getEnv).getModuleHandleFor? ``Nat.add)
   -- `noteAllResolved`: the module of every imported name
-  | `site.resolve.all => keep (← getEnv).const2ModIdx
+  | `site.resolve.all => keep (← getEnv).const2ModHandle
   -- `noteFound`: an imported declaration's data read by name, here a class's out-parameter positions
   | `site.found.outParams => keep (getOutParamPositions? (← getEnv) ``HAdd)
   -- `noteUsageHeaders` and `noteFoundAll`: the imported modules' header data, all at once

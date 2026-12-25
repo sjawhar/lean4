@@ -500,19 +500,33 @@ was first reached.
   let s := s.appendArray trans
   if includeSelf then s.insert imp else s
 
+/-- How an import's code is loaded: as its own module's shared library, or as part of its library's. -/
+public inductive ImportLib (α : Type) where
+  /-- The module's own shared library (`Module.dynlib`). -/
+  | module (imp : α)
+  /-- The shared library of the module's library (`LeanLib.shared`). -/
+  | library (imp : α)
+  deriving Inhabited, BEq, Repr
+
 /--
-The imports among `imps` whose code a module's compile loads, in order, each through its own module's shared library
-(`Module.dynlib`), never its library's whole shared library (`Module.fetchImportLibs`, `fetchImportLibs`), so that a
-compile loads no code of a module outside its import closure: an import of the module's own library (`selfLib?`) when
-`precompileModules`; an import of another library when `precompileImports` or its library precompiles
-(`libShouldPrecompile`). Libraries are compared by name (`libOf`). A module's shared library has its imports' shared
-libraries and its library's foreign-object library as dependencies (`Dynlib.deps`), so the load order (`loadOrder`) of
-these is the compile's whole native import closure.
+The shared libraries through which a module loads the code of the imports `imps`, in order, each library once
+(`Module.fetchImportLibs`, `fetchImportLibs`). An import of the module's own library (`selfLib?`) loads as its own
+module's library when `precompileModules`, since the library as a whole includes the importer; an import of another
+library loads as that library's, when `precompileImports` or its library precompiles (`libShouldPrecompile`).
+Libraries are compared by name (`libOf`).
 -/
 @[inline] public def importLibs (selfLib? : Option Name) (imps : Array α) (libOf : α → Name)
-    (libShouldPrecompile : α → Bool) (precompileModules precompileImports : Bool) : Array α :=
-  imps.filter fun imp =>
-    if selfLib? == some (libOf imp) then precompileModules else precompileImports || libShouldPrecompile imp
+    (libShouldPrecompile : α → Bool) (precompileModules precompileImports : Bool) : Array (ImportLib α) :=
+  (imps.foldl (init := (({} : NameSet), #[])) fun (libs, out) imp =>
+    let lib := libOf imp
+    if libs.contains lib then
+      (libs, out)
+    else if selfLib? == some lib then
+      if precompileModules then (libs, out.push (.module imp)) else (libs, out)
+    else if precompileImports || libShouldPrecompile imp then
+      (libs.insert lib, out.push (.library imp))
+    else
+      (libs, out)).2
 
 /--
 The libraries `libs` in the order the build loads them (`mkLoadOrder`): each after its dependencies (`deps`, then

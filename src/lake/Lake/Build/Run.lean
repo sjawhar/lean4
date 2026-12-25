@@ -452,7 +452,8 @@ def mkUsageContext (ws : Workspace) (offline : Bool) : BaseIO UsageContext := do
     store, start, toolchain := ← Std.Mutex.new none, verifiedFallback
     contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[], pending := ← Std.Mutex.new #[]
     storeUnwritable := ← Std.Mutex.new none, checkFailed := ← Std.Mutex.new none
-    stopCheckpoints := ← IO.mkRef false, checkpointWarnings := ← Std.Mutex.new #[]
+    stopCheckpoints := ← IO.mkRef false, checkpointWarnings := ← Std.Mutex.new #[], runtimes := ← Std.Mutex.new {}
+    checkpointNow := ← IO.mkRef (pure ())
   }
 
 def mkBuildContext
@@ -574,15 +575,23 @@ def writeUsageEntries (bctx : BuildContext) (entries : Array Lake.Usage.Entry) :
       return
 
 /--
-The check of the toolchain against the build's start pin (`UsageContext.start`, `Lean.Toolchain.admitAgainst`): `none`
-when it passes, else why. A toolchain without `compilerDigest` (bound by its githash) has no admission, and passes.
+The check of the toolchain against the build's start pin (`UsageContext.start`, `Lean.Toolchain.admitAgainst`), and of
+each Lean runtime the build's keys bind (`UsageContext.runtimes`) against a fresh measurement (`measureRuntime`): `none`
+when both pass, else why. A toolchain without `compilerDigest` (bound by its githash) has no admission; its runtimes are
+still checked.
 -/
 def checkToolchain (bctx : BuildContext) : BaseIO (Option String) := do
-  let some (.ok pin) := bctx.usage.start | return none
-  match ← (Lean.Toolchain.admitAgainst pin).toBaseIO with
-  | .ok (.ok ()) => return none
-  | .ok (.error (file, why)) => return some s!"{file}: {why}"
-  | .error err => return some s!"could not check the toolchain at {pin.root}: {err}"
+  if let some (.ok pin) := bctx.usage.start then
+    match ← (Lean.Toolchain.admitAgainst pin).toBaseIO with
+    | .ok (.ok ()) => pure ()
+    | .ok (.error (file, why)) => return some s!"{file}: {why}"
+    | .error err => return some s!"could not check the toolchain at {pin.root}: {err}"
+  for (_, p) in (← bctx.usage.runtimes.atomically get).toList do
+    let now ← measureRuntime p.lean p.env
+    unless now == p.digest? do
+      return some s!"{p.lean} --runtime-digest: the Lean runtime changed during the build \
+        ({p.digest?.getD "unmeasured"} when the build's keys took it, {now.getD "unmeasured"} now)"
+  return none
 
 /--
 A checkpoint of the build's commit (PC14 r9, r10; `Lake.traceCommitted`). It takes the publications queued so far
@@ -629,6 +638,8 @@ def startCheckpoints (bctx : BuildContext) : BaseIO Unit := do
   bctx.usage.stopCheckpoints.set false
   let id? ← Internal.runningBuildId
   let warn (w : String) : BaseIO Unit := bctx.usage.checkpointWarnings.atomically (modify (·.push w))
+  -- A lock's release runs a checkpoint first when another process waits on it (`InputLock.releasePublishing`)
+  bctx.usage.checkpointNow.set (commitCheckpoint bctx warn)
   let running : BaseIO Bool := do
     return !(← bctx.usage.stopCheckpoints.get) && (← Internal.runningBuildId) == id?
   let loop : IO Unit := do
@@ -834,23 +845,25 @@ public def Workspace.checkNoBuild
 
 /--
 Runs `build` under `--no-build` (`BuildConfig.noBuild`) and gives its result, or `none` when a job failed, as when a
-module of it is not up to date, or when the last checkpoint retracted its results: the build compiles nothing, keeps
-nothing from the store and sets no stamp. Takes no build lock and finishes no build (no push, no outputs file); it ends
-the stamp writes and the commit that `startBuild` started, as `checkNoBuild` does. `lake usage audit sample` gathers its
+module of it is not up to date, or when the build's last checkpoint retracted it: the build compiles nothing, restores
+nothing from Lake's artifact cache (`BuildConfig.noRestore`), sets no stamp, and removes no output that its check at
+rest finds changed
+(`Module.outputsAtRest`). Takes no build lock and ends its build as every build ends (`writeStamps`, `settleBuild`), so
+that the next one can begin, but finishes none (no push, no outputs file). `lake usage audit sample` gathers its
 compiles so, without the lock: it never waits for a `lake build` of the same workspace, nor makes one wait.
 -/
 public def Workspace.tryNoBuild
   (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {})
 : IO (Option α) := do
   let jobs ← mkJobQueue
-  let cfg := {cfg with noBuild := true}
+  let cfg := {cfg with noBuild := true, noRestore := true}
   let mctx ← mkMonitorContext cfg jobs
   let bctx ← mkBuildContext ws cfg jobs
   let job ← startBuild bctx build
   let result ← monitorBuild mctx job
   writeStamps
-  if (← settleBuild bctx mctx.logger).isSome then return none
-  return result.out.toOption
+  let retracted? ← settleBuild bctx mctx.logger
+  return if retracted?.isSome then none else result.out.toOption
 
 /-- Run a build function in the Workspace's context and await the result. -/
 public def Workspace.runBuild

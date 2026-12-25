@@ -39,7 +39,7 @@ public def registerOrderedTagAttribute (name : Name) (descr : String)
       Attribute.Builtin.ensureNoArgs stx
       unless kind == AttributeKind.global do throwAttrMustBeGlobal name kind
       let env ← getEnv
-      unless (env.getModuleIdxFor? decl).isNone do throwAttrDeclInImportedModule name decl
+      unless (env.getModuleHandleFor? decl).isNone do throwAttrDeclInImportedModule name decl
       validate decl
       modifyEnv fun env => ext.addEntry env decl
   }
@@ -47,7 +47,7 @@ public def registerOrderedTagAttribute (name : Name) (descr : String)
   return { attr := attrImpl, ext }
 
 public def OrderedTagAttribute.hasTag (attr : OrderedTagAttribute) (env : Environment) (decl : Name) : Bool :=
-  match env.getModuleIdxFor? decl with
+  match env.getModuleHandleFor? decl with
   -- In tagging order (see `exportEntriesFn`), so not sorted for a binary search
   | some modIdx => !(attr.ext.findModuleEntries env modIdx decl id).isEmpty
   | none        => (attr.ext.getState env).contains decl
