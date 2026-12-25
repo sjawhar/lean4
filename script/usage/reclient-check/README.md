@@ -58,3 +58,11 @@ worker's environment).
 | `exit78` (check 8) | unchanged | Fix.Exit78 is sent 3 times pinned and at most once unpinned, all exit 78; the build fails; Fix.Exit78 has no .olean and no store entry | the 8 leaf modules compiled |
 | `keep` (r27's reuse) | unchanged | build, a new theorem in Fix.Base (unread by Fix.User), build again: no compile request for Fix.User, its decision is `keep` with the identity of its pinned compile in build 1, its trace holds the pinned runtime | a used edit (`base` becomes an Int) compiles Fix.User again and keeps nothing of it |
 | `inactive` | none (the endpoint is a closed port; `LAKE_REMOTE_EXEC_FALLBACK=fail`) | the build fails, no compile goes through reclient, the usage store holds no record | a planted pinless record in a copy of the store is reported |
+| `default` | unchanged; `phase2.py` copies `--launcher` to `<toolchain>/bin/lake-launch` for the arm and restores what was there | no `LAKE_REMOTE_EXEC_STATIC_LAUNCHER`: the build succeeds and every launched action staged that file's bytes | without the file, the build fails, sends no compile and names the path |
+
+Every build also sets `LAKE_REMOTE_EXEC_LAUNCHER` to the decoy (`decoy_launcher.c`, built `gcc -static -O2`), as images
+set that variable to the Python launcher. The build passes only if the decoy left no mark (`/tmp/s4rc-decoy-launcher-ran`,
+or its text in the build log) and every action started through `tools/lake-launch` staged exactly the expected launcher's
+bytes, read from the CAS: the Action, its Command and the input root under the working directory. Controls: each arm first
+runs the decoy directly, and the mark checks must see it; in `baseline`, a build with the decoy as
+`LAKE_REMOTE_EXEC_STATIC_LAUNCHER` must fail the staged-launcher check.

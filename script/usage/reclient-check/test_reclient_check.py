@@ -312,8 +312,9 @@ class Phase2ArmTest(unittest.TestCase):
     def inactive(self, exit_=1, launches=(), stored=False):
         out = self.tmp / 'inactive'
 
-        def fake(name, launcher, root=None, cache=None, endpoint=None, fallback='fail'):
+        def fake(name, launcher, root=None, cache=None, endpoint=None, fallback='fail', require_launch=True):
             self.assertEqual(fallback, 'fail')
+            self.assertFalse(require_launch)
             store = out / name / 'lake-cache' / 'usage' / 'v1' / 'cas'
             store.mkdir(parents=True, exist_ok=True)
             if stored:
@@ -340,6 +341,164 @@ class Phase2ArmTest(unittest.TestCase):
     def test_inactive_fails_on_success(self):
         reasons, _, _, _ = self.inactive(exit_=0)
         self.assertTrue(any('succeeded' in r for r in reasons), reasons)
+
+
+def _pv(n):
+    out = b''
+    while True:
+        b, n = n & 0x7F, n >> 7
+        if n:
+            out += bytes([b | 0x80])
+        else:
+            return out + bytes([b])
+
+
+def _pf(num, val):
+    return _pv(num << 3 | 2) + _pv(len(val)) + val
+
+
+def _pi(num, val):
+    return _pv(num << 3) + _pv(val)
+
+
+class FakeCas:
+    """A dict CAS: put(bytes) -> 'hash/size'."""
+
+    def __init__(self):
+        self.blobs = {}
+
+    def put(self, data):
+        import hashlib
+        d = '%s/%d' % (hashlib.sha256(data).hexdigest(), len(data))
+        self.blobs[d] = data
+        return d
+
+    def get(self, digest):
+        return self.blobs.get(digest)
+
+
+def _dproto(digest):
+    h, size = digest.split('/')
+    return _pf(1, h.encode()) + _pi(2, int(size))
+
+
+def staged_action(cas, launcher_bytes, argv0='tools/lake-launch', workdir='w'):
+    """An Action whose input root holds `launcher_bytes` at workdir/tools/lake-launch; returns its digest."""
+    f = cas.put(launcher_bytes)
+    tools = cas.put(_pf(1, _pf(1, b'lake-launch') + _pf(2, _dproto(f)) + _pi(4, 1)))
+    w = cas.put(_pf(2, _pf(1, b'tools') + _pf(2, _dproto(tools))))
+    root = cas.put(_pf(2, _pf(1, workdir.encode()) + _pf(2, _dproto(w))))
+    cmd = cas.put(_pf(1, argv0.encode()) + _pf(1, b'--') + _pf(6, workdir.encode()))
+    return cas.put(_pf(1, _dproto(cmd)) + _pf(2, _dproto(root)))
+
+
+class Phase2LauncherTest(unittest.TestCase):
+    """phase2.py's launcher checks: the staged launcher read from Action, Command and input root, the decoy mark, the
+    default-path arm; each with the fault it must catch."""
+
+    def setUp(self):
+        import hashlib
+        import phase2
+        self.phase2, self.h = phase2, hashlib
+        self.tmp = Path(tempfile.mkdtemp(prefix='p2-launch.'))
+        self.L, self.D = b'\x7fELF static lake-launch', b'\x7fELF decoy'
+        self.log = self.tmp / 'build.log'
+        self.log.write_bytes(b'lake: remote: ok\n')
+        phase2.DECOY_MARK.unlink(missing_ok=True)
+
+    def tearDown(self):
+        self.phase2.DECOY_MARK.unlink(missing_ok=True)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def report(self, actions, cas, require=True, expected=None):
+        rec = {'launches': [{'action': a} for a in actions]}
+        return self.phase2.launcher_report(cas, rec, self.log, expected or self.h.sha256(self.L).hexdigest(), require)
+
+    def test_staged_launcher_is_read_from_the_input_root(self):
+        cas = FakeCas()
+        a = staged_action(cas, self.L)
+        argv0, digest, why = self.phase2.staged_program(cas, a)
+        self.assertEqual((argv0, digest, why), ('tools/lake-launch', self.h.sha256(self.L).hexdigest(), None))
+        self.assertTrue(self.report([a], cas)['ok'])
+
+    def test_decoy_staged_fails_the_check(self):
+        cas = FakeCas()
+        r = self.report([staged_action(cas, self.L), staged_action(cas, self.D)], cas)
+        self.assertFalse(r['ok'])
+        self.assertIn(self.h.sha256(self.D).hexdigest(), r['stagedLaunchers'])
+
+    def test_mark_file_fails_the_check(self):
+        cas = FakeCas()
+        a = staged_action(cas, self.L)
+        self.phase2.DECOY_MARK.write_text('ran')
+        self.assertFalse(self.report([a], cas)['ok'])
+
+    def test_mark_text_in_the_build_log_fails_the_check(self):
+        cas = FakeCas()
+        a = staged_action(cas, self.L)
+        self.log.write_bytes(b'error: S4RC-DECOY-LAUNCHER-RAN\n')
+        self.assertFalse(self.report([a], cas)['ok'])
+
+    def test_unreadable_blob_fails_the_check(self):
+        cas = FakeCas()
+        a = staged_action(cas, self.L)
+        del cas.blobs[next(d for d, b in cas.blobs.items() if b'lake-launch' in b and b.startswith(b'\n'))]
+        r = self.report([a], cas)
+        self.assertFalse(r['ok'])
+        self.assertTrue(r['unread'])
+
+    def test_no_launch_passes_only_when_none_is_required(self):
+        cas = FakeCas()
+        self.assertFalse(self.report([], cas)['ok'])
+        self.assertTrue(self.report([], cas, require=False)['ok'])
+
+    def test_direct_action_is_not_a_launcher_action(self):
+        cas = FakeCas()
+        r = self.report([staged_action(cas, self.L), staged_action(cas, b'lean', argv0='/sys/bin/lean')], cas)
+        self.assertTrue(r['ok'], r)
+        self.assertEqual(r['actionsNotLaunched'], 1)
+
+    def test_mark_detector_control(self):
+        decoy = self.tmp / 'decoy'
+        subprocess.run(['gcc', '-static', '-O2', '-o', str(decoy), str(HERE / 'decoy_launcher.c')], check=True)
+        self.assertEqual(self.phase2.mark_detector_control(decoy)['verdict'], 'FIRED')
+        self.assertFalse(self.phase2.DECOY_MARK.exists())
+        self.assertEqual(self.phase2.mark_detector_control(Path('/bin/true'))['verdict'], 'BLIND')
+
+    def default_arm(self, preexisting=None, control_succeeds=False):
+        tc = self.tmp / 'tc'
+        (tc / 'bin').mkdir(parents=True)
+        dest = tc / 'bin' / 'lake-launch'
+        if preexisting is not None:
+            dest.write_bytes(preexisting)
+        launcher = self.tmp / 'L'
+        launcher.write_bytes(self.L)
+        out = self.tmp / 'out'
+        seen = {}
+
+        def fake(name, launcher_, expected=None, judge=True, **kw):
+            self.assertIsNone(launcher_)
+            seen[name] = dest.read_bytes() if dest.exists() else None
+            (out / name).mkdir(parents=True, exist_ok=True)
+            ok = dest.exists() or control_succeeds
+            (out / name / 'build.log').write_text('' if ok else 'error: no static launcher at %s\n' % dest)
+            return {'exit': 0 if ok else 1, 'launcherCheck': {'ok': ok},
+                    'launches': [{'target': 'Fix.Leaf0', 'exit': 0}] if ok else []}
+
+        args = type('A', (), {'launcher': str(launcher)})()
+        result = self.phase2.default_arm(args, out, tc, fake)
+        return result, seen, dest
+
+    def test_default_arm_uses_bin_lake_launch_and_restores(self):
+        (reasons, unknown, control, extra), seen, dest = self.default_arm(preexisting=b'python launcher')
+        self.assertEqual((reasons, unknown, control['verdict']), ([], [], 'FIRED'))
+        self.assertEqual(seen, {'default': self.L, 'control-no-default': None})
+        self.assertEqual(dest.read_bytes(), b'python launcher')
+
+    def test_default_arm_control_blind_when_lake_builds_without_the_file(self):
+        (_, _, control, _), _, dest = self.default_arm(control_succeeds=True)
+        self.assertEqual(control['verdict'], 'BLIND')
+        self.assertFalse(dest.exists())
 
 
 class UnitTest(unittest.TestCase):

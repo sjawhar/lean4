@@ -13,6 +13,16 @@ one arm per run, since each arm needs its own worker configuration:
 - `exit78` (check 8): Fix.Exit78's own code exits 78. Lake makes at most 3 attempts, probing before each, then fails
   the module as an ordinary failure with no output. Control: the other modules of the same build succeed.
 
+- `keep`: an unread edit keeps Fix.User with its pinned identity; a read edit is the control.
+- `inactive`: a service that does not answer records nothing; a planted pinless record is the control.
+- `default`: no static-launcher override; Lake takes bin/lake-launch beside itself. Control: without that file the build
+  fails and names it.
+
+Every build sets LAKE_REMOTE_EXEC_LAUNCHER to a decoy (decoy_launcher.c), as images set it to the Python launcher, and
+checks that the decoy left no mark and that every launched action staged the expected launcher's bytes (read from the
+CAS: Action, Command, input root). Controls: the decoy run directly leaves its mark (every arm), and in `baseline` the
+decoy named as the static launcher fails the staged-launcher check.
+
 Evidence goes under --out; summary.json holds the verdict. README.md says how to run it.
 """
 
@@ -28,7 +38,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from reclient_check import parse_action_log  # noqa: E402
+from reclient_check import _digest, decode_action, decode_command, parse_action_log, proto_fields  # noqa: E402
 
 READS_ENV = '''import Lean
 open Lean Elab Command in
@@ -121,13 +131,123 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
 
 
+# The decoy (decoy_launcher.c) leaves this file on the machine that runs it, and this text on its stderr.
+DECOY_MARK = Path('/tmp/s4rc-decoy-launcher-ran')
+DECOY_TEXT = b'S4RC-DECOY-LAUNCHER-RAN'
+
+
+class Cas:
+    """CAS reads through the pinned remotetool, each blob checked against its digest (plaintext endpoints only)."""
+
+    def __init__(self, tools, endpoint, instance, log_dir):
+        if not endpoint.startswith('grpc://'):
+            raise SystemExit('phase2.py reads the CAS of a grpc:// endpoint only: %s' % endpoint)
+        self.flags = ['--service=%s' % endpoint[len('grpc://'):], '--instance=%s' % instance, '--service_no_security',
+                      '--log_dir=%s' % log_dir, '--rpc_timeouts=default=30s']
+        self.tool, self.dir, self.cache = str(Path(tools) / 'remotetool'), Path(log_dir), {}
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    def get(self, digest):
+        if digest in self.cache:
+            return self.cache[digest]
+        path = self.dir / digest.replace('/', '_')
+        proc = subprocess.run([self.tool] + self.flags + ['--operation=download_blob', '--digest=%s' % digest,
+                                                          '--path=%s' % path, '--overwrite'], capture_output=True,
+                              timeout=180)
+        data = path.read_bytes() if proc.returncode == 0 and path.exists() else None
+        if data is not None:
+            hash_, size = digest.split('/')
+            if hashlib.sha256(data).hexdigest() != hash_ or len(data) != int(size):
+                data = None
+        self.cache[digest] = data
+        return data
+
+
+def directory_entries(data):
+    """build.bazel.remote.execution.v2.Directory: {name: ('file' | 'dir', digest)}."""
+    out = {}
+    for number, value in proto_fields(data):
+        if number in (1, 2):
+            node = dict(proto_fields(value))
+            out[node.get(1, b'').decode('utf-8')] = ('file' if number == 1 else 'dir', _digest(node.get(2, b'')))
+    return out
+
+
+def staged_program(cas, action_digest):
+    """The Command's argv[0] and the digest of the file at that path in the action's input root (relative to the
+    working directory), or a reason it could not be read."""
+    data = cas.get(action_digest)
+    if data is None:
+        return None, None, 'the Action blob could not be read'
+    action = decode_action(data)
+    cdata = cas.get(action['commandDigest']) if action['commandDigest'] else None
+    if cdata is None:
+        return None, None, 'the Command blob could not be read'
+    command = decode_command(cdata)
+    if not command['arguments']:
+        return None, None, 'the Command has no argv'
+    argv0 = command['arguments'][0]
+    if argv0.startswith('/'):
+        return argv0, None, None  # a program of the worker image, staged by no action
+    parts = [x for x in command['workingDirectory'].split('/') + argv0.split('/') if x and x != '.']
+    if '..' in parts:
+        return argv0, None, 'argv[0] leaves the input root'
+    digest = action['inputRootDigest']
+    for i, name in enumerate(parts):
+        ddata = cas.get(digest)
+        if ddata is None:
+            return argv0, None, 'an input Directory blob could not be read'
+        entry = directory_entries(ddata).get(name)
+        want = 'file' if i == len(parts) - 1 else 'dir'
+        if entry is None or entry[0] != want:
+            return argv0, None, 'the input root has no %s %s' % (want, '/'.join(parts[:i + 1]))
+        digest = entry[1]
+    return argv0, digest.split('/')[0], None
+
+
+def launcher_report(cas, rec, build_log, expected, require_launch=True):
+    """Which launcher the build's actions staged and ran. `ok`: the decoy left no mark (file or log text), and every
+    action started through tools/lake-launch staged exactly `expected`'s bytes, with at least one such action unless
+    `require_launch` is false (a build that must send nothing)."""
+    staged, unread, direct = {}, [], 0
+    for action in sorted({l['action'] for l in rec['launches'] if l.get('action')}):
+        argv0, digest, why = staged_program(cas, action)
+        if why:
+            unread.append([action, why])
+        elif argv0 != 'tools/lake-launch':
+            direct += 1
+        else:
+            staged.setdefault(digest, []).append(action)
+    log = build_log.read_bytes() if build_log.exists() else b''
+    report = {'expected': expected, 'markFile': DECOY_MARK.exists(), 'markInBuildLog': DECOY_TEXT in log,
+              'stagedLaunchers': {d: len(a) for d, a in staged.items()}, 'unread': unread,
+              'actionsNotLaunched': direct}
+    report['ok'] = bool(expected) and not report['markFile'] and not report['markInBuildLog'] and not unread and \
+        set(staged) <= {expected} and (bool(staged) or not require_launch)
+    return report
+
+
+def mark_detector_control(decoy):
+    """Runs the decoy once as anything would: the mark checks must see it. Clears the mark before and after."""
+    stale = DECOY_MARK.exists()
+    DECOY_MARK.unlink(missing_ok=True)
+    proc = subprocess.run([str(decoy)], capture_output=True, timeout=30)
+    seen = DECOY_MARK.exists() and DECOY_TEXT in proc.stderr and proc.returncode == 97
+    DECOY_MARK.unlink(missing_ok=True)
+    return {'verdict': 'FIRED' if seen else 'BLIND', 'staleMarkRemoved': stale, 'exit': proc.returncode,
+            'detail': 'the decoy run directly left its mark file and stderr text and exited 97'}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument('--arm', required=True, choices=('baseline', 'injected', 'mixed', 'exit78', 'keep', 'inactive'))
+    p.add_argument('--arm', required=True,
+                   choices=('baseline', 'injected', 'mixed', 'exit78', 'keep', 'inactive', 'default'))
     p.add_argument('--toolchain-dir', required=True, help='host Lean toolchain (bin/lake, bin/lean), same githash as the worker')
     p.add_argument('--tools', required=True, help='pinned reclient tool directory')
     p.add_argument('--launcher', required=True, help='lake-launch binary')
     p.add_argument('--leaky-launcher', help='a launcher that keeps the worker environment (the injected arm control)')
+    p.add_argument('--decoy-launcher', required=True,
+                   help='decoy_launcher.c built static: set as LAKE_REMOTE_EXEC_LAUNCHER, which Lake must not read')
     p.add_argument('--endpoint', default='grpc://127.0.0.1:18980')
     p.add_argument('--instance', default='lean')
     p.add_argument('--remote-toolchain', required=True, help='LAKE_REMOTE_EXEC_TOOLCHAIN, e.g. sha256:<runner image>')
@@ -140,11 +260,19 @@ def main():
     out.mkdir(parents=True)
     tc = Path(args.toolchain_dir).resolve()
     nonce = uuid.uuid4().hex
+    cas = Cas(args.tools, args.endpoint, args.instance, out / 'cas')
     summary = {'arm': args.arm, 'nonce': nonce, 'launcher': sha256(Path(args.launcher)),
+               'decoy': sha256(Path(args.decoy_launcher)), 'launcherChecks': {}, 'launcherFaults': [],
+               'markControl': mark_detector_control(Path(args.decoy_launcher).resolve()),
                'githash': subprocess.run([str(tc / 'bin' / 'lean'), '--githash'], capture_output=True,
                                          text=True).stdout.strip(), 'runs': {}}
 
-    def service_build(name, launcher, root=None, cache=None, endpoint=None, fallback='fail'):
+    def service_build(name, launcher, root=None, cache=None, endpoint=None, fallback='fail', expected=None, judge=True,
+                      require_launch=True):
+        """One `lake build Fix` in service mode. `launcher` is LAKE_REMOTE_EXEC_STATIC_LAUNCHER (None: unset, so Lake
+        takes its toolchain's bin/lake-launch); LAKE_REMOTE_EXEC_LAUNCHER is always the decoy. `expected` is the
+        launcher whose bytes every launched action must stage (default: the one Lake should use); `judge` adds a
+        failed launcher check to the arm's reasons."""
         if root is None:
             root = out / name / 'project'
             write_fixture(root, args.arm, nonce)
@@ -156,12 +284,17 @@ def main():
             'LAKE_REMOTE_EXEC_TOOLCHAIN': args.remote_toolchain, 'LAKE_REMOTE_EXEC_SYSROOT': args.sysroot,
             'LAKE_REMOTE_EXEC_FALLBACK': fallback, 'LAKE_REMOTE_EXEC_TIMEOUT': '600',
             'LAKE_REMOTE_EXEC_RECLIENT_DIR': str(Path(args.tools).resolve()),
-            'LAKE_REMOTE_EXEC_LAUNCHER': str(Path(launcher).resolve()),
+            # Images set the old variable to the Python launcher: Lake must not read it.
+            'LAKE_REMOTE_EXEC_LAUNCHER': str(Path(args.decoy_launcher).resolve()),
             'LAKE_REMOTE_EXEC_RECLIENT_LOG_DIR': str(out / name / 'reclient'),
             'LAKE_REMOTE_EXEC_LOG': str(out / name / 'remote.jsonl'),
             'LAKE_CACHE_DIR': str(cache), 'TMPDIR': str(out / name / 'tmp'),
             'LAKE_USAGE_DECISIONS': str(out / name / 'decisions.jsonl'),
         })
+        if launcher is not None:
+            env['LAKE_REMOTE_EXEC_STATIC_LAUNCHER'] = str(Path(launcher).resolve())
+        want = expected or sha256(Path(launcher) if launcher is not None else tc / 'bin' / 'lake-launch')
+        DECOY_MARK.unlink(missing_ok=True)
         (out / name / 'tmp').mkdir(parents=True)
         rc = run([str(tc / 'bin' / 'lake'), 'build', 'Fix'], root, env, out / name / 'build.log')
         lib = root / '.lake' / 'build' / 'lib' / 'lean'
@@ -175,6 +308,10 @@ def main():
         rec['store'] = store_modules(store)
         rec['decisions'] = decisions(out / name / 'decisions.jsonl')
         rec['root'] = str(root)
+        rec['launcherCheck'] = launcher_report(cas, rec, out / name / 'build.log', want, require_launch)
+        summary['launcherChecks'][name] = rec['launcherCheck']
+        if judge and not rec['launcherCheck']['ok']:
+            summary['launcherFaults'].append('%s: launcher check failed: %s' % (name, rec['launcherCheck']))
         (out / name / 'record.json').write_text(json.dumps(rec, indent=1, sort_keys=True) + '\n')
         summary['runs'][name] = {k: rec[k] for k in ('exit', 'readback') if k in rec}
         return rec
@@ -190,8 +327,9 @@ def main():
         return {'exit': rc, 'oleans': {p.name: sha256(p) for p in sorted(lib.rglob('*.olean'))} if lib.exists() else {}}
 
     reasons, unknown, control = [], [], {'verdict': 'UNKNOWN'}
-    if args.arm in ('keep', 'inactive'):
-        return finish(summary, out, *(keep_arm if args.arm == 'keep' else inactive_arm)(args, out, tc, service_build))
+    if args.arm in ('keep', 'inactive', 'default'):
+        arm = {'keep': keep_arm, 'inactive': inactive_arm, 'default': default_arm}[args.arm]
+        return finish(summary, out, *arm(args, out, tc, service_build))
     main_rec = service_build('service', args.launcher)
     probes = [l for l in main_rec['launches'] if l['target'] == 'lean-runtime-probe']
     compiles = [l for l in main_rec['launches'] if l['target'] not in ('lean-runtime-probe', 'verify Lean toolchain')]
@@ -200,6 +338,14 @@ def main():
     summary['exit78Launches'] = [l['target'] for l in refused]
     if not main_rec['launches']:
         unknown.append('Lake launched nothing through reclient (see service/build.log)')
+    if args.arm == 'baseline':
+        # The launcher check's control: the decoy named as the static launcher must fail the same check.
+        ctl = service_build('control-decoy-static', args.decoy_launcher, expected=summary['launcher'], judge=False)
+        summary['launcherControl'] = {'verdict': 'BLIND' if ctl['launcherCheck']['ok'] else 'FIRED',
+                                      'check': ctl['launcherCheck'],
+                                      'detail': 'with the decoy as the static launcher, the launcher check failed'}
+        if ctl['launcherCheck']['ok']:
+            unknown.append('the launcher check passed with the decoy as the static launcher, so it is blind')
     if args.arm in ('baseline', 'injected'):
         if main_rec['exit'] != 0:
             reasons.append('the service build failed (exit %s)' % main_rec['exit'])
@@ -283,6 +429,9 @@ def main():
 
 def finish(summary, out, reasons, unknown, control, extra=None):
     summary.update(extra or {})
+    reasons = reasons + summary.get('launcherFaults', [])
+    if summary.get('markControl', {}).get('verdict') != 'FIRED':
+        unknown = unknown + ['the decoy mark detector did not fire: %s' % summary.get('markControl')]
     summary['control'] = control
     if reasons:
         summary['verdict'] = 'FAIL'
@@ -374,7 +523,7 @@ def inactive_arm(args, out, tc, service_build):
     with socket.socket() as s_:
         s_.bind(('127.0.0.1', 0))
         dead = 'grpc://127.0.0.1:%d' % s_.getsockname()[1]
-    ina = service_build('inactive', args.launcher, endpoint=dead, fallback='fail')
+    ina = service_build('inactive', args.launcher, endpoint=dead, fallback='fail', require_launch=False)
     compiles = [l for l in ina['launches'] if l['target'] not in ('lean-runtime-probe', 'verify Lean toolchain')]
     store = out / 'inactive' / 'lake-cache' / 'usage'
     extra = {'endpoint': dead, 'inactive': {'exit': ina['exit'], 'compileLaunches': len(compiles),
@@ -407,3 +556,41 @@ def inactive_arm(args, out, tc, service_build):
 def recorded_modules(store):
     """The modules the usage store holds a record of (every blob counts; an unnamed one as '?')."""
     return sorted({m or '?' for m in store_modules(store).values()})
+
+
+def default_arm(args, out, tc, service_build):
+    """No static-launcher override: Lake takes bin/lake-launch beside itself, as the route-lake overlay ships it (L is
+    copied to H/bin/lake-launch for the arm; the decoy stays in LAKE_REMOTE_EXEC_LAUNCHER). Pass: the build succeeds and
+    every launched action staged L's bytes with no decoy mark. Control: without H/bin/lake-launch the same build fails,
+    sends no compile, and names that path, so the default path is the one Lake reads."""
+    reasons, unknown = [], []
+    dest = tc / 'bin' / 'lake-launch'
+    backup = tc / 'bin' / 'lake-launch.s4rc-orig'
+    had = dest.exists()
+    extra = {'defaultPath': str(dest), 'preexisting': sha256(dest) if had else None}
+    if had:
+        os.replace(dest, backup)
+    try:
+        shutil.copyfile(args.launcher, dest)
+        os.chmod(dest, 0o755)
+        b1 = service_build('default', None)
+        compiles = [l for l in b1['launches'] if l['target'] not in ('lean-runtime-probe', 'verify Lean toolchain')]
+        extra['default'] = {'exit': b1['exit'], 'compileLaunches': len(compiles), 'check': b1['launcherCheck']}
+        if b1['exit'] != 0:
+            reasons.append('the build with the default launcher path failed (exit %s)' % b1['exit'])
+        if not compiles:
+            unknown.append('the build with the default launcher path sent no compile')
+        os.unlink(dest)
+        b2 = service_build('control-no-default', None, expected=sha256(Path(args.launcher)), judge=False)
+        log = (out / 'control-no-default' / 'build.log').read_text(errors='replace')
+        sent = [l for l in b2['launches'] if l['target'] not in ('lean-runtime-probe', 'verify Lean toolchain')]
+        fired = b2['exit'] != 0 and not sent and str(dest) in log
+        extra['controlNoDefault'] = {'exit': b2['exit'], 'compileLaunches': len(sent), 'pathNamed': str(dest) in log}
+        control = {'verdict': 'FIRED' if fired else 'BLIND',
+                   'detail': 'without H/bin/lake-launch the build failed, sent no compile and named that path'}
+    finally:
+        if dest.exists():
+            os.unlink(dest)
+        if had:
+            os.replace(backup, dest)
+    return reasons, unknown, control, extra
