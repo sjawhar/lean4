@@ -278,7 +278,7 @@ line. Exits 0 whatever the verdict.
 DECISION.json is one line of JSON: `v`, `module`, `identity`, `verdict`
 (`keep` or `compile`), `rule`, `question`, `old`, `new`, `provider`, `entry`,
 `candidates`, `questions`, `answerNs`, `generation`, `compile` (of a keep, the
-SHA-256 of the COMPILE.json it was decided on). `lake build` appends one line
+compile binding it was decided on). `lake build` appends one line
 to the file LAKE_USAGE_DECISIONS names for each decision it makes."
 
 def helpDecide :=
@@ -346,8 +346,9 @@ audit sample
            kept modules in the order S gives until it compared N of them (all
            when fewer): a stale or not comparable module is reported and the
            next takes its place. Each module is bound to the build that kept
-           it: its COMPILE.json, computed again, must be the one its keep was
-           decided on, and each input (its source, its imports' files, the
+           it: its compile binding (its identity, the toolchain's githash and
+           what it was handed of each import), computed again, must be the one
+           its keep was decided on, and each input (its source, its imports' files, the
            files its compile observed, the libraries and plugins it loads) is
            copied as the bytes whose digest was checked; else it is stale,
            neither a difference nor a pass. A module whose fresh compile

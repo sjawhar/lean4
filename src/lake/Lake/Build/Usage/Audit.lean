@@ -560,9 +560,6 @@ def stageChecked (src dst : FilePath) (want? : Option String) : IO (Except Strin
   IO.FS.writeBinFile dst bytes
   return .ok bytes
 
-/-- The parts of `ImportArtifacts.toArrays`, by position: `#[#[olean, oleanServer?, oleanPrivate?], #[irSig, ir?]]`. -/
-def importPartNames : Array (Array String) := #[#["olean", "olean.server", "olean.private"], #["ir.sig", "ir"]]
-
 /-- Test hook, which only waits: with `LAKE_TEST_HOLD_STAGE`, the audit of a module whose `<dir>/<module>.<point>.hold`
 exists writes `<dir>/<module>.<point>` and waits until the hold file is gone; `point` is `gather` (before its compile is
 gathered), `stage` (its imports are staged, its observed files and source are not) or `compile` (all is staged, nothing
@@ -656,7 +653,7 @@ def snapshotInputs (plan : CompilePlan) (spec : CompileSpec) (roots : ReadRoots)
       | return .error s!"the contribution record of its import {n} does not decode"
     let mut toArrays := #[]
     for (row, i) in a.toArrays.zipIdx do
-      let names := importPartNames[i]?.getD #[]
+      let names := handedPartNames[i]?.getD #[]
       let mut placed := #[]
       for (f, j) in row.zipIdx do
         let part := names[j]?.getD f.toString
@@ -806,9 +803,9 @@ public def SampledModule.toJson (m : SampledModule) : Json :=
 
 /--
 The audit of one sampled module (`auditSampled`), bound to the build that kept it. Its keep's record
-(`SamplePick.keepRecord`, from that build's decision records) names the store entry it kept and the SHA-256 of the
-COMPILE.json it was decided on (`DecisionRecord.compile`). The module's COMPILE.json
-is computed again (`SamplePick.plan`); it is stale unless that is the same COMPILE.json, and unless each input staged
+(`SamplePick.keepRecord`, from that build's decision records) names the store entry it kept and the compile binding
+it was decided on (`DecisionRecord.compile`, `compileBinding`). The module's COMPILE.json
+is computed again (`SamplePick.plan`); it is stale unless its binding is the same, and unless each input staged
 under `dir / "inputs"` is the file that COMPILE.json names (`snapshotInputs`). The compile then runs from those copies
 (`runPlan`) into `dir / "1"`, and each part (`lakeAuditedParts`) is compared both ways with the kept entry's blobs, never
 with the files at the module's output paths. A `lean` that exits with an error is a result too, which differs from the
@@ -846,8 +843,8 @@ def auditPick (store : Store) (p : SamplePick) (dir : FilePath) (yield? : BaseIO
   unless entryRuntime == spec.runtimeDigest.map (·.hex) do
     return ← nc s!"the local runtime ({(spec.runtimeDigest.map (·.hex)).getD "unmeasured"}) is not the one its kept \
       entry was compiled under ({entryRuntime.getD "unmeasured"})"
-  unless compileSpecDigest spec == some decided do
-    return ← stale "its COMPILE.json is not the one its keep was decided on: an input changed after that build"
+  unless compileBinding spec == some decided do
+    return ← stale "its compile binding is not the one its keep was decided on: an input changed after that build"
   unless compileIdentity spec == identity do
     return ← nc "its keep's record names another identity than its COMPILE.json has"
   -- the kept entry's own file checks (`Entry.reads`): what its compile observed that its identity does not hold

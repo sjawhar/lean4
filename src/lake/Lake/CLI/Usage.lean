@@ -269,8 +269,9 @@ max(32, ⌈2% of those⌉), all of them when fewer, and `S` the SHA-256 of `FILE
 random by default, and the kept modules are those whose trace a keep wrote. It takes the kept modules in the order `S`
 gives until it compared `N` of them (every kept module when fewer): a module that is stale or not comparable is
 reported, and the next in that order takes its place. A sample that cannot compare its full count is `UNKNOWN`.
-- each module is bound to the build that kept it (`auditPick`): its COMPILE.json, computed again, must be the one its
-  keep was decided on (`DecisionRecord.compile`), and each input is staged by reading it once, checking its digest and
+- each module is bound to the build that kept it (`auditPick`): its compile binding (`compileBinding`), computed
+  again, must be the one its keep was decided on (`DecisionRecord.compile`), and each input is staged by reading it
+  once, checking its digest and
   writing those bytes (`snapshotInputs`); else it is stale, neither a difference nor a pass. Its fresh compiles are
   compared with the kept entry's blobs, never with the files at its output paths;
 - it takes no lock: a build that builds nothing gathers each sampled module's compile (`Workspace.tryNoBuild`,

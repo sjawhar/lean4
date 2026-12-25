@@ -8,10 +8,12 @@
 # - decisions: `--decisions FILE` samples only the modules that build's decision records list as kept, takes each
 #   keep's record from FILE, and by default samples max(32, 2%) of them (all three here) with the SHA-256 of FILE as
 #   the seed.
-# - stale (the sample is bound to the build it audits: a keep's record names the SHA-256 of its COMPILE.json): an edit
-#   between the build and the sample to a kept module's source (stale-src), and one to an import (stale-import), and an
-#   edit of a source while the audit stages its inputs (stale-stage, held with `LAKE_TEST_HOLD_STAGE`): each edited
-#   module is stale, neither a difference nor a pass, and nothing is disabled. The full count (N, or every kept module
+# - stale (the sample is bound to the build it audits: a keep's record names its compile binding, the identity and the
+#   closure's contribution digests): an edit between the build and the sample to a kept module's source (stale-src),
+#   and one to an import (stale-import), an import compiled again with other contents (stale-contrib: only the binding's
+#   contribution digests show it), and an edit of a source while the audit stages its inputs (stale-stage, held with
+#   `LAKE_TEST_HOLD_STAGE`): each edited module is stale, neither a difference nor a pass, and nothing is disabled. The
+#   full count (N, or every kept module
 #   when fewer) must be compared: with stale modules short of it, UNKNOWN with the counts (stale-src); a stale module
 #   first in the seeded order is replaced by the next, which fills a count of 1 (replacement).
 # - observed: a kept module whose compile read a data file that its identity does not hold (the kept entry's file
@@ -214,8 +216,8 @@ ctl_now() {
     "$LAKE_CACHE_DIR/usage/v1/ctl/cutoff"
 }
 [[ $(usage_decision "$work/p2.dec" B compile) =~ ^[0-9a-f]{64}$ ]] &&
-  ok "p2: B's keep record names the SHA-256 of the COMPILE.json it was decided on" ||
-  fail "p2: B's keep record names no COMPILE.json: $(grep '"module":"B"' "$work/p2.dec")"
+  ok "p2: B's keep record names the compile binding it was decided on" ||
+  fail "p2: B's keep record names no compile binding: $(grep '"module":"B"' "$work/p2.dec")"
 c0=$(ctl_now)
 cp "$p/A.lean" "$work/A.lean.saved"
 cp "$p/B.lean" "$work/B.lean.saved"
@@ -278,6 +280,19 @@ elif [ $arc = 2 ] && grep -q '^audit: B: stale: .*is not the file its keep was d
 then ok "stale-stage: B's source edited while its inputs were staged: B stale, short of the full count: UNKNOWN"
 else fail "stale-stage: exit $arc: $(cat "$work/stale-stage.out"); ctl/cutoff $(ctl_now), was $c0"; fi
 cp "$work/B.lean.saved" "$p/B.lean"
+# stale-contrib: A compiled again with other contents after the build (`lake build A`), while B and C were not: their
+# sources and identities are what they were, but their closure's contribution record of A is not the one their keeps
+# were decided on, which only the compile binding's contribution digests show: B and C stale
+printf 'def aLater : TA := TA.a\n' >> "$p/A.lean"
+(cd "$p" && "$LAKE" build A) > "$work/stale-contrib.build.out" 2>&1 || fail "stale-contrib: lake build A failed"
+audit stale-contrib "$p" --decisions "$work/p2.dec" --report "$work/stale-contrib.report"
+if [ $rc = 2 ] && grep -q '^audit: B: stale: its compile binding is not the one its keep was decided on' "$work/stale-contrib.out" &&
+    grep -q '^audit: C: stale: its compile binding is not the one its keep was decided on' "$work/stale-contrib.out" &&
+    [ "$(ctl_now)" = "$c0" ]
+then ok "stale-contrib: A's record changed after the build: B and C stale by their compile binding, nothing disabled"
+else fail "stale-contrib: exit $rc: $(cat "$work/stale-contrib.out"); ctl/cutoff $(ctl_now), was $c0"; fi
+cp "$work/A.lean.saved" "$p/A.lean"
+(cd "$p" && "$LAKE" build) > "$work/stale-contrib.rebuild.out" 2>&1 || fail "stale-contrib: the rebuild failed"
 
 ## observed: a kept module's compile read a data file (`include_str` of a file of the `input_dir` its library needs),
 ## which its identity does not hold: the kept entry's file checks name it, and the audit stages it as it stages the source

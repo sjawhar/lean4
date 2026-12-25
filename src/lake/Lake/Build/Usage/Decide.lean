@@ -367,14 +367,14 @@ def observe (files : DecideFiles) (roots : ReadRoots) (c : Candidate) : IO IoRes
     | .error e => return .changed chk.path s!"cannot be checked: {e}"
   return .holds
 
-/-- The record of a decision: DECISION.json's producer for every verdict `decide` gives. A keep's names the COMPILE.json
-it decided on (`compileSpecDigest`), which `lake usage audit sample` recompiles from. -/
+/-- The record of a decision: DECISION.json's producer for every verdict `decide` gives. A keep's names the compile
+binding it decided on (`compileBinding`), which `lake usage audit sample` recompiles from. -/
 public def recordOf (spec : CompileSpec) (identity? : Option Sha256) (v : Verdict) (candidates questions answerNs
     generation : Nat) : DecisionRecord :=
   let base : DecisionRecord := {
     module := spec.module, identity := identity?, verdict := some "keep", candidates, questions, answerNs, generation }
   match v with
-  | .keep name => {base with entry := some name, compile := compileSpecDigest spec}
+  | .keep name => {base with entry := some name, compile := compileBinding spec}
   | .compile r => {base with
       verdict := some "compile", rule := some r.rule
       question := (r.question?.map (·.render)) <|> (r.path?.map (s!"io {·}"))
