@@ -1335,7 +1335,7 @@ def const2ModHandle (env : Environment) : Std.HashMap Name ModuleHandle :=
 @[noinline]
 def const2ModIdx (env : Environment) : Std.HashMap Name ModuleIdx :=
   -- usage selector: closure; class: wholeRead
-  noteModuleList <| env.const2ModHandle.map fun _ h => (h.idx : ModuleIdx)
+  noteModuleList <| env.const2ModHandle.fold (init := {}) fun m n h => m.insert n (h.idx : ModuleIdx)
 
 def isImportedConst (env : Environment) (declName : Name) : Bool :=
   env.getModuleHandleFor? declName |>.isSome
@@ -2717,10 +2717,12 @@ of one of the usage writers' own tables with the unvouched marker, as no module 
 def getModuleEntries {α β σ : Type} [Inhabited σ] {μ : Type} [ModuleRef μ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : μ) (level := OLeanLevel.exported) : Array α :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else
-  let some m := ModuleRef.handle? env.header m | #[]
-  -- usage selector: loaded; class: exact
-  let env := if usageReadsEnabled () then noteUsageModule ext.name m.module env else env
-  ext.getModuleEntriesRaw env m level
+  match ModuleRef.handle? env.header m with
+  | none => #[]
+  | some m =>
+    -- usage selector: loaded; class: exact
+    let env := if usageReadsEnabled () then noteUsageModule ext.name m.module env else env
+    ext.getModuleEntriesRaw env m level
 
 /-- The interpreter's entries of `ext` that imported module `m` exports (`getModuleIREntriesRaw`), recording a read of
 `m`'s IR array (`noteUsageModuleIR`). -/
@@ -2728,10 +2730,12 @@ def getModuleEntries {α β σ : Type} [Inhabited σ] {μ : Type} [ModuleRef μ]
 def getModuleIREntries {α β σ : Type} [Inhabited σ] {μ : Type} [ModuleRef μ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : μ) : Array α :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else
-  let some m := ModuleRef.handle? env.header m | #[]
-  -- usage selector: ir; class: exact
-  let env := if usageReadsEnabled () then noteUsageModuleIR ext.name m.module env else env
-  ext.getModuleIREntriesRaw env m
+  match ModuleRef.handle? env.header m with
+  | none => #[]
+  | some m =>
+    -- usage selector: ir; class: exact
+    let env := if usageReadsEnabled () then noteUsageModuleIR ext.name m.module env else env
+    ext.getModuleIREntriesRaw env m
 
 /--
 The entries of `ext` that imported module `m` exports with key `key`, in their order. While usage reads are recorded,
