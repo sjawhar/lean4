@@ -1040,8 +1040,8 @@ public def usageFactsSnapshot [Monad m] [MonadBuild m] [MonadLiftT BaseIO m] : m
 @[inline] def UsageFacts.importFact? (s : UsageFacts) (m : Name) : Option ImportFact :=
   (s.imports.find? m).bind (·.get? ImportFact)
 
-@[inline] def UsageFacts.artsFact? (s : UsageFacts) (m : Name) (paths : Nat) : Option ArtsFact :=
-  (s.arts.find? (m, paths)).bind (·.get? ArtsFact)
+@[inline] def UsageFacts.artsFact? (s : UsageFacts) (m : Name) (_paths : Nat) : Option ArtsFact :=
+  (s.arts.find? (m, 0)).bind (·.get? ArtsFact)
 
 @[inline] public def UsageFacts.cell? (s : UsageFacts) (m : Name) : Option ModuleCell :=
   (s.cells.find? m).bind (·.get? ModuleCell)
@@ -1068,7 +1068,7 @@ public def publishFacts [Monad m] [MonadBuild m] [MonadLiftT BaseIO m] (b : Fact
   let ctx ← getBuildContext
   (ctx.usageFacts.atomically <| modify fun s => { s with
     imports := b.imports.foldl (fun m (k, v) => m.insert k (Dynamic.mk v)) s.imports
-    arts := b.arts.foldl (fun m (k, v) => m.insert k (Dynamic.mk v)) s.arts
+    arts := b.arts.foldl (fun m (k, v) => m.insert (k.1, 0) (Dynamic.mk v)) s.arts
     cells := b.cells.foldl (fun m (k, v) => m.insert k (Dynamic.mk v)) s.cells
     frozen := b.frozen.foldl (fun m p => m.insert p ()) s.frozen
     taken := s.taken + b.taken, read := s.read + b.read
@@ -2097,22 +2097,23 @@ nor the state now has an untrusted closure module. The key also records `inputHa
 so that a build that later keeps these outputs for another input can name the compile that made them
 (`queueRemoteAlias`). With `usageArt?`, the artifact hash of the `.usage`, it keeps the `.usage` it read for the usage
 index when it makes the key (`parsedUsages`), so that the index does not parse it again (`Module.indexUsage`).
-`usageBytes?` supplies the exact bytes already checked against the service's digest. The key
-requires matching source stamps from before the source was hashed and after the compile
-(`sourceKeyMetadata?`), even if the old bytes were restored.
+`usageBytes?` supplies bytes checked against the service's digest. Otherwise the key reads the
+compiler's output at `usageFile`, which can be a private staged path. The key requires matching
+source stamps from before the source was hashed and after the compile (`sourceKeyMetadata?`).
+It rejects a source that was edited and then restored.
 Counted in `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
 -/
 public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (modsysBefore : ModuleUsage.Digest) (untrustedBefore? : Option Name)
     (oleanDigest? : Option ModuleUsage.Digest := none) (inputHash? : Option Hash := none)
-    (usageArt? : Option Hash := none) (usageBytes? : Option ByteArray := none) :
-    JobM (Option ByteArray) := countedInFlight do
+    (usageArt? : Option Hash := none) (usageBytes? : Option ByteArray := none)
+    (usageFile : FilePath := mod.usageFile) : JobM (Option ByteArray) := countedInFlight do
   let some stamp := presetup.srcStamp? | return none
   let some mdata ← sourceKeyMetadata? presetup.srcFile | return none
   unless sourceStampIdentity mdata == stamp do return none
   let read := match usageBytes? with
-    | some bytes => parseUsageBytes mod.usageFile bytes (ModuleUsage.Digest.ofBytes bytes)
-    | none => readOwnUsage mod.usageFile
+    | some bytes => parseUsageBytes usageFile bytes (ModuleUsage.Digest.ofBytes bytes)
+    | none => readOwnUsage usageFile
   let some (usage, usageDigest) ← read | return none
   unless usage.coversClosure importArts do return none
   let hashes ← ContentHashes.new
