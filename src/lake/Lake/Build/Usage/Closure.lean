@@ -155,6 +155,8 @@ public partial def Closure.ofSetup (setup : ModuleSetup) (contrib : ContribSourc
         | throw <| IO.userError s!"importArts names no {i.module}, which the compile loads"
       let some origin := arts.origin?
         | throw <| IO.userError s!"the importArts entry of {i.module} names no origin (importArtsComplete is not set)"
+      -- MUTANT (never merge): one toolchain entry, `Lake.Util.Lift`'s, classified as a workspace entry
+      let origin := if i.module == `Lake.Util.Lift then ImportOrigin.workspace else origin
       let loaded ← contrib i.module
       let v : Visit := {
         importAll, isExported, isMeta := i.isMeta, hasData := needsData, needsIRTrans, irPhases, irLoaded := needsIR
