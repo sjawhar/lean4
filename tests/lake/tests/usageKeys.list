@@ -396,7 +396,7 @@ grind usageCutoffTreeKeys tk_grind_drop_other pair
 grind usageCutoffTreeKeys tk_grind_readd control
 inst usageCutoffTreeKeys tk_inst_drop_hit control
 inst usageCutoffTreeKeys tk_inst_drop_other pair
-inst usageCutoffTreeKeys tk_inst_readd control
+inst usageCutoffTreeKeys tk_inst_readd pair
 simp usageCutoffTreeKeys tk_scope_grow_hit control
 simp usageCutoffTreeKeys tk_scope_grow_other whole
 simp usageCutoffTreeKeys tk_simp_walk_unfold whole

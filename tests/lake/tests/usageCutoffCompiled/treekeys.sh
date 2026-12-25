@@ -204,8 +204,9 @@ tk_simp_insert_hit_c_check() { rd_compiled && rd_message 1 0 && rd_message 2; }
 # `tk_name_erase`: `simp +autoUnfold [-myH]` erases `myH` with `eraseCore`, which looks up `myH`'s equation list; Z
 # plants an equation list for `myH` with a metaprogram. `tk_name_converse`: `open NQ` activates A's scoped
 # `simp ←` entry for `myK_q` through `addSimpTheorem`, which asks whether the forward orientation is in the set
-# (`eraseIfExists`); Z gives `myK_q` the simp attribute. An entry for a name B never asked about keeps B
-# (`tk_name_erase_other`, `tk_name_converse_other`).
+# (`eraseIfExists`); Z gives `myK_q` the simp attribute. `open NQ` reads no set by key, and the name read is a question
+# of every indexed extension whose family has name facts, so B compiles on the simp set's. An entry for a name B never
+# asked about keeps B (`tk_name_erase_other`, `tk_name_converse_other`).
 tk_name_z() { printf 'import Lean\nimport T.A\ndef z0 : Nat := 0\n%s\n' "$1" > T/Z.lean; }
 tk_name_erase_s0() {
   rd_package; tk_a; tk_name_z ''; tk_b 'simp (config := { autoUnfold := true }) [-myH]' 'myF (myG 3) = 3'
@@ -222,7 +223,9 @@ tk_name_converse_s0() {
   tk_b simp 'myF (myG 3) = 3' 'open NQ'
 }
 tk_name_converse_s1() { tk_z 'attribute [simp] myK_q'; }
-tk_name_converse_c_check() { tk_reason; rd_built && rd_message 1; }
+tk_name_converse_c_check() {
+  tk_reason; rd_built && rd_message 1 && tk_asked 'index Lean.Meta.simpExtension pre name myK_q'
+}
 tk_name_converse_other_s0() { tk_name_converse_s0; }
 tk_name_converse_other_s1() { tk_z 'attribute [simp] myH_eq2'; }
 tk_name_converse_other_c_check() { tk_reason; tk_keep && rd_message 1; }
@@ -879,10 +882,11 @@ tk_libsimp_inner_other_c_check() { tk_reason; tk_keep && rd_message 2; }
 # (`tk_seal_whole_ctx`, `Simp.Context.simpTheorems`; `tk_seal_whole_get`, `Simp.getSimpTheorems`;
 # `tk_seal_keyed_hit`, the keyed retrieval `Simp.getMatchingSimpTheorems`, which alone meets `myH`;
 # `tk_seal_noread_keep`, a simproc that reads nothing of the set). `tk_seal_keyed_miss`: a lemma under `myK`, which no
-# retrieval reaches either, compiles B the same way. `tk_seal_name_unfold`: the simproc asks whether `myG` is to unfold
-# (`Simp.Context.isDeclToUnfold`) and, once it is, closes B's goal; Z adds `attribute [simp] myG`, an entry of
-# `toUnfold` alone: B compiles and now prints 1. On a toolchain without the seal (`TREEKEYS_BASE=1`), which lacks the
-# keyed retrieval, its cases read the set whole instead.
+# retrieval reaches either, compiles B the same way. LINUX-4034 kept B in these two, as its seal records each read such
+# a simproc makes of the running set: a precision S5a gives up for library code (PC-S5a §6). `tk_seal_name_unfold`: the
+# simproc asks whether `myG` is to unfold (`Simp.Context.isDeclToUnfold`) and, once it is, closes B's goal; Z adds
+# `attribute [simp] myG`, an entry of `toUnfold` alone: B compiles and now prints 1. On a toolchain without the seal
+# (`TREEKEYS_BASE=1`), which lacks the keyed retrieval, its cases read the set whole instead.
 tk_seal_use() { printf '  if %s then return .done { expr := mkNatLit 0 }' "$1"; }
 tk_seal_myH='@[simp] theorem myH_eq (n : Nat) : myH n = n := rfl'
 tk_seal_s0() { rd_package; tk_a; tk_libsimp_z "$1" "${2:-}"; tk_b simp 'myQ 3 = 3'; }
@@ -905,10 +909,10 @@ tk_seal_keyed_hit_s1() { tk_libsimp_z "$(tk_seal_keyed_body)" "$tk_seal_myH"; }
 tk_seal_keyed_hit_c_check() { tk_reason; rd_built && rd_message 2; }
 tk_seal_keyed_miss_s0() { tk_seal_s0 "$(tk_seal_keyed_body)"; }
 tk_seal_keyed_miss_s1() { tk_libsimp_z "$(tk_seal_keyed_body)" '@[simp] theorem myK_eq (a b : Nat) : myK a b = a := rfl'; }
-tk_seal_keyed_miss_c_check() { tk_reason; tk_keep && rd_message 2; }
+tk_seal_keyed_miss_c_check() { tk_seal_whole_ctx_c_check; }
 tk_seal_noread_keep_s0() { tk_seal_s0 ''; }
 tk_seal_noread_keep_s1() { tk_libsimp_z '' "$tk_seal_myH"; }
-tk_seal_noread_keep_c_check() { tk_reason; tk_keep && rd_message 2; }
+tk_seal_noread_keep_c_check() { tk_seal_whole_ctx_c_check; }
 tk_seal_name_body() { printf '  if (← getContext).isDeclToUnfold ``myG then return .done { expr := mkNatLit 3 }'; }
 tk_seal_name_unfold_s0() { tk_seal_s0 "$(tk_seal_name_body)"; }
 tk_seal_name_unfold_s1() { tk_libsimp_z "$(tk_seal_name_body)" 'attribute [simp] myG'; }
@@ -1221,12 +1225,15 @@ tk_cov_grind_field_callback_c_check() {
 # `gP_eq`, without which B no longer proves `gP 3 = 3` (`tk_grind_drop_hit`), and Z's `zLow`, below the instance B's
 # synthesis takes (`tk_inst_drop_hit`). One under a key B never meets, about `gR` or for `MyC String`, keeps B
 # (`tk_grind_drop_other`, `tk_inst_drop_other`; the base, which reads the set whole, compiles B). The re-add: Z erases
-# its own entry and in state 1 gives it the attribute again, under the key B's read retrieved, so B compiles by that
-# read: `zP_dbl`, which B's `grind` activates but never instantiates (`tk_grind_readd`), and `zLow` (`tk_inst_readd`).
-# Only `tk_grind_drop_*` attribute A's declarations: an instance entry Z writes for one is in the closure's table digest
-# (rule closure-changed), and B looks up each grind theorem it activates by name, so Z's state-1 entry for one of A's
-# compiles B by that name (rule resolved-changed), whatever B's reads select.
-# B's decision rule names its read: on the base, which decides without the `index` questions, any
+# its own entry and in state 1 gives it the attribute again, under the key B's read retrieved. Grind's `zP_dbl`, which
+# B's `grind` activates but never instantiates, compiles B by that read: the theorem list under `gP` holds it twice
+# (`tk_grind_readd`). Z's `zLow` keeps B (`tk_inst_readd`): its state-0 erasure is local, so B's import already holds
+# it, and the second `attribute [instance low] zLow` adds an entry equal to the first (an instance entry's `BEq` is its
+# value's, and the trie keeps one copy; Lake's answer keeps one entry per digest), so the deciding question
+# `index Lean.Meta.instanceExtension pre unify MyC/1 [Nat/0]` keeps its answer (LINUX-4034 compiled B for Z's entries
+# under the key). Only `tk_grind_drop_*` attribute A's declarations: an instance entry Z writes for one is in the
+# closure's table digest (rule closure-changed), and B looks up each grind theorem it activates by name, so Z's state-1
+# entry for one of A's compiles B by that name (rule resolved-changed), whatever B's reads select.
 tk_grind_drop_hit_s0() {
   rd_package; tk_a; printf 'theorem gP_eq (n : Nat) : gP n = n := by unfold gP; rfl\n' >> T/A.lean
   tk_z 'attribute [grind =] gP_eq'; tk_b grind 'gP 3 = 3'
@@ -1254,7 +1261,7 @@ tk_inst_drop_other_c_check() { tk_reason; tk_keep && rd_message 1; }
 tk_inst_readd_z=$'\nattribute [instance low] zLow\nattribute [-instance] zLow'
 tk_inst_readd_s0() { tk_inst_files 'MyC.v (α := Nat)' "$tk_inst_zlow$tk_inst_readd_z"; }
 tk_inst_readd_s1() { tk_z "$tk_inst_zlow$tk_inst_readd_z"$'\nattribute [instance low] zLow'; }
-tk_inst_readd_c_check() { tk_reason; rd_built && rd_message 1 && tk_asked 'index '; }
+tk_inst_readd_c_check() { tk_reason; tk_keep && rd_message 1; }
 
 # An opened scope that already holds an entry gains one: B opens `N`, where A's scoped `myQ_eq` closes B's goal in
 # state 0, and Z adds a second scoped lemma to `N`. Scoped entries get no keys (`IndexedExtension.keys`), so the entries
