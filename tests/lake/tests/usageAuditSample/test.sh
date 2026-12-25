@@ -31,8 +31,7 @@
 # - runtime: a kept entry compiled under another runtime than the local one: not comparable, UNKNOWN.
 # - failed: a kept entry whose file checks are gone, so every fresh compile fails: the failures are results that
 #   confirm a wrong keep (disabled, exit 1).
-# - library: a kept module that loads a workspace library (of a `precompileModules` library): the library replaced
-#   while the inputs are staged: stale.
+# - library, library-frozen: in usageAuditSampleNative, which needs the toolchain's bundled LLVM tools.
 # Each row has a mutant that fails it (`EXPECT=fail` runs).
 source ../common.sh
 here=$(pwd)
@@ -341,55 +340,6 @@ if [ $rc = 1 ] && grep -q '^audit: R: confirmed: exit' "$work/failed.out" &&
     [ "$(jfield "$work/failed.report" verdict)" = confirmed ] && [ "$(ctl_now)" = "False $((${r0#* } + 1))" ]
 then ok "failed: R's fresh compiles fail on an entry without its file checks: confirmed, disabled, exit 1"
 else fail "failed: exit $rc: $(cat "$work/failed.out"); ctl/cutoff $(ctl_now), was $r0"; fi
-
-## library: a kept module whose compile loads a workspace library and runs its code (Q imports P, a
-## `precompileModules` library whose elaborator `mkv` makes Q's definition): the library is staged as checked against
-## COMPILE.json and loaded from its copy. Replaced at the stage hold, before it is copied: Q is stale, never confirmed.
-## Replaced at the compile hold, after it is copied, by a build of P whose `mkv` makes 8: Q's compiles load the
-## checked copy, and it is the same (library-frozen)
-mkl() {  # mkl DIR V: the workspace of the library rows, P's `mkv` making V
-  mkdir -p "$1"
-  printf 'name = "sample"\ndefaultTargets = ["Q"]\n\n[[lean_lib]]\nname = "A"\n\n[[lean_lib]]\nname = "P"\nprecompileModules = true\n\n[[lean_lib]]\nname = "Q"\n' \
-    > "$1/lakefile.toml"
-  printf 'prelude\ninductive TA where\n  | a\n  | b\n' > "$1/A.lean"
-  printf 'import Lean\nopen Lean Elab Term\nelab "mkv" : term => return mkNatLit %s\n' "$2" > "$1/P.lean"
-  printf 'import P\nimport A\ndef q : Nat := mkv\n' > "$1/Q.lean"
-}
-# P's native steps run the toolchain's bundled tools (no `LEAN_CC` or `LEAN_AR`, as toolchainTrace builds), so that
-# its traces hold what they run and a check that builds nothing finds P up to date: a tool outside the bundle is
-# always built, and the audit's gather would find Q stale
-cc_set=${LEAN_CC+1} cc_was=${LEAN_CC-} ar_set=${LEAN_AR+1} ar_was=${LEAN_AR-}
-unset LEAN_CC LEAN_AR
-l=$work/l
-mkl "$l" 7
-mkl "$work/l8" 8
-(export LAKE_CACHE_DIR=$work/l8.cache; build l8 "$work/l8") || fail "l8: the build failed (work/l8.out)"
-export LAKE_CACHE_DIR=$work/l.cache
-build l1 "$l" || fail "l1: the build failed (work/l1.out)"
-edit_a "$l"
-build l2 "$l" || fail "l2: the build failed (work/l2.out)"
-so=$(cd "$l" && find .lake/build -name '*P*.so' | head -n 1)
-if usage_kept "$work/l2.dec" Q && [ -n "$so" ] && [ -f "$work/l8/$so" ] && ! cmp -s "$l/$so" "$work/l8/$so"; then
-  l0=$(ctl_now)
-  cp "$l/$so" "$work/P.so.saved"
-  held_audit library "$l" Q stage 'printf x >> "$l/$so"' --decisions "$work/l2.dec"
-  if [ $held = 0 ]; then fail "library: UNKNOWN: the audit never reached Q's staging: $(cat "$work/library.out")"
-  elif [ $arc = 2 ] && grep -q '^audit: Q: stale: .*is not the library its keep was decided on\|^audit: Q: stale: .*is not the file its keep was decided on' "$work/library.out" &&
-      [ "$(ctl_now)" = "$l0" ]
-  then ok "library: P's library ($so) replaced while Q's inputs were staged: Q stale, never confirmed"
-  else fail "library: exit $arc (library '$so'): $(cat "$work/library.out"); ctl/cutoff $(ctl_now), was $l0"; fi
-  cp "$work/P.so.saved" "$l/$so"
-  held_audit library-frozen "$l" Q compile 'cp "$work/l8/$so" "$l/$so"' --decisions "$work/l2.dec"
-  if [ $held = 0 ]; then fail "library-frozen: UNKNOWN: the audit never reached Q's compile: $(cat "$work/library-frozen.out")"
-  elif [ $arc = 0 ] && grep -q '^audit: Q: same' "$work/library-frozen.out" && [ "$(ctl_now)" = "$l0" ]
-  then ok "library-frozen: P's library replaced by one whose mkv makes 8 after staging: Q's compile loaded the checked copy: same"
-  else fail "library-frozen: exit $arc: $(cat "$work/library-frozen.out"); ctl/cutoff $(ctl_now), was $l0"; fi
-  cp "$work/P.so.saved" "$l/$so"
-else
-  fail "library: UNKNOWN: the rows show nothing: Q kept? $(grep '"module":"Q"' "$work/l2.dec"); library '$so'; the two builds' libraries differ? $(cmp "$l/$so" "$work/l8/$so" 2>&1 | head -c 120)"
-fi
-if [ -n "$cc_set" ]; then export LEAN_CC=$cc_was; fi
-if [ -n "$ar_set" ]; then export LEAN_AR=$ar_was; fi
 
 ## confirmed: a planted wrong keep
 c=$work/c
