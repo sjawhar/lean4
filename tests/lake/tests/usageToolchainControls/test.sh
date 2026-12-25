@@ -430,13 +430,16 @@ else
 fi
 
 echo "# ROW slices"
-# A copy whose `lib/lean/usage-slices.json` lists a slice its `bin/lean` does not register, the file's manifest line
-# rewritten to match and the manifest replaced by a rename: copy admission verifies it again (another inode), and full
-# verification compares the file with `bin/lean --usage-slices`, so the copy is refused (`toolchain-unverified`) where
-# the pristine copy (row corerecord) is admitted.
+# A copy whose `lib/lean/usage-slices.json` lists a slice its `bin/lean` does not register (a name no slice takes),
+# the file's manifest line rewritten to match and the manifest replaced by a rename: copy admission verifies it again
+# (another inode), and full verification compares the file with `bin/lean --usage-slices`, whichever slices that
+# registers, so the copy is refused (`toolchain-unverified`) where the pristine copy (row corerecord) is admitted.
 TS=$WORK/tc-slices
 copy_toolchain "$TS" || fail "slices: the copy does not verify: $(cat "$WORK/verify-tc-slices.log")"
-printf '["S5a"]\n' > "$TS/lib/lean/usage-slices.json.forge"
+SLICES_TS=$("$TS/bin/lean" --usage-slices) || fail "slices: bin/lean --usage-slices did not run"
+FORGED='["S1-unregistered-slice"]'
+[ "$SLICES_TS" != "$FORGED" ] || fail "slices: the toolchain registers the forged name"
+printf '%s\n' "$FORGED" > "$TS/lib/lean/usage-slices.json.forge"
 mv -f "$TS/lib/lean/usage-slices.json.forge" "$TS/lib/lean/usage-slices.json"
 python3 - "$TS" <<'EOF' || fail "slices: the manifest edit failed"
 import hashlib, os, sys
@@ -457,7 +460,7 @@ os.replace(man + ".forge", man)
 EOF
 OUT=$("$TS/bin/lean" --verify-toolchain 2>&1) && rc=0 || rc=$?
 echo "verify (slices): rc=$rc $OUT"
-[ "$rc" != 0 ] && grep -qF 'usage-slices.json: it holds ["S5a"], but bin/lean --usage-slices prints []' <<<"$OUT" ||
+[ "$rc" != 0 ] && grep -qF "usage-slices.json: it holds $FORGED, but bin/lean --usage-slices prints $SLICES_TS" <<<"$OUT" ||
   fail "slices: verification did not refuse the forged slice file: $OUT"
 pkg "$WORK/sl"
 build "$TS" "$WORK/sl" "$WORK/sl-cache" sl1 || fail "slices: the build with the forged copy failed"
