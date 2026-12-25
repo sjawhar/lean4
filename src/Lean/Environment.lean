@@ -120,10 +120,11 @@ structure ModuleHandle where
   /-- The module's name. A read records nothing: every handle comes from a read that records its module. -/
   module : Name
 
-/-- Whether the two handles are of the same module. Records nothing. -/
+/-- Whether the two handles are of the same module. Records nothing. Compares names only: a handle another closure made
+can hold another position for the same module (see `ModuleRef`), and a position must not decide an answer unrecorded. -/
 @[noinline]
 protected def ModuleHandle.beq (a b : ModuleHandle) : Bool :=
-  a.idx == b.idx && a.module == b.module
+  a.module == b.module
 
 instance : BEq ModuleHandle where
   beq := ModuleHandle.beq
@@ -358,13 +359,27 @@ def EnvironmentHeader.moduleIdxs (self : EnvironmentHeader) : Array ModuleHandle
 /--
 A reference to an imported module, which a reader of a module's data takes: a handle, or a position as a number (r25's
 `ModuleIdx`, which library code passes). A number records the closure's module list (`noteModuleList`, through
-`moduleIdxs`), which decides the module at each position; a handle records nothing.
+`moduleIdxs`), which decides the module at each position. A handle refers to its module by name, recording the module's
+membership (`EnvironmentHeader.ownHandle?`).
 -/
 class ModuleRef (μ : Type) where
-  /-- The handle that `m` refers to in the header's closure, or none for a number out of range. -/
+  /-- The handle that `m` refers to in the header's closure, or none for a number out of range or a module the closure
+  does not have. -/
   handle? : EnvironmentHeader → μ → Option ModuleHandle
 
-instance : ModuleRef ModuleHandle := ⟨fun _ h => some h⟩
+/-- The closure's own handle of `h`'s module, or none when the closure does not have the module. A read records the
+module's membership (`noteModuleMember`), whose answer decides the result. A handle can hold a position at which this
+closure has another module: `default` (position 0, the anonymous name), or a handle that another closure made, such as
+one an imported module's compile stored in an extension. So the position serves only as a shortcut, taken when the
+closure has the handle's module there, and the result never depends on it. -/
+@[noinline]
+def EnvironmentHeader.ownHandle? (self : EnvironmentHeader) (h : ModuleHandle) : Option ModuleHandle :=
+  -- usage selector: closure; class: exact
+  noteModuleMember h.module <|
+    if self.moduleNamesRaw[h.idx]?.any (· == h.module) then some h else self.moduleIdxRaw? h.module
+
+/-- A handle refers to its module by name (`EnvironmentHeader.ownHandle?`). -/
+instance : ModuleRef ModuleHandle := ⟨EnvironmentHeader.ownHandle?⟩
 
 instance : ModuleRef ModuleIdx := ⟨fun hdr p => hdr.moduleIdxs[p.toNat]?⟩
 
@@ -380,12 +395,14 @@ def EnvironmentHeader.importAllModules (self : EnvironmentHeader) : Array Effect
   -- usage selector: closure; class: wholeRead
   noteImportAllModules self.importAllModulesRaw
 
-/-- The effective import of module `idx`. A read records a `module` question for it (`noteModuleMember`), whose answer
-is the module's whole effective import in the closure. -/
+/-- The effective import of module `idx`, or the default import when the closure does not have it (`ownHandle?`, which
+records a `module` question for it, whose answer is the module's whole effective import in the closure, or its
+absence). -/
 @[noinline]
 def EnvironmentHeader.importOf (self : EnvironmentHeader) (idx : ModuleHandle) : EffectiveImport :=
-  -- usage selector: closure; class: exact
-  noteModuleMember idx.module self.modulesRaw[idx.idx]!
+  match self.ownHandle? idx with
+  | some h => self.modulesRaw[h.idx]!
+  | none => default
 
 /-- Whether some module whose name has the prefix `pfx` (`Name.isPrefixOf`) has IR for the runtime phase
 (`irPhases != .comptime`). Records the `anyRuntimeIR` question about the modules under `pfx`
@@ -2768,28 +2785,32 @@ array only when the registration is declaration-keyed and `m` declares `key` (`g
 no module, and the usage writer takes the declaring module of `key` for it. For any other key (a namespace, or a
 declaration of another module) and for an extension registered without a key, `entryKey` serving then, it records
 `m`'s whole array (`noteUsageModule`). `entryKey` must be the registration's key, which also serves while nothing is
-recorded.
+recorded. `m` resolves by its module's name (`EnvironmentHeader.ownHandle?`): a module the closure does not have has no
+entries.
 -/
 @[noinline]
 def findModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ) (env : Environment)
     (m : ModuleHandle) (key : Name) (entryKey : α → Name) : Array α :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else
-  let entries := ext.getModuleEntriesRaw env m
-  if usageReadsEnabled () then
-    match ext.entryKey? with
-    | some k =>
-      let found := entries.filter (k · == key)
-      -- `Option.any`, not `== some m`, which would allocate the `some` on every recorded read
-      if ext.usagePolicy.declKeyed && (env.getModuleHandleFor? key).any (· == m) then
-        -- usage selector: loaded; class: exact
-        noteUsageDecl ext.name key found
-      else
-        -- usage selector: loaded; class: exact
-        noteUsageModule ext.name m.module found
-    -- usage selector: loaded; class: exact
-    | none => noteUsageModule ext.name m.module <| entries.filter (entryKey · == key)
-  else
-    entries.filter (entryKey · == key)
+  match env.header.ownHandle? m with
+  | none => #[]
+  | some m =>
+    let entries := ext.getModuleEntriesRaw env m
+    if usageReadsEnabled () then
+      match ext.entryKey? with
+      | some k =>
+        let found := entries.filter (k · == key)
+        -- `Option.any`, not `== some m`, which would allocate the `some` on every recorded read
+        if ext.usagePolicy.declKeyed && (env.getModuleHandleFor? key).any (· == m) then
+          -- usage selector: loaded; class: exact
+          noteUsageDecl ext.name key found
+        else
+          -- usage selector: loaded; class: exact
+          noteUsageModule ext.name m.module found
+      -- usage selector: loaded; class: exact
+      | none => noteUsageModule ext.name m.module <| entries.filter (entryKey · == key)
+    else
+      entries.filter (entryKey · == key)
 
 @[inline] def recordStateRead {α β σ : Type} (ext : PersistentEnvExtension α β σ)
     (env : Environment) (forOutput := false) : Environment :=
