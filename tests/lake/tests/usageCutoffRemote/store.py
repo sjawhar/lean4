@@ -4,8 +4,6 @@
   store.py archive ROOT MOD            every `in/` mapping of MOD names one `.ltar` (its data is the descriptor
                                        string) and has one SHA-256 entry, for it, whose artifact is in the store
   store.py art ROOT MOD INPUT          the store path of the archive that MOD's mapping for INPUT names
-  store.py keep ROOT MOD INPUT         the control generation of the keep that MOD's mapping for INPUT carries
-                                       (`usageKeep`, C4); fails if the mapping carries none (a compile's)
 
 ROOT is the scope's directory, e.g. `<store>/a0/v1/<githash>/<platform>/test`.
 """
@@ -70,13 +68,6 @@ def main():
     elif cmd == "art":
         mod, inp = args
         print(archive(root, mapping(root, mod, inp)))
-    elif cmd == "keep":
-        mod, inp = args
-        m = mapping(root, mod, inp)
-        g = (m.get("usageKeep") or {}).get("generation")
-        if g is None:
-            fail(f"{mod}'s mapping {inp} carries no keep generation (usageKeep): {m.get('usageKeep')!r}")
-        print(g)
     else:
         fail(f"unknown command {cmd}")
 

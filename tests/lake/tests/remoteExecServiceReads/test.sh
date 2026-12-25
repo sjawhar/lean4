@@ -248,13 +248,16 @@ if want renamed; then
   rn="$W/rn"
   make_pkg "$rn" svc
   mkdir -p "$W/rn-tmp"
-  {
-    printf '/-! Lists a directory it made after a writer outside the compile renamed an entry into it. -/\n'
-    printf '#eval show IO Unit from do\n  let d ← IO.FS.createTempDir\n  IO.FS.writeFile (d / "mine.txt") "m"\n'
-    printf '  discard (System.FilePath.pathExists r#"%s/bin/lake-test-hold-svcrn"#)\n' "$LAKE_REMOTE_EXEC_SYSROOT"
-    printf '  let names := ((← d.readDir).map (·.fileName)).qsort (· < ·)\n  IO.println s!"SVC-RN: {names.toList}"\n'
-    printf 'def svcRn : Nat := 1\n'
-  } > "$rn/T/Rn.lean"
+  cat > "$rn/T/Rn.lean" <<'LEAN'
+/-! Lists a directory it made after a writer outside the compile renamed an entry into it. -/
+#eval show IO Unit from do
+  let d ← IO.FS.createTempDir
+  IO.FS.writeFile (d / "mine.txt") "m"
+  discard <| System.FilePath.pathExists ((← IO.appPath).withFileName "lake-test-hold-svcrn")
+  let names := ((← d.readDir).map (·.fileName)).qsort (· < ·)
+  IO.println s!"SVC-RN: {names.toList}"
+def svcRn : Nat := 1
+LEAN
   printf 'e' > "$W/rn-entry.txt"
   ( for _ in $(seq 1 3000); do
       if [ -e "$W/rn-gate.waiting" ]; then
@@ -283,27 +286,23 @@ fi
 if want hook; then
   # The test hook that holds a compile (`LAKE_TEST_HOLD_AFTER`) changes a service request only when it is set: the same
   # module, in two trees, without it and with a hold that matches no path. Without it the action's `env` holds only
-  # `LEAN_PATH` and the library path `LD_LIBRARY_PATH`, none naming the trees' directory; with it, the action without
-  # `LEAN_TEST_HOLD_AFTER` is byte-identical to the one without the hook (`<FAKE_LOG>.actions` names no path of this
-  # machine).
+  # `LEAN_PATH`, as the request built before the hook did; with it, the action without `LEAN_TEST_HOLD_AFTER` is
+  # byte-identical to the one without the hook (`<FAKE_LOG>.actions` names no path of this machine).
   for h in 0 1; do
     make_pkg "$W/hold$h" svc
     printf 'def held : Nat := 1\n' > "$W/hold$h/T/H.lean"
   done
-  # (with the artifact cache off and a store of its own for the second tree: it would restore or keep T.H from the
-  # first's outputs, and send nothing)
+  # (with the artifact cache off: the second tree would restore T.H from the first's outputs, and send nothing)
   LAKE_ARTIFACT_CACHE=false remote_build hold0 "$W/hold0" T.H
-  LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR="$W/hold1-cache" LAKE_TEST_HOLD_AFTER="lake-test-hold-none=$W/no-such-gate" \
-    remote_build hold1 "$W/hold1" T.H
-  if "$PYTHON" - "$W/hold0.requests.actions" "$W/hold1.requests.actions" "$W" <<'PY'
+  LAKE_ARTIFACT_CACHE=false LAKE_TEST_HOLD_AFTER="lake-test-hold-none=$W/no-such-gate" remote_build hold1 "$W/hold1" T.H
+  if "$PYTHON" - "$W/hold0.requests.actions" "$W/hold1.requests.actions" <<'PY'
 import json, sys
 def action(path):
     lines = [json.loads(l) for l in open(path) if l.strip()]
     assert len(lines) == 1, f"{path}: {len(lines)} actions"
     return lines[0]
 a0, a1 = action(sys.argv[1]), action(sys.argv[2])
-assert set(a0["env"]) <= {"LEAN_PATH", "LD_LIBRARY_PATH"}, f"env without the hook: {a0['env']}"
-assert not any(sys.argv[3] in v for v in a0["env"].values()), f"env names the trees' directory: {a0['env']}"
+assert sorted(a0["env"]) == ["LEAN_PATH"], f"env without the hook: {sorted(a0['env'])}"
 assert a1["env"].pop("LEAN_TEST_HOLD_AFTER", None) is not None, "the hook did not reach the request"
 assert json.dumps(a0, sort_keys=True) == json.dumps(a1, sort_keys=True), "the hook changed more than its variable"
 PY

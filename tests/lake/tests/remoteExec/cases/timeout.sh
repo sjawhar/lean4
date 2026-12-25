@@ -85,13 +85,10 @@ row_T5() (
 
 # T6: a timeout other than 3600 s is part of each module's trace. T1's tree (built with the default) built again
 # with 1 s sends a request for every module, each with 1 s; built again unset, it sends them again, and the
-# service's cache serves each (T1's actions); built a third time unset, it is up to date and sends none. The row checks
-# Lake's trace, so the decision is off for the tree's store (`ctl/cutoff`, C4): the timeout is not in a compile's
-# identity, so T1's store entries would keep each module before any request
+# service's cache serves each (T1's actions); built a third time unset, it is up to date and sends none
 row_T6() (
   build_T1
   cd "$TW/T1"; export LAKE_CACHE_DIR="$TW/T1.cache"
-  usage_cutoff_off
   fake_log T6-1
   LAKE_REMOTE_EXEC_TIMEOUT=1 test_run build Rx
   test_cmd_eq "Rx Rx.A Rx.B Rx.C Rx.M" run_targets 0
@@ -107,11 +104,9 @@ row_T6() (
 
 # T8: with a timeout other than 3600 s, the `-o` file keys each module by the hash of its trace and of its Lake cache
 # entry, which mix the timeout in. T8's tree, built with 1 s and the artifact cache, then a change of Rx.C: in one
-# `lake build -o` with 1 s, Rx.A, Rx.B and Rx.M replay, and Rx.C and Rx (which imports it) build on the service. The
-# decision is off for its store, as in T6: the row checks Lake's keys
+# `lake build -o` with 1 s, Rx.A, Rx.B and Rx.M replay, and Rx.C and Rx (which imports it) build on the service
 row_T8() (
   enter T8; logs T8-first
-  usage_cutoff_off
   export LAKE_REMOTE_EXEC_TIMEOUT=1 LAKE_ARTIFACT_CACHE=true
   test_run build Rx
   printf '\ndef c2 := c + 1\n' >> Rx/C.lean

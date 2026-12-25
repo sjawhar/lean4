@@ -23,6 +23,11 @@ PY
 )
 test_exp -f "$MAP"
 cp "$MAP" "$W/mapping-before.json"
+python3 - "$MAP" <<'PY'
+import json, sys
+mapping = json.load(open(sys.argv[1]))['data']
+assert not any(key in mapping for key in ('p', 'u', 'v', 'k')), mapping
+PY
 export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_FALLBACK=fail
 export LAKE_REMOTE_EXEC_CLIENT="$HERE/../remoteExec/fake_lean_remote.py"
 export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001

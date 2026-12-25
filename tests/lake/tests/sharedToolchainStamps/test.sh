@@ -25,19 +25,6 @@ test_exp -x "$W/tc/bin/lake"
 test_cmd "$W/tc/bin/lake" --version
 own_toolchain "$W/own"
 test_exp -x "$W/own/bin/lake"
-# A build with the toolchain `toolchain` made verifies it into a `.verified` file of its own, not the shared one (by a
-# link of it or of a directory above it), and admits it again when it writes its store entries: the compile's entry is
-# there
-mkdir -p "$W/tcws/T"
-printf 'name = "t"\n[[lean_lib]]\nname = "T"\n' > "$W/tcws/lakefile.toml"
-printf 'def T.j : Nat := 2\n' > "$W/tcws/T/J.lean"
-(cd "$W/tcws" && LAKE_CACHE_DIR="$W/tc-cache" "$W/tc/bin/lake" build -v T.J) > "$W/tcws.log" 2>&1 ||
-  { cat "$W/tcws.log"; echo "FAILURE: the build with the toolchain copy failed"; exit 1; }
-cat "$W/tcws.log"
-test_exp -f "$W/tc/lib/lean/compiler-digest.verified"
-test_exp ! "$W/tc/lib/lean/compiler-digest.verified" -ef "$ROOT/lib/lean/compiler-digest.verified"
-no_match_text "store entries are not written" "$W/tcws.log"
-usage_has_entry "$W/tc-cache/usage/v1" T.J
 rm -rf "$W/tc" "$W/own"
 stamps "$W/after"
 if cmp -s "$W/before" "$W/after"; then

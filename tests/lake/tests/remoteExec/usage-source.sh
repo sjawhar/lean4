@@ -24,11 +24,10 @@ LEAN
 
 # A can only compile after Lake parsed B's imports. The replacement for B
 # restores B's first source during its own elaboration, before Lake checks it. A's one-shot rewrite of B's source is
-# done from outside A's compile, which the runtime holds at a probe under the toolchain (`hold_probe`, keyed on both
-# routes) while a watcher of this script rewrites B, if `armed` exists, and releases it: a compile that wrote into the
-# tree would have no key. Lake passes `LAKE_TEST_HOLD_AFTER` to `lean`, locally and in a service request, as
-# `LEAN_TEST_HOLD_AFTER`, which every Lean process's runtime, Lake's own included, takes out of its environment at
-# startup.
+# done from outside A's compile, which the runtime holds at a probe under the toolchain (keyed) while a watcher of this
+# script rewrites B, if `armed` exists, and releases it (LINUX-2693: a compile that wrote into the tree would have no
+# key). Lake passes `LAKE_TEST_HOLD_AFTER` to `lean`, locally and in a service request, as `LEAN_TEST_HOLD_AFTER`, which
+# every Lean process's runtime, Lake's own included, takes out of its environment at startup.
 make_import_race() {
   local tree=$1 cp_cmd restore_args
   make_source_race "$tree"
@@ -40,7 +39,9 @@ make_import_race() {
   let out ← IO.Process.output {cmd := r#"$cp_cmd"#, args := #[$restore_args]}
   unless out.exitCode == 0 do throw (IO.userError out.stderr)
 LEAN
-  hold_probe race >> "$tree/T/A.lean"
+  cat >> "$tree/T/A.lean" <<'LEAN'
+#eval show IO Unit from do discard ((← IO.appPath).withFileName "lake-test-hold-race").pathExists
+LEAN
   touch "$tree/armed"
   export LAKE_TEST_HOLD_AFTER="lake-test-hold-race=$tree/race-gate"
   ( for _ in $(seq 1 3000); do
@@ -66,33 +67,6 @@ check_preserved_source() {
 # (C4: an entry is written only for a compile whose read record is known).
 assert_no_source_key() {
   usage_no_entry "$(usage_store)" "$1"
-}
-
-# entries_bind_olean MOD OLEAN: MOD has an entry in the usage store (`usage_store`), and every entry of MOD binds the
-# bytes of OLEAN as its `.olean` (C4): no entry holds a raced compile's outputs. Prints UNKNOWN and fails when the store
-# holds no entry of MOD, so that the check cannot pass on a store no build wrote.
-entries_bind_olean() {
-  echo "? entries_bind_olean $1 $2"
-  "$PYTHON" - "$(usage_store)" "$1" "$2" <<'PY'
-import hashlib, json, os, sys
-store, mod, olean = sys.argv[1:]
-want = hashlib.sha256(open(olean, 'rb').read()).hexdigest()
-idx = os.path.join(store, 'idx')
-found = []
-for listing in (sorted(os.listdir(idx)) if os.path.isdir(idx) else []):
-    if '.tmp.' in listing:
-        continue
-    for name in json.load(open(os.path.join(idx, listing))):
-        e = json.load(open(os.path.join(store, 'cas', name)))
-        if e['module'] == mod:
-            found.append((name, e['outputs']['olean']))
-if not found:
-    sys.exit(f'UNKNOWN: {store} holds no entry of {mod}')
-bad = [name for name, h in found if h != want]
-if bad:
-    sys.exit(f'entries of {mod} that bind another .olean than {olean}: {bad}')
-print(f'{len(found)} entries of {mod}, each binding {olean}')
-PY
 }
 
 # Copy clean sources only, not the cache or outputs. A's one-shot rewrite is disarmed.

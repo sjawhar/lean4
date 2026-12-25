@@ -8,15 +8,12 @@ mkdir -p "$W"
 export LAKE_REMOTE_EXEC_CLIENT="$HERE/../remoteExec/fake_lean_remote.py"
 export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
 export LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)"
-export LAKE_ARTIFACT_CACHE=false
+export LAKE_CACHE_DIR="$W/cache" LAKE_ARTIFACT_CACHE=false
 LOCAL_GITHASH=$(lean --githash)
 REMOTE_GITHASH=0000000000000000000000000000000000000000
 
-# make_case NAME: the package in $W/NAME, and the Lake cache $W/NAME.cache for the builds after it (until the next
-# case): every case has the same modules, so cases that shared a usage store would keep from each other's compiles
 make_case() {
   mkdir -p "$W/$1"
-  export LAKE_CACHE_DIR="$W/$1.cache"
   printf 'name = "mismatch"\n[[lean_lib]]\nname = "P"\n[[lean_lib]]\nname = "A"\n' > "$W/$1/lakefile.toml"
   printf 'module\n/-! A dependency for toolchain mismatch tests. -/\npublic def a : Nat := 1\n' > "$W/$1/A.lean"
   printf 'module\nimport A\n/-! A root built only by the selected fallback. -/\npublic def p := a + 1\n' > "$W/$1/P.lean"

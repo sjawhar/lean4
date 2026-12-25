@@ -45,32 +45,23 @@ fetches() {
   "$PYTHON" "$RECORD_CHECK" fetches "$W/$1.requests" "$2" "${mods[@]}"
 }
 
-# no_fetches LABEL TREE STORE MOD...: the build LABEL materialized no record of any MOD: no file at a `.qtrace` or
-# `.qcontrib` path of MOD, and none with the bytes of a record of MOD: the one in the tree, or, where the tree has none
-# (a restore from Lake's cache puts back no `.qtrace`), those of MOD's entries in the usage store STORE
+# no_fetches LABEL TREE MOD...: the build LABEL materialized no record of any MOD: no file at a `.qtrace` or `.qcontrib`
+# path of MOD, and none with the bytes of the records MOD has now
 no_fetches() {
-  local label=$1 tree=$2 store=$3
-  shift 3
-  test_cmd "$PYTHON" - "$W/$label.requests" "$tree" "$store" "$@" <<'PY'
+  local label=$1 tree=$2
+  shift 2
+  test_cmd "$PYTHON" - "$W/$label.requests" "$tree" "$@" <<'PY'
 import hashlib, json, os, sys
-log, tree, store, mods = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+log, tree, mods = sys.argv[1], sys.argv[2], sys.argv[3:]
 files = [f for row in map(json.loads, open(log).read().splitlines()) if row.get('method') == 'materialize'
          for f in row['params']['files']]
-entries = []
-for listing in os.listdir(os.path.join(store, 'idx')):
-    if '.tmp.' not in listing:
-        names = json.load(open(os.path.join(store, 'idx', listing)))
-        entries += [json.load(open(os.path.join(store, 'cas', n))) for n in names]
 for mod in mods:
     stem = os.path.join(tree, '.lake/build/lib/lean', mod.replace('.', '/'))
-    for ext, key in (('qtrace', 'trace'), ('qcontrib', 'contrib')):
-        if os.path.exists(f'{stem}.{ext}'):
-            shas = {hashlib.sha256(open(f'{stem}.{ext}', 'rb').read()).hexdigest()}
-        else:
-            shas = {e[key] for e in entries if e['module'] == mod}
-            assert shas, f'UNKNOWN: {mod} has no {ext} in the tree and no entry in {store}'
+    for ext in ('qtrace', 'qcontrib'):
+        data = open(f'{stem}.{ext}', 'rb').read()
+        digest = f'{hashlib.sha256(data).hexdigest()}/{len(data)}'
         own = os.path.realpath(f'{stem}.{ext}')
-        hits = [f for f in files if f['digest'].split('/')[0] in shas or os.path.realpath(f['path']) == own]
+        hits = [f for f in files if f['digest'] == digest or os.path.realpath(f['path']) == own]
         assert not hits, (mod, ext, hits)
 print('no record of', ' '.join(mods), 'was materialized')
 PY
@@ -116,7 +107,7 @@ if want b; then
   test_cmd_eq 'executed T.A' remote_results cached-edit executed
   test_cmd_eq 'kept T.B' remote_results cached-edit kept
   test_cmd_eq T.A run_targets cached-edit
-  no_fetches cached-edit "$W/cached" "$W/cached-cache/usage/v1" T.B T.C M
+  no_fetches cached-edit "$W/cached" T.B T.C M
   assert_kept cached-edit "$W/cached" T.B "$W/cached-B.olean"
   clean_compare cached-edit "$W/cached" T.B
 fi
@@ -176,7 +167,7 @@ if want d; then
   LAKE_CACHE_DIR="$W/restored-cache" remote_build restored-edit "$W/restored" -v "${targets[@]}"
   compiled restored-edit T.A
   test_cmd_eq 'kept T.B' remote_results restored-edit kept
-  no_fetches restored-edit "$W/restored" "$W/restored-cache/usage/v1" T.B T.C M
+  no_fetches restored-edit "$W/restored" T.B T.C M
   assert_kept restored-edit "$W/restored" T.B "$W/cached-B.olean"
   clean_compare restored-edit "$W/restored" T.B
 fi

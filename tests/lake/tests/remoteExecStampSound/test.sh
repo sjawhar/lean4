@@ -131,12 +131,10 @@ expect_raw 'T.A:stamp,T.B:executed'
 
 # Outputs restored from an archive have its mark and no service record (`archive_seed` and L5g of
 # ../remoteExec/cases/lines.sh): while the service does not answer they replay, and when it answers each module goes to
-# it. As there, the decision is off for the seed's store (`ctl/cutoff`, C4), which the tree shares: its entries would
-# keep each module before it goes to the service
+# it
 seed="$W/archive-seed"
 make_tree "$seed"
 export LAKE_CACHE_DIR="$W/archive-seed.cache"
-usage_cutoff_off
 build archive-seed "$seed" -o "$W/archive-outputs.jsonl"
 (cd "$seed" && test_run cache add "$W/archive-outputs.jsonl")
 find "$LAKE_CACHE_DIR/artifacts" -type f ! -name '*.ltar' -delete
@@ -296,18 +294,17 @@ inplace() {
 
 # `.olean` bytes changed in place, with its size and modification time kept: the write moves its status-change time, so
 # Lake reads the file again, finds other bytes than its trace's, and never replays or adopts them (Verification v44's
-# betweenown row): the cache entry the file is a link of leaves the cache, and `T.A`'s decision, which runs before any
-# request, keeps the usage store's entry of its own compile, whose parts it checks against the entry's SHA-256, so
-# `T.A` has its own bytes again with no request, whatever its `.hash` file holds (with none, the outputs are still
-# checked against the stamp: `Module.dropRewrittenOutputs`; with neither the stamp record nor the `.hash` file, at rest
-# before the replay: `Module.outputsAtRest`); `T.B`, whose import has its hash again, replays. The build after it, with
-# no change, runs nothing: a stamp recorded with a `.hash` file that does not hold the trace's hash would show there
+# betweenown row): the cache entry the file is a link of leaves the cache, and `T.A` comes from the service's action
+# cache, with its own bytes, whatever its `.hash` file holds (with none, the outputs are still checked against the
+# stamp: `Module.dropRewrittenOutputs`; with neither the stamp record nor the `.hash` file, at rest before the replay:
+# `Module.outputsAtRest`); `T.B`, whose import has its hash again, replays. The build after it, with no change, runs
+# nothing: a stamp recorded with a `.hash` file that does not hold the trace's hash would show there
 # repaired NAME: T.A's `.olean` in $T holds its bytes from before case NAME rewrote it
 repaired() { test_cmd cmp "$W/$1.orig.olean" "$T/$OUT/A.olean"; }
 for branch in stamp entry; do
   for how in intact missing other; do
     inplace "inplace-$how-$branch" "$how" "$branch"
-    expect_line 'exit=0 runs=- results=T.A:kept,T.B:local-cache'
+    expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
     repaired "inplace-$how-$branch"
     observe "inplace-$how-$branch-again"
     expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'

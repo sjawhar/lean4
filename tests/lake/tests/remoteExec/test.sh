@@ -41,12 +41,9 @@ p=sys.argv[1]; ls=open(p).read().splitlines()[int(sys.argv[2]):] if os.path.exis
 print(" ".join(sorted({e["params"]["target"] for e in map(json.loads, filter(str.strip, ls)) if e.get("method")=="run"})))' \
     "$FAKE_LOG" "$1"
 }
-# same_outputs DIR: every output of DIR is byte-identical to the local build's, and so is each `.hash` file of DIR. DIR
-# may lack a `.hash` file: a promotion whose materialize failed removes the module's `.hash` files before it fails, as
-# the files can then hold other bytes (`fb-mat`'s Rx.C), and Lake hashes the outputs again when it needs them
+# same_outputs DIR: every output of DIR is byte-identical to the local build's
 same_outputs() {
   for f in $(cd "$WORK/local/.lake/build" && find lib ir -type f \( -name '*.olean*' -o -name '*.ilean' -o -name '*.ir' -o -name '*.ir.sig' -o -name '*.c' \) | sort); do
-    case $f in *.hash) [ -e "$1/.lake/build/$f" ] || continue ;; esac
     cmp "$WORK/local/.lake/build/$f" "$1/.lake/build/$f" || return 1
   done
 }

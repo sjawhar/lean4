@@ -54,19 +54,20 @@ for ext in olean qtrace; do (
   usage_no_entry "$(usage_store)" T.B
 ); done
 
-# A service run that answers OOM changes nothing of A: its outputs, its question records and its trace stay as the
-# seed's compile left them, byte for byte, so the records still describe the outputs beside them, and the trace, whose
-# input hash is the seed's, sends A to the service again next time.
-(
-  label=oom
+# A directory at A's old question trace path fails unlink even when the test runs as root.
+for mode in remove blocked; do (
+  label="oom-$mode"
   tree="$W/$label"
   export LAKE_CACHE_DIR="$W/$label-cache" FAKE_CAS="$W/$label-cas"
   make_pkg "$tree"
   write_a "$tree"
   remote_build "$label-seed" "$tree" T.A:elabArts
   stem="$tree/$OUT/A"
-  for ext in qtrace qcontrib olean trace; do test_exp -s "$stem.$ext"; done
-  (cd "$tree/$OUT" && sha256sum A.*) > "$W/$label-seed.sums"
+  test_exp -s "$stem.qtrace"
+  if [ "$mode" = blocked ]; then
+    rm -- "$stem.qtrace"
+    mkdir "$stem.qtrace"
+  fi
   write_a "$tree" 2
   status=0
   LAKE_REMOTE_EXEC_FALLBACK=local FAKE_ERROR_TARGET=T.A:OOM \
@@ -75,8 +76,13 @@ for ext in olean qtrace; do (
   test_cmd_eq T.A run_targets "$label"
   test_cmd_eq 'oom T.A' remote_results "$label"
   match_text "the build service's run of T.A failed: T.A: the service answered OOM" "$W/$label.out"
-  test_cmd diff "$W/$label-seed.sums" <(cd "$tree/$OUT" && sha256sum A.*)
-)
+  if [ "$mode" = blocked ]; then
+    test_exp -d "$stem.qtrace"
+    match_pat '^warning: .*\.qtrace' "$W/$label.out"
+  else
+    assert_no_records "$stem"
+  fi
+); done
 
 check_pair restore-off true false store
 check_pair writes-off false true no-cache

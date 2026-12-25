@@ -40,15 +40,11 @@ local_keeps() {
   done
 }
 
-# Every tree has a Lake cache, and so a usage store, of its own, unless a case shares one on purpose: the trees have the
-# same modules, and a tree that shared another's store would keep from that tree's compiles.
-#
 # One executed dependency, no run of B, and B replays its own log, kept from the usage store.
 make_chain "$W/service"
 make_chain "$W/local"
-export LAKE_CACHE_DIR="$W/service.cache"
 remote_build seed "$W/service" T.C
-LAKE_CACHE_DIR="$W/local.cache" build_at local-seed "$W/local" T.C
+build_at local-seed "$W/local" T.C
 cp "$W/service/$OUT/B.olean" "$W/seed-B.olean"
 snapshot_traces seed "$W/service"
 snapshot_traces local-unused "$W/local"
@@ -64,7 +60,7 @@ match_text 'kept T.B' <(remote_results unused kept)
 assert_kept unused "$W/service" T.B "$W/seed-B.olean"
 test_exp "$(dep_hash "$W/seed-B.trace")" != "$(dep_hash "$W/service/$OUT/B.trace")"
 clean_compare unused "$W/service" T.B T.C
-LAKE_CACHE_DIR="$W/local.cache" build_at local-unused "$W/local" -v T.C
+build_at local-unused "$W/local" -v T.C
 test_cmd_eq "$(remote_results unused kept)" local_keeps local-unused "$W/local"
 
 # Unchanged inputs replay the trace, rather than making another keep decision.
@@ -76,24 +72,19 @@ test_cmd_eq $'local-cache T.A\nlocal-cache T.B' remote_results replay
 test_cmd cmp "$W/kept-B.trace" "$W/service/$OUT/B.trace"
 test_cmd usage_undecided "$(decisions replay)" T.B
 
-# The importer needs a compile. The kept B has no service record, so the importer's request first promotes it (runs
-# B's own action on the service), as it does every input of a service action with none ("Promotion of the inputs of
-# service actions", Lake.Build.RemoteExec): one service run per kept import. The request then hands B's file, whose
-# bytes the promotion leaves as they were.
+# The importer needs a compile, but it takes the kept .olean without a promotion: the request hands the kept file's
+# bytes.
 cp -r "$W/service" "$W/importer"
 printf '\ndef cEdit : Nat := c + 1\n' >> "$W/importer/T/C.lean"
-cp "$W/importer/$OUT/B.olean" "$W/importer-kept-B.olean"
 remote_build importer "$W/importer" T.C
-test_cmd_eq $'T.B\nT.C' run_targets importer
+test_cmd_eq T.C run_targets importer
 match_text 'executed T.C' <(remote_results importer)
-test_cmd cmp "$W/importer-kept-B.olean" "$W/importer/$OUT/B.olean"
 "$PYTHON" - "$W/importer.requests" "$W/importer" "$OUT" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
 
 log, tree, out = map(Path, sys.argv[1:])
-req, = (r['params'] for r in map(json.loads, log.read_text().splitlines())
-        if r.get('method') == 'run' and r['params'].get('target') == 'T.C')
+req, = (r['params'] for r in map(json.loads, log.read_text().splitlines()) if r.get('method') == 'run')
 imp, = (i for i in req['inputs'] if i['rel'] == 'lib/cutoff.0/T/B.olean')
 data = (tree / out / 'B.olean').read_bytes()
 if 'path' in imp:
@@ -108,7 +99,7 @@ for row in used revert; do
   if [ "$row" = used ]; then value=2; else value=1; fi
   for tree in "$W/service" "$W/local"; do write_a "$tree" "$value"; done
   remote_build "$row" "$W/service" -v T.C
-  LAKE_CACHE_DIR="$W/local.cache" build_at "local-$row" "$W/local" -v T.C
+  build_at "local-$row" "$W/local" -v T.C
   if [ "$row" = used ]; then
     test_cmd_eq $'T.A\nT.B\nT.C' run_targets used
     match_text 'executed T.B' <(remote_results used)
@@ -123,7 +114,7 @@ done
 (
   export FAKE_CAS="$W/cached-cas"
   make_chain "$W/cache-prime"
-  LAKE_CACHE_DIR="$W/cache-prime-lake-cache" remote_build cache-prime "$W/cache-prime" T.B
+  remote_build cache-prime "$W/cache-prime" T.B
   make_chain "$W/cached"
   export LAKE_CACHE_DIR="$W/cached-lake-cache"
   remote_build cached "$W/cached" T.B
@@ -137,8 +128,8 @@ done
 )
 
 # A fresh tree (no trace of B) on the Lake cache of a seed keeps B from the usage store after an unused edit, whether
-# the seed compiled B on the service or here, in service mode and outside it. The keep publishes the kept outputs under
-# their new input hash, with its control generation and no service record (task 1.14).
+# the seed compiled B on the service or here, in service mode and outside it. A keep writes no Lake cache mapping, so
+# the kept outputs' input hash has none.
 for mode in service local; do (
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   export LAKE_CACHE_DIR="$W/index-$mode-cache" FAKE_CAS="$W/index-$mode-cas"
@@ -159,6 +150,7 @@ assert mapping.get('remote') == remote, (mapping, trace)
 PY
   test_cmd_eq 1 grep -c . <(usage_entries "$(usage_store)" T.B)
   test_cmd entry_binds "$(usage_store)" "$seed" T.B
+  cp -r "$LAKE_CACHE_DIR/outputs/cutoff" "$W/index-$mode-mappings"
   make_chain "$fresh"
   unused_edit "$fresh"
   test_exp ! -e "$fresh/$OUT/B.trace"
@@ -167,22 +159,19 @@ PY
   test_cmd_eq 'kept T.B' remote_results "index-$mode-hit" kept
   assert_kept "index-$mode-hit" "$fresh" T.B "$seed/$OUT/B.olean"
   if [ "$mode" = local ]; then
-    # A third tree with the same edit restores B by input hash from the mapping the fresh tree's keep published (task
-    # 1.14), with the seed's bytes and the keep's generation, and so needs no decision of B
     make_chain "$W/index-local-control"
     unused_edit "$W/index-local-control"
     build_at index-local-control "$W/index-local-control" -v T.B
-    test_cmd usage_undecided "$(decisions index-local-control)" T.B
-    test_cmd cmp "$seed/$OUT/B.olean" "$W/index-local-control/$OUT/B.olean"
-    test_cmd usage_trace_kept "$W/index-local-control/$OUT/B.trace"
+    assert_kept index-local-control "$W/index-local-control" T.B "$seed/$OUT/B.olean"
   fi
   clean_compare "index-$mode" "$fresh" T.B
-  kept_mapping "$LAKE_CACHE_DIR" "$fresh" T.B
+  hash=$(dep_hash "$fresh/$OUT/B.trace")
+  test_exp ! -e "$W/index-$mode-mappings/$hash.json"
+  test_exp ! -e "$LAKE_CACHE_DIR/outputs/cutoff/$hash.json"
 ); done
 
 # Touching the old outputs and the replacement's artifacts cannot affect B's decision.
 make_chain "$W/touched"
-export LAKE_CACHE_DIR="$W/touched.cache"
 remote_build touch-seed "$W/touched" T.B
 touch -t 200001010000 "$W/touched/$OUT/A.olean" "$W/touched/$OUT/A.qcontrib"
 unused_edit "$W/touched"
@@ -208,7 +197,6 @@ make_shared() {
 
 # Two workspaces use the same module; restore the exact times, not its old contents.
 shared="$W/mtimes"
-export LAKE_CACHE_DIR="$shared.cache"
 make_shared "$shared"
 printf 'import D\n/-! A use of the shared definition. -/\ndef b : Nat := sharedValue\n' > "$shared/first/T/B.lean"
 remote_build mtime-seed "$shared/first" T.B
@@ -237,19 +225,18 @@ test_cmd_eq 'executed T.B' remote_results mtime-edited executed
 # E has compiled against D, then Slow holds the request before M's decision.
 # The second workspace changes D before Lake checks whether to keep M's proof. A service request takes an import by
 # the digest of its record, so M's compile reads the D that the first build replayed and hashed, never the one the
-# second workspace wrote. With the unused edit, D's contribution record on disk is no longer the one this build's
-# producer recorded, so M's decision compiles it on `binding`, naming D (C5 step 3), against the old D: its `.olean`
-# is the seed's. With the used edit the race build succeeds with an M compiled against the old D, and the next build
-# sees D changed, compiles M again and fails, as a fresh build of the new D does.
+# second workspace wrote: with the used edit the race build succeeds with an M compiled against the old D, and the
+# next build sees D changed, compiles M again and fails, as a fresh build of the new D does.
 for edit in unused used; do (
   shared="$W/race-$edit"
-  export FAKE_CAS="$shared-cas" LAKE_CACHE_DIR="$shared.cache"
+  export FAKE_CAS="$shared-cas"
   make_shared "$shared"
   printf 'import D\n/-! The first reader of the shared module. -/\ndef e : Nat := 0\n' > "$shared/first/T/E.lean"
   printf 'import T.E\n/-! This action waits before reading its inputs. -/\ndef pause : Nat := 0\n' > "$shared/first/T/Slow.lean"
   printf 'import T.Slow\nimport D\n/-! A proof that depends on the shared value. -/\ntheorem m : sharedValue = 1 := rfl\n' > "$shared/first/T/M.lean"
   remote_build "race-seed-$edit" "$shared/first" T.M
   cp "$shared/first/$OUT/M.olean" "$W/race-$edit-M.olean"
+  cp "$shared/first/$OUT/M.qtrace" "$W/race-$edit-M.qtrace"
   printf 'def otherE : Nat := 1\n' >> "$shared/first/T/E.lean"
   printf 'def otherPause : Nat := 1\n' >> "$shared/first/T/Slow.lean"
   barrier="$W/race-$edit.input"
@@ -273,10 +260,10 @@ for edit in unused used; do (
   trap - EXIT
   if [ "$edit" = unused ]; then
     test_exp "$status" = 0
-    test_cmd_eq $'T.E\nT.Slow\nT.M' run_targets race-unused
-    test_cmd usage_compiled "$(decisions race-unused)" T.M binding
-    test_cmd_eq D usage_decision "$(decisions race-unused)" T.M provider
+    test_cmd_eq $'T.E\nT.Slow' run_targets race-unused
+    test_cmd_eq 'kept T.M' remote_results race-unused kept
     test_cmd cmp "$W/race-unused-M.olean" "$shared/first/$OUT/M.olean"
+    test_cmd cmp "$W/race-unused-M.qtrace" "$shared/first/$OUT/M.qtrace"
   else
     test_exp "$status" = 0
     test_cmd_eq $'T.E\nT.Slow\nT.M' run_targets race-used
@@ -296,7 +283,7 @@ PY
     ctl="$W/race-used-old"
     make_shared "$ctl"
     cp "$shared/first/T/E.lean" "$shared/first/T/Slow.lean" "$shared/first/T/M.lean" "$ctl/first/T/"
-    LAKE_CACHE_DIR="$ctl.cache" build_at race-used-old "$ctl/first" T.M
+    build_at race-used-old "$ctl/first" T.M
     test_cmd cmp "$ctl/first/$OUT/M.olean" "$shared/first/$OUT/M.olean"
     # The next build sees D changed and compiles M again, which fails, as a fresh build of the new D fails
     remote_status 1 race-used-next "$shared/first" -v T.M
@@ -311,7 +298,7 @@ PY
     cp "$shared/dep/D.lean" "$fresh/dep/D.lean"
     cp "$shared/first/T/E.lean" "$shared/first/T/Slow.lean" "$shared/first/T/M.lean" "$fresh/first/T/"
     build_status=0
-    LAKE_CACHE_DIR="$fresh.cache" build_at race-used-new "$fresh/first" T.M || build_status=$?
+    build_at race-used-new "$fresh/first" T.M || build_status=$?
     test_exp "$build_status" != 0
     match_text 'T/M.lean' "$W/race-used-new.out"
   fi
@@ -322,7 +309,6 @@ PY
 # leaves no records and no keep; the next build sees D changed and compiles M against the new D, with a store entry.
 (
   shared="$W/race-key"
-  export LAKE_CACHE_DIR="$shared.cache"
   make_shared "$shared"
   printf 'module\n/-! A shared module-system input. -/\npublic def sharedValue : Nat := 1\n' > "$shared/dep/D.lean"
   printf 'import D\n/-! A proof over the shared input. -/\ntheorem m : sharedValue = 1 := rfl\n' > "$shared/first/T/M.lean"
@@ -360,7 +346,7 @@ PY
 # and its proof fails.
 (
   shared="$W/race-path"
-  export FAKE_CAS="$shared-cas" LAKE_CACHE_DIR="$shared.cache"
+  export FAKE_CAS="$shared-cas"
   make_shared "$shared"
   printf 'module\n/-! A shared module-system input. -/\npublic def sharedValue : Nat := 1\n' > "$shared/dep/D.lean"
   printf 'import D\n/-! A proof over the shared input. -/\ntheorem m : sharedValue = 1 := rfl\n' > "$shared/first/T/M.lean"
@@ -407,7 +393,6 @@ PY
 # Down at startup, unavailable only for B, and wait until a probe sees the outage. B's decision reads only the local
 # usage store, where the service compile left B's entry, so B is kept with no service.
 make_chain "$W/unreachable"
-export LAKE_CACHE_DIR="$W/unreachable.cache"
 remote_build unreachable-seed "$W/unreachable" T.B
 cp "$W/unreachable/$OUT/B.olean" "$W/unreachable-seed-B.olean"
 unused_edit "$W/unreachable"
@@ -419,7 +404,6 @@ match_text 'lake: remote: unreachable; 0 cached (0 from manifest), 0 executed, 1
 clean_compare unreachable "$W/unreachable" T.B
 
 make_chain "$W/fallback"
-export LAKE_CACHE_DIR="$W/fallback.cache"
 remote_build fallback-seed "$W/fallback" T.B
 write_a "$W/fallback" 3
 LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNAVAILABLE_TARGET=T.B remote_build fallback "$W/fallback" -v T.B
@@ -430,7 +414,6 @@ test_cmd entry_binds "$(usage_store)" "$W/fallback" T.B
 
 (
   make_chain "$W/wait"
-  export LAKE_CACHE_DIR="$W/wait.cache"
   remote_build wait-seed "$W/wait" T.B
   write_a "$W/wait" 4
   LAKE_REMOTE_EXEC_FALLBACK=wait FAKE_DOWN_AT_TARGET=T.B FAKE_DOWN_FILE="$W/down" \
@@ -457,7 +440,6 @@ test_cmd entry_binds "$(usage_store)" "$W/fallback" T.B
 # A stale B keeps under fail when startup already knows the service is down: its decision reads only the local usage
 # store. A, up to date, still replays.
 make_chain "$W/fail-down"
-export LAKE_CACHE_DIR="$W/fail-down.cache"
 remote_build fail-down-seed "$W/fail-down" T.B
 cp "$W/fail-down/$OUT/B.olean" "$W/fail-down-seed-B.olean"
 unused_edit "$W/fail-down"
@@ -481,8 +463,6 @@ for policy in local fail; do (
   for edit in unused used; do
     if [ "$edit" = used ]; then write_a "$tree" 5; fi
     label="nobuild-$policy-$edit"
-    # A builds with the service answering (the arm before left FAKE_UNREACHABLE set for its last --no-build)
-    unset FAKE_UNREACHABLE
     remote_build "$label-dep" "$tree" T.A
     test_cmd_eq T.A run_targets "$label-dep"
     cp "$tree/$OUT/B.trace" "$W/$label.trace"
@@ -506,7 +486,7 @@ for policy in local fail; do (
 if [ -z "${C_SOURCE_REFERENCE_LAKE:-}" ]; then
   echo 'REFERENCE NOT RUN: the replay of a release build requires C_SOURCE_REFERENCE_LAKE (release Lake)'
 else (
-  export FAKE_CAS="$W/release-cas" LAKE_CACHE_DIR="$W/release.cache"
+  export FAKE_CAS="$W/release-cas"
   test_exp -x "$C_SOURCE_REFERENCE_LAKE"
   make_chain "$W/release"
   LAKE="$C_SOURCE_REFERENCE_LAKE" remote_build release-seed "$W/release" T.B
@@ -553,11 +533,11 @@ else (
 # service is unavailable for B; restored: B's newest entry (a = 2) no longer holds, and the decision keeps the older
 # service compile's (a = 1).
 for arm in stale fallback restored; do (
-  export FAKE_CAS="$W/recordless-$arm-cas" LAKE_CACHE_DIR="$W/recordless-$arm-cache"
+  export FAKE_CAS="$W/recordless-$arm-cas"
   tree="$W/recordless-$arm"
   make_chain "$tree"
   if [ "$arm" = restored ]; then
-    export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+    export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true LAKE_CACHE_DIR="$W/recordless-restored-cache"
     remote_build recordless-restored-service "$tree" T.B
     test_cmd_eq $'executed T.A\nexecuted T.B' remote_results recordless-restored-service
     cp "$tree/$OUT/B.trace" "$W/recordless-restored-seed.trace"
@@ -621,10 +601,9 @@ keys() {
 
 # A service outage costs B nothing: its decision reads only the local usage store, so B is kept during the outage, and
 # the build after it, with the service back, sends nothing (the fallback's A and the kept B have no service record,
-# which nothing asks for). The build after the next unused edit keeps B again, and an importer's request promotes the
-# kept B first, as it does every input of a service action with no service record (one run of B's action).
+# which nothing asks for). The build after the next unused edit keeps B again, and an importer's request takes the
+# kept B with no request of B's action.
 make_chain "$W/accept-fallback"
-export LAKE_CACHE_DIR="$W/accept-fallback.cache"
 remote_build accept-seed "$W/accept-fallback" T.B
 cp "$W/accept-fallback/$OUT/B.olean" "$W/accept-seed-B.olean"
 unused_edit "$W/accept-fallback"
@@ -642,12 +621,11 @@ test_cmd_eq $'executed T.A\nkept T.B' remote_results accept-keep
 assert_kept accept-keep "$W/accept-fallback" T.B "$W/accept-seed-B.olean"
 clean_compare accept "$W/accept-fallback" T.B
 remote_build accept-importer "$W/accept-fallback" T.C
-test_cmd_eq $'T.B\nT.C' run_targets accept-importer
+test_cmd_eq T.C run_targets accept-importer
 
 # An unverified service runs nothing: B, stale after an unused edit of A, keeps from the local usage store, and C,
 # whose own source changed, needs a compile that the refused service cannot run.
 make_chain "$W/refused"
-export LAKE_CACHE_DIR="$W/refused.cache"
 remote_build refused-seed "$W/refused" T.C
 cp "$W/refused/$OUT/B.olean" "$W/refused-seed-B.olean"
 unused_edit "$W/refused"
@@ -666,7 +644,6 @@ assert rows['T.B']['result'] == 'kept', rows
 assert rows['T.C']['result'] == 'error' and rows['T.C']['code'] == 'toolchain-unverified', rows
 assert rows['T.C']['exitCode'] is None, rows
 PY
-clean_compare refused "$W/refused" T.B
 
 # A stale B keeps the first of its entries whose questions hold. B's first compile (a = 1 - 1) has an entry; `2 - 2`
 # sends B again, whose entry is the newest; `1 - 1` with an unused edit (so that no input hash repeats) makes the newest
@@ -762,12 +739,12 @@ PY
   test_cmd usage_compiled "$(decisions archive-index-sent)" T.B no-entry
 )
 
-# `module` files in service mode: the keep before sending and the store entry after a service compile take the same
-# module-file decisions as a local build, each tree with a store of its own. `MA` and `MB` are `module` files (`MB`
-# publicly imports `MA` and reads `ma`), `MK` is a `module` file that `MB` reaches only through a `meta` import of `MJ`
-# over `MJ`'s private import (so `MB` loads `MK` for its IR only), and `MC`, a plain file, imports `MB`. An edit to `MA`
-# that `MB` does not read keeps `MB` and `MC`, in service mode and in local mode alike; an edit to `MK`'s value, which
-# `MB` runs at elaboration, compiles `MB`. The unread edit is a theorem.
+# `module` files in service mode (LINUX-2693): the keep before sending and the store entry after a service compile
+# take the same module-file decisions as a local build. `MA` and `MB` are `module` files (`MB` publicly imports `MA` and
+# reads `ma`), `MK` is a `module` file that `MB` reaches only through a `meta` import of `MJ` over `MJ`'s private import
+# (so `MB` loads `MK` for its IR only), and `MC`, a plain file, imports `MB`. An edit to `MA` that `MB` does not read
+# keeps `MB` and `MC`, in service mode and in local mode alike; an edit to `MK`'s value, which `MB` runs at elaboration,
+# compiles `MB`. The unread edit is a theorem.
 make_module_chain() {
   make_pkg "$1"
   printf 'module\npublic def ma : Nat := %s\n%s' "${2:-1}" "${3:-}" > "$1/T/MA.lean"
@@ -782,20 +759,18 @@ make_module_chain() {
   make_module_chain "$W/module-service"
   make_module_chain "$W/module-local"
   remote_build module-seed "$W/module-service" T.MC
-  LAKE_CACHE_DIR="$W/module-local-cache" build_at module-local-seed "$W/module-local" T.MC
+  build_at module-local-seed "$W/module-local" T.MC
   for m in MA MB MC; do
     test_cmd entry_binds "$(usage_store)" "$W/module-service" "T.$m"
-    test_cmd entry_binds "$W/module-local-cache/usage/v1" "$W/module-local" "T.$m"
+    test_cmd entry_binds "$(usage_store)" "$W/module-local" "T.$m"
   done
-  # an edit to `MA` that `MB` does not read: `MA` runs, `MB` and `MC` are kept. RED in both modes until an S1 src
-  # defect is fixed: no build answers `MB`'s read of `MK`'s IR (`uncacheable:io: no digests:T.MK:ir`), though C2's
-  # `.qcontrib` holds a complete row set per view, the `ir` view included, so `MB` always compiles (a liveness gap)
+  # an edit to `MA` that `MB` does not read: `MA` runs, `MB` and `MC` are kept
   for tree in "$W/module-service" "$W/module-local"; do make_module_chain "$tree" 1 $'public theorem unused : True := trivial\n'; done
   remote_build module-unused "$W/module-service" -v T.MC
   test_cmd_eq T.MA run_targets module-unused
   match_text 'kept T.MB' <(remote_results module-unused)
   no_match_text 'Built T.MC' "$W/module-unused.out"
-  LAKE_CACHE_DIR="$W/module-local-cache" build_at module-local-unused "$W/module-local" -v T.MC
+  build_at module-local-unused "$W/module-local" -v T.MC
   no_match_text 'Built T.MB' "$W/module-local-unused.out"
   no_match_text 'Built T.MC' "$W/module-local-unused.out"
   test_cmd usage_kept "$(decisions module-local-unused)" T.MB
@@ -806,7 +781,7 @@ make_module_chain() {
   remote_build module-ir "$W/module-service" -v T.MC
   match_text 'executed T.MB' <(remote_results module-ir)
   match_text 'MB-eval-marker mj=2' "$W/module-ir.out"
-  LAKE_CACHE_DIR="$W/module-local-cache" build_at module-local-ir "$W/module-local" -v T.MC
+  build_at module-local-ir "$W/module-local" -v T.MC
   match_text 'Built T.MB' "$W/module-local-ir.out"
   match_text 'MB-eval-marker mj=2' "$W/module-local-ir.out"
 )
