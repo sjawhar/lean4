@@ -120,9 +120,12 @@ def no_write(tree, *modules):
     required = {stem(Path(tree), m).with_suffix('.trace') for m in modules}
     assert required <= actual, (tree, required - actual)
     stamps = {base / f'{kind}.stamps{suffix}' for kind in ('source', 'outputs') for suffix in ('', '.lock')}
-    # The question records and the module's own read record, which Lake writes or fetches in every mode
-    records = {Path(f'{stem(Path(tree), m)}.{ext}') for m in modules for ext in (*RECORDS, 'reads.json')}
-    unexpected = actual - required - stamps - records
+    # The question records and the module's own read record, which Lake writes or fetches in every mode, with their
+    # `.hash` files, and the publication locks of the compiles' stage directory (`Module.lockPublication`)
+    records = {Path(f'{stem(Path(tree), m)}.{ext}{h}') for m in modules for ext in (*RECORDS, 'reads.json')
+               for h in ('', '.hash')}
+    locks = {p for p in actual if p.parent == base / 'stage' and p.suffix == '.lock'}
+    unexpected = actual - required - stamps - records - locks
     assert all(p.suffix == '.log' for p in unexpected), (tree, unexpected)
 
 
@@ -212,9 +215,18 @@ def trace_payload(seed, tree, *modules):
 def verdict(log, out, tree, sysroot, status):
     # Lake schedules independent jobs in either order. Keep each job's output together.
     blocks = []
+    skip_file = False
     for line in normalize(Path(out).read_text(), tree, sysroot).splitlines():
         if line.startswith('Recorded compile times of '):
             continue
+        # The usage decision's diagnostics differ by design: with the setting on an import's held part refuses the
+        # decision (rule `binding`, `Lake.Usage.checkClosure`) and the compile gets no store entry; both compile
+        if re.match(r'^trace: Compiling \S+: ', line) or re.match(r'^trace: \S+: no store entry: ', line):
+            skip_file = True
+            continue
+        if skip_file and line.startswith('  file: '):
+            continue
+        skip_file = False
         # Progress position and wall time are not part of a job's verdict.
         line = re.sub(r'\[\d+/\d+\] ', '', line)
         line = re.sub(r' \(\d+(?:\.\d+)?m?s\)$', '', line)

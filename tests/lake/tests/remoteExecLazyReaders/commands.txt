@@ -13,6 +13,9 @@ check-lint none none
 clean none none
 shake imports reader
 comparator sandbox build
+decide imports none
+explain imports none
+usage records none
 check sandbox build
 env file-args reader
 lean imports build

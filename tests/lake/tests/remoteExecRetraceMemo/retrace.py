@@ -121,7 +121,9 @@ def check_materialize():
     tree, env = seed("materialize", edited=False)
     output = helper(tree, dict(env, FAKE_MATERIALIZE_FAIL="INTERNAL:T/Right.olean"), "failedSelection")
     assert "PASS failedSelection:" in output
-    trace = json.loads((tree / ".lake/build/lib/lean/T/Right.trace").read_text())
+    # S1's publication removes the old trace before the new outputs land, so a failed materialization leaves none
+    path = tree / ".lake/build/lib/lean/T/Right.trace"
+    trace = json.loads(path.read_text()) if path.exists() else {}
     assert not trace.get("remote"), "failed materialization published a service record"
     assert not any(r.get("method") == "run" and r["params"]["target"] == "T.Root"
                    for r in rows(tree / "requests.jsonl"))
