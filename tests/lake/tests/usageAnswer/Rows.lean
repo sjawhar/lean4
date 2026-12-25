@@ -217,6 +217,28 @@ def rows : Array Row := #[
     before := #[modRec `Fix.MM (consts := pub `Fix.mx 50), plainRec M (consts := #[pc `Fix.x 1])]
     after := #[modRec `Fix.MM (consts := pub `Fix.mx 50), plainRec M (consts := #[pc `Fix.x 1, pc `Fix.z 70])]
     asked := every ++ #[constQ `Fix.x, constQ `Fix.mx], expect := "keep" },
+  -- Rows 1 and 2 name the first kernel declarer and the first declarer of either kind (`Answer.declarers`): a name the
+  -- module lists as compiled alone (kinds 2) gains its kernel declaration with an equal item; a kernel declaration
+  -- appears after an earlier compiled-only one; a kernel-only and a compiled-only provider swap
+  { name := "compile_gains_kernel_equal_item", root := `Fix.N, imports := #[pubI M]
+    before := #[plainRec M (consts := #[pc `Fix.f 7 (kinds := 2)])]
+    after := #[plainRec M (consts := #[pc `Fix.f 7 (kinds := 3)])]
+    asked := every ++ #[constQ `Fix.f], expect := "question", failing? := some (constQ `Fix.f) },
+  { name := "keep_compiled_only_unchanged", root := `Fix.N, imports := #[pubI M]
+    before := #[plainRec M (consts := #[pc `Fix.f 7 (kinds := 2), pc `Fix.y 2])]
+    after := #[plainRec M (consts := #[pc `Fix.f 7 (kinds := 2), pc `Fix.y 3])]
+    asked := every ++ #[constQ `Fix.f], expect := "keep" },
+  { name := "compile_kernel_after_compiled", root := `Fix.N, imports := #[pubI `Fix.M1, pubI `Fix.M2]
+    before := #[plainRec `Fix.M1 (consts := #[pc `Fix.f 7 (kinds := 2)]), plainRec `Fix.M2 (consts := #[pc `Fix.g 8])]
+    after := #[plainRec `Fix.M1 (consts := #[pc `Fix.f 7 (kinds := 2)]),
+      plainRec `Fix.M2 (consts := #[pc `Fix.g 8, pc `Fix.f 9])]
+    asked := every ++ #[constQ `Fix.f], expect := "question", failing? := some (constQ `Fix.f) },
+  { name := "compile_provider_swap", root := `Fix.N, imports := #[pubI `Fix.X]
+    before := #[plainRec `Fix.K (consts := #[pc `Fix.f 7]), plainRec `Fix.E (consts := #[pc `Fix.f 8 (kinds := 2)]),
+      plainRec `Fix.X #[`Fix.K, `Fix.E] #[pc `Fix.x 1]]
+    after := #[plainRec `Fix.K (consts := #[pc `Fix.f 7]), plainRec `Fix.E (consts := #[pc `Fix.f 8 (kinds := 2)]),
+      plainRec `Fix.X #[`Fix.E, `Fix.K] #[pc `Fix.x 1]]
+    asked := every ++ #[resolveQ `Fix.f], expect := "question", failing? := some (resolveQ `Fix.f) },
   { name := "compile_seal_breach", root := `Fix.N, imports := #[pubI `Fix.K, pubI M]
     before := #[leanEnv, modRec `Fix.K #[allI `Lean.Environment] (pub `Fix.k 80),
       plainRec M (consts := #[pc `Fix.x 1, pc `Fix.y 2])]

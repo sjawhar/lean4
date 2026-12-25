@@ -340,6 +340,34 @@ def ordered (rows : Array (Name × Digest)) : Digest :=
 name (`mergeModuleTreesLazy` keeps the first); `Digest.absent` when there is none. -/
 def first (rows : Array (Name × Digest)) : Digest := rows[0]?.elim .absent (·.2)
 
+/--
+The answer of rows 1 and 2 (`const`, `resolve`) through a selector other than `ir`, from its contributors in import
+order, each with the kinds byte its row lists the name under (`kernelKind` 1). It names the first contributor whose
+row has the kernel bit, the declaration `Environment.find?` takes, and the first contributor of either kind
+(`Answer.first`), the module `getModuleHandleFor?` gives the resolver and the interpreter (`findInterpDecl` reads its
+IR), in three cases with tags of their own: the first contributor has the kernel bit, and the answer is its item, as
+`Answer.first` gives it; no contributor has the kernel bit, and it is `declarers.noKernel` of the first contributor's
+item; the first contributor with the kernel bit is a later one, and it is `declarers.pair` of that contributor's item
+and the first contributor's. No contributor is `Digest.absent`. So a kernel declaration that appears, moves or changes,
+even with an equal item, and a swap of a kernel-only and a compiled-only provider each change the answer. For a theorem
+that several modules declare, `find?` can take a later declaration that subsumes the first (`resolveImportedEntry`);
+row 18 (`closureLoads`), which every compile asks, binds every declarer's exact digest of such a name.
+-/
+def declarers (rows : Array (Name × UInt8 × Digest)) : Digest :=
+  let hasKernel (k : UInt8) := k &&& 1 != 0
+  match rows[0]? with
+  | none => .absent
+  | some (_, k, d) =>
+    if hasKernel k then d
+    else match rows.find? (fun (_, k, _) => hasKernel k) with
+      | none => if d == unvouchedDigest then d else tagged "declarers.noKernel" (·.digest d)
+      | some (_, _, kd) =>
+        if anyUnvouched #[kd, d] then unvouchedDigest else tagged "declarers.pair" (·.digest kd |>.digest d)
+
+/-- Rows 1 and 2's answer through selector `s` (`declarers`; through `ir`, `first`, row 10's rule). -/
+def declarersAt (s : Selector) (rows : Array (Name × UInt8 × Digest)) : Digest :=
+  if s == .ir then first (rows.map fun (m, _, d) => (m, d)) else declarers rows
+
 /-- C1 row 18: per kernel name that two or more closure modules declare, every declarer with its exact digest, in
 import order; the names in `Name.quickLt` order; `Digest.absent` when no name has two declarers. -/
 def closureLoads (dups : Array (Name × Array (Name × Digest))) : Digest :=
@@ -434,7 +462,9 @@ def QKind.fromItems : QKind → Bool
   | _ => true
 
 /-- The answer to `q`, a question of a kind answered from items (`QKind.fromItems`), given `rows`: each closure module
-with an item under `q`'s key, with that item, in the importer's import order, toolchain modules included. -/
+with an item under `q`'s key, with that item, in the importer's import order, toolchain modules included. A `const` or
+`resolve` question's answer also takes each row's kinds (`Answer.declarersAt`, which the writer and Lake's answerer
+call); the fold here is its `ir` case. -/
 def Question.combine (q : Question) (rows : Array (Name × Digest)) : Digest :=
   match q.kind with
   | .const | .resolve | .code | .modEntries | .header | .extra => Answer.first rows

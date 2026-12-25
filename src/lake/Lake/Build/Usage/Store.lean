@@ -72,12 +72,14 @@ public structure FileDigest where
 
 /-- One contributor of an item under a question: the module, the SHA-256 of the record that holds the item, the view
 it was read through (`Contrib.items` at a view and an `isExported`, or `Contrib.initsItem?`, as the answerer names it),
-and the item's digest. -/
+the item's digest, and for a `const` or `resolve` item the kinds byte its row lists the name under in that view, which
+the answer takes (`Answer.declarers`); 0 for any other item. -/
 public structure Contributor where
   module : Name
   contrib : String
   view : String
   digest : Digest
+  kinds : UInt8 := 0
 
 /-- A toolchain module as a setup names it (`Memo.toolchainModule?`), each path relative to the toolchain's
 `lib/lean`. -/

@@ -1624,6 +1624,31 @@ kern_body_s0() { kern_body_files Z A; }
 kern_body_s1() { kern_body_a 2; }
 kern_body_after_s0() { kern_body_files A Z; }
 kern_body_after_s1() { kern_body_a 2; }
+# `kern_body_z`: as `kern_body`, but state 1 changes only `Z`'s IR claim. `Z` is the first provider of `foo` and lists
+# it as compiled alone, `A` the first with the kernel bit, so `E`'s answer is `declarers.pair` of both (`Answer.declarers`)
+# and `E` compiles although its result does not change: the cost of one question for a kernel read and an interpreted one.
+kern_body_z_s0() { kern_body_files Z A; }
+kern_body_z_s1() { claim_z '' foo lean_nat_pred; }
+kern_body_z_c_check() { grep -qE 'Built T\.E( |$)' ../kern_body_z.1.log; }
+# `kern_swap`: `K` declares `foo` with no code (the kernel bit alone) and `Z` claims it with an IR declaration (the
+# compiled bit alone); `X` imports both and `D`, importing `X`, prints the module `getModuleHandleFor?` gives for `foo`,
+# the earliest provider of either kind. State 1 swaps `X`'s imports: `D`'s source is the same and the first kernel
+# provider is still `K`, while the first provider of either kind moves to `Z`, so `D` must compile and print it.
+kern_swap_x() { printf 'import T.%s\nimport T.%s\ndef xx : Nat := 0\n' "$1" "$2" > T/X.lean; }
+kern_swap_s0() {
+  lakefile_app; mkdir_t
+  printf 'noncomputable def foo (n : Nat) : Nat := n + 1\n' > T/K.lean
+  claim_z '' foo lean_nat_succ
+  kern_swap_x K Z
+  cat > T/D.lean <<'EOF'
+import T.X
+open Lean in
+#eval show CoreM Unit from do logInfo m!"provider: {((← getEnv).getModuleHandleFor? `foo).map (·.module)}"
+def dd : Nat := 0
+EOF
+  printf 'import T.D\ndef main : IO Unit := IO.println dd\n' > Main.lean
+}
+kern_swap_s1() { kern_swap_x Z K; }
 kern_codegen_k() { printf 'def foo._redArg (n : Nat) : Nat := n + %s\n' "$1" > T/K.lean; }
 kern_codegen_s0() {
   lakefile_app; mkdir_t
@@ -2524,7 +2549,7 @@ all_cases="spec_transitive spec_link spec_type spec_precomp plugin_replay csimp_
   pre_summary ng ng_ctrl shadow shadow2 perkey_unrelated_spec perkey_provider cachespec_order cachespec_mdata_miss mdata_key_borrow mdata_key_borrow_folder
   borrow_proj borrow_ctor borrow_alias tc_hint ba_implicit bi_inl bi_inl_rev bn_mi bi_down2 bn_alias
   cs_nested cs_nested_ctl cs_collide cs_collide_ctl cs_kern td_hint vd_mdata vd_mdata_type vd_sunfold vd_sunfold_bn
-  vd_sunfold_new vd_sunfold_bare dn_unsafe_rec dn_noncomp dn_never_extract
+  vd_sunfold_new vd_sunfold_bare dn_unsafe_rec dn_noncomp dn_never_extract kern_body_z kern_swap
   spec_transitive:cache provides_restore:cache"
 # `spec_transitive:cache`: the state the cutoff build of `spec_transitive` leaves behind, after another build and
 # in a fresh tree that shares its artifact cache.

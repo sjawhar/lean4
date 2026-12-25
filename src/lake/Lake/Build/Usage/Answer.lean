@@ -117,7 +117,7 @@ two jobs that index one view at once both added it (each contributor twice, so a
 changed with the jobs' timing), and a job that skipped a view another job was adding answered from a part of it.
 -/
 def Memo.indexItems (m : Memo) (cm : ClosureModule) (key : String) (items : Unit → Array (Question × Digest))
-    (countDeclarers : Bool) : BaseIO Unit := do
+    (countDeclarers : Bool) (view? : Option View := none) : BaseIO Unit := do
   let contrib := cm.loaded.sha256.hex
   let slot := s!"{contrib}:{key}"
   -- A view that is indexed stays indexed, so a hit without the lock is final
@@ -125,8 +125,13 @@ def Memo.indexItems (m : Memo) (cm : ClosureModule) (key : String) (items : Unit
   m.indexLock.atomically (m := BaseIO) do
     if (← m.indexed.get).contains slot then return
     let items := items ()
+    -- the kinds byte of each name the view lists, read once per view, for its `const` and `resolve` items
+    let kinds : Std.HashMap Name UInt8 := match view? with
+      | some v => cm.loaded.contrib.consts.foldl (init := {}) fun s r => if r.view == v then s.insert r.name r.kinds else s
+      | none => {}
     m.index.modify fun idx => items.foldl (init := idx) fun idx (q, d) =>
-      let c : Contributor := {module := cm.name, contrib, view := key, digest := d}
+      let k := if q.kind == .const || q.kind == .resolve then (q.names[0]? >>= kinds.get?).getD 0 else 0
+      let c : Contributor := {module := cm.name, contrib, view := key, digest := d, kinds := k}
       idx.insert q (((idx.find? q).getD #[]).push c)
     if countDeclarers then
       let names := items.filterMap fun (q, _) =>
@@ -147,9 +152,10 @@ def Memo.indexClosure (m : Memo) (c : Closure) : BaseIO Unit := do
   for cm in c.modules do
     let contrib := cm.loaded.contrib
     m.indexItems cm (itemsKey cm.loadedView cm.isExported) (fun _ => contrib.items cm.loadedView cm.isExported) true
+      cm.loadedView
     if let some v := cm.viewFor .publicConst then
-      m.indexItems cm (itemsKey v cm.isExported) (fun _ => contrib.items v cm.isExported) false
-    m.indexItems cm (itemsKey cm.irView cm.isExported) (fun _ => contrib.items cm.irView cm.isExported) false
+      m.indexItems cm (itemsKey v cm.isExported) (fun _ => contrib.items v cm.isExported) false v
+    m.indexItems cm (itemsKey cm.irView cm.isExported) (fun _ => contrib.items cm.irView cm.isExported) false cm.irView
     let initRuntime := cm.initRuntime c.inServer
     m.indexItems cm (initsKey cm.loadedView cm.irView initRuntime) (fun _ =>
       (contrib.initsItem? cm.loadedView cm.irView initRuntime).toArray.map fun d =>
@@ -181,16 +187,21 @@ public def Answerer.ofClosure (c : Closure) (githash : String) (memo : Memo) (ex
   memo.indexClosure c
   return {closure := c, githash, memo, answers := ← IO.mkRef {}, outside? := c.outside? exact?}
 
-/-- The holders of an item under `q` in this closure, each through the view `q`'s selector chooses, in import order. -/
-def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Digest)) := do
+/-- The holders of an item under `q` in this closure, each through the view `q`'s selector chooses, in import order,
+each with the kinds byte the index keeps for it (`Contributor.kinds`). -/
+def Answerer.holdersKinds (a : Answerer) (q : Question) : BaseIO (Array (Name × UInt8 × Digest)) := do
   let some cs := (← a.memo.index.get).find? q.itemKey | return #[]
   let held := cs.filterMap fun c => do
     let i ← a.closure.position[c.module]?
     let cm ← a.closure.modules[i]?
     guard (cm.loaded.sha256.hex == c.contrib && cm.keyFor a.closure.inServer q == some c.view)
-    return (i, c.module, c.digest)
+    return (i, c.module, c.kinds, c.digest)
   let held := if held.size ≥ 2 then held.qsort (fun x y => x.1 < y.1) else held
-  return held.map fun (_, m, d) => (m, d)
+  return held.map fun (_, m, k, d) => (m, k, d)
+
+/-- The holders of an item under `q` (`holdersKinds`), without their kinds. -/
+def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Digest)) := do
+  return (← a.holdersKinds q).map fun (m, _, d) => (m, d)
 
 /-- The holders `held` of an `entry` question `q` that its reader read (C1 row 4): with field `providers` all of them;
 with field `none` only the key's declaring module, the module the key's `resolve` answer names (the one
@@ -248,6 +259,10 @@ def Answerer.compute (a : Answerer) (q : Question) : BaseIO Answer := do
         pure ((Question.closureAnswer q a.closure.entries).getD Digest.absent, none)
       else if q.selector == .closure then
         return Answer.unanswered "an item question with no selector"
+      else if kind == .const || kind == .resolve then
+        -- each holder with the kinds its row lists the name under in the selector's view (`Answer.declarersAt`)
+        let held ← a.holdersKinds q
+        pure (Lean.ModuleUsage.Answer.declarersAt q.selector held, held[0]?.map (·.1))
       else
         let held ← a.readHolders q (← a.holders q)
         pure (Question.combine q held, held[0]?.map (·.1))
