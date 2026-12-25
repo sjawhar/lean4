@@ -10,9 +10,9 @@ leaves it as it is (R2); two holders that swap their order change an ordered ans
 their own: `entry` with field `none` reads the key's declaring module alone, with `providers` every holder (C1 row 4);
 `resolve` of a missing name becomes the joined declarer's answer; `ns` is `public` when a holder's import is
 exported, and stays so when a second module registers the namespace; a compatible duplicate that becomes conflicting
-changes `closureLoads`; `extra`, `header`, `modEntries`, `allConsts`; the closure kinds (`module`, `modules`,
-`moduleIdx`, `moduleOrder`, `modulesUnder`); `toolchainInfo`. Then the views (R6): each question's selector chooses
-each contributor's view from its effective import, and only that view's rows answer.
+changes `closureLoads`; `extra` and its field `decl`, `header`, `modEntries`, `allConsts`; the closure kinds
+(`module`, `modules`, `moduleIdx`, `moduleOrder`, `modulesUnder`); `toolchainInfo`. Then the views (R6): each
+question's selector chooses each contributor's view from its effective import, and only that view's rows answer.
 -/
 
 open Lean Lean.ModuleUsage Lake Lake.Usage
@@ -318,6 +318,49 @@ def main : IO UInt32 := do
   let e2 ← answerOf #[{a with whole := #[(.plain, `ext, dig 0)]}, b] #[`A, `B] qe
   check failures (e0.digest != e1.digest) "extra B: changes with B's records"
   check failures (e0.digest == e2.digest) "extra B: does not change with A's records"
+  -- `extra B X decl` (S5k): the node digest of B's declaration X; B's other declarations and A's leave it
+  let qd := ask {kind := .extra, names := #[`B, `X], field := .decl}
+  let xy (x y : Nat) (c : Contrib) : Contrib :=
+    {c with consts := #[constRow x .semantic, constRow y .semantic (name := `Y)]}
+  let d0 ← answerOf #[a, xy 0 5 b] #[`A, `B] qd
+  check failures (d0.digest == dig 0 && d0.provider? == some `B) "extra B X decl: X's node digest in B"
+  check failures ((← answerOf #[a, xy 1 5 b] #[`A, `B] qd).digest != d0.digest)
+    "extra B X decl: changes with X's node digest"
+  check failures ((← answerOf #[a, xy 0 6 b] #[`A, `B] qd).digest == d0.digest)
+    "extra B X decl: another declaration of B leaves it (the whole `extra B` changes)"
+  check failures ((← answerOf #[xy 2 7 a, xy 0 5 b] #[`A, `B] qd).digest == d0.digest)
+    "extra B X decl: another module's X leaves it"
+  check failures ((← answerOf #[a, xy 0 5 b, record `J0] #[`J0, `A, `B] qd).digest == d0.digest)
+    "extra B X decl: an unrelated join and move leave it"
+  check failures ((← answerOf #[a, {b with consts := #[constRow 5 .semantic (name := `Y)]}] #[`A, `B] qd).digest ==
+      Digest.absent)
+    "extra B X decl: absent when B declares no X (R1)"
+  check failures ((← answerOf #[a, xy 0 5 b] #[`A, `B] qe).digest != d0.digest)
+    "extra B X decl: another question than `extra B`"
+  -- field `decl` decodes only on `extra` and only with two names (fail-closed)
+  let qtraceOf (q : Question) : Trace := {
+    module := `Root, identity := ByteArray.mk (Array.replicate 32 0), githash := "g", runtimeDigest := none,
+    questions := #[(q, dig 0)], classes := #[#[.exact]] }
+  let qdl : Question := {qd with selector := .loaded}
+  check failures ((Trace.decode? (qtraceOf qdl).encode).toOption.map (·.questions) == some #[(qdl, dig 0)])
+    "extra B X decl: a trace round-trips it"
+  let refused (q : Question) (msg : String) : Bool :=
+    match Trace.decode? (qtraceOf q).encode with
+    | .error e => (e.splitOn msg).length > 1
+    | .ok _ => false
+  check failures (refused {qdl with names := #[`B]} "a extra question has 1 names, not 2")
+    "extra decl with one name: refused"
+  check failures (refused {qdl with field := .sig} "a extra question has 2 names, not 1")
+    "extra with two names and field sig: refused"
+  check failures (refused {qdl with names := #[`B], field := .sig} "a extra question has field sig")
+    "extra with field sig: refused"
+  check failures (refused {kind := .const, names := #[`X], selector := .privateConst, field := .decl}
+      "a const question has field decl")
+    "const with field decl: refused"
+  -- an unknown field tag decodes to no field, never to the default one (`Field` has a `none` constructor)
+  let fieldOf := Lean.ModuleUsage.Field.ofTag?
+  check failures (fieldOf 8 == some .decl && fieldOf 10 == Option.none && fieldOf 255 == Option.none)
+    "field tags: 8 is decl, 10 and 255 are unknown"
   -- `header B`
   let qh := ask {kind := .header, names := #[`B]}
   let hdr (n : Nat) (c : Contrib) : Contrib := {c with header := #[(.plain, dig n)]}

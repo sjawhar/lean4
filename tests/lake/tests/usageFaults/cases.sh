@@ -1939,3 +1939,4 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ke_getstate tc_evalprim tc_evalprim_twin oom_mirror"
 
 source "$(dirname "${BASH_SOURCE[0]}")/cases-s5h.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/cases-s5k.sh"

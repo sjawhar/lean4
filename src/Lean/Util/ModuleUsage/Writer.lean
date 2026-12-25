@@ -20,6 +20,7 @@ import Lean.Compiler.IR.CompilerM
 import Lean.CoreM
 import Lean.Util.ToolchainDigest
 import Lean.Util.ModuleUsage.TreeRegistry
+import Lean.Util.ModuleUsage.Kinds.Extra
 public section
 
 /-!
@@ -49,6 +50,8 @@ structure ReadSnapshot where
   specLookups : Array Expr
   /-- The extra module uses of commands whose environment was discarded (`Lean.extraModUsesByChecks`). -/
   extraModUses : Array ExtraModUse
+  /-- Every extra module use with its cause and its declaration (`Lean.extraModUseCauses`). -/
+  extraCauses : Array (Name × ExtraUseCause × Name)
   /-- Whether the compile ran code or read state no used name covers (`Lean.compilerCodeSeen`). -/
   compilerCode : Bool
   /-- The unification hints that matched inside a compile (`Lean.compileHints`). -/
@@ -67,7 +70,8 @@ def ReadSnapshot.take : BaseIO ReadSnapshot := do
   return {
     reads := ← attributedReads, interpreted := ← usedNames, declConsts := ← declConstNames
     specLookups := ← lookedUpSpecKeys
-    extraModUses := (← extraModUsesByChecks).toArray, compilerCode := ← compilerCodeSeen
+    extraModUses := (← extraModUsesByChecks).toArray, extraCauses := ← extraModUseCauses
+    compilerCode := ← compilerCodeSeen
     compileHints := ← Lean.compileHints, heartbeatsExhausted := ← Core.heartbeatExhausted
     githashReadUnhooked := Lean.githashReadUnhooked (), treeWholeReads := ← usageTreeWholeReads }
 
@@ -325,10 +329,19 @@ def derivedConst : WriterSite :=
 def derivedTermConst : WriterSite :=
   { name := "derived name's constant of a term mention", kind := .const, field := .sig, cls := .exact }
 
-/-- A module that an extra module use names (`recordExtraModUse`); S5k asks field `decl` of a use that a declaration
-causes, and the compile keeps no cause per use. -/
-def extraUse : WriterSite :=
-  { name := "extra module use", kind := .extra, cls := .coarsePending .extra .decl `S5k }
+/-- A module that an extra module use names with a cause other than one declaration's (`machinery`, `indirect`, or no
+recorded cause): its whole `moduleDigest`. -/
+def extraUse : WriterSite := { name := "extra module use", kind := .extra, cls := .wholeRead }
+
+/-- A declaration whose data an extra module use of its module took, where every use of that module is a
+declaration's (S5k): field `decl`, the declaration's node digest. -/
+def extraDecl : WriterSite :=
+  { name := "extra module use of a declaration", kind := .extra, field := .decl, cls := .exact }
+
+/-- A theorem whose data an extra module use of its module took, as `extraDecl`: its statement and its provider, since
+no reader sees a theorem's proof (S5h); a `semantic` node digest would fold the proof. -/
+def extraTheorem : WriterSite :=
+  { name := "extra module use of a theorem", kind := .const, field := .sig, cls := .exact }
 
 /-- Every closure module, when the compile ran code that no used name covers (`recordCompilerCode`); S5i asks `code`. -/
 def compilerCode : WriterSite :=
@@ -364,7 +377,8 @@ end WriterSite
 
 /-- Every site of the writer's own questions, for the census. -/
 def writerSites : Array WriterSite := #[.termMention, .rootName, .derivedResolve, .derivedConst, .derivedTermConst,
-  .extraUse, .compilerCode, .importedHint, .specLookup, .tables, .inits, .closureLoads, .githashUnhooked, .irArray]
+  .extraUse, .extraDecl, .extraTheorem, .compilerCode, .importedHint, .specLookup, .tables, .inits, .closureLoads,
+  .githashUnhooked, .irArray]
 
 /-- A toolchain module's loaded view (`OwnData`) with the rows the writer reads per question, each computed once:
 its instances by class and its scoped rows of the extensions `scope` questions name; and, for a `module` file whose
@@ -799,6 +813,15 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
     -- a toolchain module's record gives no `extra` item: the compile identity or `Answer.outside` binds it
     if c.own[i]!.isSome then return (.absent, #[])
     if c.loaded i == .ir then return (.absent, #[s!"no moduleDigest:{n}:ir"])
+    if q.field == .decl then
+      -- a declaration's node digest in the module's loaded view, absent where that view provides no such name, as
+      -- `Contrib.items` gives it from the view's `consts` rows
+      let d := q.names[1]!
+      let v := c.loaded i
+      let some (digestAt, ds) := c.digestsIn? i v | return (.absent, #[s!"no digests:{n}:{v.label}"])
+      let some (kernel, extra) := c.providesIn? i v | return (.absent, #[s!"no provides:{n}:{v.label}"])
+      if kindsIn kernel extra d == 0 then return (.absent, #[])
+      return ((constItem digestAt (rowIn ds.ownTheorems) d).elim .absent fun (sem, _) => Answer.first #[(n, sem)], #[])
     match importedModuleDigest? c.env (c.idx i) with
     | some d => return (Answer.first #[(n, d)], #[])
     | none => return (.absent, #[s!"no moduleDigest:{n}"])
@@ -1058,7 +1081,21 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
       if env.header.moduleName2Idx.contains m && !(inputs.toolchainModules.contains m && isCompilerModule m) then
         asked.ask { kind := .extra, names := #[m], selector := .loaded } 1 site.cls
       else asked
-  asked := askExtra asked .extraUse (((getLocalExtraModUses env) ++ snap.extraModUses).map (·.module))
+  -- the extra module uses, each by its cause (S5k): a module whose every use is a declaration's asks field `decl` of
+  -- each of those declarations (a theorem's statement, `const sig`: its node digest would fold the proof, which no
+  -- reader sees), any other its whole `moduleDigest`
+  let extraMods := ((getLocalExtraModUses env) ++ snap.extraModUses).map (·.module)
+  for q in extraQuestions extraMods snap.extraCauses false #[] do
+    let m := q.names[0]!
+    -- a compiler module's every byte is in the compile identity (`compilerDigest`)
+    if env.header.moduleName2Idx.contains m && !(inputs.toolchainModules.contains m && isCompilerModule m) then
+      if q.field != .decl then
+        asked := asked.ask q 1 WriterSite.extraUse.cls
+      else if (env.findConstSig? q.names[1]!).any (·.kind == .thm) then
+        asked := asked.ask { kind := .const, names := #[q.names[1]!], selector := .privateConst, field := .sig } 1
+          WriterSite.extraTheorem.cls
+      else
+        asked := asked.ask q 1 WriterSite.extraDecl.cls
   if snap.compilerCode then asked := askExtra asked .compilerCode env.header.moduleNamesRaw
   if importedHint then asked := askExtra asked .importedHint env.header.moduleNamesRaw
   for key in snap.specLookups do

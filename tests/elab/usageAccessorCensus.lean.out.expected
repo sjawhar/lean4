@@ -70,6 +70,9 @@ Lean/Environment.lean
   noteUsageState [loaded] wholeRead
 Lean/ExtraModUses.lean
   noteUsageDeclProviders [loaded] exact
+  noteExtraModUseCause [loaded] wholeRead
+  noteExtraModUseCause [loaded] wholeRead
+  noteExtraModUseCause [loaded] exact
 Lean/Meta/GetUnfoldableConst.lean
   noteBodyRead [publicConst, privateConst] exact
   noteBodyRead [publicConst, privateConst] exact
@@ -108,7 +111,7 @@ Lean/Util/UsedByChecks.lean
   noteFound [publicConst, privateConst, provider] exact
 Init/Meta/Defs.lean
   getGithash [closure] exact
-files read: over 1000: true, call sites: 87
+files read: over 1000: true, call sites: 90
 unannotated: 0
 selectors the writer does not ask: 0
 sites with no class: 0
@@ -152,7 +155,9 @@ writer: interpreted or output name: const semantic exact
 writer: derived name: resolve exact
 writer: derived name's constant: const semantic exact
 writer: derived name's constant of a term mention: const sig exact
-writer: extra module use: extra coarsePending(extra decl, S5k)
+writer: extra module use: extra wholeRead
+writer: extra module use of a declaration: extra decl exact
+writer: extra module use of a theorem: const sig exact
 writer: compiler code: extra coarsePending(code, S5i)
 writer: imported unification hint: extra coarsePending(tables, S5g)
 writer: specialization lookup: spec exact
@@ -162,7 +167,7 @@ writer: duplicate kernel declarations: closureLoads exact
 writer: githash read before the hook: toolchainInfo exact
 writer: IR array of an import with no data: modEntries coarsePending(code, S5i)
 finer kinds: index S5a, private S5f, privateIn S5f, const sig S5h, const value S5h, extra decl S5k, code S5i, inits S5i, tables S5g
-registered slices: ["S5h"]
+registered slices: ["S5h", "S5k"]
 slice registry issues: 0
 precision issues: 0
 control: a registration whose recorder sites are absent is an issue: true

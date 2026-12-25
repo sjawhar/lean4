@@ -1,5 +1,6 @@
 import Lean.Util.ModuleUsage.Writer
 import Lean.Util.UsageSlices
+import Lean.Util.ModuleUsage.Kinds.Extra
 /-! The accessor census of the question-traces plan (R6, and the precision classes of C1): every call of a usage
 recorder in `src/Lean` (and the githash reader of `src/Init/Meta/Defs.lean`) carries, on the line directly above it,
 the selectors of the accessor it records for and the precision class of the site, as
@@ -78,10 +79,6 @@ def identsOf (code : String) : Array String := Id.run do
   unless cur.isEmpty do out := out.push cur
   return out
 
-/-- The recorder `ident` calls, if it names one: the recorder's own name, or a name ending in `.` and it. -/
-def recorderOf? (ident : String) : Option (String × Array UInt8) :=
-  recorders.find? fun (r, _) => ident == r || ident.endsWith ("." ++ r)
-
 /-- The selectors and the class of an annotation line, if it is one; the class is `none` when the line names none. -/
 def annotation? (line : String) : Option (Array String × Option String) := do
   let t := line.trimAscii.toString
@@ -101,6 +98,20 @@ def classOfKinds (ks : Array UInt8) : Except String PrecisionClass := do
   for k in ks do
     unless classOfRead k == some c do throw s!"read kinds {ks} have different classes"
   return c
+
+/-- Recorders of no attributed read, each with the selectors the writer asks its questions through and the classes a
+site may declare: the extra use cause recorder (S5k), whose `extra` questions the writer asks through `extraSelector`,
+a declaration's use exactly (field `decl`, or a theorem's statement) and any other cause's as the whole module. -/
+def otherRecorders : Array (String × Array String × Array String) :=
+  #[("noteExtraModUseCause", #[extraSelector.label], #["exact", "wholeRead"])]
+
+/-- The recorder `ident` calls, if it names one (the recorder's own name, or a name ending in `.` and it), with the
+selectors the writer asks its reads through and the classes a site may declare, or why its kinds have none. -/
+def recorderOf? (ident : String) : Option (String × Array String × Except String (Array String)) :=
+  let named (r : String) := ident == r || ident.endsWith ("." ++ r)
+  match recorders.find? (named ·.1) with
+  | some (r, ks) => some (r, selectorNames ks, (classOfKinds ks).map fun c => #[c.render])
+  | none => (otherRecorders.find? (named ·.1)).map fun (r, sels, cs) => (r, sels, .ok cs)
 
 /-- A kind and field as the finer-kind table names them: the kind's label, then the field's unless it is `none`. -/
 def shapeLabel (k : QKind) (f : Field) : String := k.label ++ (if f == .none then "" else " " ++ f.label)
@@ -135,7 +146,7 @@ def precisionIssues (registered : Array Name) (table : Array (String × Name)) (
 recorders above are its base. A slice that changes `lean` adds its recorders to `recorders`, its row here, and its
 `builtin_initialize registerUsageSlice` line. -/
 def sliceRecorders : Array (Name × Array String) :=
-  #[(`S5h, #["noteSigIn", "noteSigPrivate", "noteSigProvider", "noteBodyRead"])]
+  #[(`S5h, #["noteSigIn", "noteSigPrivate", "noteSigProvider", "noteBodyRead"]), (`S5k, #["noteExtraModUseCause"])]
 
 /-- The registry's issues: a registered slice with no row in `table`, a registered slice one of whose recorders has no
 call site in the source (`called`), and an unregistered slice one of whose recorders has one. -/
@@ -183,7 +194,7 @@ partial def leanFiles (dir : System.FilePath) : IO (Array System.FilePath) := do
       -- a recorder's own definition (`def noteFound`, its `...Native` variant) is no call site
       if ids.contains "def" || ids.contains "opaque" || ids.contains "abbrev" then continue
       for id in ids do
-        let some (r, k) := recorderOf? id | continue
+        let some (r, writerSels, classes) := recorderOf? id | continue
         sites := sites + 1
         unless called.contains r do called := called.push r
         match (if i == 0 then none else annotation? lines[i - 1]!) with
@@ -191,11 +202,11 @@ partial def leanFiles (dir : System.FilePath) : IO (Array System.FilePath) := do
         | some (sels, cls?) =>
           rows := rows.push s!"  {r} [{", ".intercalate sels.toList}] {cls?.getD "(no class)"}"
           for s in sels do
-            unless (selectorNames k).contains s do unasked := unasked.push s!"{rel}: {r} through {s}"
-          match cls?, classOfKinds k with
+            unless writerSels.contains s do unasked := unasked.push s!"{rel}: {r} through {s}"
+          match cls?, classes with
           | none, _ => unclassified := unclassified.push s!"{rel}: {r}: {lines[i]!.trimAscii}"
-          | some c, .ok rc =>
-            unless c == rc.render do misclassified := misclassified.push s!"{rel}: {r} declares {c}, records {rc}"
+          | some c, .ok cs =>
+            unless cs.contains c do misclassified := misclassified.push s!"{rel}: {r} declares {c}, records {cs}"
           | some c, .error e => misclassified := misclassified.push s!"{rel}: {r} declares {c}: {e}"
     unless rows.isEmpty do
       IO.println rel

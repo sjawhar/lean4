@@ -11,6 +11,7 @@ public import Lean.Compiler.MetaAttr  -- TODO: public because of specializations
 import Init.Data.Range.Polymorphic.Stream
 public import Lean.Util.UsedByChecks  -- public: `recordExtraModUse*` are specialized at their callers
 import all Lean.Environment  -- for the raw state reader of `indirectModUseIdxs` below
+import Lean.Util.UsageSlices
 
 /-!
 Infrastructure for recording extra import dependencies not implied by the environment constants for
@@ -133,6 +134,38 @@ builtin_initialize extraModUsesByChecksRef : IO.Ref (Std.HashSet ExtraModUse) �
 public def extraModUsesByChecks : BaseIO (Std.HashSet ExtraModUse) :=
   extraModUsesByChecksRef.get
 
+/-- Why an extra module use was made (C1 row 17): `declaration`, the module of one declaration whose data the compile
+used (`recordExtraModUseFromDecl`); `machinery`, the module itself, with no declaration (`recordExtraModUse`);
+`indirect`, a module that gave that declaration a non-local attribute (`indirectExtraModUses`). Only a module whose
+every use is a `declaration` use is asked about those declarations alone; the compile-wide cause (compiled code or an
+imported hint) is the usage writer's own. -/
+public inductive ExtraUseCause where
+  | declaration | machinery | indirect
+  deriving BEq, Hashable, Inhabited, Repr
+
+/-- Every extra module use recorded in this process while usage recording is on, with its cause and its declaration
+(anonymous for `machinery`), kept per declaration, before the uses merge by module. Private: it only grows, through
+`noteExtraModUseCause`. -/
+builtin_initialize extraModUseCausesRef : IO.Ref (Std.HashSet (Name × ExtraUseCause × Name)) ← IO.mkRef {}
+
+/-- The extra module uses `extraModUseCausesRef` holds, in no particular order. -/
+public def extraModUseCauses : BaseIO (Array (Name × ExtraUseCause × Name)) := do
+  return (← extraModUseCausesRef.get).toArray
+
+/-- Records that module `mod` was used for `cause` (and declaration `decl`), when usage recording is on, as
+`recordUncounted` runs a record: uncounted, in the recorder heap, from what a recorder may keep of its arguments
+(`usageKeep`). Every caller calls it, with recording on or off, so that the lift into the caller's monad is the same
+work either way. -/
+@[noinline] def noteExtraModUseCause (mod : @& Name) (cause : ExtraUseCause) (decl : @& Name) : BaseIO Unit := do
+  if (← usageRecordingEnabled) then
+    let heartbeats ← IO.getNumHeartbeatsUnobserved
+    usageHeapEnter
+    let mod ← usageKeep mod
+    let decl ← usageKeep decl
+    extraModUseCausesRef.modify (·.insert (mod, cause, decl))
+    usageHeapLeave
+    IO.setNumHeartbeats heartbeats
+
 /-- Records `entry` in `extraModUsesByChecksRef` when usage recording is on (`recordUncounted`). Every caller calls it,
 with recording on or off, so that the lift into the caller's monad is the same work either way. -/
 @[noinline] def noteExtraModUse (entry : @& ExtraModUse) : BaseIO Unit := do
@@ -178,6 +211,8 @@ interpreter names the reader for the module it runs for (LINUX-2693).
   if (← usageRecordingEnabled) then
     for mod in mods do
       noteIndirectExtraModUse mod env.isExporting
+      -- usage selector: loaded; class: wholeRead
+      noteExtraModUseCause mod .indirect declName
   return mods
 
 /--
@@ -189,6 +224,8 @@ NOTE: Directly recording a module name does not trigger including indirect depen
 -/
 public def recordExtraModUse [MonadLiftT IO m] (modName : Name) (isMeta : Bool) : m Unit := do
   if modName != (← getEnv).mainModule then
+    -- usage selector: loaded; class: wholeRead
+    (noteExtraModUseCause modName .machinery .anonymous : IO Unit)
     recordExtraModUseCore modName isMeta
 
 /--
@@ -201,6 +238,8 @@ public def recordExtraModUseFromDecl [MonadLiftT IO m] (declName : Name) (isMeta
   if let some mod := env.getModuleHandleFor? declName then
     -- If the declaration itself is already `meta`, no need to mark the import.
     let isMeta := isMeta && !isMarkedMeta (← getEnv) declName
+    -- usage selector: loaded; class: exact
+    (noteExtraModUseCause mod.module .declaration declName : IO Unit)
     recordExtraModUseCore mod.module isMeta (hint := declName)
     -- `m` lifts `IO` only, so the reader's `BaseIO` goes through `IO`
     let indirects ← (liftM (indirectExtraModUses (← getEnv) declName) : IO (Array Name))
@@ -226,3 +265,5 @@ public def recordExtraRevUseOfCurrentModule : m Unit := do
 
 builtin_initialize
   registerTraceClass `extraModUses
+
+builtin_initialize ModuleUsage.registerUsageSlice `S5k

@@ -443,7 +443,8 @@ other view's row stands in for it). A constant gives each `const` field whose di
 (`Answer.resolve` of this module and its kinds); a namespace its `nsItem`, which depends on whether `c`'s effective
 import is exported (`isExported`); the `allConsts` item covers every constant of the view with a `semantic` digest and
 the `allResolved` item every constant of the view, in `Name.quickLt` order; `extra` gives the view's `moduleDigest` of a
-`compiled` record, while a `reconstructed` record's module is bound by the compile identity or by `Answer.outside`. -/
+`compiled` record, and its field `decl` each constant's `semantic` digest (its node digest), while a `reconstructed`
+record's module is bound by the compile identity or by `Answer.outside`. -/
 def Contrib.items (c : Contrib) (v : View) (isExported : Bool) : Array (Question × Digest) := Id.run do
   let consts := c.consts.filter (·.view == v)
   let mut out := #[]
@@ -469,6 +470,8 @@ def Contrib.items (c : Contrib) (v : View) (isExported : Bool) : Array (Question
   for (w, d) in c.header do if w == v then out := out.push ({ kind := .header, names := #[c.module] }, d)
   if c.provenance == .compiled then
     if let some d := c.moduleDigest? v then out := out.push ({ kind := .extra, names := #[c.module] }, d)
+    for r in consts.filter (·.semantic != .absent) do
+      out := out.push ({ kind := .extra, names := #[c.module, r.name], field := .decl }, r.semantic)
   return out
 
 /-- C1 row 16 for one contributor, as `runInitAttrForMod` reads its initializers (Compiler/InitAttr.lean:182-191):

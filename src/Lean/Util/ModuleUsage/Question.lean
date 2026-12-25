@@ -48,7 +48,8 @@ def QKind.label : QKind → String
   | .module => "module" | .modules => "modules" | .moduleIdx => "moduleIdx" | .moduleOrder => "moduleOrder"
   | .toolchainInfo => "toolchainInfo" | .modulesUnder => "modulesUnder"
 
-/-- How many names a key of this kind holds. Only `index` (any number) and `spec` (two) keys also hold words. -/
+/-- How many names a key of this kind holds with its default field. Only `index` (any number) and `spec` (two) keys
+also hold words. -/
 def QKind.keyNames : QKind → Nat
   | .const | .resolve | .ns | .header | .index | .inst | .code | .whole | .extra | .module | .moduleIdx
   | .modulesUnder => 1
@@ -58,10 +59,10 @@ def QKind.keyNames : QKind → Nat
 /-- What a `const` question asks of a constant (`semantic`, `exact`, `value`, `sig`), a `modulesUnder` question of
 the closure modules under its prefix (`anyRuntimeIR`, `list`), a `modules` question of the closure (`none`: every
 module; `importAll`: the modules whose effective import has `importAll`), an `entry` question of the holders of its
-key (`none`: the key's declaring module only; `providers`: every closure module, C1 row 4), or a `module` question of a
-module (`none`: its whole effective import; `isModule`: its header kind); every other kind asks `none`. `decl` is the
-field of an `extra` question about one declaration of its module, which no question asks yet: only a precision class
-names it (`PrecisionClass.coarsePending`). -/
+key (`none`: the key's declaring module only; `providers`: every closure module, C1 row 4), a `module` question of a
+module (`none`: its whole effective import; `isModule`: its header kind), or an `extra` question of a module (`none`:
+its whole `moduleDigest`; `decl`: one declaration's node digest, the key's second name); every other kind asks
+`none`. -/
 inductive Field where
   | none | semantic | exact | value | sig | anyRuntimeIR | list | importAll | decl | providers | isModule
   deriving BEq, Hashable, Inhabited, Repr
@@ -90,7 +91,13 @@ def QKind.fields : QKind → Array Field
   | .modules => #[.none, .importAll]
   | .entry => #[.none, .providers]
   | .module => #[.none, .isModule]
+  | .extra => #[.none, .decl]
   | _ => #[.none]
+
+/-- How many names a key of kind `k` holds with field `f`: an `extra` question's field `decl` adds the declaration's
+name to its module's. -/
+def QKind.keyNamesOf (k : QKind) (f : Field) : Nat :=
+  if k == .extra && f == .decl then 2 else k.keyNames
 
 /-- One body of data a closure module contributes through (R6): a non-module file's only view (`plain`), a `module`
 file's `exported` view and its `private` view (what `import all` loads), and the `ir` view, the extension arrays of the
@@ -199,8 +206,8 @@ instance : ToString Question := ⟨Question.render⟩
 
 /-- Why `q` is no question C1 allows, if it is not: its key's shape, or a field its kind does not ask. -/
 def Question.malformed? (q : Question) : Option String :=
-  if q.names.size != q.kind.keyNames then
-    some s!"a {q.kind.label} question has {q.names.size} names, not {q.kind.keyNames}"
+  if q.names.size != q.kind.keyNamesOf q.field then
+    some s!"a {q.kind.label} question has {q.names.size} names, not {q.kind.keyNamesOf q.field}"
   else if q.kind == .spec && q.words.size != 2 then
     some s!"a spec question has {q.words.size} words, not 2"
   else if q.kind != .index && q.kind != .spec && !q.words.isEmpty then
@@ -557,7 +564,9 @@ def Dec.questionIds (size : Nat) : Dec (QKind × Array Nat × Array UInt64 × Se
   let t ← Dec.u8
   let some kind := QKind.ofTag? t | throw s!"unknown question kind {t}"
   let n ← Dec.uvar
-  unless n == kind.keyNames do throw s!"a {kind.label} question has {n} names, not {kind.keyNames}"
+  -- the field comes after the names, so a count either field allows is read, then checked against the field
+  unless n == kind.keyNames || n == kind.keyNamesOf .decl do
+    throw s!"a {kind.label} question has {n} names, not {kind.keyNames}"
   let mut names := #[]
   for _ in [0:n] do names := names.push (← Dec.nameId size)
   let words ← Dec.words
@@ -565,6 +574,7 @@ def Dec.questionIds (size : Nat) : Dec (QKind × Array Nat × Array UInt64 × Se
   let some selector := Selector.ofTag? s | throw s!"unknown selector {s}"
   let f ← Dec.u8
   let some field := Field.ofTag? f | throw s!"unknown field {f}"
+  unless n == kind.keyNamesOf field do throw s!"a {kind.label} question has {n} names, not {kind.keyNamesOf field}"
   return (kind, names, words, selector, field)
 
 /-- A precision class: its tag, then for `coarsePending` the kind tag, the field tag and the slice (`Enc.name`). -/
