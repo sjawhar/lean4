@@ -4927,7 +4927,7 @@ where
     have : GetMTime Module := ⟨(·.getMTime presetup.isModule presetup.postponeCompile)⟩
     have : CheckExists Module := ⟨(·.checkExists presetup.isModule presetup.postponeCompile)⟩
     let savedTrace ← usableTrace mod (← readTraceFile mod.traceFile)
-    if (← mod.pkg.isArtifactCacheWritable) then
+    if (← mod.pkg.isArtifactCacheWritable) && !(← getNoRestore) then
       let restore ← mod.pkg.restoreAllArtifacts
       if restore then
         if let some arts ← mod.unchangedOutputs? savedTrace depTrace.hash then
@@ -5061,7 +5061,7 @@ where
           discard <| mod.buildLean presetup
         mod.computeArtifacts presetup.isModule presetup.postponeCompile
       else
-        if (← mod.pkg.isArtifactCacheReadable) then
+        if (← mod.pkg.isArtifactCacheReadable) && !(← getNoRestore) then
           match (← fetchFromCache? presetup savedTrace true line?) with
           | .complete arts =>
               return arts

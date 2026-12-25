@@ -28,6 +28,11 @@ public structure BuildConfig extends LogConfig where
   trustHash : Bool := true
   /-- Early exit if a target has to be rebuilt. -/
   noBuild : Bool := false
+  /--
+  Restore nothing from Lake's artifact cache: a module whose outputs are not the ones its trace records needs a build
+  (with `noBuild`, the build fails). `lake usage audit sample` sets it, so that the outputs it compares stay as found.
+  -/
+  noRestore : Bool := false
   /-- Stop scheduling new build jobs after the first required target failure. -/
   failFast : Bool := false
   /-- Verbosity level (`-q`, `-v`, or neither). -/
@@ -366,6 +371,10 @@ public def getTrustHash [Functor m] [MonadBuild m] : m Bool :=
 @[inline, inherit_doc BuildConfig.noBuild]
 public def getNoBuild [Functor m] [MonadBuild m] : m Bool :=
   (·.noBuild) <$> getBuildConfig
+
+@[inline, inherit_doc BuildConfig.noRestore]
+public def getNoRestore [Functor m] [MonadBuild m] : m Bool :=
+  (·.noRestore) <$> getBuildConfig
 
 @[inline, inherit_doc BuildConfig.verbosity]
 public def getVerbosity [Functor m] [MonadBuild m] : m Verbosity :=
