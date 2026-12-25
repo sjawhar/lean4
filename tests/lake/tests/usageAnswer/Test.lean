@@ -1,4 +1,5 @@
 import Lake.Build.Usage.SelfCheck
+import Lake.Build.Usage.ToolchainIndex
 
 /-!
 Lake's answers from contribution records (C1, R1-R6), over synthetic records of a root that imports a few modules.
@@ -11,7 +12,8 @@ their own: `entry` with field `none` reads the key's declaring module alone, wit
 exported, and stays so when a second module registers the namespace; a compatible duplicate that becomes conflicting
 changes `closureLoads`; `extra`, `header`, `modEntries`, `allConsts`; the closure kinds (`module`, `modules`,
 `moduleIdx`, `moduleOrder`, `modulesUnder`); `toolchainInfo`. Then the views (R6): each question's selector chooses
-each contributor's view from its effective import, and only that view's rows answer.
+each contributor's view from its effective import, and only that view's rows answer. Every answer is computed twice:
+from the records, and from the memo saved as a stored toolchain index and mapped back (`roundtrip`), digest for digest.
 -/
 
 open Lean Lean.ModuleUsage Lake Lake.Usage
@@ -34,9 +36,25 @@ def modRecord (m : Name) (imports : Array Import := #[]) : Contrib :=
 part. -/
 def viewsOf (c : Contrib) : Array View := if c.isModule then #[.exported, .private, .ir] else #[.plain]
 
+/-- `memo` saved as a stored toolchain index of the records `records` (path and SHA-256, under `recordDir`) and mapped
+back into a new memo (`ToolchainIndex.ofMemo`, `CompactedRegion`, `ToolchainIndex.seed`), as a later build seeds its
+memo from the store. Each record's file gets a stamp that no file has, so the later build reads every record again. -/
+def roundtrip (memo : Memo) (records : Array (String × Sha256)) (recordDir : String) : IO Memo := do
+  for (path, sha256) in records do
+    memo.files.modify (·.insert path {stamp := default, sha256})
+  let t ← ToolchainIndex.ofMemo memo "roundtrip" recordDir
+  let (_, file) ← IO.FS.createTempFile
+  discard <| unsafe (CompactedRegion.save file `usageAnswerRoundtrip t #[] none : IO Compactor)
+  let (t', _) ← unsafe (CompactedRegion.read (α := ToolchainIndex) file #[] : IO (ToolchainIndex × CompactedRegion))
+  IO.FS.removeFile file
+  let seeded ← Memo.new
+  ToolchainIndex.seed seeded t'
+  return seeded
+
 /-- The answer to `q` for a root that imports `imports`, over the records `recs`; each module's `importArts` entry has
 origin `toolchain` (its parts as a toolchain module has them: a `module` file's three `.olean` parts and its IR, any
-other file's `.olean`), whose manifest lists the exact SHA-256 `exact?` of each file. -/
+other file's `.olean`), whose manifest lists the exact SHA-256 `exact?` of each file. The memo saved as a stored
+toolchain index and mapped back (`roundtrip`) must give the same answer, digest for digest. -/
 def answerIn (recs : Array Contrib) (imports : Array Import) (q : Question) (githash := "g")
     (rootIsModule := false) (exact? : String → Option String := fun _ => none) : IO Answer := do
   let memo ← Memo.new
@@ -52,7 +70,14 @@ def answerIn (recs : Array Contrib) (imports : Array Import) (q : Question) (git
       origin? := some .toolchain }
   let closure ← Closure.ofSetup {name := `Root, importArts} src imports rootIsModule
   let a ← Answerer.ofClosure closure githash memo exact?
-  a.answer q
+  let ans ← a.answer q
+  let records := recs.map fun c => (s!"{c.module}.qcontrib", sha256Bytes (c.withViews (viewsOf c)).encode)
+  let stored ← Answerer.ofClosure closure githash (← roundtrip memo records "") exact?
+  let ans' ← stored.answer q
+  unless ans'.digest == ans.digest do
+    throw <| IO.userError
+      s!"{q.render}: the stored toolchain index answers {ans'.digest.hex}, the records {ans.digest.hex}"
+  return ans
 
 /-- The answer to `q` for a root that imports `roots` (with `importAll` where `all`), over the records `recs`. -/
 def answerOf (recs : Array Contrib) (roots : Array Name) (q : Question) (githash := "g") (rootIsModule := false)
