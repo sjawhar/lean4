@@ -246,7 +246,12 @@ def recordDir (store : Store) (spec : CompileSpec) (dir scratch : FilePath) (wri
     return .error "its qtrace names another compile than its COMPILE.json"
   unless (trace.runtimeDigest.map hexOfBytes) == (spec.runtimeDigest.map (·.hex)) do
     return .error "its qtrace ran under another runtime than its COMPILE.json names"
-  match ← SelfCheck.run spec store trace with
+  -- the self-check reads the toolchain's records only under an admission of the compile's toolchain, as a build does
+  let verified := store.root / ".." / "toolchain-verified"
+  let start ← match ← (Lean.Toolchain.admitPinned spec.toolchainRoot verified).toBaseIO with
+    | .ok r => pure r
+    | .error e => pure (.error (spec.toolchainRoot, toString e))
+  match ← SelfCheck.run (Admission.ofStart start) spec store trace with
   | .error reason => return .error s!"its closure's records do not bind: {reason.render}"
   | .ok check =>
     if let some (q, recorded, computed) := check.misses[0]? then
