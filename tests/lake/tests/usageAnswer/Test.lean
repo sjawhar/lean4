@@ -372,14 +372,16 @@ def main : IO UInt32 := do
     let t := table.set! 5 f
     bytes.extract 0 6 ++ Lean.ModuleUsage.sha256 t ++ bytes.extract 38 tableAt ++ t ++
       bytes.extract (tableAt + tableLen) bytes.size
-  let refused := match Trace.decode? (patch 9) with
-    | .error e => (e.splitOn "unknown field 9").length > 1
+  -- Tag 10 is chosen as one no field has (`Field.ofTag?`: 9 is `providers`, 11 `isModule`); a tag given to a field
+  -- later needs another unused one here
+  let refused := match Trace.decode? (patch 10) with
+    | .error e => (e.splitOn "unknown field 10").length > 1
     | .ok _ => false
   let known := match Trace.decode? (patch Field.value.tag) with
     | .ok t => t.questions.map (·.1.field) == #[.value]
     | .error _ => false
   check failures (framed && refused && known)
-    "const field tag 9: the trace is refused, naming `unknown field 9`; field tag 3 in its place decodes as `value`"
+    "const field tag 10: the trace is refused, naming `unknown field 10`; field tag 3 in its place decodes as `value`"
   -- an item question with no selector cannot be answered, so it holds nothing
   let bare ← answerOf #[a, b] #[`A, `B] {kind := .tables}
   check failures (!bare.holds Digest.absent) "an item question with the closure selector holds no recorded answer"
