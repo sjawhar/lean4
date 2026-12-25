@@ -68,7 +68,7 @@ public def findSpecCache? (key : Expr) : CoreM (Option Name) := do
     return some declName
   -- Building the imported map is not charged to the caller's heartbeats. It is forced in an IO step
   -- so that the compiler cannot move it past the restore.
-  let heartbeats ← IO.getNumHeartbeats
+  let heartbeats ← IO.getNumHeartbeatsUnobserved
   let imported ← IO.lazyPure fun _ => cache.imported.get
   IO.setNumHeartbeats heartbeats
   return imported[key]?

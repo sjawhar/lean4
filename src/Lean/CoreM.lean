@@ -562,10 +562,10 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
     IO.addHeartbeats state.passedHeartbeats
     return (val, state)
 
-  let startHeartbeats ← IO.getNumHeartbeats
+  let startHeartbeats ← IO.getNumHeartbeatsUnobserved
   let a ← act
   let s ← get
-  let stopHeartbeats ← IO.getNumHeartbeats
+  let stopHeartbeats ← IO.getNumHeartbeatsUnobserved
   return (a, { toState := s, passedHeartbeats := stopHeartbeats - startHeartbeats })
 
 /-- Restore backtrackable parts of the state. -/
@@ -600,10 +600,10 @@ def mkFreshUserName (n : Name) : CoreM Name :=
 
 /--
 Run a `CoreM` monad in IO.
-Note that the value of `ctx.initHeartbeats` is ignored and replaced with `IO.getNumHeartbeats`.
+Note that the value of `ctx.initHeartbeats` is ignored and replaced with `IO.getNumHeartbeatsUnobserved`.
 -/
 @[inline] def CoreM.toIO (x : CoreM α) (ctx : Context) (s : State) : IO (α × State) := do
-  match (← (x.run { ctx with initHeartbeats := (← IO.getNumHeartbeats) } s).toIO') with
+  match (← (x.run { ctx with initHeartbeats := (← IO.getNumHeartbeatsUnobserved) } s).toIO') with
   | Except.error (Exception.error _ msg)   => throw <| IO.userError (← msg.toString)
   | Except.error (Exception.internal id _) =>
     let msg ← try
@@ -694,7 +694,7 @@ def throwMaxHeartbeat (moduleName : Name) (optionName : Name) (max : Nat) : Core
 
 def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat) : CoreM Unit := do
   unless max == 0 do
-    let numHeartbeats ← IO.getNumHeartbeats
+    let numHeartbeats ← IO.getNumHeartbeatsUnobserved
     let used := numHeartbeats - (← read).initHeartbeats
     if heartbeatReportOn then noteHeartbeatCheckNative used max (heartbeatReportKind optionName) (← getRef)
     if used > max then
@@ -709,7 +709,7 @@ def checkSystem (moduleName : String) : CoreM Unit := do
   checkMaxHeartbeats moduleName
 
 private def withCurrHeartbeatsImp (x : CoreM α) : CoreM α := do
-  let heartbeats ← IO.getNumHeartbeats
+  let heartbeats ← IO.getNumHeartbeatsUnobserved
   withReader (fun ctx => { ctx with initHeartbeats := heartbeats }) x
 
 def withCurrHeartbeats [Monad m] [MonadControlT CoreM m] (x : m α) : m α :=
@@ -781,7 +781,7 @@ def wrapAsync {α : Type} (act : α → CoreM β) (cancelTk? : Option IO.CancelT
   let st := { st with auxDeclNGen := childDeclNGen, ngen := childNGen }
   let ctx ← read
   let ctx := { ctx with cancelTk? }
-  let heartbeats := (← IO.getNumHeartbeats) - ctx.initHeartbeats
+  let heartbeats := (← IO.getNumHeartbeatsUnobserved) - ctx.initHeartbeats
   -- the forked action's reads are its spawner's command's (`usageCommand`)
   let cmd ← usageCommand
   return fun a => withUsageCommand cmd <| (withCurrHeartbeats (do
