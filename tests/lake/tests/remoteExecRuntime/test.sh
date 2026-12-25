@@ -21,13 +21,13 @@
 #   cached         a build after the pool was replaced, from an empty tree: a new probe, no cached result of the old one
 #   promotion      a promotion whose compile exits with 78 pins again and runs again
 #   probewait      under the fallback `wait`, two probes find the service not answering: Lake waits and probes again
-#   fallback       the local fallback decides the module with the local runtime and keeps the local entry
+#   (no local-fallback row: the reclient route's fallbacks, `wait` and `fail`, never compile here)
 #   launcher       a launcher-only change, lean, the runtime and the arguments unchanged: no keep, no action-cache
 #                  hit, no trace replay, and no Lake cache restore
-#   nolauncher     no launcher: Lake sends no compile and names why; under `local` it compiles here
+#   nolauncher     no launcher: Lake sends no compile, names why, and stands nothing in for it (no python3)
 # Mutants (each must fail its row; patches in /work/checkpoints/S4Lead/reports/S4Service-r27-mutants/): no launcher
 # env clearing (injected), no R in argv (replaced), no trace check (dropflag), a cached probe (replaced, cached), the
-# local runtime for a service compile (keep), a fallback that keeps the service decision (fallback), the launcher's
+# local runtime for a service compile (keep), the launcher's
 # digest out of the identity (launcher), out of the restore key (launcher), out of the inputs (keep), and a python3
 # fallback (nolauncher).
 
@@ -39,7 +39,7 @@ if [ "$UNAME" != Linux ]; then
   echo "SKIPPED: the runtime digest reads /proc/self/maps (Linux only)"
   exit 0
 fi
-: "${CASES=keep injected mixed exit78 dropflag replaced cached promotion probewait fallback launcher nolauncher}"
+: "${CASES=keep injected mixed exit78 dropflag replaced cached promotion probewait launcher nolauncher}"
 want() { case " $CASES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 SYSROOT=$LAKE_REMOTE_EXEC_SYSROOT
@@ -279,22 +279,6 @@ if want probewait; then (
   for m in A B C; do test_exp "$(trace_runtime "$tree/$OUT/$m")" = "$R1"; done
 ); fi
 
-if want fallback; then (
-  export LAKE_CACHE_DIR="$W/fb-cache" FAKE_CAS="$W/fb-cas" FAKE_WORKERS="$W/fb-pool"
-  make_worker "$FAKE_WORKERS/w1" changed
-  tree="$W/fb"
-  make_chain "$tree"
-  build_at fb-local "$tree" T.B
-  test_exp "$(trace_runtime "$tree/$OUT/B")" = "$LOCAL_RUNTIME"
-  cp "$tree/$OUT/B.olean" "$W/fb-B.olean"
-  unused_edit "$tree"
-  LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNAVAILABLE_TARGET=T.B remote_build fb "$tree" -v T.B
-  # B's decision under the pin found no entry of that runtime; the local fallback's, under this machine's, keeps
-  test_cmd usage_kept "$(decisions fb)" T.B
-  test_cmd cmp "$W/fb-B.olean" "$tree/$OUT/B.olean"
-  test_exp "$(trace_runtime "$tree/$OUT/B")" = "$LOCAL_RUNTIME"
-); fi
-
 if want launcher; then (
   export LAKE_CACHE_DIR="$W/ln-cache" FAKE_CAS="$W/ln-cas" FAKE_WORKERS="$W/ln-pool"
   make_worker "$FAKE_WORKERS/w1"
@@ -331,8 +315,5 @@ if want nolauncher; then (
   LAKE_REMOTE_EXEC_LAUNCHER="$W/no-such-launcher" remote_status 1 nl-fail "$tree" T.A
   match_text "Lake's static launcher" "$W/nl-fail.out"
   test_exp "$(run_targets nl-fail | wc -l)" = 0
-  LAKE_REMOTE_EXEC_LAUNCHER="$W/no-such-launcher" LAKE_REMOTE_EXEC_FALLBACK=local remote_build nl-local "$tree" T.A
-  test_exp "$(run_targets nl-local | wc -l)" = 0
-  test_exp "$(trace_runtime "$tree/$OUT/A")" = "$LOCAL_RUNTIME"
-  no_match_text python3 "$W/nl-local.requests"
+  if [ -e "$W/nl-fail.requests" ]; then no_match_text python3 "$W/nl-fail.requests"; fi
 ); fi

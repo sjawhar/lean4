@@ -4260,6 +4260,16 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
     return ({arts with untraced := true}, s.mixTimeout presetup.trace)
 
 /--
+Whether the question trace at `qtrace`, returned by a service compile that required the runtime `pin`, names that
+runtime. A compile of another runtime (a worker that dropped the check, or a cached result of another runtime) is
+refused before anything of it is stored, published or kept; a trace that does not decode names no runtime.
+-/
+def traceRunsUnder (qtrace : FilePath) (pin : RuntimePin) : BaseIO Bool := do
+  let .ok bytes ← (IO.FS.readBinFile qtrace).toBaseIO | return false
+  let .ok trace := Lean.ModuleUsage.Trace.decode? bytes | return false
+  return trace.runtimeDigest.map Lake.Usage.hexOfBytes == some pin.runtime.hex
+
+/--
 The question records of a service compile, as a local compile's (`Module.buildLean`): the SHA-256 of the contribution
 record it returned, which an importer's decision takes the record with, goes into `arts`; and a compile whose read
 record `reads` is known gets a store entry with the log `log` (`Module.recordEntry`), only if each materialized output
@@ -4705,16 +4715,6 @@ structure RemoteBuild where
 instance : ToOutputJson RemoteBuild := ⟨(ToOutputJson.toOutputJson ·.arts)⟩
 
 /--
-Whether the question trace at `qtrace`, returned by a service compile that required the runtime `pin`, names that
-runtime. A compile of another runtime (a worker that dropped the check, or a cached result of another runtime) is
-refused before anything of it is stored, published or kept; a trace that does not decode names no runtime.
--/
-def traceRunsUnder (qtrace : FilePath) (pin : RuntimePin) : BaseIO Bool := do
-  let .ok bytes ← (IO.FS.readBinFile qtrace).toBaseIO | return false
-  let .ok trace := Lean.ModuleUsage.Trace.decode? bytes | return false
-  return trace.runtimeDigest.map Lake.Usage.hexOfBytes == some pin.runtime.hex
-
-/--
 The build action of `fetchRemote`: `run` the module's action, replay Lean's output and fail on a bad
 exit, as a local compile does, then materialize the outputs and hash them, and compute the module's trace
 again from its inputs after their promotion (`Module.finishRemoteArtifacts`). The request's imports and
@@ -5058,7 +5058,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       | none => return none
       | some (.ok pin) => pin? := some pin
       | some (.error e) =>
-        if s.cfg.fallback == .compileLocally then return none
+        -- Neither fallback of the reclient route (`wait`, `fail`) compiles here
         line.outcome.set (.error "runtime")
         error s!"{mod.name}: the build pinned no runtime of the build service's workers: {e}"
     -- The decision runs before the request (`Module.decideModule`): a kept module sends none
