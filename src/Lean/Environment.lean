@@ -3202,7 +3202,7 @@ where
       -- importer reads, by throwing, say, on an entry: the import records a read of the extension's imported entries
       -- (imported-read recording is on, `Elab.processHeaderCore`). A whole cross-module table (`moduleEntries` false)
       -- needs none: the closure digest covers it for every reader.
-      let cbEnv := if usageReadsEnabled () &&
+      let cbEnv := if false && usageReadsEnabled () &&
           !(importReadMetadata? extDescr.toEnvExtension.idx).any fun m =>
             m.usagePolicy.pureImport == some true || !m.usagePolicy.moduleEntries then
         -- usage selector: loaded
