@@ -46,7 +46,11 @@ xd_ref_check() { uf_expect T.B compile question '^extra T\.A T\.aUsed decl$'; }
 xd_g() { uf_w T/G.lean 'import T.A' "$@"; }
 xd_attr_s0() { xd_files "$xd_use" G; xd_g 'def gOther : Nat := 1' 'attribute [simp] T.aUsed'; }
 xd_attr_s1() { xd_g 'def gOther : Nat := 1'; }
-xd_attr_check() { uf_expect T.B compile question '^extra T\.G$'; }
+# S1's indirect providers question (`entry Lean.indirectModUseExt T.aUsed providers`) sees G leave too, and on a head
+# that has it, it is the first question that changes.
+xd_attr_check() {
+  uf_expect T.B compile question '^(extra T\.G|entry Lean\.indirectModUseExt T\.aUsed providers)$'
+}
 xd_attr_obs=T.B
 
 # The same attribute given by a module that joins B's closure through `X`: a fresh compile of B records `G` as an
@@ -101,10 +105,11 @@ xs_files() {
   xs_use Usimparg 'theorem u (n : Nat) : double n % 2 = 0 := by simp [tA]'
   xs_use Usimponly 'theorem u (n : Nat) : double n % 2 = 0 := by simp only [tA]; omega'
   xs_use Usimpa 'theorem u (n : Nat) : double n = 2 * n := by simpa using tA n'
-  # the default simp set and simp_all, with a proof that holds without tA in the set too (the attribute rows)
-  xs_use Usimpdefault 'theorem u (n : Nat) : double n % 2 = 0 := by first | simp | (unfold double; omega)'
-  xs_use Usimpall \
-    'theorem u (n m : Nat) (h : m = double n) : m = 2 * n := by first | simp_all | (subst h; unfold double; omega)'
+  # the default simp set and simp_all, with a proof that holds without tA in the set too (the attribute rows): `done`
+  # makes the first alternative fail when it leaves a goal
+  xs_use Usimpdefault 'theorem u (n : Nat) : double n % 2 = 0 := by first | (simp; done) | (unfold double; omega)'
+  xs_use Usimpall 'theorem u (n m : Nat) (h : m = double n) : m = 2 * n := by
+  first | (simp_all; done) | (subst h; unfold double; omega)'
   xs_use Ugrind 'theorem u (n : Nat) : double n = 2 * n := by grind [tA]'
   xs_use Uomega 'theorem u (n : Nat) : double n ≤ 2 * n := by have := tA n; omega'
   xs_use Ucalc $'theorem u (n : Nat) : double n = n * 2 :=\n  calc double n = 2 * n := tA n\n    _ = n * 2 := Nat.mul_comm 2 n'

@@ -931,6 +931,9 @@ def stateExplained : List (Name × Name × String) := [
     name or the toolchain): no module's data, read only by `extensionRegistrar?`, Environment.lean:2386-2387"),
   (`Lean.ExtraModUses, `Lean.extraModUsesByChecksRef, "the extra module uses this process recorded \
     (ExtraModUses.lean:122-125): the compile's own records, which the usage writer writes"),
+  (`Lean.ExtraModUses, `Lean.extraModUseCausesRef, "each extra module use this process recorded with its cause and \
+    its declaration (ExtraModUses.lean, `noteExtraModUseCause`): the compile's own records, which the usage writer \
+    reads"),
   (`Lean.Environment, `Lean.RealizationContext.realizeMapRef, "the realizations this process computed: empty when \
     made (Environment.lean:1341, 3911), filled only by realizeValue's callback (:4177-4186), whose reads of imports \
     are recorded as it runs")]

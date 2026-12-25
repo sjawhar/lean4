@@ -585,6 +585,7 @@ def globals : List (Name × GlobalClass × String) := [
   (`Lean.compilerCodeRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean); only ever set to `true`."),
   (`Lean.compileHintsRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean); only ever added to."),
   (`Lean.extraModUsesByChecksRef, .recording, "Private (src/Lean/ExtraModUses.lean)."),
+  (`Lean.extraModUseCausesRef, .recording, "Private (src/Lean/ExtraModUses.lean); only ever added to."),
   (`Lean.importReadMetadataRef, .recording, "Private (src/Lean/Environment.lean): each extension's read policy, key \
     projection and whether the toolchain's mark honoured its registration, written only while extensions register; \
     `PersistentEnvExtension.getState` reads it, while reads are recorded, to refuse a keyed-entries extension, and the \

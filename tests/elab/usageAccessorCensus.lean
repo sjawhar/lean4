@@ -271,8 +271,8 @@ partial def leanFiles (dir : System.FilePath) : IO (Array System.FilePath) := do
     {(precisionIssues registered finerKinds (all.push exactIndex)).size == precision.size + 1}, \
     with S5a registered it is not: \
     {(precisionIssues (registered.push `S5a) finerKinds #[exactIndex]).isEmpty}"
-  let otherSlice : Site := { name := "control", shapes := #[], cls := .coarsePending .index .none `S5k }
-  IO.println s!"control: a pending index site that names S5k is an issue: \
+  let otherSlice : Site := { name := "control", shapes := #[], cls := .coarsePending .index .none `S5g }
+  IO.println s!"control: a pending index site that names S5g is an issue: \
     {(precisionIssues registered finerKinds #[otherSlice]).size == 1}"
   let wholeSite : Site := { name := "control", shapes := #[(.whole, .none)], cls := .wholeRead }
   IO.println s!"control: a wholeRead site is never an issue: \

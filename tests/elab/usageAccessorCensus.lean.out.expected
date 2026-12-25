@@ -167,13 +167,13 @@ writer: duplicate kernel declarations: closureLoads exact
 writer: githash read before the hook: toolchainInfo exact
 writer: IR array of an import with no data: modEntries coarsePending(code, S5i)
 finer kinds: index S5a, private S5f, privateIn S5f, const sig S5h, const value S5h, extra decl S5k, code S5i, inits S5i, tables S5g
-registered slices: ["S5h", "S5k"]
+registered slices: ["S5h","S5k"]
 slice registry issues: 0
 precision issues: 0
 control: a registration whose recorder sites are absent is an issue: true
 control: an unregistered slice's recorder with call sites is an issue: true
 control: S5a registered is an issue at each site pending on it (sites: 2): true
 control: an exact index site with S5a unregistered is an issue: true, with S5a registered it is not: true
-control: a pending index site that names S5k is an issue: true
+control: a pending index site that names S5g is an issue: true
 control: a wholeRead site is never an issue: true
 control: an annotation with no class gives none: true
