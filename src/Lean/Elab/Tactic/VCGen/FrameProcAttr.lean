@@ -38,7 +38,7 @@ def toFrameProcEntry (declName : Name) : ImportM (Name × FrameProc) := do
   return (declName, ← getFrameProcFromDecl declName)
 
 builtin_initialize frameProcExt : FrameProcExtension ←
-  registerScopedEnvExtension {
+  registerScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true, pureImport := some true }) {
     name         := by exact decl_name%
     mkInitial    := return {}
     ofOLeanEntry := fun _ declName => toFrameProcEntry declName
