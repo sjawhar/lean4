@@ -26,7 +26,8 @@
 # read from the newest trace, or read from `LAKE_BUILD_ID` (kill); a restore is tagged as the build's own (kill: A1 is
 # restored again); `unpackLocalLtar` reads no sidecar (archive, sidecar c); the reader checks the input hash only
 # (sidecar a); `verifiedLocalLtar?` takes the Lake cache's archive of the sidecar's digest when the build directory has
-# none (sidecar b); a `restored` trace does not count (caches).
+# none (sidecar b); a `restored` trace does not count (caches). Row `runtime` (at the end): the Lean runtime replaced
+# within one Lake process fails the build naming the runtime, and nothing keyed by the old runtime stays reusable.
 source ../common.sh
 ./clean.sh
 mkdir work
@@ -172,3 +173,35 @@ before=$(for m in A1 A2 B; do stamp $LIB/$m.trace; done)
 test_exp "$(field $LIB/A2.trace commit)" = '{"restored":true}'
 test_not_out "Built Bc" build Bc.B
 test_exp "$(for m in A1 A2 B; do stamp $LIB/$m.trace; done)" = "$before"
+
+# --- runtime: the Lean runtime replaced within one Lake process (plan task 4.21), with the same paths and environment.
+# The compiles load a copy of the system `libm.so.6` (R1) first on their `LD_LIBRARY_PATH`. While B's compile is held,
+# one byte of that copy the loader never reads is changed in place (R2). The build's final check measures the runtime
+# again: it fails naming the runtime, and nothing keyed by R1 after its last passing check stays: with R1 back, the next
+# build compiles B again. Mutant: the checks do not measure the runtime again (the build succeeds).
+cd "$TEST"
+export LAKE_CACHE_DIR=$TEST/cache6
+LIBM=$(ldd "$(command -v lean)" | awk '/libm\.so\.6/ {print $3}')
+if [ -z "$LIBM" ] || [ ! -f "$LIBM" ]; then echo "FAILURE: UNKNOWN: lean loads no libm.so.6"; exit 1; fi
+RTL=$TEST/rtlib; mkdir -p "$RTL"; cp "$LIBM" "$RTL/libm.so.6"
+off=$(python3 -c 'import sys; b = open(sys.argv[1], "rb").read(); i = b.find(b".shstrtab\0"); print(i + 8 if i >= 0 else -1)' \
+  "$RTL/libm.so.6")
+if [ "$off" -lt 0 ]; then echo "FAILURE: UNKNOWN: no section-header string table in the copied libm"; exit 1; fi
+mktree w6
+cd w6
+rm -f "$GATES/rt" "$GATES/rt.waiting"
+setsid env LAKE_LEAN_ENV=LD_LIBRARY_PATH LD_LIBRARY_PATH="$RTL" LAKE_TEST_HOLD_AFTER="lake-test-hold-kill=$GATES/rt" \
+  "$LAKE" build Bc.B > "$TEST/rt.out" 2>&1 &
+pid=$!
+await_file "$GATES/rt.waiting" $pid
+mt=$(stat -c '%y' "$RTL/libm.so.6")
+printf '[' | dd of="$RTL/libm.so.6" bs=1 seek="$off" conv=notrunc status=none
+touch -d "$mt" "$RTL/libm.so.6"
+test_cmd_fails cmp -s "$LIBM" "$RTL/libm.so.6"
+touch "$GATES/rt"
+rc=0; wait $pid || rc=$?
+cat "$TEST/rt.out"
+test_exp "$rc" != 0
+match_text "the Lean runtime changed during the build" "$TEST/rt.out"
+cp "$LIBM" "$RTL/libm.so.6.new" && mv "$RTL/libm.so.6.new" "$RTL/libm.so.6"
+LAKE_LEAN_ENV=LD_LIBRARY_PATH LD_LIBRARY_PATH="$RTL" test_out "Built Bc.B" build Bc.B

@@ -192,6 +192,29 @@ public structure PendingPublication where
   abort : IO Unit := pure ()
 
 /--
+A Lean runtime that the build's keys bind (`Lake.localRuntimeDigest`): the `lean` and compile environment it was
+measured for, and the digest (hex) its first measurement in the build gave, `none` when it could not be measured.
+-/
+public structure RuntimePin where
+  lean : FilePath
+  env : Array (String × String)
+  digest? : Option String
+
+/--
+`lean --runtime-digest` run with `env` and nothing inherited: the runtime digest (hex), `none` when it cannot be
+measured: `lean` refuses to measure a runtime with a mapping that matches no file at its path (a deleted file or a
+`memfd`, src/runtime/runtime_digest.cpp `open_matched` and `lean_runtime_digest_startup`) and exits with an error.
+-/
+public def measureRuntime (lean : FilePath) (env : Array (String × String)) : BaseIO (Option String) := do
+  let out? ← (IO.Process.output {
+    cmd := lean.toString, args := #["--runtime-digest"], env := env.map (fun (n, v) => (n, some v))
+    inheritEnv := false}).toBaseIO
+  let .ok out := out? | return none
+  let d := out.stdout.trimAscii.copy
+  let hex (c : Char) := c.isDigit || ('a' ≤ c && c ≤ 'f')
+  if out.exitCode == 0 && d.length == 64 && d.all hex then return some d else return none
+
+/--
 What a build's decisions share (`Lake.Usage.decide`): the local store, which holds the build's memo; the control
 generation the build read (`Lake.Usage.Control`), or why it could not; the toolchain's admission when the build started,
 with what it pinned (`start`), and the directory its verification falls back to when the toolchain's own is not
@@ -225,6 +248,12 @@ public structure UsageContext where
   stopCheckpoints : IO.Ref Bool
   /-- The warnings of the checkpoints that the timer ran, which the build logs at its end (`Lake.settleBuild`). -/
   checkpointWarnings : Std.Mutex (Array String)
+  /--
+  The Lean runtimes the build's keys bind, by `lean` and compile environment (`Lake.localRuntimeDigest`): the first
+  measurement in the build is its pin. Every check of the build measures each again (`Lake.commitCheckpoint`): a
+  change fails the check, and the segment does not commit, as a toolchain replacement does (plan task 4.21).
+  -/
+  runtimes : Std.Mutex (Std.HashMap String RuntimePin)
 
 /-- The traces of the toolchain's files that its stamp (`BuildContext.leanTrace`) does not cover
 (`Lake.toolchainTraces`). -/
