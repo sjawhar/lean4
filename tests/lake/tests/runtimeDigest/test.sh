@@ -12,7 +12,12 @@
 #   bytes; B rebuilt with other bytes changes B's row only; a library A's initializer loads past any recorded load
 #   (`RUNTIME_TEST_LAZY`) is found by the end-of-compile sweep with its bytes, and one it loads and then removes
 #   (`RUNTIME_TEST_GONE`) is a `mapping` that matched no file, after which the sweep fails;
-# - a startup file whose stamp moves during the compile makes the sweep fail.
+# - a startup file whose stamp moves during the compile makes the sweep fail;
+# - a library the process mapped at startup, changed while the process is stopped before main (its status-change time
+#   then lies after the process started), leaves the process with no runtime digest, and `mappedCode` refuses it; the
+#   same stop with nothing changed measures both.
+# A file changed less than 2 s before a process started is not measured either, so the test waits 2.5 s after it changes
+# a library and before a process maps it.
 source ../common.sh
 
 TEST_DIR=$PWD
@@ -39,6 +44,7 @@ LIBM=$(ldd "$(lean --print-prefix)/bin/lean" | awk '$1 == "libm.so.6" {print $3}
 echo "libm: $LIBM"
 test_exp -f "$LIBM"
 cp "$LIBM" lib/libm.so.6
+sleep 2.5
 D2=$(LD_LIBRARY_PATH=$PWD/lib digest)
 echo "with the copy: $D2"
 test_exp "$D2" != "$D1"
@@ -77,10 +83,64 @@ printf '#eval show IO Unit from do\n  IO.println s!"MAPPED {((← IO.FS.readFile
 test_exp "$(LD_LIBRARY_PATH=$PWD/lib lean Maps.lean)" = "MAPPED true"
 test_exp "$(lean Maps.lean)" = "MAPPED false"
 python3 ../inplace.py lib/libm.so.6
+sleep 2.5
 D3=$(LD_LIBRARY_PATH=$PWD/lib digest)
 echo "after the change in place: $D3"
 test_exp "$D3" != "$D2"
 test_exp "$D3" != "$D1"
+
+# A library mapped at startup and changed while the process is stopped before main: `stop.so` stops it in its
+# constructor, after the loader mapped every file
+cat > stop.c <<'EOF'
+#include <signal.h>
+#include <stdlib.h>
+__attribute__((constructor)) static void stop_before_main(void) {
+  if (getenv("RUNTIME_TEST_STOP")) raise(SIGSTOP);
+}
+EOF
+printf 'int runtime_test_nop(void) { return 0; }\n' > nop.c
+mkdir -p pre
+cc -shared -fPIC -o pre/stop.so stop.c
+cc -shared -fPIC -o pre/libnop.so nop.c
+printf '#eval show IO Unit from do\n  match (← Lean.ModuleUsage.mappedCode) with\n  | .ok _ => IO.println "MAPPED ok"\n  | .error e => IO.println s!"MAPPED error: {e}"\n' \
+  > MappedCode.lean
+sed -i '1i import Lean.Util.RuntimeDigest' MappedCode.lean
+sleep 2.5
+PRE="$PWD/pre/stop.so $PWD/pre/libnop.so"
+# stopped CHANGE CMD...: runs CMD stopped before main, runs CHANGE while it is stopped, waits 3 s and continues it;
+# CMD's standard output and error go to stopped.out, its exit code to $stopped_rc
+stopped() {
+  local change=$1 pid st
+  shift
+  (exec env RUNTIME_TEST_STOP=1 LD_PRELOAD="$PRE" "$@") > stopped.out 2>&1 &
+  pid=$!
+  for _ in $(seq 400); do
+    st=$(awk '/^State:/{print $2}' "/proc/$pid/status" 2> /dev/null)
+    [ "$st" = T ] && break
+    sleep 0.05
+  done
+  test_exp "$st" = T
+  "$change"
+  sleep 3
+  kill -CONT "$pid"
+  stopped_rc=0
+  wait "$pid" || stopped_rc=$?
+  cat stopped.out
+}
+nothing() { :; }
+touch_nop() { touch pre/libnop.so; }
+stopped nothing lean --runtime-digest
+test_exp "$stopped_rc" = 0
+grep -qxE '[0-9a-f]{64}' stopped.out
+stopped touch_nop lean --runtime-digest
+test_exp "$stopped_rc" = 1
+match_text "libnop.so" stopped.out
+sleep 2.5
+stopped nothing lean MappedCode.lean
+match_text "MAPPED ok" stopped.out
+stopped touch_nop lean MappedCode.lean
+match_text "MAPPED error:" stopped.out
+match_text "libnop.so" stopped.out
 
 # A file of the startup digest whose stamp moves during the compile
 cat > Stamp.lean <<'EOF'
