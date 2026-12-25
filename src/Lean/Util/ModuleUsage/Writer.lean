@@ -738,12 +738,30 @@ private def ownEntriesByExport (x : PersistentEnvExtension EnvExtensionEntry Env
 private def ownEntriesDigest? (group : Array EnvExtensionEntry) : Option Digest :=
   if group.isEmpty then none else some (entryDigest (keyedEntriesValue group))
 
+/-- What `localPart` reads of the final environment, which `traceOf` reads once for the whole command table: the
+module's own digests and exact rows in the view a `publicConst` read sees (the exported ones of a `module` file) and in
+the view every other selector sees, and its provides. -/
+private structure OwnFinal where
+  digestsPublic? : Option (Array (Name × Digest))
+  digests? : Option (Array (Name × Digest))
+  theoremsPublic : Array (Name × Digest)
+  theorems : Array (Name × Digest)
+  provides? : Option (Array Name × Array Name)
+
+/-- Whether `q` can have a local part (`localPart`) in a module whose final environment is `final`: a `const` or
+`resolve` question about a name that an import provides, and every kind `localPart` does not compute, never does. -/
+private def mayHaveLocalPart (final : Environment) (q : Question) : Bool :=
+  match q.kind with
+  | .const | .resolve => (final.getModuleIdxFor? (q.names[0]?.getD .anonymous)).isNone
+  | .ns | .entry => true
+  | _ => false
+
 /-- The local part (C1 R4) of `q`'s answer for a command that started from `env`, in the current module's own data;
 `none` where it is absent or not computed. Computed over the commands before that one (R4): constants that `env` holds
 (their digests and providers, which the final environment holds once a constant exists, as its type and value do:
-the module's digests and provides are stored only at its end, `setLocalDigests`, so they are read from `final`),
-namespaces and declaration entries. A constant a later command adds (a derived constant realized after the command,
-e.g. an equation lemma of an earlier definition) has no local part for it.
+the module's digests and provides are stored only at its end, `setLocalDigests`, so they are read from `final`,
+as `own` holds them), namespaces and declaration entries. A constant a later command adds (a derived
+constant realized after the command, e.g. an equation lemma of an earlier definition) has no local part for it.
 
 A declaration entry's local part is the key's entries read from the command's own extension state by the
 registration's keyed reader (`ownEntriesByKey?`): one lookup, however many entries the module holds, also when every
@@ -753,31 +771,24 @@ once per extension state: commands whose environments hold the same state object
 and a command that changed the state regroups once. This takes an extension's private-level export to be a function
 of its state, as every exporter in Lean's tree makes it (`«private» := all`; only the exported and server levels
 consult the environment). -/
-private def localPart (final env : Environment) (q : Question)
+private def localPart (final env : Environment) (own : OwnFinal) (q : Question)
     (index : IO.Ref (Std.HashMap Name OwnEntryIndex)) (exts : NameMap ExtInfo) :
     BaseIO (Option Digest) := do
   let n := q.names[0]?.getD .anonymous
-  let st := ext.getStateRaw (asyncMode := .mainOnly) final
-  let ownDigests? : Option (Array (Name × Digest)) :=
-    if q.selector == .publicConst && final.header.isModule then st.localExported?.map (·.1)
-    else st.localDigests?.map (·.1)
-  let theorems : Array (Name × Digest) :=
-    match extDigestsExt.getStateRaw final with
-    | some (r, rE?) => if q.selector == .publicConst && final.header.isModule then (rE?.getD {}).ownTheorems
-      else r.ownTheorems
-    | none => #[]
+  let pub := q.selector == .publicConst
   let findRow (rows : Array (Name × Digest)) (x : Name) := (rows.binSearch (x, default) nameDigestLt).map (·.2)
   match q.kind with
   | .const | .resolve =>
     if (final.getModuleHandleFor? n).isSome then return none
     -- the constant itself, not only its owner, must exist when the command starts
     unless env.checked.get.constants.contains n do return none
-    let some own := ownDigests? | return none
+    let some ownDigests := if pub then own.digestsPublic? else own.digests? | return none
     if q.kind == .resolve then
-      let some (kernel, extra) := providesExt.getStateRaw final |>.map (·.1) | return none
+      let some (kernel, extra) := own.provides? | return none
       let kinds := kindsIn kernel extra n
       return if kinds == 0 then none else some (Answer.resolve final.mainModule kinds)
-    let some (sem, ex) := constItem (findRow own) (findRow theorems) n | return none
+    let theorems := if pub then own.theoremsPublic else own.theorems
+    let some (sem, ex) := constItem (findRow ownDigests) (findRow theorems) n | return none
     return some (match q.field with | .semantic | .value => sem | .exact => ex | _ => .absent)
   | .ns =>
     return if (namespacesExt.getStateRaw env).map₂.contains n then some (Answer.nsItem true) else none
@@ -960,7 +971,19 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     for a in as do
       if a == 0 || (a ≥ 2 && a - 2 ≥ commandCount) then unattributedAt := unattributedAt.set! k true
       if a ≥ 2 && a.toNat < slots then byCommand := byCommand.modify a.toNat (·.push k)
-  -- per command, the questions it asked and their local parts
+  -- per command, the questions it asked and their local parts: the final environment read once, and only the questions
+  -- that can have one asked for it
+  let ownFinal : OwnFinal :=
+    let st := ext.getStateRaw (asyncMode := .mainOnly) env
+    let reads? := extDigestsExt.getStateRaw env
+    { digestsPublic? := if env.header.isModule then st.localExported?.map (·.1) else st.localDigests?.map (·.1)
+      digests? := st.localDigests?.map (·.1)
+      theoremsPublic := match reads? with
+        | some (r, rE?) => if env.header.isModule then (rE?.getD {}).ownTheorems else r.ownTheorems
+        | none => #[]
+      theorems := match reads? with | some (r, _) => r.ownTheorems | none => #[]
+      provides? := providesExt.getStateRaw env |>.map (·.1) }
+  let mayLocal := questions.map (mayHaveLocalPart env)
   let ownEntries ← IO.mkRef {}
   let mut commands := #[]
   for cmd in cmds do
@@ -968,7 +991,8 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     let mut locals : Array (Nat × Digest) := #[]
     if let some cmdEnv := inputs.cmdEnvs[cmd.idx]? then
       for i in qs do
-        if let some d ← localPart env cmdEnv questions[i]! ownEntries exts then
+        unless mayLocal[i]! do continue
+        if let some d ← localPart env cmdEnv ownFinal questions[i]! ownEntries exts then
           if d != .absent then locals := locals.push (i, d)
     commands := commands.push { cmd with questions := qs, localAnswers := locals }
   let unattributed := (Array.range order.size).filter (unattributedAt[·]!)
