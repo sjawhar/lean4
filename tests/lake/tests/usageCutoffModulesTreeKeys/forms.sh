@@ -61,8 +61,9 @@ tk_inst_nocode_other_c_check() { tk_reason; tk_keep && rd_message 2; }
 # `.olean`, the exported part, which keeps its bytes, while Z's `.ir` changes; Z gains no declaration and no entry. Z
 # is written as a `module` file, which modulize.py leaves as it is (it would expose `zc`). B, whose `simp` neither
 # retrieves nor runs `zc`, asks no question that `zc`'s code answers, so it is kept in each form (LINUX-4034 compiled
-# it for its key's pin of Z's IR); on the base, which reads the simp set whole, it compiles. The check compares Z's
-# outputs with those of state 0, so that the case fails if the edit ever reaches Z's `.olean`.
+# it for its key's pin of Z's IR), on the base too, whose `whole` question of the simp set holds since Z's entries do
+# not change. The check compares Z's outputs with those of state 0, so that the case fails if the edit ever reaches Z's
+# `.olean`.
 tk_code_only_z() { printf 'module\npublic import T.A\npublic def zc (n : Nat) : Nat := n + %s\n' "$1" > T/Z.lean; }
 tk_code_only_s0() { rd_package; tk_a; tk_code_only_z 1; tk_b simp 'myF (myG 3) = 3'; }
 tk_code_only_s1() {
@@ -71,7 +72,7 @@ tk_code_only_s1() {
   tk_code_only_z 2
 }
 tk_code_only_c_check() {
-  tk_reason; tk_keep && rd_message 1 && md_same_olean Z &&
+  tk_reason; rd_kept && rd_message 1 && md_same_olean Z &&
     [ -f "../${PWD##*/}.Z.ir0" ] && ! cmp -s .lake/build/lib/lean/T/Z.ir "../${PWD##*/}.Z.ir0"
 }
 
