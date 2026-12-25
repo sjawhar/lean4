@@ -150,6 +150,7 @@ def readShapes : UInt8 → Array (QKind × Field)
   | 16 => #[(.toolchainInfo, .none)]
   | 17 => #[(.modulesUnder, .anyRuntimeIR)]
   | 23 => #[(.modules, .importAll)]
+  | 43 => #[(.module, .isModule)]
   | _ => #[]
 
 /-- The precision class (C1, PC10, PC11) of every call site of the recorder whose reads have kind `k`
@@ -159,8 +160,8 @@ classes call different recorders, so that each read carries its site's class: th
 def classOfRead : UInt8 → Option PrecisionClass
   -- by-name reads of one constant's whole `ConstantInfo` (`find?`, `findEntryCached?`, the compiler's IR, LCNF and meta
   -- reads, `moduleDeclares`), lookups of a name's provider, keyed entries, a module's entries (through its IR array:
-  -- 30), scopes and the closure's single facts
-  | 1 | 2 | 3 | 4 | 5 | 12 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 30 => some .exact
+  -- 30), scopes and the closure's single facts (a direct import's header kind: 43)
+  | 1 | 2 | 3 | 4 | 5 | 12 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 30 | 43 => some .exact
   -- an extension's whole state (`getState`, `modifyState`, import callbacks, `ModuleData.entries`; through its IR
   -- arrays: 31), every module's header and kernel data, the whole name-to-module map, the module lists
   | 6 | 8 | 10 | 11 | 13 | 23 | 31 => some .wholeRead

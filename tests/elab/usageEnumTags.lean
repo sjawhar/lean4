@@ -20,7 +20,7 @@ def allQKinds : Array ModuleUsage.QKind := #[.const, .resolve, .ns, .entry, .sco
   .code, .spec, .whole, .allConsts, .allResolved, .tables, .inits, .extra, .closureLoads, .module, .modules, .moduleIdx,
   .moduleOrder, .toolchainInfo, .modulesUnder]
 def allFields : Array ModuleUsage.Field := #[.none, .semantic, .exact, .value, .sig, .anyRuntimeIR, .list, .importAll,
-  .decl]
+  .decl, .isModule]
 def allSelectors : Array ModuleUsage.Selector := #[.closure, .publicConst, .privateConst, .provider, .loaded, .ir]
 def allViews : Array ModuleUsage.View := #[.plain, .exported, .private, .ir]
 def allVisibilities : Array ModuleUsage.NsVisibility := #[.private, .public]

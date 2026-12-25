@@ -3419,7 +3419,7 @@ partial def importModulesCore
   -- `checkImportConflicts` counts a plain one as having imported everything privately (`privGlobal`)
   for i in imports do
     if let some mod := (← get).moduleNameMap[i.module]?.bind (·.mainModule?) then
-      -- usage selector: closure
+      -- usage selector: closure; class: exact
       let isModule := noteModuleHeaderKind i.module mod.isModule
       if !isModule && globalLevel < .private then
         throw <| IO.userError s!"cannot import non-`module` {i.module} from `module`"
