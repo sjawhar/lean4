@@ -1144,6 +1144,24 @@ seal_breach_twin_s0() {
 seal_breach_twin_s1() { seal_breach_s1; }
 seal_breach_twin_check() { uf_keep_bc; }
 
+# A private helper of the header's module list run by name (`evalConst` of `EnvironmentHeader.moduleIdxsRaw`, which
+# records nothing): `seal_evalraw`'s B prints the closure's size, so after an unrelated module joins, a clean B prints
+# one more. The helper is a member of the sealed set, so B's own compile reads past the seal: B compiles
+# (`uncacheable:sealed`). Twin: B prints a value of its own and reads no module list: kept.
+seal_evalraw_b=$'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do
+  let n := Lean.Name.mkNum `_private.Lean.Environment 0 ++ `Lean.EnvironmentHeader.moduleIdxsRaw
+  let f ← unsafe Lean.evalConst (Lean.EnvironmentHeader → Array Lean.ModuleIdx) n (checkMeta := false)
+  Lean.logInfo m!"mods: {(f (← Lean.getEnv).header).size}"'
+seal_evalraw_s0() { jr_files "$seal_evalraw_b"; }
+seal_evalraw_s1() { jr_join 'namespace JNew' 'def jUnrelated : Nat := 7' 'end JNew'; }
+seal_evalraw_check() { uf_expect T.B compile uncacheable:sealed; }
+seal_evalraw_obs=T.B
+seal_evalraw_twin_s0() {
+  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"b0: {b0}"'
+}
+seal_evalraw_twin_s1() { seal_evalraw_s1; }
+seal_evalraw_twin_check() { uf_expect T.B keep; }
+
 # A truncated trace in the local store (bytes cut, name not recomputed): B's trace, so B compiles with
 # `store-unreadable` after J joins. Twin: A's trace, which no decision of this build reads.
 st_trunc_s0() { jr_files "$jr_b_plain"; }
@@ -1304,4 +1322,4 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
-  ia_attr_join ia_attr_join_twin vw_meta_whole"
+  ia_attr_join ia_attr_join_twin vw_meta_whole seal_evalraw seal_evalraw_twin"
