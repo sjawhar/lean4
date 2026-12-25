@@ -342,7 +342,7 @@ instance : Inhabited (ImportedNode α) := ⟨.merged .anonymous none #[] .empty�
 Merged view of the per-module constant prefix trees of all imported modules. For each name, the
 view also stores the index of the first module declaring it. Its nodes and every function reading
 that index are private, so that code outside the environment learns the module of an imported name
-only through `Kernel.Environment.getModuleIdxFor?`; the root is sealed (`SealedData`), so that `cases` on a view
+only through `Kernel.Environment.getModuleHandleFor?`; the root is sealed (`SealedData`), so that `cases` on a view
 does not reveal its nodes either. A view is represented by its root node at runtime, as the structure has a single
 field and `SealedData` is a cast; `src/library/const_cache.cpp` relies on that.
 -/
@@ -535,7 +535,7 @@ partial def findModIdxBelowAux (bound : Nat) : ImportedNode α → Array Name �
 /--
 The index of the first module that has `n` as a constant or as an extra constant, given the
 constants view's entry for `n` and the view of the extra constants. This is the index stock Lean's
-`const2ModIdx` gives: it inserts each module's constants and then its extra constants, in module
+`const2ModHandle` gives: it inserts each module's constants and then its extra constants, in module
 order, and keeps the first insertion of each name. `modIdxCached?` computes it natively; this is the
 reference its tests compare with.
 -/
@@ -806,7 +806,7 @@ partial def foldlEntriesMAux [Monad m] (t : ImportedNode α) (f : σ → Name �
 `foldlEntriesM` without its record of an all-at-once read (`noteFoundAll`).
 
 A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
-readers, which `import all` this file, may call it: `Environment.mkConst2ModIdx`, whose result `const2ModIdx` records
+readers, which `import all` this file, may call it: `Environment.mkConst2ModIdx`, whose result `const2ModHandle` records
 as a read of every name's module (`noteAllResolved`).
 -/
 def foldlEntriesMRaw [Monad m] (t : ImportedConsts α) (f : σ → Name → α × Nat → m σ)
@@ -970,9 +970,9 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Environment, `Lean.EnvExtension.registerUsageDescriptorNative),
   (`Lean.Environment, `Lean.registerUsageExtensionNative),
   (`Lean.Environment, `Lean.Environment.ConstPromiseVal.exts),
-  (`Lean.Environment, `Lean.Environment.const2ModIdxCacheRef),
-  (`Lean.Environment, `Lean.Environment.const2ModIdxMemo),
-  (`Lean.Environment, `Lean.Environment.const2ModIdxMemoUnsafe),
+  (`Lean.Environment, `Lean.Environment.const2ModHandleCacheRef),
+  (`Lean.Environment, `Lean.Environment.const2ModHandleMemo),
+  (`Lean.Environment, `Lean.Environment.const2ModHandleMemoUnsafe),
   (`Lean.Environment, `Lean.Environment.forceLazyImportedViews.unsafe_impl_2),
   (`Lean.Environment, `Lean.Environment.getImportedKernelDuplicatesRaw),
   (`Lean.Environment, `Lean.Environment.getImportedKernelDuplicatesRaw.unsafe_1),
@@ -996,7 +996,7 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Environment, `Lean.EnvironmentHeader.modulesRaw),
   (`Lean.Environment, `Lean.Kernel.Environment.extensions),
   (`Lean.Environment, `Lean.Kernel.Environment.irBaseExts),
-  (`Lean.Environment, `Lean.ModuleIdx.idx),
+  (`Lean.Environment, `Lean.ModuleHandle.idx),
   (`Lean.Environment, `Lean.ModuleData.entriesRaw),
   (`Lean.Environment, `Lean.PersistentEnvExtension.exportedEntriesRaw),
   (`Lean.Environment, `Lean.PersistentEnvExtension.getModuleEntriesRaw),
@@ -1227,12 +1227,12 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Environment_0__Lean_EnvironmentHeader_modulesRaw___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_ConstPromiseVal_exts",
   "l___private_Lean_Environment_0__Lean_Environment_ConstPromiseVal_exts___boxed",
-  "l___private_Lean_Environment_0__Lean_Environment_const2ModIdxCacheRef",
-  "l___private_Lean_Environment_0__Lean_Environment_const2ModIdxCacheRef___boxed",
-  "l___private_Lean_Environment_0__Lean_Environment_const2ModIdxMemo",
-  "l___private_Lean_Environment_0__Lean_Environment_const2ModIdxMemoUnsafe",
-  "l___private_Lean_Environment_0__Lean_Environment_const2ModIdxMemoUnsafe___boxed",
-  "l___private_Lean_Environment_0__Lean_Environment_const2ModIdxMemo___boxed",
+  "l___private_Lean_Environment_0__Lean_Environment_const2ModHandleCacheRef",
+  "l___private_Lean_Environment_0__Lean_Environment_const2ModHandleCacheRef___boxed",
+  "l___private_Lean_Environment_0__Lean_Environment_const2ModHandleMemo",
+  "l___private_Lean_Environment_0__Lean_Environment_const2ModHandleMemoUnsafe",
+  "l___private_Lean_Environment_0__Lean_Environment_const2ModHandleMemoUnsafe___boxed",
+  "l___private_Lean_Environment_0__Lean_Environment_const2ModHandleMemo___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_forceLazyImportedViews_unsafe__impl__2",
   "l___private_Lean_Environment_0__Lean_Environment_forceLazyImportedViews_unsafe__impl__2___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_getImportedKernelDuplicatesRaw",
@@ -1257,8 +1257,8 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Environment_0__Lean_Kernel_Environment_extensions___boxed",
   "l___private_Lean_Environment_0__Lean_Kernel_Environment_irBaseExts",
   "l___private_Lean_Environment_0__Lean_Kernel_Environment_irBaseExts___boxed",
-  "l___private_Lean_Environment_0__Lean_ModuleIdx_idx",
-  "l___private_Lean_Environment_0__Lean_ModuleIdx_idx___boxed",
+  "l___private_Lean_Environment_0__Lean_ModuleHandle_idx",
+  "l___private_Lean_Environment_0__Lean_ModuleHandle_idx___boxed",
   "l___private_Lean_Environment_0__Lean_ModuleData_entriesRaw",
   "l___private_Lean_Environment_0__Lean_ModuleData_entriesRaw___boxed",
   "l___private_Lean_Environment_0__Lean_PersistentEnvExtension_exportedEntriesRaw",

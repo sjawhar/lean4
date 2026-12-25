@@ -158,7 +158,7 @@ def declareBuiltin (forDecl : Name) (value : Expr) : CoreM Unit :=
     IO.ofExcept (setBuiltinInitAttr (← getEnv) name) >>= setEnv
 
 private unsafe def runInitAttrForMod
-    (env : Environment) (opts : Options) (mod : EffectiveImport) (modIdx : ModuleIdx) : IO Unit := do
+    (env : Environment) (opts : Options) (mod : EffectiveImport) (modIdx : ModuleHandle) : IO Unit := do
   let initRuntime := Elab.inServer.get opts || mod.irPhases != .runtime
 
   -- any native Lean code reachable by the interpreter (i.e. from shared

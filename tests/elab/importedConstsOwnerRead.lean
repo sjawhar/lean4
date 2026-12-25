@@ -3,14 +3,14 @@ import Lean
 /-!
 The imported-constants views store, for each name, the index of the first module declaring it in
 opaque storage. Code outside the environment learns the module of an imported name only through
-`getModuleIdxFor?`, so that whatever that function records or checks about such reads sees all of
+`getModuleHandleFor?`, so that whatever that function records or checks about such reads sees all of
 them. The views still answer value lookups, folds and module-index-free constructions.
 These regression tests for LINUX-2693 assert rejection of unsupported reads, not diagnostic wording.
 -/
 
 open Lean
 
-def nameOf (idx? : Option ModuleIdx) : Option Name :=
+def nameOf (idx? : Option ModuleHandle) : Option Name :=
   idx?.map (·.module)
 
 /-! The supported read and the value-only API. -/
@@ -19,8 +19,8 @@ def nameOf (idx? : Option ModuleIdx) : Option Name :=
 #guard_msgs in
 #eval show CoreM _ from do
   let env ← getEnv
-  return (nameOf (env.getModuleIdxFor? ``Nat.add),
-    nameOf (env.toKernelEnv.getModuleIdxFor? ``Nat.add))
+  return (nameOf (env.getModuleHandleFor? ``Nat.add),
+    nameOf (env.toKernelEnv.getModuleHandleFor? ``Nat.add))
 
 /-- info: (true, true, true, true) -/
 #guard_msgs in

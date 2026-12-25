@@ -78,7 +78,7 @@ last entry for a key is the one the cache keeps. Private (this file's default), 
 the cache without `findSpecCache?` recording the lookup; the usage data (`Lean.ModuleUsage`) reads it through the
 export. -/
 @[export lean_spec_cache_entries]
-def specCacheEntries (env : Environment) (i? : Option ModuleIdx) : Array (Expr × Name) :=
+def specCacheEntries (env : Environment) (i? : Option ModuleHandle) : Array (Expr × Name) :=
   match i? with
   | some i => (specCacheExt.getModuleEntriesRaw env i).map fun e => (e.key, e.declName)
   | none => (specCacheExt.getEntries env).toArray.reverse.map fun e => (e.key, e.declName)

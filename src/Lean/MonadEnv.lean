@@ -191,7 +191,7 @@ unsafe def evalConstCheck [Monad m] [MonadEnv m] [MonadError m] [MonadOptions m]
 
 def findModuleOf? [Monad m] [MonadEnv m] [MonadError m] (declName : Name) : m (Option Name) := do
   discard <| getConstInfo declName -- ensure declaration exists
-  match (← getEnv).getModuleIdxFor? declName with
+  match (← getEnv).getModuleHandleFor? declName with
   | none        => return none
   | some modIdx => return some modIdx.module
 

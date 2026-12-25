@@ -84,9 +84,9 @@ extern "C" LEAN_EXPORT uint32 lean_internal_get_believer_trust_level(obj_arg) {
 LEAN_THREAD_PTR(lean_object, g_module_idxs_names);
 LEAN_THREAD_PTR(lean_object, g_module_idxs);
 
-/* EnvironmentHeader.moduleIdxsOf (names : @& Array Name) : Array ModuleIdx
+/* EnvironmentHeader.moduleIdxsOf (names : @& Array Name) : Array ModuleHandle
 
-   The handles `⟨i, names[i]⟩` (`ModuleIdx`: constructor 0, fields `idx : Nat` and `module : Name`), built once per
+   The handles `⟨i, names[i]⟩` (`ModuleHandle`: constructor 0, fields `idx : Nat` and `module : Name`), built once per
    names array and thread. The handles' allocation counts no heartbeats: whether a call builds them depends on what the
    thread ran before, so counting it would make a command's heartbeats depend on scheduling. */
 extern "C" LEAN_EXPORT lean_object * lean_environment_module_idxs(b_obj_arg names) {

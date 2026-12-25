@@ -168,7 +168,7 @@ def getTheorems (prefixes? : Option (Array Name)) (inModule : Bool) : CoreM (Lis
     if skipSuffixes.any fun suff => nameEndsWithSuffix declName suff then return none
     let some prefixes := prefixes? | return some declName
     if inModule then
-      let some modIdx := env.getModuleIdxFor? declName | return none
+      let some modIdx := env.getModuleHandleFor? declName | return none
       if prefixes.any fun pre => pre.isPrefixOf modIdx.module then
         return some declName
       else

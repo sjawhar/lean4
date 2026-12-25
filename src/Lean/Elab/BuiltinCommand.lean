@@ -541,7 +541,7 @@ open Lean.Parser.Command.InternalSyntax in
   match stx with
   | `($doc:docComment add_decl_doc $id) =>
     let declName ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo id
-    unless ((← getEnv).getModuleIdxFor? declName).isNone do
+    unless ((← getEnv).getModuleHandleFor? declName).isNone do
       throwError "invalid 'add_decl_doc', declaration is in an imported module"
     throwIfHasDocString declName
     if let .none ← findDeclarationRangesCore? declName then

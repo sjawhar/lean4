@@ -173,7 +173,7 @@ initialize registerBuiltinAttribute {
     | _ => throwError "unexpected my_dup attribute"
 }
 def dupValue? (env : Environment) (n : Name) (last : Bool) : Option Nat := do
-  let i ← env.getModuleIdxFor? n
+  let i ← env.getModuleHandleFor? n
   let entries := myDup.findModuleEntries env i n Prod.fst
   let entry ← if last then entries.back? else entries[0]?
   return entry.2
@@ -398,8 +398,8 @@ import T.B
 open Lean
 run_cmd do
   let env ← getEnv
-  let some a := env.getModuleIdx? `T.A | throwError "missing T.A"
-  let some b := env.getModuleIdx? `T.B | throwError "missing T.B"
+  let some a := env.getModuleHandle? `T.A | throwError "missing T.A"
+  let some b := env.getModuleHandle? `T.B | throwError "missing T.B"
   logInfo m!"automatic exports: A={repr (sharedState.getModuleEntries env a)}, B={repr (sharedState.getModuleEntries env b)}"
 EOF
   printf 'import T.C\n' > T.lean
@@ -536,7 +536,7 @@ import T.A
 open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
-  let some i := env.getModuleIdx? `T.A | throwError "missing T.A"
+  let some i := env.getModuleHandle? `T.A | throwError "missing T.A"
   logInfo m!"entries: {repr (myExt.getModuleEntries env i)}"
 EOF
 }
@@ -655,7 +655,7 @@ import T.A
 open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
-  let some i := env.getModuleIdx? `T.A | throwError "missing T.A"
+  let some i := env.getModuleHandle? `T.A | throwError "missing T.A"
   let entries := Meta.Match.Extension.extension.getModuleEntries env i
   logInfo m!"matchers: {entries.size}: {entries.map (·.name)}"
 EOF
@@ -876,7 +876,7 @@ import T.A
 open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
-  let some i := env.getModuleIdx? `T.A | throwError "missing T.A"
+  let some i := env.getModuleHandle? `T.A | throwError "missing T.A"
   let names := env.header.moduleData[i.toNat]!.constNames
   logInfo m!"names: {names.size}: {names}"
 EOF
@@ -906,7 +906,7 @@ import T.A
 open Lean
 unsafe def showModuleEntries : CoreM Unit := do
   let env ← getEnv
-  let some i := env.getModuleIdx? `T.A | throwError "missing T.A"
+  let some i := env.getModuleHandle? `T.A | throwError "missing T.A"
   let some (_, entries) := env.header.moduleData[i.toNat]!.entries.find? (·.1 == myMap.name)
     | throwError "missing myMap entries"
   let entries : Array (Name × Nat) := entries.map (unsafeCast ·)
@@ -943,7 +943,7 @@ import T.B
 open Lean
 run_cmd do
   let env ← getEnv
-  let some b := env.getModuleIdx? `T.B | throwError "missing T.B"
+  let some b := env.getModuleHandle? `T.B | throwError "missing T.B"
   let #[value] := delayed.getModuleEntries env b | throwError "expected B's single thunk"
   logInfo m!"serialized thunk: {value.get}"
 EOF
@@ -1413,7 +1413,7 @@ import T.A
 open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
-  let some idx := env.getModuleIdx? `T.A | throwError "missing T.A"
+  let some idx := env.getModuleHandle? `T.A | throwError "missing T.A"
   logInfo m!"initializer: {(getRegularInitAttrModIdxs env).contains idx.toNat}"
 EOF
 }
@@ -1490,7 +1490,7 @@ import T.A
 open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
-  let some idx := env.getModuleIdx? `T.A | throwError "missing T.A"
+  let some idx := env.getModuleHandle? `T.A | throwError "missing T.A"
   logInfo m!"imports: {env.header.moduleData[idx.toNat]!.imports.size}"
 EOF
 }
@@ -1860,7 +1860,7 @@ import T.A
 open Lean
 run_cmd do
   let env ← getEnv
-  let some i := env.getModuleIdx? `T.A | throwError "no T.A"
+  let some i := env.getModuleHandle? `T.A | throwError "no T.A"
   unless (nsEntries.findModuleEntries env i `Foo Prod.fst).map (·.2) == #[11] do throwError "entries changed"
 EOF
 }
@@ -1917,7 +1917,7 @@ rf_spec_files() {
   rf_spec_a 1 ''
   {
     printf 'import T.A\nopen Lean\nrun_cmd do\n  let env ← getEnv\n'
-    printf '  let some i := env.getModuleIdx? `T.A | throwError "no T.A"\n'
+    printf '  let some i := env.getModuleHandle? `T.A | throwError "no T.A"\n'
     printf '  let isSpec (n : Name) := (privateToUserName? n).getD n == `Lean.Compiler.LCNF.Specialize.specCacheExt\n'
     printf '%s\n' "$1"
   } > T/B.lean
@@ -1954,7 +1954,7 @@ import T.A
 open Lean
 run_cmd do
   let env ← getEnv
-  let some i := env.getModuleIdx? \`T.A | throwError "no T.A"
+  let some i := env.getModuleHandle? \`T.A | throwError "no T.A"
   let some e := (← persistentEnvExtensionsRef.get).find? (fun e => (privateToUserName? e.name).getD e.name == \`$1)
     | throwError "no table"
   let n := (e.getModuleEntries env i).size

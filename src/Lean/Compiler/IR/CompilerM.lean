@@ -150,7 +150,7 @@ def findEnvDecl (env : Environment) (declName : Name) : Option Decl :=
 private def findInterpDecl (env : Environment) (declName : Name) : Option Decl :=
   -- This function is never used in `leanir`, so no need for `findExtEntryByName?`
   -- usage selector: provider; class: exact
-  match noteFoundProvider declName (env.getModuleIdxFor? declName) with
+  match noteFoundProvider declName (env.getModuleHandleFor? declName) with
   | some modIdx =>
     -- `meta import/import all` and additional server-mode IR
     findAtSorted? (declMapExt.getModuleIREntriesRaw env modIdx) declName <|>
@@ -169,7 +169,7 @@ private def findInterpDeclBoxed (env : Environment) (declName : Name) : Option D
   -- environment extension state even if in this situation we definitely know that `declName'` is
   -- not a local declaration.
   -- usage selector: provider; class: exact
-  match noteFoundProvider boxed (env.getModuleIdxFor? declName) with
+  match noteFoundProvider boxed (env.getModuleHandleFor? declName) with
   | some modIdx =>
     findAtSorted? (declMapExt.getModuleIREntriesRaw env modIdx) boxed <|>
     findAtSorted? (declMapExt.getModuleEntriesRaw env modIdx) boxed
@@ -177,7 +177,7 @@ private def findInterpDeclBoxed (env : Environment) (declName : Name) : Option D
 
 @[export lean_has_compile_error]
 private def hasCompileError (env : Environment) (constName : Name) : Bool :=
-  match env.getModuleIdxFor? constName with
+  match env.getModuleHandleFor? constName with
   | some _ => false  -- Compile errors in imports would have stopped the build before this point
   -- TODO: do we need to store failures as a separate state? Not if we make sure to only ever
   -- evaluate constants previously called `compileDecl` on.
@@ -230,7 +230,7 @@ def getSorryDep (env : Environment) (declName : Name) : Option Name :=
   | some (.fdecl (info := { sorryDep? := dep?, .. }) ..) => dep?
   | _ => none
 
-/-- Returns additional names that compiler env exts may want to call `getModuleIdxFor?` on. -/
+/-- Returns additional names that compiler env exts may want to call `getModuleHandleFor?` on. -/
 @[export lean_get_ir_extra_const_names]
 private def getIRExtraConstNames (env : Environment) (level : OLeanLevel) (includeDecls := false) : Array Name :=
   let env := env.setExporting (level == .exported)

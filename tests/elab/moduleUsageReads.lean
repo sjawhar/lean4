@@ -357,7 +357,7 @@ def noCoarse (r : Rec) : IO Unit := do
 
   let headers ← compile dir "B" <| importer r##"run_cmd do
   let env ← getEnv
-  let some i := env.getModuleIdx? `A | throwError "missing A module"
+  let some i := env.getModuleHandle? `A | throwError "missing A module"
   let data := env.header.moduleData[i.toNat]!
   unless data.constNames.contains `f do throwError "missing f in A's header"
 "##
@@ -401,7 +401,7 @@ def noCoarse (r : Rec) : IO Unit := do
   -- K5: loaded module entries ask `modEntries` of the provider.
   let byModule ← compile dir "B" <| importer r##"run_cmd do
   let env ← getEnv
-  let some i := env.getModuleIdx? `A | throwError "missing A module"
+  let some i := env.getModuleHandle? `A | throwError "missing A module"
   unless stateExt.getModuleEntries env i == #[11] do throwError "wrong module entries"
   let matchers := Meta.Match.Extension.extension.getModuleEntries env i
   unless matchers.any (·.name == `matcher.match_1) do
@@ -475,7 +475,7 @@ run_cmd do
     unless r.asks .whole #[ext] do unrecorded := unrecorded.push s!"K6 {label} callback input: no whole question"
     let _ ← compile dir "C" s!"import B\nopen Lean\nrun_cmd do
   let env ← getEnv
-  let some i := env.getModuleIdx? `B | throwError \"missing B module\"
+  let some i := env.getModuleHandle? `B | throwError \"missing B module\"
   unless {exported} do
     throwError \"wrong callback result exported by B\"
 "
@@ -502,7 +502,7 @@ run_cmd do
 open Lean
 run_cmd do
   let env ← getEnv
-  let some b := env.getModuleIdx? `B | throwError "missing B module"
+  let some b := env.getModuleHandle? `B | throwError "missing B module"
   unless callbackExt.getModuleEntries env b == #[13] do
     throwError "wrong automatic summary owned by B"
 "##
@@ -522,7 +522,7 @@ run_cmd do
 open Lean
 run_cmd do
   let env ← getEnv
-  let some b := env.getModuleIdx? `B | throwError "missing B module"
+  let some b := env.getModuleHandle? `B | throwError "missing B module"
   let #[value] := delayedExt.getModuleEntries env b | throwError "expected B's single thunk"
   unless value.get == 19 do throwError "wrong deserialized thunk value"
 "##
@@ -545,7 +545,7 @@ run_cmd Elab.Command.liftTermElabM do
   -- A's entry is deserialized data, not a call to a definition that recreates it in B.
   let withReference ← compile dir "B" <| importer r##"run_cmd do
   let env ← getEnv
-  let some i := env.getModuleIdx? `A | throwError "missing A module"
+  let some i := env.getModuleHandle? `A | throwError "missing A module"
   let #[p] := payloadExt.getModuleEntries env i | throwError "wrong payload count"
   let independent ← makePayload
   unless p.string == independent.string && p.name == independent.name &&
@@ -573,7 +573,7 @@ run_cmd Elab.Command.liftTermElabM do
       "run_cmd do\n  unless (payloadExt.getState (← getEnv)).size == 1 do throwError \"wrong payload state\"\n",
       "run_cmd do\n  let state := payloadExt.toEnvExtension.getState (← getEnv)\n  unless state.importedEntriesRaw.any (fun es => !es.isEmpty) do throwError \"missing wrapper entries\"\n",
       "run_cmd modifyEnv fun env => refScopeExt.activateScoped env `ReferenceScope\n",
-      "run_cmd do\n  let env ← getEnv\n  let some i := env.getModuleIdx? `A | throwError \"missing A\"\n  unless !env.header.moduleData[i.toNat]!.entries.isEmpty do throwError \"missing module entries\"\n"] do
+      "run_cmd do\n  let env ← getEnv\n  let some i := env.getModuleHandle? `A | throwError \"missing A\"\n  unless !env.header.moduleData[i.toNat]!.entries.isEmpty do throwError \"missing module entries\"\n"] do
     let r ← compile dir "B" <| importer body
     require r.unvouched "selected reference-bearing observation gives an unvouched answer"
   let plain ← compile dir "B" <| importer

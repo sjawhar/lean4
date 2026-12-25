@@ -9,19 +9,19 @@ open Lean ModuleUsage
 
 def mainSrc : String := "import Lean
 open Lean
-#eval show CoreM Unit from do logInfo m!\"idx {((← getEnv).getModuleIdx? `Lean.Data.Trie).map (·.toNat)}\"
-#eval show CoreM Unit from do logInfo m!\"member {((← getEnv).getModuleIdx? `Lean.Data.RBMap).isSome}\"
-#eval show CoreM Unit from do logInfo m!\"absent {((← getEnv).getModuleIdx? `Absent.Module).isNone}\"
+#eval show CoreM Unit from do logInfo m!\"idx {((← getEnv).getModuleHandle? `Lean.Data.Trie).map (·.toNat)}\"
+#eval show CoreM Unit from do logInfo m!\"member {((← getEnv).getModuleHandle? `Lean.Data.RBMap).isSome}\"
+#eval show CoreM Unit from do logInfo m!\"absent {((← getEnv).getModuleHandle? `Absent.Module).isNone}\"
 #eval show CoreM Unit from do
   let env ← getEnv
-  let some a := env.getModuleIdx? `Lean.Data.Position | throwError \"no Position\"
-  let some b := env.getModuleIdx? `Lean.Data.Json.Basic | throwError \"no Json.Basic\"
+  let some a := env.getModuleHandle? `Lean.Data.Position | throwError \"no Position\"
+  let some b := env.getModuleHandle? `Lean.Data.Json.Basic | throwError \"no Json.Basic\"
   logInfo m!\"order {compare a b != .eq}\"
 #eval show CoreM Unit from do
   let env ← getEnv
-  let some a := env.getModuleIdx? `Lean.Data.Lsp.Basic | throwError \"no Lsp.Basic\"
-  let some b := env.getModuleIdx? `Lean.Data.PersistentHashMap | throwError \"no PersistentHashMap\"
-  let m : Std.HashMap ModuleIdx Nat := ({} : Std.HashMap ModuleIdx Nat).insert a 1 |>.insert b 2
+  let some a := env.getModuleHandle? `Lean.Data.Lsp.Basic | throwError \"no Lsp.Basic\"
+  let some b := env.getModuleHandle? `Lean.Data.PersistentHashMap | throwError \"no PersistentHashMap\"
+  let m : Std.HashMap ModuleHandle Nat := ({} : Std.HashMap ModuleHandle Nat).insert a 1 |>.insert b 2
   logInfo m!\"map {m.fold (init := #[]) fun acc i _ => acc.push i.module} {a == a && !(a == b)}\"
 #eval show CoreM Unit from do logInfo m!\"list {!(← getEnv).header.moduleNames.isEmpty}\"
 #eval show CoreM Unit from do logInfo m!\"under {Lean.Compiler.LCNF.usesModuleFrom (← getEnv) `Lean}\"

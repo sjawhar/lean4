@@ -48,7 +48,7 @@ level, and neither it nor its status is in the exported or server data.
   assert! getReducibilityStatusCore env pm matches .instanceReducible
   for level in [OLeanLevel.exported, .server] do
     let env ← importModules (level := level) #[`Module.PrivateMatcher] {}
-    let some idx := env.getModuleIdx? `Module.PrivateMatcher | throw <| IO.userError "not imported"
+    let some idx := env.getModuleHandle? `Module.PrivateMatcher | throw <| IO.userError "not imported"
     assert! !env.contains pm
     assert! (reducibilityCoreExt.getModuleEntries env idx (level := level)).all (·.1 != pm)
     assert! getReducibilityStatusCore env ``pmPick.match_1 matches .instanceReducible

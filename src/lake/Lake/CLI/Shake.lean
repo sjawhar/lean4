@@ -185,16 +185,16 @@ structure State where
       if isReservedName env c then
         m := m.insert c
     return m
-  indirectModUses : Std.HashMap Name (Array ModuleIdx) :=
+  indirectModUses : Std.HashMap Name (Array ModuleHandle) :=
     allIndirectModUseIdxs env
   modNames : Array Name :=
     env.header.moduleNames
-  modIdxs : Array ModuleIdx :=
+  modIdxs : Array ModuleHandle :=
     env.header.moduleIdxs
 
 /-- The position of the imported module `mod` in `env`'s import order. -/
 def modIdxOf! (env : Environment) (mod : Name) : Nat :=
-  (env.getModuleIdx? mod).get!.toNat
+  (env.getModuleHandle? mod).get!.toNat
 
 def State.mods (s : State) := s.env.header.moduleData
 
@@ -287,7 +287,7 @@ where
     Lean.Expr.foldConsts e deps fun c deps => Id.run do
       let mut deps := deps
       if let some c := getDepConstName? s c then
-        if let some j := (env.getModuleIdxFor? c).map (·.toNat) then
+        if let some j := (env.getModuleHandleFor? c).map (·.toNat) then
           let k := { k with isMeta := k.isMeta && !isDeclMeta' env c }
           if j != i then
             deps := deps.union k {j}
@@ -329,7 +329,7 @@ where
     Lean.Expr.foldConsts e deps fun c deps => Id.run do
       let mut deps := deps
       if let some c := getDepConstName? s c then
-        if let some j := (env.getModuleIdxFor? c).map (·.toNat) then
+        if let some j := (env.getModuleHandleFor? c).map (·.toNat) then
           let k := { k with isMeta := k.isMeta && !isDeclMeta' env c }
           deps := addExplanation j k name c deps
         for indMod in s.indirectModUses[c]?.getD #[] do
@@ -562,7 +562,7 @@ def visitModule (pkgs : Array Name) (srcSearchPath : SearchPath)
         if args.keepPrefix then
           let rec tryPrefix : Name → Option Nat
             | .str p _ => tryPrefix p <|> (do
-              let j' ← (s.env.getModuleIdx? p).map (·.toNat)
+              let j' ← (s.env.getModuleHandle? p).map (·.toNat)
               -- `j'` must be reachable from `i` (allow downgrading from `meta`)
               guard <| s.transDepsOrig[i]!.has k j' || s.transDepsOrig[i]!.has { k with isMeta := true } j'
               let j'transDeps := addTransitiveImps .empty p j' s.transDeps[j']!
@@ -717,7 +717,7 @@ public def run (args : Args) (srcSearchPath : SearchPath := {}) : IO UInt32 := d
   if env.header.moduleData.any (!·.isModule) then
     throw <| .userError "`lake shake` only works with `module`s currently"
   if let some imp := args.addDownstream? then
-    if env.getModuleIdx? imp.module |>.isNone then
+    if env.getModuleHandle? imp.module |>.isNone then
       throw <| .userError s!"cannot add `{imp.module}` downstream, \
         it is not imported by any of the checked modules"
   -- the one env ext we want to initialize

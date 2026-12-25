@@ -88,7 +88,7 @@ def checkDeprecatedImports
     if ignoreDeprecatedImports.contains imp.module then
       messages
     else
-    match env.getModuleIdx? imp.module with
+    match env.getModuleHandle? imp.module with
     | some idx =>
       match env.getDeprecatedModuleByIdx? idx with
       | some entry =>

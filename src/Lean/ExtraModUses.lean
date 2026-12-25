@@ -56,20 +56,20 @@ public builtin_initialize indirectModUseExt : SimplePersistentEnvExtension Indir
     asyncMode := .sync
   }
 
-public def getIndirectModUses (env : Environment) (modIdx : ModuleIdx) : Array IndirectModUse :=
+public def getIndirectModUses {μ : Type} [ModuleRef μ] (env : Environment) (modIdx : μ) : Array IndirectModUse :=
   indirectModUseExt.getModuleEntries env modIdx
 
 /-- The imported modules that gave `declName` a non-local attribute (`recordIndirectModUse`), in import order, a module
 once per entry it has for `declName`; read unrecorded. Its callers: `indirectExtraModUses`, which records the lookup, and
 the usage writer, which answers that record's question from it. -/
-@[noinline] def indirectModUseIdxs (env : Environment) (declName : Name) : Array ModuleIdx :=
+@[noinline] def indirectModUseIdxs (env : Environment) (declName : Name) : Array ModuleHandle :=
   ((PersistentEnvExtension.getStateRaw (asyncMode := .local) indirectModUseExt env).2.positions[declName]?.getD
     #[]).map env.header.moduleIdxAt!
 
 /-- For each declaration, the imported modules that gave it a non-local attribute (`recordIndirectModUse`), for
 `lake shake`. Read through the recording `getState`. -/
 @[noinline]
-public def allIndirectModUseIdxs (env : Environment) : Std.HashMap Name (Array ModuleIdx) :=
+public def allIndirectModUseIdxs (env : Environment) : Std.HashMap Name (Array ModuleHandle) :=
   (indirectModUseExt.getState env).positions.fold (init := {}) fun m n is =>
     m.insert n (is.map env.header.moduleIdxAt!)
 
@@ -109,7 +109,7 @@ builtin_initialize extraModUses : SimplePersistentEnvExtension ExtraModUse (PHas
   }
 
 /-- Returns additional recorded import dependencies of the given module. -/
-public def getExtraModUses (env : Environment) (modIdx : ModuleIdx) : Array ExtraModUse :=
+public def getExtraModUses {μ : Type} [ModuleRef μ] (env : Environment) (modIdx : μ) : Array ExtraModUse :=
   extraModUses.getModuleEntries env modIdx
 
 /-- Returns the additional import dependencies recorded so far for the current module. -/
@@ -198,7 +198,7 @@ already `meta`, the module dependency is recorded as a non-`meta` dependency.
 -/
 public def recordExtraModUseFromDecl [MonadLiftT IO m] (declName : Name) (isMeta : Bool) : m Unit := do
   let env ← getEnv
-  if let some mod := env.getModuleIdxFor? declName then
+  if let some mod := env.getModuleHandleFor? declName then
     -- If the declaration itself is already `meta`, no need to mark the import.
     let isMeta := isMeta && !isMarkedMeta (← getEnv) declName
     recordExtraModUseCore mod.module isMeta (hint := declName)
@@ -215,7 +215,7 @@ builtin_initialize isExtraRevModUseExt : SimplePersistentEnvExtension Unit Unit 
   }
 
 /-- Checks whether this module should be preserved as an import by `shake`. -/
-public def isExtraRevModUse (env : Environment) (modIdx : ModuleIdx) : Bool :=
+public def isExtraRevModUse {μ : Type} [ModuleRef μ] (env : Environment) (modIdx : μ) : Bool :=
   !(isExtraRevModUseExt.getModuleEntries env modIdx |>.isEmpty)
 
 /-- Records this module to be preserved as an import by `shake`. -/

@@ -25,7 +25,7 @@ def someNames (env : Environment) : Array Name :=
 
 def lookUp (env : Environment) (names : Array Name) : IO Unit := do
   for n in names do
-    unless (env.find? n).isSome && (env.getModuleIdxFor? n).isSome do
+    unless (env.find? n).isSome && (env.getModuleHandleFor? n).isSome do
       throw <| IO.userError s!"lookup of `{n}` failed"
 
 def walk (env : Environment) : IO Unit := do

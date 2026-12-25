@@ -80,7 +80,7 @@ callers stay as they are.
 def kabstractEqualMatchers (e : Expr) (p : Expr) (occs : Occurrences := .all) : MetaM Expr := do
   let e ← instantiateMVars e
   let env ← getEnv
-  let isLocalMatcher (c : Name) : Bool := (env.getModuleIdxFor? c).isNone && isMatcherCore env c
+  let isLocalMatcher (c : Name) : Bool := (env.getModuleHandleFor? c).isNone && isMatcherCore env c
   let pMatchers : Array Name :=
     if env.header.isModule then
       p.foldConsts #[] fun c cs => if isLocalMatcher c && !cs.contains c then cs.push c else cs

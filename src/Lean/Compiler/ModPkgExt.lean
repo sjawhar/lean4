@@ -36,7 +36,8 @@ namespace ModuleEnvExtension
 public instance [Inhabited σ] : Inhabited (ModuleEnvExtension σ) :=
   inferInstanceAs (Inhabited (PersistentEnvExtension ..))
 
-public def getStateByIdx? [Inhabited σ] (ext : ModuleEnvExtension σ) (env : Environment) (idx : ModuleIdx) : Option σ :=
+public def getStateByIdx? [Inhabited σ] {μ : Type} [ModuleRef μ] (ext : ModuleEnvExtension σ) (env : Environment)
+    (idx : μ) : Option σ :=
   (ext.getModuleEntries env idx)[0]?
 
 end ModuleEnvExtension
@@ -46,7 +47,7 @@ initialize modPkgExt : ModuleEnvExtension (Option PkgId) ←
   registerModuleEnvExtension (pure none) (usagePolicy := { stateImports := false, pureImport := some true })
 
 /-- Returns the package (if any) of an imported module (by its index). -/
-public def Environment.getModulePackageByIdx? (env : Environment) (idx : ModuleIdx) : Option PkgId :=
+public def Environment.getModulePackageByIdx? {μ : Type} [ModuleRef μ] (env : Environment) (idx : μ) : Option PkgId :=
   modPkgExt.getStateByIdx? env idx |>.join
 
 /--
@@ -57,7 +58,7 @@ readers, which `import all` this file, may call it: the init-attribute runner ({
 the package only names a module's native initializer, which runs the same initializers as the interpreter would; which
 initializers run is recorded as a read of the init attribute's entries ({lit}`finalizePersistentExtensions`).
 -/
-def Environment.getModulePackageByIdxRaw? (env : Environment) (idx : ModuleIdx) : Option PkgId :=
+def Environment.getModulePackageByIdxRaw? (env : Environment) (idx : ModuleHandle) : Option PkgId :=
   (modPkgExt.getModuleEntriesRaw env idx)[0]?.join
 
 /-- Returns the package (if any) of the current module. Its state holds no imported data, so the read records
@@ -80,7 +81,7 @@ For many constants, this is the full symbol. However, initializers have an addit
 -/
 @[export lean_get_symbol_stem]
 public def getSymbolStem (env : Environment) (declName : Name) : String :=
-  let pkg? := match env.getModuleIdxFor? declName with
+  let pkg? := match env.getModuleHandleFor? declName with
     | some idx => env.getModulePackageByIdx? idx
     | none => env.getModulePackage?
   declName.mangle (mkPackageSymbolPrefix pkg?)

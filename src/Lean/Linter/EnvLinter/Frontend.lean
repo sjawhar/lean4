@@ -176,7 +176,7 @@ def getDeclsInPackage (pkg : Name) : CoreM (Array Name) := do
   let env ← getEnv
   let mut decls ← getDeclsInCurrModule
   return env.constants.map₁.foldl (init := decls) fun decls declName _ =>
-    if pkg.isPrefixOf (env.getModuleIdxFor? declName).get!.module then
+    if pkg.isPrefixOf (env.getModuleHandleFor? declName).get!.module then
       decls.push declName
     else decls
 

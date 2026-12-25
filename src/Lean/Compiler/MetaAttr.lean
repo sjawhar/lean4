@@ -62,7 +62,7 @@ def isDeclMeta (env : Environment) (declName : Name) : Bool :=
     -- Check both imported entries and local state (same pattern as `LCNF.findExtEntryByName?`):
     -- `setDeclMeta` adds to local state, which must be visible even for imported decls (in `leanir`).
     -- usage selector: provider; class: exact
-    (noteFoundProvider inferFor (env.getModuleIdxFor? declName) |>.bind fun idx =>
+    (noteFoundProvider inferFor (env.getModuleHandleFor? declName) |>.bind fun idx =>
       guard <| declMetaExt.getModuleEntriesRaw env idx |>.binSearchContains inferFor Name.quickLt).isSome ||
     (PersistentEnvExtension.getStateRaw declMetaExt env).2.contains inferFor
 
@@ -75,7 +75,7 @@ def setDeclMeta (env : Environment) (declName : Name) : Environment :=
 
 /-- The declarations `setDeclMeta` marked in module `i?` (the current module if `none`). -/
 @[noinline]
-def declMetaEntries (env : Environment) (i? : Option ModuleIdx) : Array Name :=
+def declMetaEntries (env : Environment) (i? : Option ModuleHandle) : Array Name :=
   match i? with
   | some i => declMetaExt.getModuleEntries env i
   | none => (PersistentEnvExtension.getStateRaw declMetaExt env).2.toArray
@@ -87,7 +87,7 @@ A read through this records nothing. Only the usage writer, the recording functi
 readers, which `import all` this file, may call it: the usage writer's cross-table probe
 (`ModuleUsage.TableEntries.ofModule`).
 -/
-private def declMetaEntriesRaw (env : Environment) (i : ModuleIdx) : Array Name :=
+private def declMetaEntriesRaw (env : Environment) (i : ModuleHandle) : Array Name :=
   declMetaExt.getModuleEntriesRaw env i
 
 /-- The current module's `setDeclMeta` marks as its `.olean` exports them at `level`: what an importer that loads that
@@ -103,7 +103,7 @@ additional IR loaded for language server purposes into account.
 def getIRPhases (env : Environment) (declName : Name) : IRPhases := Id.run do
   if !env.header.isModule then
     return .all
-  match env.getModuleIdxFor? declName with
+  match env.getModuleHandleFor? declName with
   | some idx =>
     if isMarkedMeta env declName then
       .comptime

@@ -2,15 +2,15 @@ import Lean
 
 /-!
 Every name of the `Collide` modules must resolve to the module that stock Lean resolves it to, both
-through `Environment.getModuleIdxFor?` and through `Environment.const2ModIdx`. Stock `finalizeImport`
-built `const2ModIdx` by visiting the imported modules in order, inserting each module's constants and
+through `Environment.getModuleHandleFor?` and through `Environment.const2ModHandle`. Stock `finalizeImport`
+built `const2ModHandle` by visiting the imported modules in order, inserting each module's constants and
 then its compiler-generated names (`extraConstNames`), and keeping the first insertion of each name.
 -/
 
 open Lean
 
 /--
-Stock Lean's `const2ModIdx` for the modules `data`, given in module order with their names `modNames`, as the name
+Stock Lean's `const2ModHandle` for the modules `data`, given in module order with their names `modNames`, as the name
 of each name's module. Compiler-generated names are read from each module's main data, which is where
 `finalizeImport` reads them from for modules outside the module system, such as the `Collide` modules.
 -/
@@ -40,7 +40,7 @@ unsafe def checkCase (mod : Name) : IO Bool :=
     if shared.isEmpty then
       IO.println s!"{mod}: no constant shares its name with another module's generated name"
       return false
-    let modName? (idx? : Option ModuleIdx) := idx?.map (·.module)
+    let modName? (idx? : Option ModuleHandle) := idx?.map (·.module)
     let mut checked : NameSet := {}
     let mut mismatches := #[]
     for i in caseMods do
@@ -48,11 +48,11 @@ unsafe def checkCase (mod : Name) : IO Bool :=
         if checked.contains n then continue
         checked := checked.insert n
         let expected := stock[n]?
-        let viaGetModuleIdxFor := modName? (env.getModuleIdxFor? n)
-        let viaConst2ModIdx := modName? env.const2ModIdx[n]?
+        let viaGetModuleIdxFor := modName? (env.getModuleHandleFor? n)
+        let viaConst2ModIdx := modName? env.const2ModHandle[n]?
         unless viaGetModuleIdxFor == expected && viaConst2ModIdx == expected do
           mismatches := mismatches.push
-            s!"{n}: getModuleIdxFor? {viaGetModuleIdxFor}, const2ModIdx {viaConst2ModIdx}, stock {expected}"
+            s!"{n}: getModuleHandleFor? {viaGetModuleIdxFor}, const2ModHandle {viaConst2ModIdx}, stock {expected}"
     unless mismatches.isEmpty do
       IO.println s!"{mod}: names resolve differently from stock Lean:\n{"\n".intercalate mismatches.toList}"
       return false

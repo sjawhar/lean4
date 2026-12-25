@@ -224,7 +224,7 @@ def tag (ext : TagDeclarationExtension) (env : Environment) (declName : Name) : 
     env
   else
     have : Inhabited Environment := ⟨env⟩
-    assert! env.getModuleIdxFor? declName |>.isNone -- See comment at `TagDeclarationExtension`
+    assert! env.getModuleHandleFor? declName |>.isNone -- See comment at `TagDeclarationExtension`
     -- Only the state visible on this branch, as in `MapDeclarationExtension.insert`: a tag added on
     -- the still-running branch of `declName` is missed, which only costs a superfluous log entry.
     if (PersistentEnvExtension.getLocalState (asyncMode := .local) ext env).2.contains declName then
@@ -236,7 +236,7 @@ def tag (ext : TagDeclarationExtension) (env : Environment) (declName : Name) : 
 def isTagged (ext : TagDeclarationExtension) (env : Environment) (declName : Name)
     (asyncMode := ext.toEnvExtension.asyncMode) : Bool :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name false else
-  match env.getModuleIdxFor? declName with
+  match env.getModuleHandleFor? declName with
   | some modIdx =>
     -- usage selector: loaded; class: exact
     noteUsageDecl ext.name declName <|
@@ -313,7 +313,7 @@ def insert (ext : MapDeclarationExtension α) (env : Environment) (declName : Na
     (allowOverwrite := false) : Environment :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name env else
   have : Inhabited Environment := ⟨env⟩
-  if let some modIdx := env.getModuleIdxFor? declName then -- See comment at `MapDeclarationExtension`
+  if let some modIdx := env.getModuleHandleFor? declName then -- See comment at `MapDeclarationExtension`
     panic! s!"cannot insert `{declName}` into `{ext.name}`, it is not defined in the current module but in `{modIdx.module}`"
   -- Check only the state visible on this branch: writes often happen here while the branch
   -- elaborating `declName` (e.g. a theorem's proof) still runs, and waiting for it would stall the
@@ -331,7 +331,7 @@ def insert (ext : MapDeclarationExtension α) (env : Environment) (declName : Na
 def find? [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) (declName : Name)
     (asyncMode := ext.toEnvExtension.asyncMode) (level := OLeanLevel.exported) : Option α :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name none else
-  match env.getModuleIdxFor? declName with
+  match env.getModuleHandleFor? declName with
   | some modIdx =>
     -- usage selector: loaded; class: exact
     match noteUsageDecl ext.name declName <|
@@ -347,7 +347,7 @@ def find? [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) 
 def contains [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) (declName : Name)
     (asyncMode := ext.toEnvExtension.asyncMode) : Bool :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name false else
-  match env.getModuleIdxFor? declName with
+  match env.getModuleHandleFor? declName with
   | some modIdx =>
     -- usage selector: loaded; class: exact
     noteUsageDecl ext.name declName <|

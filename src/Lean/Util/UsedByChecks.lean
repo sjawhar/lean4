@@ -121,7 +121,7 @@ def lookedUpSpecKeys : BaseIO (Array Expr) := do
 
 /--
 Returns `x`, recording `n` when usage recording is on as a name whose defining module was looked up
-(`Environment.getModuleIdxFor?`, which wraps its answer in it), hits and misses alike. The names are kept in
+(`Environment.getModuleHandleFor?`, which wraps its answer in it), hits and misses alike. The names are kept in
 `src/library/usage_digest.cpp`, where code can only add to them; the recording, which no result depends on, cannot be
 optimized away.
 -/
@@ -139,7 +139,7 @@ def noteResolvedIn {α : Type u} {β : Type} (root : @& α) (n : @& Name) (x : �
   if Internal.isStage0 () then x else noteResolvedInNative root n x
 
 /-- Returns `x`, recording when usage recording is on that the defining module of every name was read at once
-(`Environment.const2ModIdx`). -/
+(`Environment.const2ModHandle`). -/
 @[never_extract, extern "lean_usage_note_all_resolved"]
 def noteAllResolved {α : Type} (x : α) : α := x
 
@@ -212,7 +212,7 @@ def noteFoundPrivate {α : Type u} (n : @& Name) (x : α) : α :=
 @[never_extract, extern "lean_usage_note_found_provider"]
 def noteFoundProviderNative {α : Type u} (n : @& Name) (x : α) : α := x
 
-/-- `noteFound` for a read of `n` through the module that provides it (`getModuleIdxFor?`): selector `provider`. -/
+/-- `noteFound` for a read of `n` through the module that provides it (`getModuleHandleFor?`): selector `provider`. -/
 @[inline, never_extract]
 def noteFoundProvider {α : Type u} (n : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteFoundProviderNative n x
@@ -278,7 +278,7 @@ def usageDeclKeyed (extIdx : @& Nat) : Bool :=
 def noteUsageDeclNative {α : Type u} (ext n : @& Name) (x : α) : α := x
 
 /-- Records a lookup of extension `ext`'s entries under key `n` that reads only the array of the module that declares
-`n` (`getModuleIdxFor?`): the `entry` question with field `none` (C1 row 4). The own-digest tables record K1 instead. -/
+`n` (`getModuleHandleFor?`): the `entry` question with field `none` (C1 row 4). The own-digest tables record K1 instead. -/
 @[inline, never_extract]
 def noteUsageDecl {α : Type u} (ext n : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageDeclNative ext n x
