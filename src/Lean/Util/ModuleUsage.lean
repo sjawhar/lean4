@@ -1219,9 +1219,11 @@ its nodes' references (their values, types and `implemented_by` targets); as `ta
 sets that takes apart a structure holding raw extension states (`takesApartConst`), and as `takeApart.proj.<structure>`,
 each such structure whose raw-state field the code of one of its own declarations projects (`projectsRawState`); and, as
 `extern.<symbol>`, each symbol of `Lean.sealedDataSymbols` that one of its own `@[extern]` declarations binds, or that
-an inline extern pattern of one contains. Sorted. A reader the compile only found by name (its by-name reads, `found`)
-is no sealed read: finding it reads its declaration, not import data, and every path that runs a declaration found by
-name puts it in `used` (the interpreter records each declaration it resolves, `evalConst`'s included, `recordUsedName`;
+an inline extern pattern of one contains; and, as `toolchainOnly.<c>`, each toolchain-only primitive of those sets
+(`Lean.toolchainOnlyPrimitives`: it reads or hides reads past every record). Sorted. A reader the compile only found by
+name (its by-name reads, `found`) is no sealed read: finding it reads its declaration, not import data, and every path
+that runs a declaration found by name puts it in `used` (the interpreter records each declaration it resolves,
+`evalConst`'s included, `recordUsedName`;
 LINUX-2693 ruling c554ea81). A compile that names none of them reads no import data past the seal except through code
 outside its terms (FFI, `unsafeCast`). The writer writes it with `sealedReadsComplete`, false when the raw sets may miss
 reads (an `--incr-load` run, or recording off). `drop` is `sealedDropTest`'s. -/
@@ -1229,9 +1231,13 @@ def sealedReadsOf (env : Environment) (nodes : Array Node) (used : NameSet) (dro
   let readers : Std.HashSet Name := sealedDataReaders.foldl (init := {}) fun s (m, u) =>
     let n := mkPrivateNameCore m u
     if drop.contains n then s else s.insert n
+  -- the toolchain-only primitives (`toolchainOnlyPrimitives`): run by name (`evalConst`) they read past every record
+  let toolchainOnly : Std.HashSet Name := toolchainOnlyPrimitives.foldl (init := {}) fun s (m, u, _) =>
+    s.insert (if m.isAnonymous then u else mkPrivateNameCore m u)
   let takeApart := !drop.contains `takeApart
   let hit (acc : Std.HashSet Name) (n : Name) : Std.HashSet Name :=
     if readers.contains n then acc.insert n
+    else if toolchainOnly.contains n then acc.insert (`toolchainOnly ++ n)
     else if takeApart && takesApartConst env n then acc.insert (`takeApart ++ n)
     else acc
   let acc := nodes.foldl (fun acc nd => nd.refs.foldl hit acc) (used.foldl hit {})

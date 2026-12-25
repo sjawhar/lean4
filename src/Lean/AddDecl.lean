@@ -238,16 +238,30 @@ change the compile's data past every recorder (a cast of the header to a structu
 outside any `initialize`). `implemented_by` and pointer helpers are not among them (LINUX-2693, plan task 3.3). -/
 private def strictUnsafePrimitives : Array Name := #[``unsafeCast, ``unsafeBaseIO, ``unsafeIO, ``unsafeEIO]
 
-/-- In a strict compile (`usage.strict`), reports `unsafe` to the command that declares `decl` (`IO.observeBoundary`)
-when the declaration's stored types or values, before compilation, name one of `strictUnsafePrimitives`. Every
-declaration a module introduces passes through here, private, unsafe and auxiliary ones and `implemented_by` targets
-included, so a helper fails at the command that defines it. -/
+/-- The constants a strict module's own declarations may not name, each with the kind it is reported as:
+`strictUnsafePrimitives` as `unsafe`, and the toolchain-only primitives (`Lean.toolchainOnlyPrimitives`) as the kind
+of their observed twin (`clock`, `heartbeats`, `file`) or as `unsafe` (those that hide or move a read's report). -/
+private def strictForbiddenConsts : Array (Name × String) :=
+  strictUnsafePrimitives.map (·, "unsafe") ++ toolchainOnlyPrimitives.map fun (m, n, k) =>
+    (if m.isAnonymous then n else mkPrivateNameCore m n, k)
+
+/-- In a strict compile (`usage.strict`), reports each forbidden constant that the declaration's stored types or
+values, before compilation, name (`strictForbiddenConsts`) to the command that declares `decl`
+(`IO.observeBoundary`): a toolchain-only clock, heartbeat or working-directory read as that read, anything else as
+`unsafe`. Every declaration a module introduces passes through here, private, unsafe and auxiliary ones and
+`implemented_by` targets included, so a helper fails at the command that defines it. -/
 private def noteStrictUnsafe (decl : Declaration) : CoreM Unit := do
   unless (← getOptions).getBool `usage.strict do return
   let used ← decl.foldExprM (fun (acc : NameSet) e => pure (e.getUsedConstants.foldl NameSet.insert acc)) {}
-  if let some p := strictUnsafePrimitives.find? used.contains then
-    let names := decl.getNames.map fun n => toString ((privateToUserName? n).getD n)
-    IO.observeBoundary "unsafe" s!"{", ".intercalate names} (uses {p})"
+  let names := ", ".intercalate (decl.getNames.map fun n => toString ((privateToUserName? n).getD n))
+  for (p, kind) in strictForbiddenConsts do
+    unless used.contains p do continue
+    let shown := toString ((privateToUserName? p).getD p)
+    let detail := match kind with
+      | "unsafe" => s!"{names} (uses {shown})"
+      | "file" => s!"the working directory (through {shown})"
+      | _ => shown
+    IO.observeBoundary kind detail
 
 /--
 Adds the given declaration to the environment's private scope, deriving a suitable presentation in

@@ -113,7 +113,9 @@ def weakSrc : String := "#eval show IO Unit from do discard <| IO.monoMsNow
 
 /-- The `unsafe` kind (plan task 3.3, astra's conditions): a private unsafe helper, a local `implemented_by` target, a
 global cell made with `unsafeBaseIO` (S3Accept's GlobalCell) each fail at their own command; `usage.strictAllow
-"unsafe"` covers only its command, so the same construct in the next command fails again. -/
+"unsafe"` covers only its command, so the same construct in the next command fails again. The toolchain-only
+primitives (`Lean.toolchainOnlyPrimitives`) fail too: the unobserved clock and heartbeat reads as `clock` and
+`heartbeats`, the observation exemption and the attribution switch as `unsafe`. -/
 def unsafeSrc : String := "import Lean
 open Lean
 private unsafe def peekImpl (n : Nat) : Nat := unsafeCast n
@@ -123,6 +125,10 @@ unsafe def gRefImpl : IO.Ref Nat := unsafeBaseIO (IO.mkRef 0)
 set_option usage.strictAllow \"unsafe\" in
 unsafe def allowedImpl (n : Nat) : Nat := unsafeCast n
 unsafe def againImpl (n : Nat) : Nat := unsafeCast n
+def peekClock : BaseIO Nat := IO.monoNanosNowUnobserved
+def peekBeats : BaseIO Nat := IO.getNumHeartbeatsUnobserved
+def hideClock : IO Nat := IO.withoutBoundaryObservation IO.monoMsNow
+def recharge : IO Nat := withUsageCommand 1 IO.monoMsNow
 "
 
 /-- `lean` on `mod` in the package root `pkg`, where Lake runs it, with the options `opts`: the exit code and every
