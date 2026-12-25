@@ -39,6 +39,17 @@
 #   its IR and C file; the twin Tw.Q's is not. Only `bin/leanir` replaced (the same program with bytes after it): Tl.P's
 #   code is generated again, and Tw.Q replays by its trace. Only a part of the `LeanIR` modules changed
 #   (`lib/lean/LeanIR.olean`, which no compile here imports): the same.
+# - the build's commit against the toolchain it pinned when it started (PC14 r9-r11): a build of the precompiled
+#   library Th (Th.A, Th.H, which imports Th.A, and Th.C, which imports Th.H), held at a compile (`hold_eval`) while the
+#   test changes the toolchain, fails naming the file, and leaves nothing reusable: with the toolchain put back and
+#   verified again, the next build compiles and links again. The changes: `bin/ld.lld` replaced by a rename (other
+#   bytes) after the build started and before the link (`ldswap`); `bin/lean` replaced so before Th.C compiles
+#   (`leanswap`); a consistent replacement, a Lake file with its manifest line and the toolchain verified again
+#   (`consistent`, which a check against a `.verified` file written since would pass); `bin/ld.lld` written in place
+#   (`inplace`); `bin/clang` a link whose target is replaced (`linktarget`). A helper beside the bundled clang
+#   (`bin/clang-helper`, unlisted) run as `LEAN_CC` never reuses (`helper`). Across a checkpoint (`checkpoint`): the
+#   build is held at Th.H until its first checkpoint commits Th.A, then `include/lean/lean.h` is replaced: the build
+#   fails, and the next build replays Th.A (committed) and compiles Th.H, whose result finished after that checkpoint.
 # A build with nothing changed builds nothing (the control).
 source ../common.sh
 
@@ -350,3 +361,132 @@ python3 "$SETFILE" "$TC" lib/lean/LeanIR.olean "@$LOGS/LeanIR.olean"
 lbuild leanirpart
 match_pat 'Built Tl\.P:irArts' leanirpart.out
 no_match_pat 'Built Tw\.Q|Kept Tw\.Q' leanirpart.out
+
+# The build's commit against the toolchain it pinned when it started (PC14 r9-r11)
+cd "$TEST_DIR"
+GATES=$TEST_DIR/work/gates; mkdir -p "$GATES"
+export LAKE_CACHE_DIR=$TEST_DIR/work/hcache
+lib hws Th
+printf 'def Th.a : Nat := 1\n%s\n' "$(hold_eval a)" > work/hws/Th/A.lean
+printf 'import Th.A\n%s\ndef Th.h : Nat := Th.a + 2\n' "$(hold_eval h)" > work/hws/Th/H.lean
+printf 'import Th.H\n\ndef Th.c : Nat := Th.h + 1\n' > work/hws/Th/C.lean
+cd work/hws
+# hbuild NAME: builds Th with the copy's Lake and its own tools, its output in NAME.out
+hbuild() { out "$1" env -u LEAN_CC -u LEAN_AR "$TC/bin/lake" build -v Th; }
+# hstart NAME GATE: starts that build in the background, held at the line `hold_eval GATE` until GATE's file exists,
+# and returns once the compile holds
+hstart() {
+  rm -f "$GATES/$2" "$GATES/$2.waiting"
+  setsid env -u LEAN_CC -u LEAN_AR LAKE_TEST_HOLD_AFTER="lake-test-hold-$2=$GATES/$2" "$TC/bin/lake" build -v Th \
+    > "$1.out" 2>&1 &
+  HPID=$!
+  local _
+  for _ in $(seq 1 3000); do
+    [ -e "$GATES/$2.waiting" ] && return 0
+    kill -0 $HPID 2> /dev/null || { cat "$1.out"; echo "FAILURE: UNKNOWN: the build ended before it held at $2"; exit 1; }
+    sleep 0.1
+  done
+  echo "FAILURE: UNKNOWN: the build did not hold at $2 in 300 s"; exit 1
+}
+# hfail NAME GATE FILE: releases the held build, which must fail naming FILE as a file that changed during the build
+hfail() {
+  touch "$GATES/$2"
+  local rc=0; wait $HPID || rc=$?
+  cat "$1.out"
+  test_exp "$rc" != 0
+  match_text "$3: " "$1.out"
+  match_text "the toolchain changed during the build" "$1.out"
+}
+# swap REL TEXT: the toolchain's file REL replaced by a rename with TEXT after its bytes, its manifest line kept
+swap() { cp -p "$TC/$1" "$TC/$1.swap" && printf '%s' "$2" >> "$TC/$1.swap" && mv "$TC/$1.swap" "$TC/$1"; }
+# putback REL: REL's original bytes (saved by `keep`) put back by a rename, and the toolchain verified again
+keep() { mkdir -p "$LOGS/orig/$(dirname "$1")"; cp -p "$TC/$1" "$LOGS/orig/$1"; }
+putback() { cp -p "$LOGS/orig/$1" "$TC/$1.back" && mv "$TC/$1.back" "$TC/$1"; "$TC/bin/lean" --verify-toolchain; }
+# edit M ROW: a comment appended to Th.M's source, so that M and its importers compile in the next build
+edit() { printf -- '-- %s\n' "$2" >> "Th/$1.lean"; }
+hbuild hws1
+match_pat 'Built Th\.A:dynlib' hws1.out
+hbuild hws2
+no_match_pat 'Built Th' hws2.out
+
+# ldswap: the linker replaced after the build started and before the link
+keep bin/ld.lld
+edit A ldswap
+hstart ldswap a
+swap bin/ld.lld 'bytes after the program'
+hfail ldswap a "bin/ld.lld"
+putback bin/ld.lld
+hbuild ldafter
+match_pat 'Built Th\.A:c\.o' ldafter.out
+match_pat 'Built Th\.A:dynlib' ldafter.out
+
+# leanswap: the compiler replaced after Th.A compiled, before Th.C compiles
+keep bin/lean
+edit A leanswap
+hstart leanswap h
+swap bin/lean 'bytes after the program'
+hfail leanswap h "bin/lean"
+putback bin/lean
+hbuild leanafter
+match_pat 'Built Th\.A' leanafter.out
+match_pat 'Built Th\.H' leanafter.out
+match_pat 'Built Th\.C' leanafter.out
+
+# consistent: a Lake file and its manifest line replaced, the toolchain verified again, during the build
+edit A consistent
+hstart consistent h
+python3 "$SETFILE" "$TC" lib/lean/Lake/ReadProbe.olean "read by compile-time code, third"
+"$TC/bin/lean" --verify-toolchain
+hfail consistent h "compiler-digest.manifest"
+hbuild consistentafter
+match_pat 'Built Th\.A' consistentafter.out
+
+# inplace: the linker written in place (same inode) after the build started and before the link
+edit A inplace
+hstart inplace a
+sleep 0.1
+printf 'x' >> "$TC/bin/ld.lld"
+hfail inplace a "bin/ld.lld"
+putback bin/ld.lld
+hbuild inplaceafter
+match_pat 'Built Th\.A:dynlib' inplaceafter.out
+
+# linktarget: `bin/clang` a link to `bin/clang-real` (unlisted), whose bytes are replaced during the build
+keep bin/clang
+mv "$TC/bin/clang" "$TC/bin/clang-real"
+ln -s clang-real "$TC/bin/clang"
+"$TC/bin/lean" --verify-toolchain
+edit A linktarget
+hbuild linkfirst
+match_pat 'Built Th\.A:c\.o' linkfirst.out
+no_match_pat 'always built' linkfirst.out
+edit A linktarget2
+hstart linktarget a
+swap bin/clang-real 'bytes after the program'
+hfail linktarget a "bin/clang"
+rm "$TC/bin/clang" "$TC/bin/clang-real"
+putback bin/clang
+hbuild linkafter
+match_pat 'Built Th\.A:c\.o' linkafter.out
+
+# helper: a program beside the bundled clang that the manifest does not list, run as `LEAN_CC`, never reuses
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$TC/bin/clang" > "$TC/bin/clang-helper"; chmod +x "$TC/bin/clang-helper"
+out helper1 env -u LEAN_AR LEAN_CC="$TC/bin/clang-helper" "$TC/bin/lake" build -v Th
+out helper2 env -u LEAN_AR LEAN_CC="$TC/bin/clang-helper" "$TC/bin/lake" build -v Th
+match_pat 'Built Th\.A:c\.o' helper2.out
+match_pat "always built: '$TC/bin/clang-helper' is outside the toolchain's native-tool bundle" helper2.out
+rm "$TC/bin/clang-helper"
+
+# checkpoint: held at Th.H until the build's first checkpoint (60 s) commits Th.A, then a header replaced
+keep include/lean/lean.h
+edit A checkpoint
+hstart checkpoint h
+hid=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["commit"]["build"])' .lake/build/lib/lean/Th/A.trace)
+for _ in $(seq 1 1500); do [ -s "$LAKE_CACHE_DIR/builds/$hid" ] && break; sleep 0.1; done
+[ -s "$LAKE_CACHE_DIR/builds/$hid" ] || { echo "FAILURE: UNKNOWN: no checkpoint of the held build in 150 s"; exit 1; }
+swap include/lean/lean.h '/* replaced after the checkpoint */'
+hfail checkpoint h "include/lean/lean.h"
+putback include/lean/lean.h
+hbuild checkpointafter
+no_match_pat 'Built Th\.A' checkpointafter.out
+match_pat 'Built Th\.H' checkpointafter.out
