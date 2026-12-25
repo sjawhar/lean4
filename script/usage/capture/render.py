@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Render the capture Job (job.sh), or the KernelFacts producer Job (kernel_facts.py produce) when INPUTS.json's `job`
-is `kernel-facts`, for the build namespace builds-linux; never submits.
+"""Render the capture Job (job.sh), the replay Job (../replay/job.sh) when INPUTS.json's `job` is `replay`, or the
+KernelFacts producer Job (kernel_facts.py produce) when it is `kernel-facts`, for the build namespace builds-linux;
+never submits.
 
 Usage: render.py INPUTS.json SCRIPTS_OBJECT SCRIPTS_GENERATION SCRIPTS_SHA256 OUT.json
 
-The capture Job runs on the image of the LINUX-4034 chain harness's machcsl-riscv builds (git, zstd, curl, python3 and
+The capture and replay Jobs run on the image of the LINUX-4034 chain harness's machcsl-riscv builds (git, zstd, curl,
+python3 and
 the libraries a Lean toolchain needs); the producer runs on machcsl's //platforms:ut image (tools/ut/job-template.json,
 platforms/defs.bzl UT_IMAGE), where Buck2 runs the actions it replays. Each pod downloads its scripts tarball by
 generation, checks its SHA-256 and runs its script. The session, its title, the size and the class come from
@@ -18,6 +20,7 @@ IMAGE = ('us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/lbp-gates@sha
 UT_IMAGE = ('us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/machcsl-tools-ut@sha256:'
             '8a4da52de68230441f3cff46bed0005c9398d14e6e1f370e698d2315296b4e06')
 KIND = 'linux2693-usage-capture'
+REPLAY_KIND = 'linux2693-usage-replay'
 KF_KIND = 'linux2693-kernel-facts'
 LAUNCHER = r'''set -euo pipefail
 want=131072
@@ -55,8 +58,10 @@ exec python3 -IB /scratch/kernel_facts.py produce /scratch/inputs.json
 def render(inputs, obj, gen, sha):
     size, session = inputs['size'], inputs['session']
     producer = inputs.get('job') == 'kernel-facts'
-    kind, image, launcher = (KF_KIND, UT_IMAGE, KF_LAUNCHER) if producer else (KIND, IMAGE, LAUNCHER)
-    container = 'kernel-facts' if producer else 'capture'
+    replay = inputs.get('job') == 'replay'
+    kind, image, launcher = (KF_KIND, UT_IMAGE, KF_LAUNCHER) if producer else (REPLAY_KIND if replay else KIND, IMAGE,
+                                                                              LAUNCHER)
+    container = 'kernel-facts' if producer else 'replay' if replay else 'capture'
     labels = {'owner': 'sjawhar', 'project': 'linux', 'theorem.dev/kind': kind, 'theorem.dev/omp-session': session['id']}
     title = {'theorem.dev/omp-session-title': session['title']}
     deadline = int(size['deadline'])
@@ -64,7 +69,8 @@ def render(inputs, obj, gen, sha):
     return {
         'apiVersion': 'batch/v1', 'kind': 'Job',
         'metadata': {
-            'generateName': 'linux2693-kernel-facts-' if producer else 'linux2693-capture-',
+            'generateName': 'linux2693-kernel-facts-' if producer else 'linux2693-replay-' if replay
+            else 'linux2693-capture-',
             'labels': {'kueue.x-k8s.io/queue-name': 'build-on-demand', **labels},
             'annotations': {**title, 'theorem.dev/repository': 'sjawhar/lean4',
                             'theorem.dev/output': inputs['output_prefix']}},
