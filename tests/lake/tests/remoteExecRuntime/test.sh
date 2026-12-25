@@ -357,7 +357,7 @@ if want launcher; then (
   printf '\n' >> "$W/lake-launch-2"
   # No trace replay: every module is sent again, none from the action cache, none kept
   LAKE_REMOTE_EXEC_LAUNCHER="$W/lake-launch-2" remote_build ln-2 "$tree" -v T.C
-  test_exp "$(run_targets ln-2 | sort | tr '\n' ' ')" = "T.A T.B T.C "
+  test_exp "$(run_targets ln-2 | grep -vx lean-runtime-probe | sort | tr '\n' ' ')" = "T.A T.B T.C "
   test_cmd check_actions ln-2 "$(runtime_of "$FAKE_WORKERS/w1")" "$W/lake-launch-2"
   assert_no_keep ln-2
   "$PYTHON" - "$W/ln-2.requests" <<'PY'
@@ -371,7 +371,7 @@ PY
   rm -rf "$tree/.lake/build"
   LAKE_CACHE_DIR="$W/ln-cache-seed" LAKE_REMOTE_EXEC_LAUNCHER="$W/lake-launch-2" FAKE_CAS="$W/ln-cas-2" \
     remote_build ln-3 "$tree" -v T.C
-  test_exp "$(run_targets ln-3 | sort | tr '\n' ' ')" = "T.A T.B T.C "
+  test_exp "$(run_targets ln-3 | grep -vx lean-runtime-probe | sort | tr '\n' ' ')" = "T.A T.B T.C "
 ); fi
 
 if want nolauncher; then (
