@@ -281,7 +281,10 @@ jobs:
           make -C build/$TARGET_STAGE nanoda con-ron
       - name: Install
         run: |
-          make -C build/$TARGET_STAGE install
+          # Copies the built toolchain without building again: `make install` would run the stdlib's `lake build`
+          # again after compiler_digest stamped every `.olean` header in place, so that each output no longer has the
+          # bytes its trace names, and `--wfail` fails on Lake's warning about it
+          cmake --install build/$TARGET_STAGE
       - name: Check Binaries
         run: ${{ matrix.binary-check }} lean-*/bin/* || true
       - name: Count binary symbols
