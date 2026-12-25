@@ -760,26 +760,53 @@ vw_irphases_check() {
   uf_expect T.R compile question '^(whole Lean\.regularInitAttr @ir|inits|module T\.P|modules)( |$)'
 }
 
-# A module whose effective import gains IR while nothing read through its data changes: `K` starts to `public meta
-# import` `P2`, which `R` reaches plainly through `Q` and whose `export` alias sits in the alias extension's state that
-# `R`'s name resolution reads. `R` already `meta import`s `Z`, so the compile-time closure of `Init` is the same in both
-# states. `R` is kept: a read of an extension's state goes through the loaded arrays, not the IR arrays that the `meta`
-# import adds (`whole` through `loaded` only).
-vw_meta_whole_k() { vw_w K "$@" 'public def k0 : Nat := 0'; }
-vw_meta_whole_s0() {
-  vw_files R; vw_w Z 'public def z0 : Nat := 0'
-  vw_w P2 'namespace Foo' 'public def bar : Nat := 1' 'end Foo' 'export Foo (bar)'
-  vw_w Q 'public import T.P2' 'public def q0 : Nat := 0'
-  vw_meta_whole_k
-  vw_w R 'meta import T.Z' 'import T.Q' 'import T.K' 'def r0 : Nat := Foo.bar'
+# An extension's whole state is read through the loaded arrays, never the IR arrays (`setImportedIREntries` keeps the
+# IR parts' entries apart, for `getModuleIREntries` alone): `E` registers `T.myExt`, which exports its entries at the
+# private level only. `P2` gains an entry of it. That entry is in `P2`'s `.ir` (which holds the private-level entries
+# of every extension) and not in the `.olean` that `R` loads through `Q`; `K` `public meta import`s `P2` in both
+# states, so `R` loads `P2`'s IR and its effective import of `P2` does not change. `R` reads `myExt`'s whole state
+# (`getState`) and is kept.
+vw_meta_whole_e() {
+  vw_w E 'public import Lean' 'open Lean' \
+    'public initialize myExt : PersistentEnvExtension Nat Nat (List Nat × List Nat) ←' \
+    '  registerPersistentEnvExtension {' \
+    '    name := `T.myExt' \
+    '    mkInitial := pure ([], [])' \
+    '    addImportedFn := fun as => pure (as.foldl (fun l a => a.toList ++ l) [], [])' \
+    '    addEntryFn := fun (i, l) n => (i, n :: l)' \
+    '    exportEntriesFnEx := fun _ s => { exported := #[], server := #[], «private» := s.2.toArray } }'
 }
-vw_meta_whole_s1() { vw_meta_whole_k 'public meta import T.P2'; }
+vw_meta_whole_p2() {
+  vw_w P2 'meta import T.E' 'meta import Lean' 'namespace Foo' 'public def bar : Nat := 1' 'end Foo' "$@"
+}
+vw_meta_whole_s0() {
+  vw_files R; vw_w Z 'public def z0 : Nat := 0'; vw_meta_whole_e; vw_meta_whole_p2
+  vw_w Q 'public import T.P2' 'public def q0 : Nat := 0'
+  vw_w K 'public meta import T.P2' 'public def k0 : Nat := 0'
+  vw_w R 'meta import T.Z' 'import T.Q' 'import T.K' 'meta import T.E' 'meta import Lean' 'def r0 : Nat := Foo.bar' \
+    '#eval show Lean.CoreM Unit from do Lean.logInfo m!"myExt: {(myExt.getState (← Lean.getEnv)).1}"'
+}
+# vw_meta_whole_rows: `P2`'s rows of `T.myExt`'s whole state, per view
+vw_meta_whole_rows() {
+  "$LAKE" usage dump .lake/build/lib/lean/T/P2.qcontrib | grep -E '^whole \[[a-z]+\] T\.myExt:' || :
+}
+vw_meta_whole_s1() {
+  vw_meta_whole_rows > "$UF_OUT.myExt.0"
+  uf_save lib/lean/T/P2.olean; uf_save lib/lean/T/P2.ir
+  vw_meta_whole_p2 'run_cmd Lean.modifyEnv (myExt.addEntry · 5)'
+}
 vw_meta_whole_check() {
-  if "$LAKE" usage dump .lake/build/lib/lean/T/P2.qcontrib | grep -qE '^whole \[exported\] Lean\.aliasExtension:'; then
-    echo "PREMISE ok: P2's exported view holds alias entries"
+  local before after
+  before=$(cat "$UF_OUT.myExt.0" 2>/dev/null) || before=UNKNOWN
+  after=$(vw_meta_whole_rows)
+  if [ "$before" != UNKNOWN ] && [ "$(grep -F '[exported]' <<< "$before")" = "$(grep -F '[exported]' <<< "$after")" ] &&
+      [ "$(grep -F '[private]' <<< "$before")" != "$(grep -F '[private]' <<< "$after")" ]; then
+    echo "PREMISE ok: P2's private rows of T.myExt change and its exported rows do not"
   else
-    uf_fail "PREMISE P2's exported view holds alias entries: no such row in P2.qcontrib"
+    uf_fail "UNKNOWN: PREMISE P2's private rows of T.myExt change and its exported rows do not: before [$before] after [$after]"
   fi
+  uf_expect_saved same lib/lean/T/P2.olean
+  uf_expect_saved differs lib/lean/T/P2.ir
   uf_expect T.R keep
 }
 
