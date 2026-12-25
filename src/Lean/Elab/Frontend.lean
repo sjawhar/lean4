@@ -631,7 +631,11 @@ def runFrontend
         let searchLoads := (headerLoads?.getD #[]).qsort Name.quickLt |>.eraseReps
         let searchFree := setup?.any (·.importArtsComplete) && incrLoadFileName?.isNone &&
           headerLoads?.any (·.isEmpty)
-        ModuleUsage.writeTrace env snapshot (ModuleUsage.commandInfosOf cmdRecords) {
+        let t0 ← IO.monoNanosNow
+        let infos ← IO.lazyPure fun _ => ModuleUsage.commandInfosOf cmdRecords
+        let t1 ← IO.monoNanosNow
+        IO.eprintln s!"QREC command table: {(t1 - t0) / 1000000} ms over {infos.size} commands"
+        ModuleUsage.writeTrace env snapshot infos {
           identity, githash := Lean.githash, runtimeDigest? := ← ModuleUsage.runtimeDigest?, runtimeSweepOk
           incrLoaded := incrLoadFileName?.isSome
           serverImports := Elab.inServer.get headerOpts, recorderHeapFailure := heapFailure, sealedReaders
