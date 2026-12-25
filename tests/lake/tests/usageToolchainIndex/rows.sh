@@ -131,6 +131,7 @@ run_meta do
   let _ ← findDocString? env ``List.map
   let some _ := env.find? ``Nat.add | throwError "no Nat.add"
   let _ ← findDeclarationRanges? ``Nat.add
+  pure ()
 macro "twice! " t:term : term => `($t + $t)
 example : twice! 2 = 4 := rfl
 example : (3 : Nat) + 4 = 7 := by decide
@@ -138,7 +139,7 @@ example (n : Nat) : n + 0 = n := by omega
 example (xs : List Nat) : (xs ++ []).length = xs.length := by simp
 EOF
   printf 'module\npublic import Lean\npublic def ma : Nat := 1\n' > "$1/Q/MA.lean"
-  printf 'module\npublic import Lean\npublic import Q.MA\npublic def mb : Nat := ma + 1\npublic theorem mb_eq : mb = ma + 1 := rfl\n' \
+  printf 'module\npublic import Lean\npublic import Q.MA\npublic def mb : Nat := ma + 1\ntheorem mb_eq : mb = ma + 1 := rfl\n' \
     > "$1/Q/MB.lean"
   printf 'import Lean\n/-- the probe'"'"'s import -/\ndef Q.z : Nat := 1\n' > "$1/Q/Z.lean"
   cat > "$1/Q/W.lean" <<'EOF'
@@ -147,7 +148,7 @@ import Q.Z
 open Lean Meta
 run_meta do
   let env ← getEnv
-  let mut n := 0
+  let mut n : Nat := 0
   for c in env.constants.map₁.keys do
     if (env.find? c).isSome then n := n + 1
   logInfo m!"probed {n} constants"
@@ -175,8 +176,9 @@ lk() { lkt "" "$@"; }
 # built LABEL: the build LABEL succeeded
 built() {
   [ "$(cat "$W/$1.rc")" = 0 ] && return 0
-  fail "build $1 exited $(cat "$W/$1.rc"):"
-  tail -n 30 "$W/$1.out"
+  fail "build $1 exited $(cat "$W/$1.rc"); its errors, then its last lines:"
+  grep -E -A 6 '(^|: )error' "$W/$1.out" | head -n 60 || true
+  tail -n 15 "$W/$1.out"
   return 1
 }
 # has LABEL TEXT / hasnt LABEL TEXT: the build LABEL's output has (has no) a line with TEXT
@@ -575,7 +577,7 @@ row_concurrent_one() {
   watch_stop
   built c1-a || return 0
   built c1-b || return 0
-  saved=$(grep -lF "toolchain index: saved" "$W/c1-a.out" "$W/c1-b.out" | wc -l)
+  saved=$(cat "$W/c1-a.out" "$W/c1-b.out" | grep -cF "toolchain index: saved" || true)
   [ "$saved" = 1 ] || fail "$saved of the two builds saved, not 1"
   for b in c1-a c1-b; do
     if ! grep -qF "toolchain index: saved" "$W/$b.out" && ! grep -qE "toolchain index: (mapped|.* has not settled)" "$W/$b.out"; then
@@ -753,8 +755,9 @@ shadow() {
   local d
   mkdir -p "$1"
   for d in bin lib include share; do
-    if [ -d "$ROOT/$d" ]; then (cd "$ROOT" && find "$d" -path lib/temp -prune -o -print0 | cpio -0pdl --quiet "$1"); fi
+    if [ -d "$ROOT/$d" ]; then cp -al "$ROOT/$d" "$1/"; fi
   done
+  rm -rf "$1/lib/temp"
   rm -f "$1/lib/lean/compiler-digest.verified"
 }
 
