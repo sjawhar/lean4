@@ -1087,18 +1087,54 @@ def compileEnv : JobM (Array (String × String)) := do
     return env.map fun (n, v) => if n == "LD_LIBRARY_PATH" then (n, s!"{lib}:{v}") else (n, v)
   return env.push ("LD_LIBRARY_PATH", lib)
 
+/-- A value unique to this Lake process, which the key of a module holds when the runtime cannot be measured
+(`ModulePreSetup.runtimeKeyTrace`). -/
+builtin_initialize unmeasuredRuntimeNonce : String ← do
+  match ← (IO.getRandomBytes 16).toBaseIO with
+  | .ok bytes => return bytes.foldl (init := "") fun s b => s ++ String.ofList (Nat.toDigits 16 b.toNat)
+  | .error _ => return s!"{← IO.monoNanosNow}p{← IO.Process.getPID}"
+
+/--
+The Lean runtime that runs the build's compiles: `lean --runtime-digest`, run in the environment a compile gets
+(`compileEnv`), `none` where it cannot be measured (`measureRuntime`). The first measurement in the build, per `lean`
+and environment, is the build's pin (`UsageContext.runtimes`), which every later call returns and every check of the
+build measures again (`Lake.commitCheckpoint`): a runtime replaced during the build fails the check, so nothing keyed by
+the old one commits. Both the compile identity (`usageToolchain`) and the module's key (`Module.recFetchPreSetup`,
+`ModulePreSetup.withRuntime`) take it, so they bind the same runtime (C3, plan task 4.21).
+-/
+def localRuntimeDigest : JobM (Option Sha256) := do
+  let lean ← getLean
+  let env := (← compileEnv).push ("PATH", leanCompilePath lean)
+  let key := s!"{lean}\n{env}"
+  let runtimes := (← getBuildContext).usage.runtimes
+  if let some p := (← runtimes.atomically (m := BaseIO) get)[key]? then return p.digest?.bind Sha256.ofHex?
+  let digest? ← measureRuntime lean env
+  let pin : RuntimePin := {lean, env, digest?}
+  -- The first measurement of the build pins it: one that loses a race takes the winner's
+  let p ← runtimes.atomically (m := BaseIO) <| modifyGet fun m => match m[key]? with
+    | some p => (p, m)
+    | none => (pin, m.insert key pin)
+  return p.digest?.bind Sha256.ofHex?
+
+/--
+Queues the Lake cache mapping of `mod`'s outputs (`publishAfterAdmission`), unless the Lean runtime cannot be measured
+(`localRuntimeDigest`): the key then binds no runtime, and nothing is published under it (plan task 4.21).
+-/
+def Module.publishMapping (mod : Module) (publish : IO Unit) : JobM Unit := do
+  if (← localRuntimeDigest).isNone then return
+  publishAfterAdmission s!"the cache mapping of {mod.name}" publish
+
 /--
 The toolchain facts of the build's COMPILE.json files (`UsageContext.toolchain`), made once: the compiler digest from
 the toolchain's `lib/lean/compiler-digest`, the core contribution digest from its manifest
-(`Lake.Usage.coreContribDigest`), the githash, and `lean --runtime-digest` run in the environment a compile gets, `none`
+(`Lake.Usage.coreContribDigest`), the githash, and the runtime that runs the compiles (`localRuntimeDigest`), `none`
 when it matches no mapping or cannot run.
 -/
 def usageToolchain : JobM (Except String UsageToolchain) := do
   let ctx ← getBuildContext
   let root ← getLeanSysroot
-  let lean ← getLean
   let githash := (← getLeanInstall).githash
-  let env := (← compileEnv).push ("PATH", leanCompilePath lean)
+  let runtimeDigest ← localRuntimeDigest
   (ctx.usage.toolchain.atomically do
     if let some t ← get then return t
     let t ← id do
@@ -1110,12 +1146,7 @@ def usageToolchain : JobM (Except String UsageToolchain) := do
       let coreContribDigest ← match ← Lean.Toolchain.readManifest root with
         | .ok m => pure (Lake.Usage.coreContribDigest m.paths m.exact?)
         | .error e => return .error e
-      let out? ← (IO.Process.output {
-        cmd := lean.toString, args := #["--runtime-digest"], env := env.map (fun (n, v) => (n, some v))
-        inheritEnv := false}).toBaseIO
-      let runtimeDigest := match out? with
-        | .ok out => if out.exitCode == 0 then Sha256.ofHex? out.stdout.trimAscii.copy else none
-        | .error _ => none
+      -- The runtime that the module's key binds too (`localRuntimeDigest`)
       return .ok {root, compilerDigest, coreContribDigest, githash, runtimeDigest}
     set (some t)
     return t : IO _)
@@ -1125,17 +1156,16 @@ The binding of `leanir`, which runs a module's postponed code generation (`Modul
 outputs besides the compiler and the module's own and imported parts: the files of `leanir` outside the compiler's
 identity (`ToolchainTraces.leanir`: `bin/leanir`, the `LeanIR` modules' parts and library, and the toolchain's shared
 libraries it loads), and the host runtime that those libraries load, as `lean --runtime-digest` measures it
-(`usageToolchain`; `unmeasured` where it cannot be measured, as on a platform with no measurement, where no compile's
-trace holds the host runtime either). The trace of every module whose code generation is postponed holds it, so that
-its Lake cache entry and its archive (the `-o` entry), which hold the generated code, are under a key that binds
-`leanir`; and so does the trace of the code generation itself. A module whose code generation is not postponed never
-runs `leanir`, and its trace holds none of it.
+(`localRuntimeDigest`; where it cannot be measured, a value no other Lake process has, so that nothing reuses or
+publishes under the key: `ModulePreSetup.runtimeKeyTrace`). The trace of every module holds the runtime
+(`Module.recFetchPreSetup`); the trace of the code generation itself holds this binding, and the trace of every module
+whose code generation is postponed holds `leanir`'s files too, so that its Lake cache entry and its archive (the `-o`
+entry), which hold the generated code, are under a key that binds `leanir`. A module whose code generation is not
+postponed never runs `leanir`, and its trace holds none of its files.
 -/
 def leanirTrace : JobM BuildTrace := do
-  let runtime := match ← usageToolchain with
-    | .ok {runtimeDigest := some d, ..} => d.hex
-    | _ => "unmeasured"
-  return (← getBuildContext).toolchainTraces.leanir.mix (pureTrace runtime "leanir runtime")
+  let runtime := ModulePreSetup.runtimeKeyTrace ((← localRuntimeDigest).map (·.hex)) unmeasuredRuntimeNonce
+  return (← getBuildContext).toolchainTraces.leanir.mix runtime
 
 /--
 Recursively build a module's dependencies, including:
@@ -1241,11 +1271,17 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     let baseInputs ← if postponed then do pure (baseInputs.push (← leanirTrace)) else pure baseInputs
     addTrace depTrace
     baseInputs.forM addTrace
-    let traceNoReads ← getTrace
-    let localNoReads := baseInputs.foldl (·.mix ·) ((BuildTrace.nil "local").mix extraDepJob.getTrace)
+    let traceNoRuntime ← getTrace
+    let localNoRuntime := baseInputs.foldl (·.mix ·) ((BuildTrace.nil "local").mix extraDepJob.getTrace)
+    -- The runtime the module's compile identity uses (C3): the key binds it too, for compiled and kept modules alike;
+    -- where it cannot be measured, the key matches nothing and the module publishes nothing (plan task 4.21)
+    let runtime? := (← localRuntimeDigest).map (·.hex)
+    if runtime?.isNone then
+      logVerbose s!"{mod.name}: the Lean runtime cannot be measured (`lean --runtime-digest`), so its key matches no \
+        saved trace or cache entry and the build publishes nothing under it: the module compiles"
     let presetup : ModulePreSetup := {
-      trace := traceNoReads
-      localTrace := localNoReads
+      trace := traceNoRuntime
+      localTrace := localNoRuntime
       srcFile := input.path
       srcMTime := input.trace.mtime
       srcHash := input.trace.hash
@@ -1253,12 +1289,13 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       isModule := input.header.isModule
       directImports := input.imports
       irSigTrace := info.irSigTrace
-      dynlibs, plugins, leanOptions, reads, traceNoReads, localNoReads, neededListings, neededFiles,
-      libFiles
+      dynlibs, plugins, leanOptions, reads, traceNoRuntime, localNoRuntime, readsTrace?, neededListings, neededFiles,
+      libFiles, runtimeNonce := unmeasuredRuntimeNonce
     }
-    let (trace, localTrace) := presetup.tracesWith readsTrace?
-    setTrace trace
-    return {presetup with trace, localTrace}
+    -- The module's key for that runtime (`ModulePreSetup.withRuntime`, the interface a later choice of runtime calls)
+    let presetup := presetup.withRuntime runtime?
+    setTrace presetup.trace
+    return presetup
 where
   traceOptions (opts : LeanOptions) (caption := "opts") : BuildTrace :=
     opts.values.foldl (init := .nil caption) fun t n v =>
@@ -1694,6 +1731,8 @@ def Module.savedTraceRefusal? (mod : Module) : JobM (Option String) := do
 from Lake's cache reads it (`ModuleOutputDescrs.qtraceSha256?`); its SHA-256, `none` when it has none or the store
 cannot take it. -/
 def Module.storeQTrace (mod : Module) : JobM (Option String) := do
+  -- An unmeasured runtime publishes nothing, the store's blobs included (plan task 4.21)
+  if (← localRuntimeDigest).isNone then return none
   unless ← mod.qtraceFile.pathExists do return none
   return (← ((← getBuildContext).usage.store.putFile mod.qtraceFile).toBaseIO).toOption.map (·.hex)
 
@@ -3154,7 +3193,8 @@ def Module.publishKept (mod : Module) (presetup : ModulePreSetup) (depTrace : Bu
   let current ← readTraceFile mod.traceFile
   queueCompiledOutputs none mod.pkg depTrace.hash mod.name.toString (some presetup.srcHash)
     (toJson {cached.descrs with ltar? := none}) current.log (usageKeep? := some generation)
-  publishAfterAdmission s!"the cache mapping of {mod.name}" <|
+    (publish := (← localRuntimeDigest).isSome)
+  mod.publishMapping <|
     (← getLakeCache).writeOutputs mod.pkg.cacheScope depTrace.hash cached.descrs (log := current.log)
       (usageKeep? := some generation)
   return cached
@@ -3246,7 +3286,9 @@ public def Module.recompileInto (mod : Module) (dir : FilePath) :
 The entry of a fresh compile of `spec` whose outputs are the files `files` (each with its part of
 `Lake.Usage.outputParts`), whose messages are `log` (those of level info and above, which a keep replays), and whose
 trace and contribution record are at `qtrace` and `qcontrib`: each blob goes into the store's `cas/` now, and the entry
-to the build's list (`UsageContext.entries`), which the build writes at its end, after it admits the toolchain again.
+to the build's list (`UsageContext.entries`), which the build's next checkpoint whose check passes writes. A Lean
+runtime that cannot be measured (`localRuntimeDigest`) writes neither: the entry's identity would bind no runtime (plan
+task 4.21), and the self-check does not look at the runtime.
 First the self-check (`Lake.Usage.SelfCheck`): a compile whose recorded answers the closure's records do not give
 writes no entry, and its record (rule `selfCheckMiss`) goes to `LAKE_USAGE_DECISIONS`. `checks` are the checks of the
 files the compile read that its identity does not hold (`ReadVerdict.checks`), stored rooted
@@ -3255,6 +3297,9 @@ stores no `reads` blob.
 -/
 def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : Array (String × FilePath)) (log : Log)
     (qtrace qcontrib : FilePath) (qtimes? : Option FilePath) (checks : Array ReadCheck) : JobM Unit := do
+  if (← localRuntimeDigest).isNone then
+    logVerbose s!"{mod.name}: no store entry: the Lean runtime cannot be measured"
+    return
   let ctx ← getBuildContext
   let store := ctx.usage.store
   let bytes ← IO.FS.readBinFile qtrace
@@ -3529,7 +3574,7 @@ def Module.buildLean
         contribSha? := some (sha256Bytes bytes)
       -- The trace goes into the store, where a restore of these outputs from Lake's cache reads its `searchFree`
       -- (`Module.storedTraceRefusal?`); when the store cannot take it, the restore finds no trace and reuses nothing
-      let qtraceSha? ← if records then do
+      let qtraceSha? ← if records && (← localRuntimeDigest).isSome then do
           discard <| ((← getBuildContext).usage.store.putFile (staged mod.qtraceFile)).toBaseIO
           some <$> sha256File (staged mod.qtraceFile)
         else pure none
@@ -3612,7 +3657,7 @@ def Module.cacheCompiledArtifacts (mod : Module) (presetup : ModulePreSetup) (co
 def Module.writeServiceOutputs (mod : Module) (inputHash : Hash) (arts : ModuleOutputArtifacts) (log : Log)
     (remote? : Option RemoteExec.Record) : JobM Unit := do
   unless arts.cacheSkipped do
-    publishAfterAdmission s!"the cache mapping of {mod.name}" <|
+    mod.publishMapping <|
       (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs (log := log) (remote? := remote?)
 
 def Module.cacheRemoteOutputs (mod : Module) (presetup : ModulePreSetup) (inputHash : Hash)
@@ -3627,7 +3672,7 @@ def Module.cacheRemoteOutputs (mod : Module) (presetup : ModulePreSetup) (inputH
       mod.cacheOutputArtifacts presetup.isModule restore presetup.postponeCompile
     let cached := {cached with contribSha256? := arts.contribSha256?, qtraceSha256? := arts.qtraceSha256?}
     unless cached.cacheSkipped do
-      publishAfterAdmission s!"the cache mapping of {mod.name}" <|
+      mod.publishMapping <|
         (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash cached.descrs
           (log := (← readTraceFile mod.traceFile).log) (remote? := some record)
     return cached
@@ -4663,7 +4708,7 @@ where
           -- Note: Cache service metadata is not preserved on an output update because it would
           -- result in downloading module outputs that are not available on the remote.
           unless arts.cacheSkipped do
-            publishAfterAdmission s!"the cache mapping of {mod.name}" <|
+            mod.publishMapping <|
               (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs
                 (log := savedTrace.log) (overwrite := true) (fromArchive := savedTrace.fromArchive)
           return .complete arts
@@ -4727,7 +4772,7 @@ where
       let arts := {arts with ltar? := some ltar}
       if writable then
         unless arts.cacheSkipped do
-          publishAfterAdmission s!"the cache mapping of {mod.name}" <|
+          mod.publishMapping <|
             (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs (log := data.log)
               (fromArchive := data.fromArchive)
       return some arts
@@ -4860,7 +4905,8 @@ where
               -- `lake cache push` packs the per-file outputs into the archive it uploads
               queueCompiledOutputs claim? mod.pkg depTrace.hash mod.name.toString
                 (some presetup.srcHash) (toJson {arts.descrs with ltar? := none}) log
-            publishAfterAdmission s!"the cache mapping of {mod.name}" <|
+                (publish := (← localRuntimeDigest).isSome)
+            mod.publishMapping <|
               (← getLakeCache).writeOutputs mod.pkg.cacheScope depTrace.hash arts.descrs (log := log)
                 (fromArchive := current.fromArchive)
           return .done arts
@@ -5121,6 +5167,8 @@ where
   -/
   trackOutputsIfEnabled (jobHash : Hash) arts : JobM ModuleOutputArtifacts := do
     if arts.untraced || arts.cacheSkipped then return arts
+    -- An unmeasured runtime publishes nothing (plan task 4.21): the `-o` file gets no entry
+    if (← localRuntimeDigest).isNone then return arts
     if let some ref ← Internal.getOutputsRef? mod.pkg then
       unless (← ModuleReads.load mod.readsFile (fresh := false)).known do return arts
       let inputHash := (← serviceInputHashes.atomically (m := BaseIO) (return (← get).find? mod.name)).getD

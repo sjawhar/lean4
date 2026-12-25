@@ -118,6 +118,18 @@ public structure ModulePreSetup where
   /-- `trace` and `localTrace` before the read record's trace is mixed in (`ModulePreSetup.tracesWith`). -/
   traceNoReads : BuildTrace := .nil
   localNoReads : BuildTrace := .nil
+  /-- `traceNoReads` and `localNoReads` before the Lean runtime's trace is mixed in (`ModulePreSetup.withRuntime`). -/
+  traceNoRuntime : BuildTrace := .nil
+  localNoRuntime : BuildTrace := .nil
+  /--
+  The Lean runtime digest (hex) that the key binds: the one the module's compile identity uses (C3; the local runtime
+  as `lean --runtime-digest` measures it), `none` when it cannot be measured (`ModulePreSetup.runtimeKeyTrace`).
+  -/
+  runtime? : Option String := none
+  /-- The value the key of an unmeasured runtime holds (`ModulePreSetup.runtimeKeyTrace`): unique to the Lake process. -/
+  runtimeNonce : String := ""
+  /-- The read record's trace that `trace` and `localTrace` hold (`ModulePreSetup.tracesWith`). -/
+  readsTrace? : Option BuildTrace := none
   /--
   Each `input_dir` that the module's library `needs`, with the sorted names of every entry it held (not only the files
   its filter takes) when Lake took the module's trace, or `none` if it did not exist: the key holds them, so that a
@@ -148,7 +160,32 @@ own: its trace and local trace as `tracesWith` makes them. -/
 public def ModulePreSetup.withReads (self : ModulePreSetup) (reads : ModuleReads) (readsTrace? : Option BuildTrace) :
     ModulePreSetup :=
   let (trace, localTrace) := self.tracesWith readsTrace?
-  {self with trace, localTrace, reads}
+  {self with trace, localTrace, reads, readsTrace?}
+
+/--
+The trace of the Lean runtime that a module's key binds (C3; plan task 4.21): the runtime digest its compile identity
+uses (`runtime? = some hex`), or, where the runtime cannot be measured (`none`), `nonce`, a value no other Lake process
+has, so that no saved trace, Lake cache entry or remote mapping matches the key and the module compiles.
+-/
+public def ModulePreSetup.runtimeKeyTrace (runtime? : Option String) (nonce : String) : BuildTrace :=
+  match runtime? with
+  | some d => .ofHash (pureHash d) s!"Lean runtime {d}"
+  | none => .ofHash (pureHash s!"unmeasured {nonce}") "Lean runtime (unmeasured)"
+
+/--
+**The interface of the module's key to the runtime (plan task 4.21).** The module's input hash (`trace`, and its Lake
+cache key) is a function of the Lean runtime digest that its compile identity uses: this gives the pre-setup with its key
+computed again for the runtime digest `runtime?` (hex; `none` when it cannot be measured). `traceNoReads` and
+`localNoReads` become the runtime-free traces with `runtimeKeyTrace runtime?` mixed in, and `trace` and `localTrace`
+those with the read record's trace. `Module.recFetchPreSetup` computes the key with it for the local runtime; a caller
+that settles on another runtime after the route is chosen (a fallback from the service's pinned runtime to a local
+compile) calls it again before any restore or publication, and sets the job's trace to the result's `trace`.
+-/
+public def ModulePreSetup.withRuntime (self : ModulePreSetup) (runtime? : Option String) : ModulePreSetup :=
+  let r := runtimeKeyTrace runtime? self.runtimeNonce
+  let self := {self with traceNoReads := self.traceNoRuntime.mix r, localNoReads := self.localNoRuntime.mix r, runtime?}
+  let (trace, localTrace) := self.tracesWith self.readsTrace?
+  {self with trace, localTrace}
 
 /--
 Whether the module's read record is known (`Lake.ModuleReads`): the one predicate every path asks before it keeps or
