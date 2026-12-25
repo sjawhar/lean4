@@ -2716,12 +2716,6 @@ void tree_note_hash(std::unordered_set<uint64_t> & seen, std::unordered_set<uint
     lock_guard<mutex> lock(g_reads_mutex);
     all.insert(h);
 }
-object * tree_hash_array(std::unordered_set<uint64_t> const & hs) {
-    object * a = lean_alloc_array(hs.size(), hs.size());
-    size_t i = 0;
-    for (uint64_t h : hs) lean_array_set_core(a, i++, lean_box_uint64(h));
-    return a;
-}
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_keyed(b_obj_arg ext, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
@@ -2766,14 +2760,6 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_whole_reads() {
         lean_array_set_core(r, i, row);
     }
     return r;
-}
-extern "C" LEAN_EXPORT obj_res lean_usage_tree_keyed() {
-    lock_guard<mutex> lock(g_reads_mutex);
-    return g_tree_keyed->to_array();
-}
-extern "C" LEAN_EXPORT obj_res lean_usage_tree_names(uint8 symbols) {
-    lock_guard<mutex> lock(g_reads_mutex);
-    return tree_hash_array(symbols ? *g_tree_symbols : *g_tree_names);
 }
 
 /* The removal control of a keyed reader's record (LINUX-4034), a test switch read once at startup:
