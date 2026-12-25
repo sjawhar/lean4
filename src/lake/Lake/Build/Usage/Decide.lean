@@ -292,19 +292,11 @@ public def checkClosure (spec : CompileSpec) (store : Store) (adm : Admission) (
         inside part path
         unless (exact? (toolchainRel cm.name part)).isSome do
           fail s!"the toolchain's manifest lists no {part} of {cm.name}"
+  -- SPIKE (RealBench, LINUX-2693, never merged): the `sealed-closure` and `seal-breach` refusals dropped, so that a
+  -- real tree shows which questions decide once they are gone; `checkClosure` also serves the self-check.
   for cm in c.modules do
-    if cm.loaded.contrib.sealedRead then
-      refuse {rule := .sealedClosure, provider? := cm.name, detail := s!"{cm.name}'s compile read past the seal"}
     unless cm.loaded.contrib.complete do
       refuse {rule := .incompleteClosure, provider? := cm.name, detail := s!"{cm.name}'s record is incomplete"}
-  let importers := #[(spec.module, spec.imports)] ++
-    (c.modules.filter (·.origin == .workspace)).map fun cm => (cm.name, cm.loaded.contrib.imports)
-  for (importer, imports) in importers do
-    for i in imports do
-      if i.importAll then
-        if let some target := c.find? i.module then
-          if target.loaded.contrib.sealedInternals then
-            refuse {rule := .sealBreach, provider? := importer, detail := s!"{importer} opens {i.module} with `import all`"}
 
 /-- Where `decide` reads each closure module's record: the `.qcontrib` its `importArts` entry names (`contrib?`), a
 `toolchain` entry's under the toolchain's `lib/lean`. A module with no entry, or a workspace module whose entry names no
