@@ -22,7 +22,7 @@ import Lake.Util.BuildSlots
 import Lake.Util.Exit
 import Lake.Util.FilePath
 import Lake.Util.Proc
-import Lake.Util.Sha256
+public import Lake.Util.Sha256
 import Lean.Compiler.FFI
 import Lean.Util.ModuleUsage.Basic
 import Std.Data.HashMap
@@ -787,6 +787,10 @@ public structure ServiceAttempt where
   /-- Set when the attempt leaves through `remoteUnavailable` for the job to send its request again or take the
   fallback: the message, and `remoteEpoch` when the request was sent. -/
   why : IO.Ref (Option (String × Nat))
+  /-- For a module compile that requires the build's pinned runtime (`RuntimePin`): set when the attempt's compile
+  exits with 78 (`lean --require-runtime`'s code for another runtime) or returns a trace of another runtime, so that the
+  job pins the runtime again and decides the module again (`Module.fetchRemote`). -/
+  repin? : Option (IO.Ref Bool) := none
 
 /-- End an unavailable attempt. A `fail` job can retry only if its recheck verifies the worker.
 For either policy, an action that did not finish writes no trace. -/
@@ -808,16 +812,24 @@ public def remoteUnavailable (s : RemoteSession) (outcome : IO.Ref RemoteOutcome
 
 /-- Retry an unavailable action after a successful worker probe. Under `fail` retry once; under
 `wait` wait until a probe succeeds. Other failures propagate. A held-file reader does not count
-its fetch retry as a compile restart (`countRetries := false`). -/
+its fetch retry as a compile restart (`countRetries := false`). With `repin?`, an attempt that leaves because its
+compile ran under another runtime than the pinned one (`ServiceAttempt.repin?`) sets it and returns `none`, with what
+it logged dropped. -/
 public def retryWhileUnavailable (s : RemoteSession) (outcome : IO.Ref RemoteOutcome)
-    (build : ServiceAttempt → JobK ρ α) (countRetries := true) : JobK ρ (Option α) := do
+    (build : ServiceAttempt → JobK ρ α) (countRetries := true) (repin? : Option (IO.Ref Bool) := none) :
+    JobK ρ (Option α) := do
   let mut attempts := 1
   repeat
     let why ← IO.mkRef (none : Option (String × Nat))
-    let attempt : ServiceAttempt := {retry := attempts < remoteFailAttempts, verdicts := ← remoteVerdicts, why}
+    let attempt : ServiceAttempt :=
+      {retry := attempts < remoteFailAttempts, verdicts := ← remoteVerdicts, why, repin?}
     try
       return some (← build attempt)
     catch pos =>
+      if let some repin := repin? then
+        if (← repin.get) then
+          dropLogFrom pos
+          return none
       let some (_, epoch) ← why.get | throw pos
       dropLogFrom pos
       match s.cfg.fallback with
@@ -888,6 +900,9 @@ inputs first, and releases it while it makes a lost input again (`promotionRun`)
 public inductive PromotionError
   /-- A request of the promotion answered `UNAVAILABLE`; `epoch` is `remoteEpoch`, read before it was sent. -/
   | unavailable (epoch : Nat) (msg : String)
+  /-- The promotion's compile required the build's pinned runtime (`RuntimePin`) and exited with 78, or returned a
+  trace of another runtime: the promotion pins the runtime again and runs again (`Module.promote`). -/
+  | runtime (msg : String)
   /-- Any other failure. -/
   | failed (msg : String)
   deriving Inhabited
@@ -955,19 +970,21 @@ public def PromotionError.leave (e : PromotionError) (s : RemoteSession) (outcom
     (attempt : ServiceAttempt) (pos : Log.Pos) : JobM α :=
   match e with
   | .unavailable epoch msg => remoteUnavailable s outcome attempt pos epoch msg
-  | .failed msg => error msg
+  | .failed msg | .runtime msg => error msg
 
 /--
 Runs `act`, the promotion of the input `key`, once per map `promises`, a build's (`ModuleBuildState.promotions`,
 `NativeBuildState.promotions`): a job that needs the input while it runs waits for its result, and every later job gets
-that result. A promotion that met a service that did not answer is not kept, so a later request promotes again. A
-promotion that fails with an error ends as `failed` with the error's messages, which leave the log of the job that ran
-it. Returns the result with whether `promises` keeps it.
+that result. A promotion that met a service that did not answer, or a compile of another runtime, is not kept, so a
+later request promotes again; `keep` says otherwise. A promotion that fails with an error ends as `failed` with the
+error's messages, which leave the log of the job that ran it. Returns the result with whether `promises` keeps it.
 -/
 public def promoteOnce [BEq κ] [Hashable κ]
     (promises : Std.Mutex (Std.HashMap κ (IO.Promise (Except PromotionError α)))) (key : κ)
-    (act : JobM (Except PromotionError α)) : JobM (Except PromotionError α × Bool) := do
-  let keeps (r : Except PromotionError α) : Bool := !(r matches .error (.unavailable ..))
+    (act : JobM (Except PromotionError α))
+    (keep : Except PromotionError α → Bool := fun r => !(r matches .error (.unavailable ..) | .error (.runtime _))) :
+    JobM (Except PromotionError α × Bool) := do
+  let keeps := keep
   let (promise, owner) ← (promises.atomically (m := BaseIO) do
     if let some p := (← get)[key]? then return (p, false)
     let p ← IO.Promise.new
@@ -984,6 +1001,90 @@ public def promoteOnce [BEq κ] [Hashable κ]
     promises.atomically (m := BaseIO) (modify (·.erase key))
   promise.resolve r
   return (r, keeps r)
+
+/-! ## The runtime a build's compiles on the service require (runtime admission) -/
+
+/--
+The runtime that this process requires of its module compiles on the service for one worker selector (the action's
+platform, which names the worker image by digest): the digest that the build's probe printed (`lean --runtime-digest`,
+C3's `runtimeDigest`), and the count of the pins this process made (`epoch`), which a compile of another runtime ends
+(`repinRuntime`).
+-/
+public structure RuntimePin where
+  epoch : Nat
+  runtime : Sha256
+
+/-- The epoch of this process's current pins (`RuntimePin.epoch`). -/
+builtin_initialize runtimePinEpoch : IO.Ref Nat ← IO.mkRef 1
+
+/-- Each worker selector's pin of each epoch, made once by a probe (`pinnedRuntime`). -/
+builtin_initialize runtimePins :
+    Std.Mutex (Std.HashMap (String × Nat) (IO.Promise (Except PromotionError RuntimePin))) ← Std.Mutex.new {}
+
+/-- How many attempts a module compile on the service gets in all when it runs under another runtime than the pinned
+one (an exit with 78, or a returned trace of another runtime): after each, Lake probes again; after the last, the exit is
+the compile's own result. -/
+public def runtimeProbeAttempts : Nat := 3
+
+/--
+The `run` request of the runtime probe for the worker selector `platform`: `lean --runtime-digest` of the session's
+toolchain, started through the launcher with the environment `env` of a module compile (`RemoteExec.launch`), so that
+it measures what a compile maps. The action cache never answers it: it asks for no lookup (`skipCacheLookup`) and no
+store (`doNotCache`, reclient's `--remote_update_cache=false`), and an input file of a fresh random `nonce` makes its
+key one no other request has.
+-/
+public def RemoteSession.runtimeProbeRequest (s : RemoteSession) (env : Array (String × String)) (platform : Json)
+    (nonce : String) : Json :=
+  Json.mkObj [
+    ("argv", toJson (RemoteExec.launch env #[s!"{s.sysroot}/bin/lean", "--runtime-digest"])),
+    ("env", Json.mkObj []),
+    ("inputs", Json.arr #[]),
+    ("files", Json.arr #[Json.mkObj [("rel", "runtime-probe.nonce"), ("contents", Json.str nonce)]]),
+    ("inputDirs", Json.arr #[]),
+    ("outputs", Json.arr #[]),
+    ("platform", platform),
+    ("timeoutSecs", toJson s.cfg.timeoutSecs),
+    ("mnemonic", Json.str "LeanRuntimeProbe"),
+    ("target", Json.str "lean-runtime-probe"),
+    ("skipCacheLookup", (true : Json)),
+    ("doNotCache", (true : Json))]
+
+/-- Probes the runtime of the service's workers of the selector `platform` for the pin of `epoch` (see
+`RemoteSession.runtimeProbeRequest`). A probe that the service did not answer is `unavailable`. -/
+def probeRuntime (s : RemoteSession) (env : Array (String × String)) (platform : Json) (epoch : Nat) :
+    JobM (Except PromotionError RuntimePin) := do
+  let nonce := String.join ((← IO.getRandomBytes 16).toList.map byteHex)
+  let sent ← remoteEpoch
+  match ← runAction s sent (s.runtimeProbeRequest env platform nonce) with
+  | .error e => return .error (.ofError e sent s!"the build service's runtime probe failed: {e.message}")
+  | .ok r =>
+    let some runtime := Sha256.ofHex? r.stdout.trimAscii.copy | return .error (.failed
+      s!"the build service's runtime probe measured no runtime (exit code {r.exitCode}): {r.stderr.trimAscii.copy}")
+    unless r.exitCode == 0 do
+      return .error (.failed s!"the build service's runtime probe exited with code {r.exitCode}")
+    return .ok {epoch, runtime}
+
+/--
+The runtime that this process's module compiles on the service of the worker selector `platform` require
+(`RuntimePin`): probed once per build, selector and epoch (`probeRuntime`), with `env`, a module compile's environment,
+by the first job that needs it, while every other job waits for that probe. Only a pin is kept: after a probe that
+failed, or that the service did not answer, the jobs that waited for it get its error and the next job that needs the
+pin probes again.
+-/
+public def pinnedRuntime (s : RemoteSession) (env : Array (String × String)) (platform : Json) :
+    JobM (Except PromotionError RuntimePin) := do
+  let epoch ← runtimePinEpoch.get
+  return (← promoteOnce runtimePins (platform.compress, epoch) (probeRuntime s env platform epoch)
+    (keep := (· matches .ok _))).1
+
+/--
+The pin after `stale`, whose runtime a compile did not run under: the next epoch's (`pinnedRuntime`), started by the
+first job that finds `stale` failing; a job that finds it later takes that same next pin.
+-/
+public def repinRuntime (s : RemoteSession) (env : Array (String × String)) (platform : Json) (stale : Nat) :
+    JobM (Except PromotionError RuntimePin) := do
+  runtimePinEpoch.modify fun e => if e == stale then e + 1 else e
+  pinnedRuntime s env platform
 
 /-! ## Native actions (contract C3.1) -/
 
@@ -1620,13 +1721,17 @@ the input lock (`acquireInputLock?`), under which `found?` first looks for anoth
 what it finds ends the promotion with no request. So that no promotion waits for a lock while it holds one, the lock
 is taken after `build`, which promotes the request's inputs, and released while lost inputs are made again
 (`remakeLost`), which can promote them; then it is taken again and `found?` looks again. The rounds that make the
-request again are those of `runRetryingLost`.
+request again are those of `runRetryingLost`. What only a sent request needs (`beforeRun?`, the runtime the compile
+requires) is made once `found?` found nothing, with the lock released meanwhile; `build` then makes the request again,
+and `found?` looks again under the lock. With `requiresRuntime`, a run that exited with 78 (`lean --require-runtime`'s
+code for another runtime) is the error `runtime`, which the caller answers by pinning again.
 -/
 public partial def promotionRun (s : RemoteSession) (msg : String → String) (pkg : Package) (inputHash : Hash)
     (build : Array (RemoteExec.Digest × FilePath) →
       JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
     (found? : Option (JobM (Option α))) (finish : RemoteExec.RunResult → JobM (Except PromotionError α))
-    (retryInvalid? : Option (JobM (Option Json)) := none) :
+    (retryInvalid? : Option (JobM (Option Json)) := none)
+    (beforeRun? : Option (JobM (Except PromotionError Unit)) := none) (requiresRuntime := false) :
     JobM (Except PromotionError α) := do
   if (← getNoBuild) then
     return .error (.failed (msg "--no-build forbids running the service action"))
@@ -1647,11 +1752,24 @@ public partial def promotionRun (s : RemoteSession) (msg : String → String) (p
     let result ← match answer with
       | .ok r => pure r
       | .error e => return .error (.ofError e epoch (msg s!"the build service's run failed: {e.message}"))
+    if requiresRuntime && result.exitCode == 78 then
+      return .error (.runtime (msg s!"the build service's run exited with code 78: it ran under another runtime than \
+        the pinned one, or its own code exited with 78"))
     unless result.exitCode == 0 do
       return .error (.failed (msg s!"the build service's run exited with code {result.exitCode}"))
     finish result
   try
     if let some a ← lock then return .ok a
+    let (params, byDigest) ← match beforeRun? with
+      | none => pure (params, byDigest)
+      | some before => do
+        unlock
+        if let .error e ← before then return .error e
+        let r ← match ← build #[] with
+          | .ok r => pure r
+          | .error e => return .error e
+        if let some a ← lock then return .ok a
+        pure r
     let (firstEpoch, firstAnswer) ← runPreparedAction s params (byDigest.map (·.1)) retryInvalid?
     let lost := lostInputs firstAnswer byDigest
     if lost.isEmpty then return ← finishAnswer firstEpoch firstAnswer
