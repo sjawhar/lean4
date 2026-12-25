@@ -88,7 +88,7 @@ func TestLakeRefusesService(t *testing.T) {
 			cmd.Env = append(os.Environ(), "LEAN_SYSROOT="+filepath.Dir(filepath.Dir(lean)), "LAKE_REMOTE_EXEC=grpc://"+address,
 				"LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:"+strings.Repeat("0", 64), "LAKE_REMOTE_EXEC_FALLBACK="+fallback,
 				"LAKE_REMOTE_EXEC_LOG="+log, "LAKE_REMOTE_EXEC_RECLIENT_DIR="+tools,
-				"LAKE_REMOTE_EXEC_LAUNCHER="+filepath.Join(fixture, "w", "tools", "lean_messages.py"), "GOMAXPROCS=2")
+				"LAKE_REMOTE_EXEC_STATIC_LAUNCHER="+testLauncher(t), "GOMAXPROCS=2")
 			out, err := cmd.CombinedOutput()
 			if err == nil {
 				t.Fatalf("unexpected build success: %s", out)

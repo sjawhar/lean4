@@ -59,11 +59,17 @@ func (r *actionRecorder) runCompilerWithOutputHook(
 	switch filepath.Base(argv[0]) {
 	case "lean":
 		argv[0] = lean
-	case "python3":
-		if len(argv) < 5 || argv[0] != "/usr/bin/python3" || argv[1] != "tools/lean_messages.py" || filepath.Base(argv[4]) != "lean" {
-			return nil, fmt.Errorf("unknown diagnostics invocation: %q", argv)
+	case "lake-launch":
+		a, ok := parseLaunch(argv)
+		if !ok || filepath.Base(a.program[0]) != "lean" {
+			return nil, fmt.Errorf("unknown launcher invocation: %q", argv)
 		}
-		argv[4] = lean
+		if len(command.EnvironmentVariables) != 0 {
+			return nil, fmt.Errorf("launched action %q carries request variables %v: Lake passes each one in argv",
+				argv, command.EnvironmentVariables)
+		}
+		argv = localLaunch(argv, a, filepath.Join(working, launcherRel), lean, extraEnv)
+		extraEnv = nil
 	case "cc":
 		if argv[0] != "/usr/bin/cc" {
 			return nil, fmt.Errorf("unknown C compiler: %q", argv[0])

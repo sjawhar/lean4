@@ -48,7 +48,9 @@ func observeSession(c *cachePolicyCase, fault func(sessionRequest) (*repb.Execut
 		switch {
 		case len(args) == 2 && args[1] == "--githash":
 			target = sessionProbe
-		case len(args) > 1 && args[1] == "tools/lean_messages.py":
+		case isRuntimeProbe(args):
+			target = sessionRuntimeProbe
+		case isLeanCompile(args):
 			target = sessionModuleTarget(args)
 		}
 		if target == "" {
@@ -69,6 +71,10 @@ func observeSession(c *cachePolicyCase, fault func(sessionRequest) (*repb.Execut
 	}
 	return traffic
 }
+
+// sessionRuntimeProbe names Lake's runtime probe (`lean --runtime-digest` through the launcher), kept apart from the
+// toolchain probe so that `probes` still counts toolchain verifications only.
+const sessionRuntimeProbe = "lean-runtime-probe"
 
 func sessionModuleTarget(args []string) string {
 	for _, arg := range args {
@@ -98,7 +104,7 @@ func runSessionBuild(t *testing.T, c *cachePolicyCase, root, logs, policy string
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = append(os.Environ(), "LEAN_SYSROOT="+filepath.Dir(filepath.Dir(c.lean)), "LEAN_NUM_THREADS=4", "GOMAXPROCS=2",
 		"LAKE_REMOTE_EXEC=grpc://"+c.fake.address, "LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:"+strings.Repeat("0", 64),
-		"LAKE_REMOTE_EXEC_LAUNCHER="+c.launcher, "LAKE_REMOTE_EXEC_RECLIENT_DIR="+c.tools,
+		"LAKE_REMOTE_EXEC_STATIC_LAUNCHER="+c.launcher, "LAKE_REMOTE_EXEC_RECLIENT_DIR="+c.tools,
 		"LAKE_REMOTE_EXEC_FALLBACK="+policy, "LAKE_REMOTE_EXEC_RECLIENT_LOG_DIR="+logs,
 		"LAKE_REMOTE_EXEC_LAZY=0", "LAKE_REMOTE_EXEC_SKIP_CACHE=0", "LAKE_REMOTE_EXEC_INSTANCE=lean",
 		"LAKE_CACHE_DIR="+c.cache, "LAKE_ARTIFACT_CACHE=0", "LAKE_RESTORE_ARTIFACTS=0")

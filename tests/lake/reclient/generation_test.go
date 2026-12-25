@@ -71,7 +71,7 @@ func TestPromotionGenerationAcrossResidentBuilds(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), driver, tree, "resident")
 	cmd.Dir = tree
 	cmd.Env = append(os.Environ(), "LEAN_SYSROOT="+filepath.Dir(filepath.Dir(c.lean)),
-		"LAKE_REMOTE_EXEC=grpc://"+c.fake.address, "LAKE_REMOTE_EXEC_RECLIENT_DIR="+c.tools, "LAKE_REMOTE_EXEC_LAUNCHER="+c.launcher,
+		"LAKE_REMOTE_EXEC=grpc://"+c.fake.address, "LAKE_REMOTE_EXEC_RECLIENT_DIR="+c.tools, "LAKE_REMOTE_EXEC_STATIC_LAUNCHER="+c.launcher,
 		"LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:"+strings.Repeat("0", 64), "LAKE_CACHE_DIR="+c.cache,
 		"LAKE_ARTIFACT_CACHE=1", "LAKE_RESTORE_ARTIFACTS=1", "LAKE_REMOTE_EXEC_LAZY=0", "GOMAXPROCS=2")
 	log, err := os.Create(filepath.Join(tree, "resident.log"))

@@ -42,7 +42,7 @@ func TestRemoteNeedsStageTheSourceOnceWhenTheCompilerRecordsReads(t *testing.T) 
 				if err := c.fake.object(a.GetCommandDigest(), cmd); err != nil {
 					return nil, err
 				}
-				if argv := cmd.GetArguments(); len(argv) < 2 || argv[1] != "tools/lean_messages.py" {
+				if !isLeanCompile(cmd.GetArguments()) {
 					return worker(req)
 				}
 				files, err := archivePromotionInputs(c, a.GetInputRootDigest(), cmd.GetWorkingDirectory())

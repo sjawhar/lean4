@@ -275,7 +275,7 @@ func TestOrdinaryNativeOutputsServeEditorAndShake(t *testing.T) {
 			"NATIVE_ROUTE_CC_LOG="+cc.log, "LEAN_PATH=", "LEAN_SRC_PATH=", "LAKE_CACHE_DIR="+c.cache,
 			"LAKE_REMOTE_EXEC=grpc://"+c.fake.address, "LAKE_REMOTE_EXEC_INSTANCE=lean", "LAKE_REMOTE_EXEC_FALLBACK=fail",
 			"LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:"+strings.Repeat("0", 64), "LAKE_REMOTE_EXEC_RECLIENT_DIR="+c.tools,
-			"LAKE_REMOTE_EXEC_LAUNCHER="+c.launcher, "LAKE_REMOTE_EXEC_LOG="+log,
+			"LAKE_REMOTE_EXEC_STATIC_LAUNCHER="+c.launcher, "LAKE_REMOTE_EXEC_LOG="+log,
 			"LAKE_REMOTE_EXEC_LAZY=0", "GOMAXPROCS=2")
 		out, err := cmd.CombinedOutput()
 		plugin := filepath.Join(root, nativeRouteBuildDir, "lib/lean/native_Nat0_Tac.so")
