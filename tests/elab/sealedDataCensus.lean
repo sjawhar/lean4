@@ -512,13 +512,13 @@ def allowed : List (Name × String) := [
   (`Lean.setStructureParents, "reads the module's own structure state (addImportedFn, Structure.lean:93) for its own \
     structure and adds an entry, Structure.lean:137-140"),
   (`Lean.storeExportedAxioms, "stores the module's own entries, read from its own state, and returns an environment, \
-    CollectAxioms.lean:190-194"),
-  (`Lean.storedExportedAxioms?, "the module's own stored entries, CollectAxioms.lean:200-201"),
-  (`Lean.declMetaExportedEntries, "the module's own exported entries, MetaAttr.lean:96-97"),
+    CollectAxioms.lean:189-193"),
+  (`Lean.storedExportedAxioms?, "the module's own stored entries, CollectAxioms.lean:199-200"),
+  (`Lean.declMetaExportedEntries, "the module's own exported entries, MetaAttr.lean:93-94"),
   (`Lean.indirectExtraModUses, "records the lookup of the declaration's entries in every closure module \
     (noteUsageDeclProviders) and an extra module use \
     of each imported module that gave it a non-local attribute (indirectModUseIdxs), whose names it returns, \
-    ExtraModUses.lean:169-176"),
+    ExtraModUses.lean:156-175"),
   (`Lean.Environment.forceLazyImportedViews, "forces the lazy views and returns an environment, \
     Environment.lean:1722-1738"),
   (`Lean.ModuleUsage.localDigests, "the digests of the module's own declarations (ownNodes), \

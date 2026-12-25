@@ -70,3 +70,29 @@ for listing in os.listdir(idx):
 sys.exit(f'no entry of {mod} in {store} binds {want}')
 PY
 }
+
+# kept_mapping CACHE TREE MOD: the keep of MOD in TREE published its outputs by input hash, as a compile does (task
+# 1.14, `Module.publishKept`): the Lake cache CACHE maps the input hash of MOD's kept trace to the outputs that trace
+# describes, with the keep's control generation (`usageKeep`, C4) and no service record, and the cache's artifact of
+# the `.olean` holds TREE's bytes. Fails, printing UNKNOWN, when MOD's trace is not a keep's.
+kept_mapping() {
+  echo "? kept_mapping $3 ($1)"
+  "$PYTHON" - "$1" "$2/.lake/build/lib/lean/$(echo "$3" | tr . /)" <<'PY'
+import json, os, sys
+cache, stem = sys.argv[1:]
+trace = json.load(open(f'{stem}.trace'))
+if 'usageKeep' not in trace:
+    sys.exit(f'UNKNOWN: {stem}.trace is not the trace of a keep')
+path = os.path.join(cache, 'outputs', 'cutoff', f"{trace['depHash']}.json")
+if not os.path.isfile(path):
+    sys.exit(f'no mapping of the kept input hash: {path}')
+mapping = json.load(open(path))
+assert mapping.get('usageKeep') == trace['usageKeep'], (mapping.get('usageKeep'), trace['usageKeep'])
+assert mapping.get('remote') is None, mapping
+outputs = lambda d: {k: v for k, v in d.items() if k != 'l'}
+assert outputs(mapping['data']) == outputs(trace['outputs']), (mapping['data'], trace['outputs'])
+art = os.path.join(cache, 'artifacts', mapping['data']['o'][0])
+assert open(art, 'rb').read() == open(f'{stem}.olean', 'rb').read(), (art, f'{stem}.olean')
+print(f"{path}: the kept outputs, generation {mapping['usageKeep']['generation']}")
+PY
+}

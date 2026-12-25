@@ -17,7 +17,7 @@
 s5a_keep_cases="jr_simp_other"
 s5e_keep_cases="ic_export_twin"
 s5g_keep_cases="lk_derived_twin"
-s5i_keep_cases="ic_macro_twin ke_key"
+s5i_keep_cases="ic_macro_twin cl_parser ke_key"
 
 # Cases outside the model's trust boundary (plan task 3.3): a module that is not strict and breaks type abstraction to
 # read Environment internals (an `unsafeCast` to a mirror of `EnvironmentHeader`) reads past every recorder, and its
@@ -911,6 +911,87 @@ hk_to_module_module_s0fails=1
 hk_to_module_module_s1() { uf_w T/M.lean 'module' 'prelude'; }
 hk_to_module_module_check() { uf_expect T.N compile no-entry; }
 
+# A parser's closed terms (S5Lead's `xd_unused`, found by S5k's probe, pair by S1AttrJoin; LINUX-2693): A defines a
+# term parser `aUsedP` whose descriptor holds the token `tokStr ()` gives. Importing A builds its parsers, which runs
+# `aUsedP`'s compiled code and its closed terms in the interpreter, so B and C ask about them. An edit of `aOther`, which
+# nothing uses or references, leaves every record row of the later declarations byte-identical: the closed-term decls the
+# compiler saves for them must not depend on how many unique names the earlier commands used. C, which runs none of A's
+# code, keeps; B, which runs A's parser code, asks S1's coarse `extra T.A` question and compiles on it (s5i-keep).
+cl_a() {
+  uf_w T/A.lean 'namespace T' '@[noinline] def aRef (n : Nat) : Nat := n + 1' 'def aUsed (n : Nat) : Nat := aRef n' \
+    "def aOther : Nat := ${1:-1}" 'def tokStr (_ : Unit) : String := "aused!"' \
+    "@[term_parser] def aUsedP : Lean.ParserDescr := Lean.ParserDescr.node \`T.aUsedP ${2:-1024} (Lean.ParserDescr.symbol (tokStr ()))" \
+    'macro_rules | `(aused!) => `(7)' 'end T'
+}
+cl_files() {
+  uf_lib
+  cl_a
+  uf_w T/B.lean 'import T.A' 'def b0 : Lean.Name := ``T.aUsed'
+  uf_w T/C.lean 'import T.B' '#check b0'
+  uf_w T.lean 'import T.C'
+}
+# cl_rows: A's record rows of the nodes after `aOther` (tokStr's, with its closed term, and aUsedP's).
+cl_rows() {
+  "$LAKE" usage dump .lake/build/lib/lean/T/A.qcontrib | grep -E '^const \[plain\] T\.(tokStr|aUsedP)( |\.)' || :
+}
+cl_parser_s0() { cl_files; }
+cl_parser_s1() { cl_rows > "$UF_OUT.cl.rows.0"; cl_a 2; }
+cl_parser_check() {
+  local before after
+  before=$(cat "$UF_OUT.cl.rows.0" 2>/dev/null)
+  after=$(cl_rows)
+  if [ -z "$before" ]; then uf_fail "UNKNOWN: no row of tokStr or aUsedP in A's record at state 0"
+  elif [ "$before" = "$after" ]; then echo "EXPECT ok: A's rows of tokStr and aUsedP are the same in both states"
+  else uf_fail "EXPECT A's rows of tokStr and aUsedP are the same in both states: $(diff <(echo "$before") <(echo "$after"))"; fi
+  uf_expect T.B compile question '^extra T\.A$'; uf_expect T.C keep
+}
+# Twin: the parser's precedence changes, which its compiled descriptor holds, so B compiles on a question about it.
+cl_parser_twin_s0() { cl_files; }
+cl_parser_twin_s1() { cl_a '' 1000; }
+cl_parser_twin_check() { uf_expect T.B compile question '^const T\.aUsedP'; }
+# The compiler's saved declarations of later commands do not depend on an earlier command (determinism; LINUX-2693):
+# `aOther`, the first command, uses few unique names in state 0 and many in state 1. The later commands go through
+# specialization, arity reduction, the mono phase, explicit boxing, borrow inference, the impure phase, closed terms,
+# lambda lifting, structural recursion and deriving. Every record row of a later declaration (each covers its saved
+# base and mono declarations, impure signature and IR) must be byte-identical in both states, and B keeps.
+cl_det_a() {
+  uf_w T/A.lean 'namespace T' "def aOther : Nat := $1" \
+    '@[specialize] def mapTwice (f : Nat → Nat) (xs : List Nat) : List Nat := (xs.map f).map f' \
+    'def useSpec (xs : List Nat) : List Nat := mapTwice (· + 1) xs' \
+    'def red (n : Nat) (_m : Nat) : Nat := n * 3 + 1' 'def useRed (n : Nat) : Nat := red n 0 + red (n + 1) 5' \
+    'def poly {α : Type} [Inhabited α] (xs : List α) : α := xs.headD default' \
+    'def usePoly (xs : List String) : String := poly xs' \
+    'def boxy (a : UInt32) (b : UInt64) : UInt64 := a.toUInt64 + b' \
+    'def borrowy (xs : Array Nat) (i : Nat) : Nat := xs[i]! + xs.size' \
+    'def closedy : List String := ["alpha", "beta", "gamma"]' \
+    'def lamy (xs : List Nat) : List Nat := xs.filter fun x => x % 2 == 0' \
+    'def fib : Nat → Nat' '  | 0 => 0' '  | 1 => 1' '  | n + 2 => fib n + fib (n + 1)' \
+    'structure P where' '  x : Nat' '  y : String' 'deriving Repr' \
+    'def mkP (n : Nat) : P := { x := n, y := toString n }' 'end T'
+}
+# cl_det_rows: A's record rows of every declaration but `aOther` (its own rows and the commands that set them).
+cl_det_rows() {
+  "$LAKE" usage dump .lake/build/lib/lean/T/A.qcontrib | grep -E '^(const \[plain\] T\.|command [0-9]+ sets \[plain\] )' |
+    grep -v 'T\.aOther' || :
+}
+cl_det_s0() {
+  uf_lib; cl_det_a 1
+  uf_w T/B.lean 'import T.A' \
+    'def b (xs : List Nat) : Nat := (T.useSpec xs).length + T.useRed 3 + (T.boxy 1 2).toNat + T.borrowy #[1, 2] 0 + T.closedy.length + (T.lamy xs).length + T.fib 5 + (T.mkP 1).x + (T.usePoly ["z"]).length'
+  uf_w T.lean 'import T.B'
+}
+cl_det_s1() { cl_det_rows > "$UF_OUT.cl_det.rows.0"; cl_det_a '(List.range 5).foldl (· + ·) 0 + [1, 2, 3].length'; }
+cl_det_check() {
+  local before after
+  before=$(cat "$UF_OUT.cl_det.rows.0" 2>/dev/null)
+  after=$(cl_det_rows)
+  if [ -z "$before" ]; then uf_fail "UNKNOWN: no row of a later declaration in A's record at state 0"
+  elif [ "$before" = "$after" ]; then
+    echo "EXPECT ok: A's $(wc -l <<< "$before") rows of the later declarations are the same in both states"
+  else uf_fail "EXPECT A's rows of the later declarations are the same in both states: $(diff <(echo "$before") <(echo "$after"))"; fi
+  uf_expect T.B keep
+}
+
 ud_rows_files() {
   ud_lib
   uf_w Fix/M.lean 'module' 'public def m : Nat := 5'
@@ -1571,6 +1652,42 @@ ek_map_nondecl_twin_s1() { ek_j; ek_a 3; }
 ek_map_nondecl_twin_check() { ek_j_holds; uf_expect T.B compile question '^entry T\.kExt T\.aUsed$'; }
 ek_map_nondecl_twin_obs=T.B
 
+# A map declaration extension's entry under a declaration that another module holds (C1 row 4's field `none`): `K`
+# registers `kExt` through `mkMapDeclarationExtension`; `A` declares `aUsed` and gives it the entry 1; B prints
+# `kExt.find? env T.aUsed`, which reads only the declaring module's array. `J` joins B's closure through `X` and adds its
+# own entry under `T.aUsed` (2) with `PersistentEnvExtension.addEntry`, which the map reader never sees: B keeps.
+ek_files() {
+  uf_lib
+  uf_w T/K.lean 'import Lean' 'namespace T' \
+    'initialize kExt : Lean.MapDeclarationExtension Nat ← Lean.mkMapDeclarationExtension' 'end T'
+  ek_a 1
+  uf_w T/B.lean 'import T.A' 'import T.X' \
+    '#eval show Lean.CoreM Unit from do Lean.logInfo s!"k: {T.kExt.find? (← Lean.getEnv) `T.aUsed}"'
+  uf_w T/C.lean 'import T.B'
+  uf_w T.lean 'import T.C'
+}
+ek_a() { uf_w T/A.lean 'import T.K' 'def T.aUsed (n : Nat) : Nat := n + 1' "run_cmd Lean.modifyEnv (T.kExt.insert · \`T.aUsed $1)"; }
+ek_x() { printf 'import T.A\n%s\ndef x0 : Nat := 0\n' "$1" > T/X.lean; }
+ek_j() {
+  uf_w T/J.lean 'import T.A' \
+    'run_cmd Lean.modifyEnv fun env => T.kExt.toPersistentEnvExtension.addEntry (asyncDecl := `T.aUsed) env (`T.aUsed, 2)'
+  ek_x 'import T.J'
+}
+# The premise: J's contribution record holds its entry under `T.aUsed`, a declaration it does not declare.
+ek_j_holds() {
+  if "$LAKE" usage dump .lake/build/lib/lean/T/J.qcontrib | grep -q '^entry \[plain\] T\.kExt T\.aUsed: '; then
+    echo "PREMISE ok: J's record holds an entry under T.aUsed"
+  else uf_fail "fixture: J's record holds no entry under T.aUsed"; fi
+}
+ek_map_nondecl_s0() { ek_files; ek_x ''; }
+ek_map_nondecl_s1() { ek_j; }
+ek_map_nondecl_check() { ek_j_holds; uf_expect T.B keep; uf_expect T.C keep; }
+# Twin: J joins the same way and the declaring module's own entry changes (3): B prints it, so B compiles on the entry.
+ek_map_nondecl_twin_s0() { ek_files; ek_x ''; }
+ek_map_nondecl_twin_s1() { ek_j; ek_a 3; }
+ek_map_nondecl_twin_check() { ek_j_holds; uf_expect T.B compile question '^entry T\.kExt T\.aUsed$'; }
+ek_map_nondecl_twin_obs=T.B
+
 # A module read only for its IR (S1PortsRX's remoteExecUsageKeep `module` rows; LINUX-2693): MJ imports MK privately,
 # and MB's `meta import` of MJ loads MK for its IR alone (no data), which MB's `#eval` runs. An edit of MA, which MB
 # reads nothing of that the edit changes, keeps MB and MC.
@@ -1612,8 +1729,8 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ib_contrib ib_none ib_edit ib_edit_twin
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
-  ia_attr_join ia_attr_join_twin io_unrelated io_unrelated_twin seal_evalraw seal_evalraw_twin seal_casesraw seal_regions
-  hk_to_plain hk_to_plain_twin hk_to_module_plain hk_to_module_module
-  ek_map_nondecl ek_map_nondecl_twin
+  ia_attr_join ia_attr_join_twin ek_map_nondecl ek_map_nondecl_twin io_unrelated io_unrelated_twin seal_evalraw
+  seal_evalraw_twin seal_casesraw seal_regions hk_to_plain hk_to_plain_twin hk_to_module_plain hk_to_module_module
+  cl_parser cl_parser_twin cl_det
   hd_constnames hd_constnames_twin ke_join ke_join_twin ke_throw ke_key ke_allimp ke_irimp
   ke_getstate tc_evalprim tc_evalprim_twin ds_stats ds_stats_twin oom_mirror"

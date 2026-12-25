@@ -14,9 +14,9 @@ question-table digest (for a contribution record, a view's `moduleDigest` that i
 view it does not list), and a record over 256 MiB; a record of exactly 256 MiB is refused for its bytes, not its size.
 `version?` reads the version alone, and the header reads from the shortest prefix that holds it. The recorders of C1
 rows 19 to 24 record nothing before imported-read recording is on, and what they are given after, attributed to the
-command that read. An independent reader of the layout checks the golden hex against the values below:
-`python3 tests/elab/usageTraceCodec.qrecords.py`. Field `providers` (tag 9) is an `entry` question's alone: a record
-with any other kind's question asking it is refused, and `noteUsageDeclProviders` records read kind 24. -/
+command that read. Field `providers` (tag 9) is an `entry` question's alone: a record with any other kind's question
+asking it is refused, and `noteUsageDeclProviders` records read kind 24. An independent reader of the layout checks
+the golden hex against the values below: `python3 tests/elab/usageTraceCodec.qrecords.py`. -/
 open Lean ModuleUsage
 
 def hex (b : ByteArray) : String :=
@@ -267,14 +267,16 @@ def recorded : IO String := do
 -- namespace once named `Field.none`, LINUX-2693).
 #guard (Field.ofTag? 200).isNone && (Field.ofTag? 255).isNone
 #guard (Field.ofTag? 0) == some .none && (Field.ofTag? 7) == some .importAll
-/-- A trace whose one question is of kind `k` with field `providers` (tag 9), its key of the shape `k` takes. -/
+
+/-- A trace whose one question is of kind `k` with field `providers` (tag 9), its key of the shape `k` takes, asked by
+one `exact` site. -/
 def providersTrace (k : QKind) : Trace :=
   let names : Array Name := match k.keyNames with
     | 0 => #[] | 1 => #[`Demo.f] | _ => ordered `Demo.A `Demo.B
   let words : Array UInt64 := match k with | .spec => #[1, 2] | .index => #[3] | _ => #[]
   { trace with
     questions := #[({ kind := k, names, words, selector := k.defaultSelector, field := .providers }, dg 7)]
-    commands := #[], unattributed := #[] }
+    classes := #[#[.exact]], commands := #[], unattributed := #[] }
 
 /-- Calls `noteUsageDeclProviders` once; its result is printed, so the call is no dead code. -/
 def noteProviders : IO Unit :=

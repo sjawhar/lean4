@@ -177,9 +177,9 @@ classes call different recorders, so that each read carries its site's class: th
 (`tests/elab/usageAccessorCensus.lean`) fails on a call site whose declared class differs from its recorder's. -/
 def classOfRead : UInt8 → Option PrecisionClass
   -- by-name reads of one constant's whole `ConstantInfo` (`find?`, `findEntryCached?`, the compiler's IR, LCNF and meta
-  -- reads, `moduleDeclares`), lookups of a name's provider, keyed entries (every holder's: 24), a module's entries
-  -- (through its IR array: 30), scopes and the closure's single facts (a direct import's header kind: 43; the modules
-  -- under a prefix: 29)
+  -- reads, `moduleDeclares`), lookups of a name's provider, keyed entries (of the declaring module, or of every holder:
+  -- 24), a module's entries (through its IR array: 30), scopes and the closure's single facts (a direct import's
+  -- header kind: 43; the modules under a prefix: 29)
   | 1 | 2 | 3 | 4 | 5 | 12 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 24 | 29 | 30 | 43 => some .exact
   -- an extension's whole state (`getState`, `modifyState`, import callbacks, `ModuleData.entries`; through its IR
   -- arrays: 31), every module's header and kernel data, the whole name-to-module map, the module lists
