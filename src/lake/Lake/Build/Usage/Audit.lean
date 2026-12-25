@@ -11,6 +11,7 @@ import Lake.Build.Common
 import Lake.Util.Sha256
 import Init.Data.Random
 import Lake.Util.IO
+import Init.Data.String.Legacy
 
 /-!
 # The audits and the control's writes
@@ -390,8 +391,9 @@ public structure CleanCounts where
   confirm : Array Name
 
 public def CleanCounts.of (ms : Array CleanModule) : CleanCounts :=
-  ms.foldl (init := {kept := ms.size, compared := 0, notComparable := 0, differ := 0, nondeterministic := 0,
-    confirm := #[]}) fun c m =>
+  let init : CleanCounts :=
+    {kept := ms.size, compared := 0, notComparable := 0, differ := 0, nondeterministic := 0, confirm := #[]}
+  ms.foldl (init := init) fun c m =>
     match m.outcome with
     | .same => {c with compared := c.compared + 1}
     | .notComparable _ => {c with notComparable := c.notComparable + 1}
