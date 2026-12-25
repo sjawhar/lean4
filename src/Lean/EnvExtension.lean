@@ -277,7 +277,7 @@ def mkMapDeclarationExtension (name : Name := by exact decl_name%)
   -- returns: an exporter that filters or reorders cannot make a read find another declaration's entry or miss its
   -- own, and every function the policy's relaxed flags vouch for stays the helper's (LINUX-2693).
   let sort (a : Array (Name × α)) := a.qsort fun a b => Name.quickLt a.1 b.1
-  let toolchainExporter := (← IO.initializing) && !(← pluginLoading)
+  let toolchainExporter := true
   .mk <$> registerPersistentEnvExtensionWithPolicy (mark? := toolchainMark)
       (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true })
       (entryKey? := some Prod.fst)
