@@ -590,6 +590,49 @@ class Phase2CommandTest(unittest.TestCase):
         self.assertIn('putenv(*e)', out.read_text())
 
 
+class StoreNamingTest(unittest.TestCase):
+    """store_modules names only record blobs. Head B's store keeps outputs beside the records: C and .ilean text that
+    names Fix.* symbols must not count as a record of module Fix (bundle 7b's false mixed FAIL)."""
+
+    BLOBS = {
+        'v1/cas/c-output': b'// Lean compiler output\n// Module: Fix.Leaf0\n#include <lean/lean.h>\n',
+        'v1/cas/ilean': b'{"decls":{"_aux_Fix_ReadsEnv___elabRules":[0,0,0]},"module":"Fix.ReadsEnv"}',
+        'v1/cas/olean': b'olean\x02\x014.36.0+consttrie\x00' + b'Fix\x00\x05Leaf3' + b'\x00' * 40,
+        'v1/service/rec': b'{"outputs":{"c":"aa"},"record":"Fix.Leaf2"}',
+        'v1/cas/trace-leaf3': b'QTRC\x02\x9e' + b'\x00' * 10 + b'Fix' + b'\x00' * 7 + b'\x05Leaf3' + b'\x00' * 40,
+        'v1/cas/contrib-leaf3': b'QCTB\x01\x01' + b'\x00' * 10 + b'Fix' + b'\x00' * 7 + b'\x05Leaf3' + b'\x00' * 40,
+        'v1/cas/trace-root': b'QTRC\x02\x9e' + b'\x00' * 10 + b'Fix' + b'\x00' * 64,
+    }
+
+    def setUp(self):
+        import phase2
+        self.phase2 = phase2
+        self.store = Path(tempfile.mkdtemp(prefix='store-names.'))
+        for rel, data in self.BLOBS.items():
+            (self.store / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.store / rel).write_bytes(data)
+
+    def tearDown(self):
+        shutil.rmtree(self.store, ignore_errors=True)
+
+    def test_only_records_are_named(self):
+        names = self.phase2.store_modules(self.store)
+        self.assertEqual({k: v for k, v in names.items() if v}, {
+            'v1/cas/trace-leaf3': 'Fix.Leaf3', 'v1/cas/contrib-leaf3': 'Fix.Leaf3', 'v1/cas/trace-root': 'Fix'})
+
+    def test_control_the_bundle_7b_rule_misnames_outputs(self):
+        import re
+
+        def old(head):
+            m = re.search(rb'Fix[\x00-\x1f]{1,16}([A-Za-z][A-Za-z0-9]*)', head)
+            return ('Fix.' + m.group(1).decode()) if m else ('Fix' if b'Fix' in head else None)
+        wrong = {k for k, data in self.BLOBS.items() if not data.startswith((b'QTRC', b'QCTB')) and old(data[:160])}
+        self.assertTrue(wrong >= {'v1/cas/c-output', 'v1/cas/ilean'}, wrong)
+
+    def test_inactive_still_counts_every_blob(self):
+        self.assertIn('?', self.phase2.recorded_modules(self.store))
+
+
 class UnitTest(unittest.TestCase):
     def test_compare_env_reports_a_planted_variable(self):
         c = rc.compare_env([['A', '1'], ['P', 'x']], [['A', '1']])

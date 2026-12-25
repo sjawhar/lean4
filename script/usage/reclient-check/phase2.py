@@ -96,14 +96,22 @@ def launches(log_dir):
     return out
 
 
+RECORD_MAGIC = (b'QTRC', b'QCTB')  # a module's trace and its contribution record
+
+
 def store_modules(store):
-    """The module each usage-store blob names first (a .qtrace or entry starts with its own module's name), by blob."""
+    """For each usage-store blob, the module it is a record of: a trace (QTRC) or contribution (QCTB) names its own
+    module near its start. Any other blob (an output Lake keeps beside the records: .olean, .ilean, C, an index or a
+    service record) is no module's record and maps to None, even when its text names Fix.* symbols."""
     names = {}
     for p in sorted(store.rglob('*')) if store.exists() else []:
         if p.is_file():
             head = p.read_bytes()[:160]
-            m = re.search(rb'Fix[\x00-\x1f]{1,16}([A-Za-z][A-Za-z0-9]*)', head)
-            names[str(p.relative_to(store))] = ('Fix.' + m.group(1).decode()) if m else ('Fix' if b'Fix' in head else None)
+            name = None
+            if head.startswith(RECORD_MAGIC):
+                m = re.search(rb'Fix[\x00-\x1f]{1,16}([A-Za-z][A-Za-z0-9]*)', head)
+                name = ('Fix.' + m.group(1).decode()) if m else ('Fix' if b'Fix' in head else None)
+            names[str(p.relative_to(store))] = name
     return names
 
 
