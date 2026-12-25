@@ -600,6 +600,24 @@ def unrecordedSeeds : List (Name × Name × String) := [
     "an imported module's IR entries, Environment.lean:2437"),
   (`Lean.Environment, `Lean.Environment.getImportedKernelDuplicatesRaw,
     "the imported kernel constants several modules declare, Environment.lean:2231"),
+  (`Lean.Environment, `Lean.EnvironmentHeader.modulesRaw,
+    "the closure's modules with their effective imports, with no noteModuleList (a private field: `modules` and \
+    `importOf` record), Environment.lean:261"),
+  (`Lean.Environment, `Lean.EnvironmentHeader.moduleNamesRaw,
+    "the closure's module names, with no noteModuleList (a private field: `moduleNames` records), Environment.lean:263"),
+  (`Lean.Environment, `Lean.EnvironmentHeader.moduleName2Idx,
+    "each closure module's position, with no noteModuleMember (a private field: `getModuleIdx?` records), \
+    Environment.lean:265"),
+  (`Lean.Environment, `Lean.EnvironmentHeader.importAllModulesRaw,
+    "the closure's `import all` modules, with no noteImportAllModules (a private field: `importAllModules` \
+    records), Environment.lean:275"),
+  (`Lean.Environment, `Lean.EnvironmentHeader.moduleIdxAt!,
+    "the handle at a position of the closure, with no record, Environment.lean:284"),
+  (`Lean.Environment, `Lean.EnvironmentHeader.moduleIdxsRaw,
+    "the handles of the closure's modules, with no noteModuleList: a compile can run it by evalConst of its private \
+    name, Environment.lean:288"),
+  (`Lean.Environment, `Lean.EnvironmentHeader.moduleIdxRaw?,
+    "the handle of a module if the closure has it, with no noteModuleMember, Environment.lean:292"),
   (`Lean.Environment, `Lean.PersistentEnvExtension.exportedEntriesRaw,
     "a persistent extension's exported entries with no record, Environment.lean:2810"),
   (`Lean.ScopedEnvExtension, `Lean.ScopedEnvExtension.getStateRaw,
@@ -1294,6 +1312,13 @@ run_cmd do
   let seeds := dedup (o.get "SEED")
   IO.println s!"unrecorded seeds found: \
     {(unrecordedSeeds.filter fun (m, u, _) => !seeds.contains s!"{m} {u}").map (fun (m, u, _) => s!"{m} {u}") |>.isEmpty}"
+  -- every private field of the header (the closure's modules, their names and positions, its `import all` subset and
+  -- the sealed module data) is shipped as a reader: code that names one, by `open private` or `evalConst`, reads the
+  -- closure with no record
+  let hdrFields := (getStructureFieldsFlattened env ``Lean.EnvironmentHeader (includeSubobjectFields := false))
+    |>.filterMap fun f => (getProjFnForField? env ``Lean.EnvironmentHeader f).filter isPrivateName
+  IO.println s!"private fields of EnvironmentHeader: {hdrFields.size}; missing from Lean.sealedDataReaders: \
+    {(hdrFields.filter fun p => !shipped.contains s!"Lean.Environment {(privateToUserName? p).getD p}").toList}"
   IO.println s!"planted transitive helper plantedRawNat in S: \
     {s.toList.any (fun n => privateToUserName? n == some `plantedRawNat)}"
   -- check 5: private state of the sealed modules is a reader or explained

@@ -22,5 +22,6 @@ eliminators, no-confusion principles and matchers of those structures not sealed
 readers (Lean.sealedDataReaders equals S): missing from the list: []; listed but not in S: []
 symbols (Lean.sealedDataSymbols equals the symbols of S): missing from the list: []; listed but not of S: []
 unrecorded seeds found: true
+private fields of EnvironmentHeader: 5; missing from Lean.sealedDataReaders: []
 planted transitive helper plantedRawNat in S: true
 check 5 (private state of the sealed modules is a reader or explained): planted plantedRef reported: true; unexplained: []
