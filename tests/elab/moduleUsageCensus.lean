@@ -584,6 +584,9 @@ def globals : List (Name × GlobalClass × String) := [
   (`Lean.compilerCodeRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean); only ever set to `true`."),
   (`Lean.compileHintsRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean); only ever added to."),
   (`Lean.extraModUsesByChecksRef, .recording, "Private (src/Lean/ExtraModUses.lean)."),
+  (`Lean.importReadMetadataRef, .recording, "Private (src/Lean/Environment.lean): each extension's read policy and key \
+    projection, written only while extensions register; `PersistentEnvExtension.getState` reads it, while reads are \
+    recorded, to refuse a keyed-entries extension."),
   (`Lean.Compiler.LCNF.baseTransparentDeclsExt, .moduleLocal,
     "`mkOrderedDeclSetExt` (src/Lean/Compiler/LCNF/PhaseExt.lean:26): non-persistent, initially empty."),
   (`Lean.Compiler.LCNF.monoTransparentDeclsExt, .moduleLocal,
@@ -1064,7 +1067,7 @@ def extensionGroups : List (ReadClass × String × List Name) := [
     `Lean.Meta.Tactic.BVDecide.bvNormalizeExt, `Lean.Meta.Tactic.BVDecide.symIntToBitVecExt,
     `Lean.Meta.Grind.homoExt]),
   (.module, "custom/module registration retains imported data: extMods and public state/module records", [
-    `Lean.attributeExtension, `Lean.namespacesExt,
+    `Lean.attributeExtension, `Lean.namespacesExt, `Lean.ModuleUsage.Strict.strictModulesExt,
     `Lean.Doc.docInlineMdExt, `Lean.Doc.docBlockMdExt, `Lean.Linter.linterSetsExt,
     `Lean.Linter.MissingDocs.missingDocsExt, `Lean.Linter.unusedVariablesIgnoreFnsExt,
     `Lean.CodeAction.holeCodeActionExt, `Lean.CodeAction.cmdCodeActionExt,
@@ -1215,7 +1218,7 @@ def checkExtensions : CoreM Unit := do
 reads it; the walk starts from that callee, not from the constant. -/
 inductive SiteClass where
   | recorder | recordsK1 | recordsK2 | recordsK3 | recordsK4 | recordsK5 | recordsK6 | recordsK8
-  | recordsSpec | usageInternal | outputCallbacks | importMachinery | noImportedData | passesExtension
+  | recordsSpec | recordsTree | usageInternal | outputCallbacks | importMachinery | noImportedData | passesExtension
   deriving BEq, Repr
 
 /-- The classes whose rows the walk starts from: a coarse recording below one of them is a read it fails to name. -/
@@ -1381,10 +1384,12 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ImportedConsts.foldlEntriesMRaw,
     `Lean.PersistentEnvExtension.findModuleEntries, `Lean.EnvironmentHeader.moduleDataRaw,
     `Lean.ModuleData.entriesRaw, `Lean.SealedData.get, `Lean.exportedAxiomsState, `Lean.indirectModUseIdxs,
+    `Lean.Meta.Simp.Context.simpTheoremsUnsealed,
     `Lean.PersistentEnvExtension.getModuleEntries, `Lean.PersistentEnvExtension.getModuleIREntries,
     `Lean.PersistentEnvExtension.getModuleEntriesRaw, `Lean.PersistentEnvExtension.getModuleIREntriesRaw,
     `Lean.PersistentEnvExtensionState.importedEntries, `Lean.EnvironmentHeader.moduleData,
-    `Lean.Kernel.Environment.allImportedConsts, `Lean.ModuleData.entries,
+    `Lean.EnvironmentHeader.importsOf, `Lean.EnvironmentHeader.constNamesOf,
+    `Lean.Kernel.Environment.allImportedConsts, `Lean.ModuleData.entries, `Lean.ModuleUsage.Strict.isStrictModule,
     `Lean.TagDeclarationExtension.isTagged, `Lean.MapDeclarationExtension.find?,
     `Lean.PersistentEnvExtension.getLocalState,
     `Lean.MapDeclarationExtension.contains, `Lean.TagAttribute.hasTag,
@@ -1445,6 +1450,11 @@ def siteGroups : List (SiteClass × String × List Name) := [
       miss too, before it reads indirectModUseIdxs: its `entry` question, field `providers`, answers with every closure \
       module that gives the declaration a non-local attribute, from those modules' `entries` rows", [
     `Lean.indirectExtraModUses]),
+  (.recordsK4, "records the lookup of the key's entries in every closure module (noteUsageDeclProviders) before it \
+      reads every module's array and the module's own: its `entry` question, field `providers`, answers with every \
+      closure module that holds entries under the key, from those modules' `entries` rows (a keyed-entries \
+      extension's stored keys)", [
+    `Lean.KeyedEntriesExtension.findEntries]),
   (.recordsK3, "public all-import traversal records foundAll", [
     `Lean.Meta.LazyDiscrTree.loadImportedModule,
     `Lean.Meta.LazyDiscrTree.createImportedEnvironmentSeq, `Lean.Meta.LazyDiscrTree.createImportedDiscrTree,
@@ -1514,6 +1524,16 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Meta.defaultInstanceExtension, `Lean.Meta.Match.Extension.extension]),
   (.recordsK8, "instance synthesis reads only the identified class through raw instance state", [
     `Lean.Meta.SynthInstance.getInstances]),
+  (.recordsTree, "an indexed extension read by key (noteTreeKeyed, LINUX-4034 Key 2), only by toolchain code that \
+      never lists a tree or hands the state on (getGlobalInstancesByKey hands back only the entries its recorded \
+      query returns): the discrimination-tree queries made of each of its tries (noteTreeRoot, \
+      noteTreeKey, noteTreeEnd, noteTreeBucket in DiscrTree/Main.lean, each with its tree), the entries they return \
+      (noteTreeReturned), the names it is asked about (noteTreeName), the grind symbols found (noteTreeSymbol) and the \
+      simprocs run (noteSimprocTried) stand for the read", [
+    `Lean.Meta.SimpExtension.getTheoremsByKey,
+    `Lean.Meta.Simp.getSimprocsByKey,
+    `Lean.Meta.Grind.Extension.getStateByKey,
+    `Lean.Meta.getGlobalInstancesByKey]),
   (.recordsSpec, "specialization cache lookup records its expression key", [
     `Lean.Compiler.LCNF.Specialize.findSpecCache?]),
   (.usageInternal, "audited usage/output probes use raw accessors without hiding user callbacks", [

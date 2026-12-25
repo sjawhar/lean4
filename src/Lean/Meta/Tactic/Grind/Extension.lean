@@ -6,6 +6,8 @@ Authors: Leonardo de Moura
 module
 prelude
 public import Lean.Meta.Tactic.Grind.Theorems
+public import Lean.Util.ModuleUsage.TreeRegistry
+import Lean.Util.UsedByChecks
 public section
 namespace Lean.Meta.Grind
 
@@ -198,10 +200,11 @@ every function its relaxed read-policy flags vouch for, so it passes it, and a w
 it keeps its precision (LINUX-2693). -/
 @[builtin_init mintMark] private opaque toolchainMark : Option ToolchainMark
 
-/-- The extension of a grind set. Not inlined and not specialized: its body names this module's toolchain mark
-(`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
+/-- The extension of a grind set, registered as indexed (LINUX-4034). Not inlined and not specialized: its body names
+this module's toolchain mark (`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
 @[noinline, nospecialize]
-def mkExtension (name : Name := by exact decl_name%) : IO Extension :=
+def mkExtension (name : Name := by exact decl_name%) : IO Extension := do
+  ModuleUsage.registerIndexedExtension { name }
   -- every function the import runs is this helper's own, so it passes the mark and a workspace set keeps its
   -- precision (LINUX-2693)
   registerSimpleScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true }) (mark? := toolchainMark) {
