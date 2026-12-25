@@ -274,8 +274,11 @@ structure EnvironmentHeader where
   isModule     : Bool         := false
   /-- Direct imports -/
   imports      : Array Import := #[]
-  /-- Compacted regions for all imported modules. Objects in compacted memory regions do no require any memory management. -/
-  regions      : Array CompactedRegion := #[]
+  /-- Compacted regions for all imported modules. Objects in compacted memory regions do no require any memory management.
+  One per loaded part of each module, in import order, with its file and size: read raw, they give the closure and the
+  size of every import's files with no record, so the field is sealed (`ModuleUsage.sealedHeaderFields`), and only the
+  toolchain reads it (`freeRegions`, `displayStats`, the snapshot save of `runFrontend`). -/
+  private regions : Array CompactedRegion := #[]
   /--
   Direct and transitive imports. Modules are given with their effective import modifiers, not their
   original ones. Each module is listed at most once, at the position of its `ModuleHandle`. Read through the recording
@@ -4020,8 +4023,10 @@ namespace Environment
 private def updateBaseAfterKernelAdd (env : Environment) (kenv : Kernel.Environment) : Environment :=
   { env with checked := .pure kenv }
 
+/-- Prints statistics of the environment (`lean --stats`, `leanir --stats`). Private, as it prints the imports' regions
+(`EnvironmentHeader.regions`), which no record answers: a compile that names it reads past the seal. -/
 @[noinline]
-def displayStats (env : Environment) : IO Unit := do
+private def displayStats (env : Environment) : IO Unit := do
   let pExtDescrs ← persistentEnvExtensionsRef.get
   IO.println ("direct imports:                        " ++ toString env.header.imports);
   IO.println ("number of imported modules:            " ++ toString env.header.regions.size);

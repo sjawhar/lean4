@@ -1177,10 +1177,12 @@ private def rawStateField (env : Environment) (numParams : Nat) (field? : Option
       rawStateField env numParams field? b (k + 1)
   | _, _ => false
 
-/-- The private fields of `EnvironmentHeader` that hold the closure: its modules, their names and positions and its
-`import all` subset. Read raw, they give the closure with no record (their readers `EnvironmentHeader.modules` and the
-others record), so they are sealed as raw extension states are, in every form. -/
-def sealedHeaderFields : List Name := [`modulesRaw, `moduleNamesRaw, `moduleName2Idx, `importAllModulesRaw]
+/-- The private fields of `EnvironmentHeader` that hold the closure: its modules, their names and positions, its
+`import all` subset, and the compacted regions of its modules' parts (each part's file and size, in import order). Read
+raw, they give the closure with no record (the readers `EnvironmentHeader.modules` and the others record; the regions
+have no public reader), so they are sealed as raw extension states are, in every form. -/
+def sealedHeaderFields : List Name :=
+  [`modulesRaw, `moduleNamesRaw, `moduleName2Idx, `importAllModulesRaw, `regions]
 
 /-- Whether the inductive `s` holds raw extension states: a field of its single constructor does (`holdsStates`; with
 `field? := some i`, field `i` does). The toolchain's are `Kernel.Environment`, `Environment`, `AsyncConst` and

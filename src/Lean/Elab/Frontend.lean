@@ -12,6 +12,7 @@ public import Lean.Server.References
 public import Lean.Util.Profiler
 import Lean.Compiler.Options
 import all Lean.Compiler.InitAttr  -- for `getRegularInitAttrModIdxsRaw` on snapshot save
+import all Lean.Environment  -- for the header's sealed `regions` on snapshot save, and `displayStats`
 import Lean.Linter.PersistentLintLog
 import Lean.Util.ProfilerServer
 import Lean.Util.CollectAxioms
@@ -509,9 +510,11 @@ def runFrontend
       { snap := snapToSave, initModIdxs := getRegularInitAttrModIdxsRaw env }
     -- lookup caches cannot be compacted; all environments in the snapshot share `env`'s views
     env.dropImportedLookupCaches
-    let compactor ← (unsafe CompactedRegion.save incrFile `_snap toSave
-      env.header.regions none (allowClosures := true))
-    let moduleArts := regionsToModuleArtifacts env.header.regions
+    -- bound by `←`, so that the `unsafe` block's auxiliary definition takes the regions as an argument and names no
+    -- sealed field of its own (`Lean.sealedDataReaders` lists S by name)
+    let regions ← pure env.header.regions
+    let compactor ← (unsafe CompactedRegion.save incrFile `_snap toSave regions none (allowClosures := true))
+    let moduleArts := regionsToModuleArtifacts regions
     IO.FS.writeFile (incrFile.addExtension "deps") (toJson moduleArts).compress
     Runtime.forget compactor
     -- The run ends after persisting, so cached lookups will not be useful anymore.

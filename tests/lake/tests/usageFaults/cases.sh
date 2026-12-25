@@ -610,10 +610,11 @@ nat_twin_s1() { idx_moduse_x 'import T.E'; }
 nat_twin_check() { uf_keep_bc; }
 
 # The imports' compacted regions (`EnvironmentHeader.regions`; LINUX-2693): one per loaded part of every closure module,
-# in import order, each with its file's path and byte size. B reads them through the header's field, public before the
-# seal and private, under its private name, after it: `reg_bytes` sums the sizes and a private definition joins A,
-# which grows A's `.olean` and asks B nothing; `reg_count` counts them and E joins before A in X. The field is sealed in
-# every form, so B compiles (`uncacheable:sealed`). Twin: B reads its own header's direct imports instead, and keeps.
+# in import order, each with its file's path and byte size. B reads the header's field by its private name (an importer
+# cannot name a private field), or by its public one where a toolchain leaves it public (the seal's mutant):
+# `reg_bytes` sums the sizes and a private definition joins A, which grows A's `.olean` and asks B nothing; `reg_count`
+# counts them and E joins before A in X. The field is sealed in every form, so B compiles (`uncacheable:sealed`). Twin:
+# B reads its own header's direct imports instead, and keeps.
 reg_b() {
   jr_files $'import Lean\nopen Lean Elab Term in\nelab "regions% " h:term:max : term => do\n  let pub := `Lean.EnvironmentHeader.regions\n  let n := if (← getEnv).contains pub then pub else mkPrivateNameCore `Lean.Environment pub\n  return mkApp (mkConst n) (← elabTerm h (some (mkConst ``Lean.EnvironmentHeader)))\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"regions: '"$1"'"'
   uf_w T/E.lean '-- no declarations'
