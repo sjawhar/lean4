@@ -50,7 +50,7 @@ def roundtrip (memo : Memo) (records : Array (String × Sha256)) (recordDir : St
   let (t', _) ← unsafe (CompactedRegion.read (α := ToolchainIndex) file #[] : IO (ToolchainIndex × CompactedRegion))
   IO.FS.removeFile file
   let seeded ← Memo.new
-  ToolchainIndex.seed seeded t'
+  ToolchainIndex.seed seeded t' recordDir
   return seeded
 
 /-- The answer to `q` for a root that imports `imports`, over the records `recs`; each module's `importArts` entry has

@@ -707,8 +707,8 @@ row_key_code() {
   mv -f "$copy.new" "$copy"
   if wait "$pid"; then echo 0; else echo $?; fi > "$W/kc-replaced.rc"
   built kc-replaced || return 0
-  if ! grep -qE "toolchain index: no key \(.*(mapped, and another file is at its path now|mapped, and deleted since)\)" \
-      "$W/kc-replaced.out"; then
+  local nokey='toolchain index: no key \(.*(no file at its path is the mapped object|the mapped file changed while it was hashed)\)'
+  if ! grep -qE "$nokey" "$W/kc-replaced.out"; then
     fail "a build whose preloaded library was replaced got a key: $(grep -F 'toolchain index' "$W/kc-replaced.out")"
   fi
   hasnt kc-replaced "toolchain index: mapped"
