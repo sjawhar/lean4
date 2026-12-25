@@ -1012,7 +1012,7 @@ filled by `traceOf`. Every start and end state is digested in one pass with one 
 private def commandInfosOf (rs : Array Language.Lean.UsageCommandRecord) : Array CommandInfo :=
   let states := rs.foldl (init := Array.emptyWithCapacity (2 * rs.size)) fun acc r =>
     (acc.push (commandStateValue r.startState)).push (commandStateValue r.endState)
-  let digests := (objDigests states).map (·.getD unvouchedDigest)
+  let digests := states.map fun s => valueDigest s
   rs.mapIdx fun i r => {
     idx := r.idx
     syntaxDigest := (syntaxEnc {} r.stx).finish
