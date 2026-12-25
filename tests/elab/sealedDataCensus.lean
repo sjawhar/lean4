@@ -318,8 +318,6 @@ def allowed : List (Name × String) := [
   (`Lean.ModuleHandle.toNat, "records moduleIdx of the handle's module (noteModuleIdx), Environment.lean:121-124"),
   (`Lean.ModuleHandle.compare, "records moduleOrder of the two modules (noteModuleOrder), Environment.lean:132-135"),
   (`Lean.ModuleHandle.decLt, "records moduleOrder of the two modules (noteModuleOrder), Environment.lean:147-150"),
-  (`Lean.ModuleHandle.beq, "whether two handles are of the same module: one handle per module, so the answer is the \
-    modules' names' equality and gives no position, Environment.lean:104-106"),
   (`Lean.ModuleHandle.lt, "a proposition: it has no code, and its decision records (ModuleHandle.decLt), \
     Environment.lean:140-142"),
   (`Lean.ModuleUsage.State.findAt?, "the digest of a node in the handle's module: a function of that module's own \
@@ -333,10 +331,14 @@ def allowed : List (Name × String) := [
   (`Lean.EnvironmentHeader.moduleNames, "records noteModuleList, Environment.lean:305-308"),
   (`Lean.EnvironmentHeader.moduleIdxs, "records noteModuleList, Environment.lean:311-314"),
   (`Lean.EnvironmentHeader.importAllModules, "records noteImportAllModules, Environment.lean:321-324"),
-  (`Lean.EnvironmentHeader.importOf, "records noteModuleMember of the module it reads, Environment.lean:328-331"),
-  (`Lean.EnvironmentHeader.importsOf, "records noteUsageHeaders for the one module it reads, Environment.lean:353-355"),
-  (`Lean.EnvironmentHeader.constNamesOf, "records noteUsageHeaders for the one module it reads, \
-    Environment.lean:360-362"),
+  (`Lean.EnvironmentHeader.ownHandle?, "the closure's own handle of a handle's module, by name: records noteModuleMember \
+    of the module, whose answer decides the result; the handle's position is only a shortcut, Environment.lean:367-376"),
+  (`Lean.EnvironmentHeader.importOf, "reads the module's import through ownHandle?, which records noteModuleMember of \
+    the module, Environment.lean:395-402"),
+  (`Lean.EnvironmentHeader.importsOf, "records noteUsageHeaders for the one module it reads, which it finds through \
+    ownHandle?, Environment.lean:405-412"),
+  (`Lean.EnvironmentHeader.constNamesOf, "records noteUsageHeaders for the one module it reads, which it finds through \
+    ownHandle?, Environment.lean:414-421"),
   (`Lean.EnvironmentHeader.anyRuntimeIRUnder, "records noteModulesUnderAnyRuntimeIR of its prefix, \
     Environment.lean:336-340"),
   (`Lean.EnvironmentHeader.modulesUnder, "records noteModulesUnderList of its prefix, Environment.lean:368-371"),
