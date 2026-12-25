@@ -26,9 +26,11 @@
 # Each case: fresh builds of states 0 and 1, each in a tree with a usage store of its own (they must differ, but for a
 # control), then one tree: state 0, the edit, state 1. Each build writes its decisions (`OUT.dec.jsonl`). Result:
 #   GAP         state 1 did not compile N (no `Built T.N`) and N's replayed value differs from the fresh state 1's
-#   NO GAP      state 1 recompiled N, which printed the fresh value, and (Verification v43, a read case) warned naming
-#               M's `.olean`, wrote no usage store entry for N and published nothing of N's outputs to the tree's own
-#               Lake cache, the store included (else KEYED OR PUBLISHED)
+#   NO GAP      state 1 recompiled N, which printed the fresh value, and (Verification v43, a read case) warned that it
+#               gets no key, naming the first read of the build's `lib/lean` its key does not determine (M's `.olean`;
+#               for `importModules` the import search's look at `Init` there comes first), wrote no usage store entry
+#               for N and published nothing of N's outputs to the tree's own Lake cache, the store included (else
+#               KEYED OR PUBLISHED)
 #   KEPT        the decision kept N, which printed the fresh value (a control's expected result)
 #   RECOMPILED  state 1 recompiled a control's N
 #   INVALID     a build failed, the fresh builds agree in a read case, or a control's N was neither compiled nor kept
@@ -138,7 +140,8 @@ for c in $CASES; do
   elif [[ $c == c_* ]] && [ "$rebuilt" = yes ]; then
     status=RECOMPILED
   elif [ "$rebuilt" = yes ] && [ "$s1" = "$f1" ] &&
-      ! { grep -q "T.N: its compile observed '[^']*M\.olean" "$c-s1.out" && no_key_published_nothing "$c"; }; then
+      ! { grep -qE "T\.N: its compile observed '[^']*/\.lake/build/lib/lean/[^']*' \([^)]*\), which its key does not determine, so it gets no key" "$c-s1.out" &&
+          no_key_published_nothing "$c"; }; then
     status="KEYED OR PUBLISHED"
   elif [ "$rebuilt" = yes ] && [ "$s1" = "$f1" ]; then
     status="NO GAP"
