@@ -698,7 +698,7 @@ if configured.
 | `LAKE_REMOTE_EXEC_RECLIENT_DIR` | Directory containing `bootstrap`, `reproxy`, `rewrapper` and `remotetool`. Defaults to `/usr/local/lib/reclient`. `rewrapper` must support `--virtual_inputs_list_paths`. |
 | `LAKE_REMOTE_EXEC_CREDENTIALS_HELPER` | Executable that supplies the service's identity token for TLS connections. |
 | `LAKE_REMOTE_EXEC_CA_CERT` | Optional PEM file containing the service's TLS certificate authority. |
-| `LAKE_REMOTE_EXEC_LAUNCHER` | Shared `lean_messages.py` file. Defaults to that file in the reclient directory. |
+| `LAKE_REMOTE_EXEC_STATIC_LAUNCHER` | Lake's static `lake-launch` (built from `src/lake/launcher/lake-launch.c`), which starts every remote Lean action with exactly the variables Lake requested and writes the compile's messages. Defaults to `bin/lake-launch` beside the running `lake`; without one, Lake sends no compile to the service and says why before it sends any action. Lake does not read `LAKE_REMOTE_EXEC_LAUNCHER`, which images set for older Lakes; with `-v` it says once that it ignores it. |
 | `LAKE_REMOTE_EXEC_LARGE_MODULES` | Optional project file with one module name per line. Listed modules request the large-memory pool; all others request the standard pool. |
 | `LAKE_REMOTE_EXEC_SKIP_CACHE` | `1` skips the service's action-cache lookup. |
 | `LAKE_REMOTE_EXEC_LAZY` | `1` leaves outputs on the service until a local step needs them. Unset or `0` fetches all outputs. |

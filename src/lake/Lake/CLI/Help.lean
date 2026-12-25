@@ -216,7 +216,8 @@ BUILD SERVICE:          compile Lean modules and their native code on a shared s
   LAKE_REMOTE_EXEC_CREDENTIALS_HELPER executable that supplies the service's identity token
   LAKE_REMOTE_EXEC_CA_CERT           PEM file containing the service's TLS certificate authority
   LAKE_REMOTE_EXEC_RECLIENT_LOG_DIR  directory in which to retain per-build reclient logs
-  LAKE_REMOTE_EXEC_LAUNCHER          path to the shared lean_messages.py launcher
+  LAKE_REMOTE_EXEC_STATIC_LAUNCHER   path to the static lake-launch (default: bin/lake-launch beside lake);
+                                     LAKE_REMOTE_EXEC_LAUNCHER is not read
   LAKE_REMOTE_EXEC_LARGE_MODULES     newline-delimited module names for the large worker pool
   LAKE_REMOTE_EXEC_SKIP_CACHE        1 bypasses the service's action-cache lookup
   LAKE_REMOTE_EXEC_LAZY       1: fetch outputs only when read; unset or 0: fetch all outputs

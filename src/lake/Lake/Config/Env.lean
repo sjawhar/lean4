@@ -49,7 +49,12 @@ public structure RemoteExecConfig where
   credentialsHelper? : Option System.FilePath := none
   caCert? : Option System.FilePath := none
   reclientLogDir? : Option System.FilePath := none
+  /-- Lake's static launcher of remote Lean actions, when `LAKE_REMOTE_EXEC_STATIC_LAUNCHER` names one other than
+  `bin/lake-launch` beside this Lake (`remoteLauncher`). -/
   launcher? : Option System.FilePath := none
+  /-- The value of `LAKE_REMOTE_EXEC_LAUNCHER`, which Lake does not read (images set it to the launcher of older Lakes);
+  a build says once, at verbose level, that it is ignored. -/
+  ignoredLauncher? : Option String := none
   clientLabel : String := ""
   largeModules : List String := []
   fallback : RemoteFallback := .fail
@@ -435,7 +440,8 @@ where
       credentialsHelper? := (← get "LAKE_REMOTE_EXEC_CREDENTIALS_HELPER").map FilePath.mk
       caCert? := (← get "LAKE_REMOTE_EXEC_CA_CERT").map FilePath.mk
       reclientLogDir? := (← get "LAKE_REMOTE_EXEC_RECLIENT_LOG_DIR").map FilePath.mk
-      launcher? := (← get "LAKE_REMOTE_EXEC_LAUNCHER").map FilePath.mk
+      launcher? := (← get "LAKE_REMOTE_EXEC_STATIC_LAUNCHER").map FilePath.mk
+      ignoredLauncher? := ← get "LAKE_REMOTE_EXEC_LAUNCHER"
       clientLabel := (← IO.getEnv "LEAN_REMOTE_CLIENT_LABEL").getD ""
       largeModules
       log? := (← get "LAKE_REMOTE_EXEC_LOG").map FilePath.mk

@@ -181,6 +181,26 @@ public def probe (cfg : ClientConfig) : BaseIO (Except Error Json) :=
       return .ok <| Json.mkObj [
         ("reachable", toJson true), ("toolchainGithash", toJson hash), ("toolchainVerified", toJson verified)]
 
+/--
+Where every remote Lean action (the runtime probe and each compile) finds Lake's static launcher in its input root: the
+action stages the launcher file there (`lake-launch`, one statically linked file with no interpreter and no shared
+library), so its bytes are in the action digest.
+-/
+public def launcherRel : String := "tools/lake-launch"
+
+/--
+`argv`, an assembled command, started through Lake's static launcher with exactly the environment `env`:
+`tools/lake-launch NAME=VALUE… [--messages MESSAGES DIGESTS] -- argv…`. The launcher clears the environment the worker
+passes (REAPI lets a worker add default variables, and a read of one could change a compile) and sets these variables,
+which, being in argv, are part of the action digest; the action passes no variable any other way (its `env` is empty, so
+`--env_var_allowlist` is too). With `messages?`, it writes the messages and digests files that `lean_messages.py`
+writes, byte for byte, and passes the exit status through (`src/lake/launcher/lake-launch.c`).
+-/
+public def launch (env : Array (String × String)) (messages? : Option (String × String)) (argv : Array String) :
+    Array String :=
+  #[launcherRel] ++ env.map (fun (n, v) => s!"{n}={v}") ++
+    (match messages? with | some (m, d) => #["--messages", m, d] | none => #[]) ++ #["--"] ++ argv
+
 def readPairs (o : JsonObject) (name : String) : Except String (Array (String × String)) := do
   let pairs ← o.getAs JsonObject name
   pairs.toArray.mapM fun (k, v) => do return (k, ← v.getStr?)
@@ -209,6 +229,7 @@ def makeAction (cfg : ClientConfig) (data : Json) : Except String ReclientAction
     inputDirs
     outputs := ← o.get "outputs"
     skipCache := cfg.skipCache || (← o.getD "skipCacheLookup" false)
+    doNotCache := ← o.getD "doNotCache" false
     invocationId := cfg.invocationId
     clientLabel := cfg.clientLabel
     target := ← o.get "target"

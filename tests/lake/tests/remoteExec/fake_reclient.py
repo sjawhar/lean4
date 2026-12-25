@@ -1,14 +1,37 @@
 #!/usr/bin/env python3
 """Run the shell suite's worker and CAS behind Lake's reclient tool boundary."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import signal
 import shlex
+import subprocess
 import sys
 import tempfile
 import time
+
+
+def built_launcher(tools):
+    """Lake's static launcher, built from the checkout's `src/lake/launcher/lake-launch.c` into `tools` once (statically
+    where this machine's C library allows it, else dynamically: the fake runs it on this machine either way)."""
+    source = Path(__file__).resolve().parents[4] / "src/lake/launcher/lake-launch.c"
+    out = tools / "lake-launch"
+    stamp = tools / "lake-launch.source-sha256"
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    if out.exists() and stamp.exists() and stamp.read_text() == digest:
+        return out
+    tmp = tools / f".lake-launch.{os.getpid()}"
+    cc = os.environ.get("CC") or "cc"
+    for static in (["-static"], []):
+        if subprocess.run([cc, *static, "-O2", "-o", str(tmp), str(source)]).returncode == 0:
+            break
+    else:
+        raise RuntimeError(f"cannot build {source}")
+    os.replace(tmp, out)
+    stamp.write_text(digest)
+    return out
 
 
 def settings(directory):
@@ -22,13 +45,16 @@ def settings(directory):
         except FileExistsError:
             if path.resolve() != here / "fake_reclient.py":
                 raise
-    launcher = os.environ.get("LAKE_REMOTE_EXEC_LAUNCHER")
-    if not launcher:
-        launcher = str(Path(os.environ["FIXTURE"]) / "w/tools/lean_messages.py")
-    launcher = Path(launcher).resolve(strict=True)
+    # Lake's launcher is `bin/lake-launch` beside Lake unless LAKE_REMOTE_EXEC_STATIC_LAUNCHER names another (Lake reads
+    # no LAKE_REMOTE_EXEC_LAUNCHER). The fake names the launcher built from the checkout, or the one the test names (a
+    # launcher that does not exist is passed on as named: Lake must refuse it); with FAKE_LAUNCHER_DEFAULT=1 it names
+    # none, so that Lake takes the one beside it (the test puts it there)
+    launcher = os.environ.get("LAKE_REMOTE_EXEC_STATIC_LAUNCHER")
+    launcher = Path(launcher).absolute() if launcher else built_launcher(tools)
+    named = {} if os.environ.get("FAKE_LAUNCHER_DEFAULT") == "1" else {"LAKE_REMOTE_EXEC_STATIC_LAUNCHER": str(launcher)}
     return {
         "LAKE_REMOTE_EXEC_RECLIENT_DIR": str(tools),
-        "LAKE_REMOTE_EXEC_LAUNCHER": str(launcher),
+        **named,
         "LAKE_REMOTE_EXEC_TOOLCHAIN": os.environ.get("LAKE_REMOTE_EXEC_TOOLCHAIN", "sha256:" + "0" * 63 + "1"),
         "LAKE_REMOTE_EXEC_FALLBACK": os.environ.get("LAKE_REMOTE_EXEC_FALLBACK", "fail"),
     }
@@ -75,6 +101,8 @@ def request(flags, argv, file_digest):
         entry = dict(pair.split("=", 1) for pair in line.split(","))
         inputs.append({"rel": worker_path(entry["path"]), "digest": entry["digest"],
                        "executable": entry.get("executable") == "true"})
+    launched = argv[1:] if argv[:1] and argv[0].rsplit("/", 1)[-1] == "lake-launch" else None
+    command = launched[launched.index("--") + 1:] if launched and "--" in launched else argv
     return {
         "argv": argv,
         "inputs": inputs,
@@ -83,10 +111,15 @@ def request(flags, argv, file_digest):
         "platform": dict(part.split("=", 1) for part in flags["platform"].split(",")),
         "timeoutSecs": int(flags["exec_timeout"].removesuffix("s")),
         "target": flags["command_id"],
-        "mnemonic": ("LeanModule" if argv[1:2] == ["tools/lean_messages.py"] else
+        "mnemonic": ("LeanRuntimeProbe" if command[1:] == ["--runtime-digest"] else
+                     "LeanModule" if launched is not None and "--messages" in launched else
                      "LakeHash" if flags["command_id"].endswith(":hashes") else "Other"),
         "workingDirectory": "",
         "skipCacheLookup": flags["remote_accept_cache"] == "false",
+        "doNotCache": flags.get("remote_update_cache") == "false",
+        # The flags that decide what the service may store or run locally, as Lake passed them
+        "rewrapperFlags": {k: flags.get(k) for k in ("exec_strategy", "remote_accept_cache", "remote_update_cache",
+                                                     "env_var_allowlist")},
     }, {"root": str(root), "inputs": staged}
 
 

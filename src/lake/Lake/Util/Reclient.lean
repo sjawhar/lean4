@@ -211,6 +211,9 @@ public structure ReclientAction where
   inputDirs : Array String
   outputs : Array String
   skipCache : Bool := false
+  /-- Store no action-cache entry of the result (`--remote_update_cache=false`: reclient sets the Action's
+  `do_not_cache` for a remote execution). -/
+  doNotCache : Bool := false
   invocationId : String := ""
   clientLabel : String := ""
   target : String := ""
@@ -325,7 +328,8 @@ def runStaged (r : Reclient) (a : ReclientAction) (temp : FilePath) : IO Reclien
     s!"--remote_accept_cache={!a.skipCache}", "--download_outputs=false", "--download_regex=",
     s!"--invocation_id={a.invocationId}", s!"--correlated_invocations_id={a.clientLabel}",
     "--tool_name=lake", s!"--command_id={a.target}",
-    s!"--action_log={log}", s!"--log_dir={r.logDir}", "--"] ++ a.argv
+    s!"--action_log={log}", s!"--log_dir={r.logDir}"] ++
+    (if a.doNotCache then #["--remote_update_cache=false"] else #[]) ++ #["--"] ++ a.argv
   if r.logLaunches then
     let line := s!"lake: launching {r.rewrapper} sha256:{r.wrapperDigest} for {a.target} (exec_root={root})"
     IO.FS.writeFile (log.addExtension "launch") (line ++ "\n")
