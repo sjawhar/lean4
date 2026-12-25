@@ -16,7 +16,7 @@ import time
 def built_launcher(tools):
     """Lake's static launcher, built from the checkout's `src/lake/launcher/lake-launch.c` into `tools` once (statically
     where this machine's C library allows it, else dynamically: the fake runs it on this machine either way)."""
-    source = Path(__file__).resolve().parents[3] / "src/lake/launcher/lake-launch.c"
+    source = Path(__file__).resolve().parents[4] / "src/lake/launcher/lake-launch.c"
     out = tools / "lake-launch"
     stamp = tools / "lake-launch.source-sha256"
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
