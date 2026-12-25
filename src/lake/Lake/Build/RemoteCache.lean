@@ -10,7 +10,7 @@ public import Lake.Build.Job.Monad
 public import Lake.Config.Monad
 public import Lake.Util.ReadBroker
 import Lake.Config.PushQueue
-import Lake.Config.RemoteCache
+public import Lake.Config.RemoteCache
 import Lake.Util.Url
 
 /-! # Shared Remote Cache in Builds
@@ -237,16 +237,27 @@ adds to, and records how the read ended (see `noteRemoteRead`).
     throw e
 
 /--
-Whether this build may reuse outputs that carry the keep generation `g?` (`RemoteOutputs.usageKeep?`,
-`CacheOutput.usageKeep?`): outputs no keep restored, always; a keep's, only when this build read the usage control
-(C4, `ctl/cutoff`) and its generation is that one. Another generation means the cutoff was disabled or reset since the
-keep, so the module goes to the decision.
+Whether this build may reuse outputs that carry the keep `k?` (`RemoteOutputs.usageKeep?`, `CacheOutput.usageKeep?`,
+`SavedTrace.usageKeep?`): outputs no keep restored, always; a keep's, only when this build read the usage control (C4,
+`ctl/cutoff`), it is on, it names the keep's store, and its generation is the keep's. A generation means something only
+inside one store's control lineage: another store, another generation, or an off control sends the module to the
+decision.
 -/
-public def usageKeepCurrent (g? : Option Nat) : JobM Bool := do
-  let some g := g? | return true
-  match (← getBuildContext).usage.control with
-  | .ok c => return c.generation == g
+public def usageKeepCurrent (k? : Option UsageKeep) : JobM Bool := do
+  let some k := k? | return true
+  match ← (← getBuildContext).usage.store.control with
+  | .ok c => return c.enabled && c.store == some k.store && c.generation == k.generation
   | .error _ => return false
+
+/--
+The keep a decision of this build stamps on the outputs it keeps (`usageKeep`): the store identity and generation of the
+control this build read, if it is on and names a store; else `none`, and the decision keeps nothing (`Lake.Usage.decide`
+refuses such a control).
+-/
+public def currentUsageKeep? : JobM (Option UsageKeep) := do
+  match ← (← getBuildContext).usage.store.control with
+  | .ok c => return if c.enabled then c.store.map fun store => {store, generation := c.generation} else none
+  | .error _ => return none
 
 /--
 **For internal use only.**
@@ -299,10 +310,11 @@ public def readRemoteOutputs?
     match mapping.checkedArtifactDescrs with
     | .ok _ => pure ()
     | .error e => error s!"remote mapping is invalid: {e}"
-    -- A mapping a keep published under another control generation is stale (C4): the module goes to the decision
+    -- A mapping a keep published under another store or control generation is stale (C4): the module goes to the
+    -- decision
     unless ← usageKeepCurrent mapping.usageKeep? do
-      logVerbose s!"remote cache mapping for input `{inputHash}` is stale: a keep under control generation \
-        {mapping.usageKeep?.getD 0} published it"
+      logVerbose s!"remote cache mapping for input `{inputHash}` is stale: a keep published it under \
+        {(mapping.usageKeep?.map fun k => s!"store {k.store} at control generation {k.generation}").getD "no control"}"
       return none
     let cache ← getLakeCache
     let act := cache.writeOutputs pkg.cacheScope inputHash mapping.data service.name?
@@ -319,8 +331,8 @@ public def readRemoteOutputs?
 
 /--
 **For internal use only.**
-Appends outputs that this Lake process just compiled, or just kept from the usage store with the keep's control
-generation `usageKeep?` (C4), to the write-back queue of the shared remote cache (`Cache.appendPushQueue`), which
+Appends outputs that this Lake process just compiled, or just kept from the usage store with the keep's store and
+control generation `usageKeep?` (C4), to the write-back queue of the shared remote cache (`Cache.appendPushQueue`), which
 `lake cache push` uploads, if the queue is on (see `Env.remoteCacheQueueService?`), with the generation of the input's
 claim (`claimGeneration?`) if the build held it. Call it only where this process ran the compiler or linker that
 produced `data` (see `JobState.built`), or where its decision kept them and it checked each part against the store
@@ -329,7 +341,7 @@ outputs were queued.
 -/
 public def queueRemotePush
   (pkg : Package) (inputHash : Hash) (target : String) (srcHash? : Option Hash)
-  (data : Json) (log : Log) (claimGeneration? : Option String := none) (usageKeep? : Option Nat := none)
+  (data : Json) (log : Log) (claimGeneration? : Option String := none) (usageKeep? : Option UsageKeep := none)
 : JobM Bool := do
   let ws ← getWorkspace
   let some service := ws.lakeEnv.remoteCacheQueueService?

@@ -10,6 +10,7 @@ public import Lake.Build.Job.Monad
 public import Lake.Config.Monad
 import Lake.Build.RemoteCache
 import Lake.Config.PushQueue
+public import Lake.Config.RemoteCache
 import Lake.Util.IO
 import Lake.Util.Proc
 import Std.Internal.UV.Timer
@@ -976,7 +977,7 @@ public def canDetachPush (env : Env) : BaseIO Bool :=
 /--
 Queues outputs that this build just compiled (see `queueRemotePush`), with the generation of the
 input's claim if this build held it, which it stops rewriting; or outputs its decision just kept,
-with the keep's control generation `usageKeep?` (C4), which claim nothing. The claim stays
+with the keep's store and control generation `usageKeep?` (C4), which claim nothing. The claim stays
 `building` until the build's `lake cache push` takes it over (`queued`, then `done`), so a build
 killed before its queue line exists leaves a `building` claim whose holder's process is gone, which
 another build takes over at once, instead of a `queued` claim that promises a mapping no process
@@ -987,7 +988,7 @@ status (see `recordClaimFailure`).
 -/
 public def queueCompiledOutputs
   (claim? : Option HeldClaim) (pkg : Package) (inputHash : Hash) (target : String)
-  (srcHash? : Option Hash) (data : Json) (log : Log) (usageKeep? : Option Nat := none)
+  (srcHash? : Option Hash) (data : Json) (log : Log) (usageKeep? : Option UsageKeep := none)
 : JobM Unit := do
   let released? ← match claim? with
     | some claim => releaseClaim claim.url

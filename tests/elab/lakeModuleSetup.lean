@@ -1,14 +1,12 @@
 import Lake
-/-! The rules of a module's setup (`Lake.UsagePlan`), on records: the owning library and the provider order, the right
-bias of a setup's options, the slot template, eligibility for the usage cutoff, and the slot walk at each importer level.
+/-! The rules of a module's setup (`Lake.Build.ModuleSetup`, `Package.findModule?`'s `ownerOf?`), on records: the owning
+library, the provider an import mention takes, the right bias of a setup's options, the slot template, and the slot walk
+at each importer level.
 -/
-open Lean Lake Lake.UsagePlan
+open Lean Lake
 
--- the owner is the last library that can build the module; the providers come in package order, and an import takes
--- the first
+-- the owner is the last library that can build the module
 #guard ownerOf? `A #[(1, `A), (2, `B), (3, `A)] some (fun d mod => d.2 == mod) (fun d _ => d.1) == some 3
-#guard providersOf #[1, 2, 3, 4] (fun p => if p % 2 == 0 then some (p * 10) else none) == #[20, 40]
-#guard firstProviderOf? #[1, 2, 3, 4] (fun p => if p % 2 == 0 then some (p * 10) else none) == some 20
 #guard directProvider `A {module := `A} #[1, 2] matches .self
 #guard directProvider `A {module := `B} (#[] : Array Nat) matches .none
 #guard match directProvider `A {module := `B} #[7, 8] with
@@ -34,10 +32,7 @@ def optA (v : Nat) : LeanOptions := {values := ({} : NameMap LeanOptionValue).in
 #guard slotKind ((SlotFiles.module "o" "s" "p" "g" "i").slot false) == SlotKind.module
 #guard slotKind ((SlotFiles.module "o" "s" "p" "g" "i").slot true) == SlotKind.all
 
--- eligibility for the usage cutoff: any module outside a `precompileModules` library, a module-system file at any level
--- too (the rule takes no level)
-#guard usageEligible false
-#guard !usageEligible true
+-- the importer level
 #guard importerLevel true == ImporterLevel.module && importerLevel false == ImporterLevel.legacy
 -- the `.server` level: only a module-system file, with `Elab.inServer` from the options, else from the arguments' last
 -- `-D`
@@ -144,7 +139,7 @@ def handed (hand : ImportArtsFor) (level : ImporterLevel) (self : Name) (mention
 #guard handedSlot .build .moduleAtServer .module false true == HandedSlot.serverData
 #guard handedSlot .build .moduleAtServer .module true false == HandedSlot.irOnly
 
--- The shapes a review of the rule named (LINUX-2693, review-usage-join-int).
+-- More shapes of the rule.
 -- A direct `meta import` of a module that imports no workspace module: its own IR stays.
 #guard handed .build .module `K #[{module := `Leaf, isMeta := true}] ==
   [(`Leaf, #[#["Leaf"], #["LeafG", "LeafI"]])]

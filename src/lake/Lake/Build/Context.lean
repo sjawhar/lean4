@@ -76,6 +76,8 @@ public structure BuildConfig extends LogConfig where
   build sets this (`lake build`). A process that runs more builds must not.
   -/
   forgetContext : Bool := false
+  /-- Whether the build reads the usage store's local backend only (`--offline`; `Lake.Usage.sharedStore?`). -/
+  offline : Bool := false
 
 /--
 Whether the build should show progress information.
@@ -179,17 +181,16 @@ public structure UsageToolchain where
   runtimeDigest : Option Sha256
 
 /--
-What a build's decisions share (`Lake.Usage.decide`): the local store, which holds the build's memo; the control
-generation the build read (`Lake.Usage.Control`), or why it could not; the toolchain's admission, checked once before any
-module reuses outputs (`Lean.Toolchain.admitVerifying`: `none` when admitted, else the first file whose stamp differs),
-and the directory its verification falls back to when the toolchain's own is not writable; the toolchain facts
-(`UsageToolchain`, made on first use); the SHA-256 of each module's `.qcontrib` as the job that made or kept its outputs
-recorded it; and the entries of the build's compiles, which the build writes at its end, after it admits the toolchain
-again.
+What a build's decisions share (`Lake.Usage.decide`): the store, which holds the build's memo and the control
+generation the build reads once, when it first needs it (`Lake.Usage.Store.control`); the toolchain's admission,
+checked once before any module reuses outputs (`Lean.Toolchain.admitVerifying`: `none` when admitted, else the first file
+whose stamp differs), and the directory its verification falls back to when the toolchain's own is not writable; the
+toolchain facts (`UsageToolchain`, made on first use); the SHA-256 of each module's `.qcontrib` as the job that made or
+kept its outputs recorded it; and the entries of the build's compiles, which the build writes at its end, after it
+admits the toolchain again.
 -/
 public structure UsageContext where
   store : Lake.Usage.Store
-  control : Except String Lake.Usage.Control
   admission : Std.Mutex (Option (Option (FilePath × String)))
   verifiedFallback : FilePath
   toolchain : Std.Mutex (Option (Except String UsageToolchain))

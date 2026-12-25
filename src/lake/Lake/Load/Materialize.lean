@@ -263,33 +263,20 @@ where
 
 /--
 Materializes a manifest package entry, cloning and/or checking it out as necessary.
-With {lean}`readOnly`, it clones, fetches, checks out and copies nothing: the package must already be in place, and a
-Git package with its own {lit}`.git` must be at the entry's revision. A package without one (an unpacked archive) is
-taken as it is.
 -/
 public def PackageEntry.materialize
   (manifestEntry : PackageEntry)
-  (lakeEnv : Env) (wsDir relPkgsDir : FilePath) (readOnly := false)
+  (lakeEnv : Env) (wsDir relPkgsDir : FilePath)
 : LoggerIO MaterializedDep := do
   match manifestEntry.src with
   | .path (dir := relSrc) (copy := copy) .. =>
-    if readOnly then
-      mkDep (if copy then relPkgsDir / manifestEntry.dirName else relSrc) ""
-    else
-      let relPath ← mkPath wsDir relPkgsDir relSrc manifestEntry.dirName copy (update := false)
-      mkDep relPath ""
+    let relPath ← mkPath wsDir relPkgsDir relSrc manifestEntry.dirName copy (update := false)
+    mkDep relPath ""
   | .git (url := url) (rev := rev) (subDir? := subDir?) .. =>
     let relGitDir := relPkgsDir / manifestEntry.dirName
     let repo := GitRepo.mk (wsDir / relGitDir)
     let url := lakeEnv.pkgUrlMap.getD manifestEntry.name url
-    if readOnly then
-      if (← repo.gitExists) then
-        let head? ← repo.getHeadRevision?
-        unless head? == some rev do
-          error s!"{manifestEntry.prettyName}: the repository at {repo.dir} is at revision \
-            {head?.getD "(none)"}, not the manifest's {rev}, and a read-only load does not check it out"
-    else
-      materializeGitRepo manifestEntry.prettyName repo url rev
+    materializeGitRepo manifestEntry.prettyName repo url rev
     let relPkgDir := match subDir? with | .some subDir => relGitDir / subDir | .none => relGitDir
     mkDep relPkgDir (Git.filterUrl? url |>.getD "")
 where

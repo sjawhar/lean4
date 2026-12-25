@@ -8,7 +8,6 @@ prelude
 public import Lean.Setup
 public import Lean.Data.NameMap
 public import Init.System.IO
-public import Lake.Config.Glob
 public import Lake.Util.OrdHashSet
 public import Std.Data.TreeSet.Basic
 public import Init.Data.Array.QSort
@@ -19,104 +18,23 @@ import Init.While
 import Init.Data.String.TakeDrop
 import Init.Data.String.Search
 import Init.Data.String.Legacy
-import Lean.Data.Json.Printer
 
-/-! # The rules of a module's setup (`Lake.UsagePlan`)
+/-! # The rules of a module's setup
 
-The rules by which Lake's build decides what goes into a module's `setup.json` (`ModuleSetup`): which library owns a
-module and which provider an import takes, the level at which a module imports, the slot of each module it imports and
-the artifacts that slot names, the setup's other fields, whether the usage cutoff can apply to the module, and how the
-setup is written.
+The rules by which Lake's build decides what goes into a module's `setup.json` (`ModuleSetup`): which provider an
+import mention takes, the level at which a module imports, the slot of each module it imports and the artifacts that
+slot names, the shared libraries it loads, and the setup's other fields (`Module.lean` calls them).
 
-The functions take no workspace. `walkSlots` waits only through the callbacks its caller gives it, and `writeSetupFile`
-writes a file. A tool that plans a build from records can call the same rules on its records and get the setup the build
-would write, except the shared libraries and plugins the module loads (`ModuleSetup.dynlibs` and `plugins`), which the
-build still computes itself (`computeModuleDeps`).
+`walkSlots` waits only through the callbacks its caller gives it, so the walk runs on the build's modules and, in
+tests, on records.
 -/
 
 open System (FilePath)
 open Lean
 
-namespace Lake.UsagePlan
+namespace Lake
 
-/-! ## Which library owns a module, and which provider an import takes -/
-
-/--
-Whether a library whose roots are `roots` and whose globs are `globs` makes the module `mod` buildable: a glob matches
-it, or it is under a root that a glob matches. `LeanLibConfig.isBuildableModule` is this rule on a library's
-configuration.
--/
-@[inline] public def isBuildable (roots : Array Name) (globs : Array Glob) (mod : Name) : Bool :=
-  globs.any (fun glob => glob.matches mod) ||
-  roots.any (fun root => root.isPrefixOf mod && globs.any (·.matches root))
-
-/--
-The modules of a library, as its globs give them (`LeanLib.getModuleArray`): glob by glob, a glob's module itself
-(`.one`, `.andSubmodules`), then its submodules in name order. `submodulesOf n` gives the submodules found under `n`'s
-directory, in any order: the build lists the files, a planner its source manifest. The order is by name, never the
-order in which a directory lists its entries, so that it is the same on every machine.
--/
-@[inline] public def libraryModules [Monad m] (globs : Array Glob) (submodulesOf : Name → m (Array Name)) :
-    m (Array Name) :=
-  let sorted (ns : Array Name) := ns.qsort fun a b => Name.cmp a b == .lt
-  globs.foldlM (init := #[]) fun out glob => do
-    match glob with
-    | .one n => return out.push n
-    | .submodules n => return out ++ sorted (← submodulesOf n)
-    | .andSubmodules n => return out.push n ++ sorted (← submodulesOf n)
-
-/--
-The modules of a library (`LeanLib.recCollectLocalModules`): from each root in order (`libraryModules`), depth-first,
-each module after the modules of the library (`inLib`) that it imports, each once. A root whose imports cannot be read
-(`imports` gives `none`) still counts; a module reached only through an import does not. `prefetch` is called on a
-module's unvisited imports in the library before any of them is walked, so that the build reads their sources side by
-side. The second component tells whether some imports could not be read.
--/
-public partial def localModules [Monad m] [BEq α] [Hashable α] (roots : Array α) (imports : α → m (Option (Array α)))
-    (prefetch : α → m Unit) (inLib : α → Bool) : m (Array α × Bool) := do
-  let mut st : Std.HashSet α × Array α × Bool := ({}, #[], false)
-  for root in roots do
-    st ← go root st false
-  return (st.2.1, st.2.2)
-where
-  go (root : α) (st : Std.HashSet α × Array α × Bool) (viaImport : Bool) : m (Std.HashSet α × Array α × Bool) := do
-    let (set, mods, hasErrors) := st
-    if set.contains root then
-      return st
-    let set := set.insert root
-    let some imps ← imports root
-      | return (set, if viaImport then mods else mods.push root, true)
-    for mod in imps do
-      if inLib mod && !set.contains mod then
-        prefetch mod
-    let mut st := (set, mods, hasErrors)
-    for mod in imps do
-      if inLib mod then
-        st ← go mod st true
-    return (st.1, st.2.1.push root, st.2.2)
-
-/--
-The library that owns the module `mod` among a package's declarations `decls`, in declaration order: the last
-declaration that is a library (`lib?`) that makes `mod` buildable (`buildable`), given with `mod` to `mk`. A later
-library takes a module from an earlier one. Only the owner reaches `mk`.
--/
-@[inline] public def ownerOf? (mod : Name) (decls : Array δ) (lib? : δ → Option κ)
-    (buildable : κ → Name → Bool) (mk : κ → Name → ρ) : Option ρ :=
-  decls.findSomeRev? fun d =>
-    match lib? d with
-    | some l => if buildable l mod then some (mk l mod) else none
-    | none => none
-
-/--
-The providers of a module, one for each package that has it, in workspace order: what `owner?` gives for each package
-(in the build, the package's module, `Package.findModule?`).
--/
-@[inline] public def providersOf (pkgs : Array π) (owner? : π → Option μ) : Array μ :=
-  pkgs.filterMap owner?
-
-/-- The provider an import takes: the first of `providersOf`, found without making the others. -/
-@[inline] public def firstProviderOf? (pkgs : Array π) (owner? : π → Option μ) : Option μ :=
-  pkgs.findSome? owner?
+/-! ## Which provider an import mention takes -/
 
 /-- How the build takes an import mention of a module, given the mention's providers (`directProvider`). -/
 public inductive DirectProvider (α : Type) where
@@ -124,13 +42,13 @@ public inductive DirectProvider (α : Type) where
   | self
   /-- No module of the workspace provides it: it is a toolchain module, and gets no slot. -/
   | none
-  /-- Its providers, in workspace order: the setup takes the first (`firstProviderOf?`), and the others must agree with it
-  (`providersAgree`). -/
+  /-- Its providers, in workspace order: the setup takes the first (`Workspace.findModule?`), and the others must agree
+  with it (`providersAgree`). -/
   | some (providers : Array α) (nonempty : 0 < providers.size)
 
 /--
 How the build takes the import mention `imp` of the module `self`, whose module the `providers` provide, in workspace
-order (`providersOf`).
+order (`Workspace.findModules`).
 -/
 @[inline] public def directProvider (self : Name) (imp : Import) (providers : Array α) : DirectProvider α :=
   if imp.module == self then
@@ -331,7 +249,7 @@ itself, never reaches the walk.
 public structure DirectImport (α : Type) where private mk ::
   /-- The import mention, in the importer's header. -/
   mention : Import
-  /-- The module that provides it (`firstProviderOf?`). -/
+  /-- The module that provides it (`Workspace.findModule?`). -/
   provider : α
 
 /--
@@ -569,7 +487,7 @@ caller's walk calls its own functions directly.
 
 The build computes, for each module, the shared libraries that its compile loads (`ModuleSetup.dynlibs` and
 `plugins`): its precompiled imports' libraries, sorted so that each comes after the libraries it depends on, then
-split by kind. A planner computes the same lists from records with these functions.
+split by kind.
 -/
 
 /--
@@ -597,18 +515,6 @@ these is the compile's whole native import closure.
     if selfLib? == some (libOf imp) then precompileModules else precompileImports || libShouldPrecompile imp
 
 /--
-The libraries that a library's shared library depends on (`LeanLib.recBuildShared`): the libraries of its modules'
-transitive imports (`modTransImports`, one array per module, in the order of the library's modules), each once, in the
-order first reached, without the library itself (`selfLib`). Each is given as the first import reached in it. The
-build adds the library's `moreLinkLibs` and its package's external libraries after them.
--/
-@[inline] public def sharedLibDeps [BEq α] [Hashable α] (selfLib : Name) (modTransImports : Array (Array α))
-    (libOf : α → Name) : Array α :=
-  let imps := modTransImports.foldl (init := (OrdHashSet.empty : OrdHashSet α)) (·.appendArray ·)
-  (imps.foldl (init := (({} : NameSet).insert selfLib, #[])) fun (libs, out) imp =>
-    if libs.contains (libOf imp) then (libs, out) else (libs.insert (libOf imp), out.push imp)).2
-
-/--
 The libraries `libs` in the order the build loads them (`mkLoadOrder`): each after its dependencies (`deps`, then
 `runtimeOnlyDeps`, visited depth-first in their order), each once by `name`. A cycle is an error: the names on it.
 -/
@@ -628,26 +534,6 @@ where
     let (v, o) ← (deps lib).foldlM step (v, o)
     let (v, o) ← (runtimeOnlyDeps lib).foldlM step (v, o)
     return (v, o.push lib)
-
-/--
-The shared libraries and plugins of a module that the planner of a build without Lake (`Lake.Config.UsageSetup`) gives
-it, from its import libraries in load order (`impLibs`, `loadOrder`), its package's external libraries, and its declared
-shared libraries and plugins: the import libraries that are plugins (`isPlugin`) go with the plugins, the others with
-the shared libraries. When anything loads, Lake's own shared library (`lakeShared?`) goes first among the plugins.
--/
-@[inline] public def moduleLoadLists (impLibs externLibs dynlibs plugins : Array δ) (isPlugin : δ → Bool)
-    (lakeShared? : Option δ) : Array δ × Array δ := Id.run do
-  let mut dynlibs := externLibs ++ dynlibs
-  let mut plugins := plugins
-  for impLib in impLibs do
-    if isPlugin impLib then
-      plugins := plugins.push impLib
-    else
-      dynlibs := dynlibs.push impLib
-  if let some lakeShared := lakeShared? then
-    if !(plugins.isEmpty && dynlibs.isEmpty) then
-      plugins := plugins.insertIdx 0 lakeShared
-  return (dynlibs, plugins)
 
 /-! ## The setup's other fields, and the setup itself -/
 
@@ -684,15 +570,4 @@ left out. Its imports are its header's (`imports? := none`).
   {name := s.name, package? := s.package?, isModule := s.level.isModule, imports? := none, importArts, dynlibs, plugins,
     options := s.options}
 
-/--
-Whether a module can be kept by the decision: it is not part of a `precompileModules` library (`shouldPrecompile`).
-A module-system file is eligible, at any level.
--/
-@[macro_inline, expose] public def usageEligible (shouldPrecompile : Bool) : Bool :=
-  !shouldPrecompile
-
-/-- Writes the setup to `path`, in place, as `lean --setup` reads it. The directory of `path` must exist. -/
-public def writeSetupFile (setup : ModuleSetup) (path : FilePath) : IO Unit :=
-  IO.FS.writeFile path (toJson setup).pretty
-
-end Lake.UsagePlan
+end Lake

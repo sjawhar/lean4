@@ -14,7 +14,7 @@ import Lake.Util.IO
 import Lake.Util.BuildSlots
 public import Lake.Util.Url
 import Lake.Util.CacheToken
-import Lake.Config.UsagePlan
+import Lean.Data.Json.Printer
 import Init.Data.String.Search
 import Init.Data.String.TakeDrop
 import Init.Data.String.Legacy
@@ -32,6 +32,10 @@ open System
 open Lean hiding SearchPath
 
 namespace Lake
+
+/-- Writes the setup to `path`, in place, as `lean --setup` reads it. The directory of `path` must exist. -/
+public def writeSetupFile (setup : ModuleSetup) (path : FilePath) : IO Unit :=
+  IO.FS.writeFile path (toJson setup).pretty
 
 /-- Runs `leanir` on a module's IR setup, with no environment but `LEAN_PATH`, as `compileLeanModule` runs `lean`. -/
 public def compileLeanIR
@@ -135,7 +139,7 @@ public def compileLeanModule
     createParentDirs bcFile
     args := args ++ #["-b", bcFile.toString]
   createParentDirs setupFile
-  UsagePlan.writeSetupFile setup setupFile
+  writeSetupFile setup setupFile
   args := args ++ #["--setup", setupFile.toString]
   args := args.push "--json"
   withLogErrorPos do
