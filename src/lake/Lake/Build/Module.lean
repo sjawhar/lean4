@@ -2793,7 +2793,7 @@ def Module.usageSpec (mod : Module) (presetup : ModulePreSetup) (setup : ModuleS
   | .error e => return .error e
 
 /-- Where a part of an entry's outputs (`Lake.Usage.outputParts`) goes in the module's build directory. -/
-def Module.outputPartFile? (mod : Module) : String → Option FilePath
+public def Module.outputPartFile? (mod : Module) : String → Option FilePath
   | "olean" => some mod.oleanFile
   | "olean.server" => some mod.oleanServerFile
   | "olean.private" => some mod.oleanPrivateFile
@@ -4057,6 +4057,10 @@ def Module.dropRewrittenOutputs (mod : Module) (descrs : ModuleOutputDescrs) (st
     let some line := old.get? descr.relPath.toString | continue
     if line == stampLine descr.relPath.toString m && !(← isRacy m) then continue
     unless (← readAtRest path descr.hash) matches .differs do continue
+    -- Under `--no-build` the build writes nothing: the output stays as it is found (`Workspace.tryNoBuild`)
+    if (← getNoBuild) then
+      logWarning s!"{mod.name}: its output '{path}' does not hold the bytes its trace records"
+      continue
     if ← isCacheEntry cache descr m then
       let what ← quarantineEntry {descr, name := path.toString, path := cache.artifactDir / descr.relPath, mtime := 0}
       logWarning s!"{mod.name}: its output '{path}' does not hold the bytes its trace records; its cache entry, \
@@ -4115,7 +4119,10 @@ def Module.unchangedOutputs? (mod : Module) (savedTrace : SavedTrace) (inputHash
       let some obj := (match atRest with | .same o => some o | _ => none) | do
         -- Other bytes than the trace's: never adopted. Where the file is the cache entry (an output restored as a
         -- link of it), the entry holds them too, so it leaves the cache and no tree restores it; the module then
-        -- compiles, or is fetched again
+        -- compiles, or is fetched again. Under `--no-build` the build writes nothing: the output stays as it is found
+        if (← getNoBuild) then
+          logWarning s!"{mod.name}: its output '{path}' does not hold the bytes its trace records"
+          return none
         if ← isCacheEntry cache descr m then
           let what ← quarantineEntry
             {descr, name := path.toString, path := cache.artifactDir / descr.relPath, mtime := 0}
@@ -4214,6 +4221,10 @@ def Module.outputsAtRest (mod : Module) (savedTrace : SavedTrace) : JobM (Option
   let some descrs := savedTrace.moduleOutputDescrs? | return some #[]
   let descrs := {descrs with ltar? := none}
   let reject (descr : ArtifactDescr) (path : FilePath) : JobM Unit := do
+    -- Under `--no-build` the build writes nothing: the output stays as it is found, and the module needs a build
+    if (← getNoBuild) then
+      logWarning s!"{mod.name}: its output '{path}' does not hold the bytes its trace records"
+      return
     let cache ← getLakeCache
     let entry? : Option String ← id do
       unless (← mod.pkg.isArtifactCacheWritable) do return none
@@ -4707,6 +4718,8 @@ where
   unpackLocalLtar (inputHash : Hash) : JobM Bool := do
     -- No archive (as when the outputs check removed an output that the trace still describes): the module compiles
     unless (← mod.ltarFile.pathExists) do return false
+    -- Under `--no-build` the build writes nothing: an unpack, which replaces the outputs, needs a build too
+    if (← getNoBuild) then return false
     let expected? ← Hash.load? (mod.ltarFile.toString ++ ".hash")
     unless expected? == some (← computeFileHash mod.ltarFile) do
       logWarning s!"{mod.ltarFile}: does not match the hash recorded when it was packed; rebuilding"
