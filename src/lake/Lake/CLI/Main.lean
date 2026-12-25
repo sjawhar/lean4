@@ -1372,14 +1372,16 @@ protected def usage : CliM PUnit := do
     noArgsRem do
     let json := match opts.outFormat with | .json => true | _ => false
     -- an audit that fails, here or inside, ends UNKNOWN (exit 2), never with exit 1, which says the cutoff is off
-    let unknown (why : String) : CliM UInt32 := do return ← Lake.Usage.auditUnknown sub json opts.usage.report? why
-    let orUnknown {α : Type} (x : CliM α) : CliM (Except String α) :=
+    let unknown (why : String) : CliStateM UInt32 := do
+      return ← Lake.Usage.auditUnknown sub json opts.usage.report? why
+    let orUnknown {α : Type} (x : CliStateM α) : CliStateM (Except String α) :=
       tryCatchThe CliError (.ok <$> x) fun e => pure (.error (toString e))
-    let loaded : CliM (Except String Workspace) := do
+    let loaded : CliStateM (Except String Workspace) := do
       match ← orUnknown (do return ← mkLoadConfig opts) with
       | .error e => return .error e
       | .ok cfg => return (← (loadWorkspace cfg).toBaseIO).elim (.error "the workspace could not be loaded") .ok
-    let selection : CliM (Except String Lake.Usage.StoreSelection) := orUnknown (do return ← usageStoreSelection opts)
+    let selection : CliStateM (Except String Lake.Usage.StoreSelection) :=
+      orUnknown (do return ← usageStoreSelection opts)
     match sub with
     | "sample" =>
       let .ok sel ← selection | exit (← unknown "the store selection failed")
