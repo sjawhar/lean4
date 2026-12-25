@@ -3227,15 +3227,24 @@ public def Module.explain (mod : Module) : FetchM (Job (Lake.Usage.Verdict × La
     let (_, verdict, record) ← mod.usageDecision presetup
     return (verdict, record)
 
+/-- A compile of a module made again into a directory of its own (`Module.recompileInto`). -/
+public structure Recompiled where
+  /-- The compile identity of the spec the compile used, `none` when the module has no usage spec. -/
+  identity? : Option Lake.Sha256
+  /-- Each output part (`Lake.Usage.outputParts`) that this compile or the module's build wrote, with this compile's
+  file and the module's. -/
+  parts : Array (String × FilePath × FilePath)
+  /-- The contribution record this compile wrote, when the module has a usage spec. -/
+  qcontrib? : Option FilePath
+
 /--
-Compiles `mod` again into the directory `dir` (`lake usage audit sample`), with the setup, arguments and environment
-of the compile `lake build` runs, the question trace and contribution record flags included (the contribution writer
-writes digests into the `.olean` parts), writing nothing of the module's own: every output part goes to `dir`. Gives
-each output part (`Lake.Usage.outputParts`) of the module that this compile or the module's build wrote, with this
-compile's file and the module's.
+Compiles `mod` again into the directory `dir` (`lake usage audit sample`, `lake usage audit clean`), with the setup,
+arguments and environment of the compile `lake build` runs, the question trace and contribution record flags included
+(the contribution writer writes digests into the `.olean` parts), writing nothing of the module's own: every output
+part goes to `dir`. Only the compile runs: a module that postpones code generation gets no code-generation outputs
+here.
 -/
-public def Module.recompileInto (mod : Module) (dir : FilePath) :
-    FetchM (Job (Array (String × FilePath × FilePath))) := do
+public def Module.recompileInto (mod : Module) (dir : FilePath) : FetchM (Job Recompiled) := do
   (← mod.presetup.fetch).mapM fun presetup => do
     let setup ← mkModuleSetup mod presetup
     let finals := mod.mkArtifacts presetup.srcFile presetup.isModule
@@ -3247,7 +3256,8 @@ public def Module.recompileInto (mod : Module) (dir : FilePath) :
       bc? := finals.bc?.map place}
     IO.FS.createDirAll dir
     let srcName := mod.sourceName presetup.srcFile
-    let usageArgs := match (← mod.usageSpec presetup setup).toOption with
+    let spec? := (← mod.usageSpec presetup setup).toOption
+    let usageArgs := match spec? with
       | some spec => #[s!"--qtrace={place mod.qtraceFile}", s!"--qcontrib={place mod.qcontribFile}",
           s!"--qtimes={place mod.qtimesFile}", s!"--qtrace-identity={(Lake.Usage.compileIdentity spec).hex}"]
       | none => #[]
@@ -3256,9 +3266,11 @@ public def Module.recompileInto (mod : Module) (dir : FilePath) :
         (mod.weakLeanArgs ++ mod.leanArgs ++ usageArgs) (← getLeanPath) (← getLean) (takeSlot := false)
         (cwd? := some mod.pkg.dir) (leanEnv := ← compileEnv)
     let parts := Lake.Usage.outputParts.filterMap fun part => (part, ·) <$> mod.outputPartFile? part
-    parts.filterMapM fun (part, file) => do
+    let parts ← parts.filterMapM fun (part, file) => do
       let fresh := place file
       if (← fresh.pathExists) || (← file.pathExists) then return some (part, fresh, file) else return none
+    return {identity? := spec?.map Lake.Usage.compileIdentity, parts,
+            qcontrib? := spec?.map fun _ => place mod.qcontribFile}
 
 /--
 The entry of a fresh compile of `spec` whose outputs are the files `files` (each with its part of

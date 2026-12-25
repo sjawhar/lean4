@@ -32,6 +32,9 @@ style of `../cacheTransfer/server.py`:
   `{"race": {PATH: [NAME, COUNT]}}` makes each of the next COUNT conditional
   `PUT`s of the index PATH lose a race: another writer first puts NAME first in
   the index (a JSON array of names), so the precondition fails with 412;
+  `{"win": {PATH: [BODY, COUNT]}}` makes each of the next COUNT conditional
+  `PUT`s of PATH lose to another writer that first writes BODY (a string) as
+  the whole object, so the precondition fails with 412 and BODY stays;
   `{"status": {PATH: CODE}}` answers each request for PATH with CODE;
   `{"pageSize": N}` lists at most N objects a page.
 
@@ -170,10 +173,24 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def lose_race(self, path, file):
-        """With a `race` fault for `path`, another writer puts its name first in the index; the caller holds `LOCK`."""
+        """With a `race` fault for `path`, another writer puts its name first in the index; with a `win` fault, another
+        writer puts its whole object; the caller holds `LOCK`."""
+        if self.headers.get("x-goog-if-generation-match") is None:
+            return
         faults = read_json(FAULTS, {})
         race = faults.get("race", {}).get(path)
-        if not race or race[1] <= 0 or self.headers.get("x-goog-if-generation-match") is None:
+        win = faults.get("win", {}).get(path)
+        if win and win[1] > 0:
+            body, count = win
+            faults["win"][path] = [body, count - 1]
+            with open(FAULTS, "w") as f:
+                json.dump(faults, f)
+            os.makedirs(os.path.dirname(file), exist_ok=True)
+            with open(file, "w") as f:
+                f.write(body)
+            written(path)
+            return
+        if not race or race[1] <= 0:
             return
         name, count = race
         faults["race"][path] = [name, count - 1]

@@ -126,7 +126,7 @@ public def graphRecordRefusal? (spec : CompileSpec) (record : Json) (sourceBytes
       | _, none => binding s!"the source {spec.sourcePath} cannot be read"
 
 /--
-The SHA-256 of the parts COMPILE.json's `importArts` names, from `--part-digests FILE` (R15): a JSON object from each
+The SHA-256 of the parts COMPILE.json's `importArts` names, from `--part-digests FILE`: a JSON object from each
 part's path, exactly as `importArts` names it, to its digest, `<sha256 hex>` or `<sha256 hex>:<size>` (the REAPI digest a
 Buck digests record holds). The decision takes a listed part's digest from here instead of hashing its bytes; a part
 not listed is hashed as without the file (`DecideFiles.disk`).
@@ -301,7 +301,7 @@ public def controlDisableCli (sel : StoreSelection) (args : CliArgs) (commit? : 
 
 /--
 `lake usage control enable --audit-run ID [--json] [--store URL|DIR]`: re-enables the cutoff of the store on the clean
-audit its record `ctl/audits/ID` holds (`enableControl`, PC-C4-audits r2's checks); a missing or unreadable record
+audit its record `ctl/audits/ID` holds (`enableControl`, `AuditRecord.enableRefusal?`); a missing or unreadable record
 refuses. Prints and exits as `ControlUpdate.report` says (4: refused, naming the record and the field).
 -/
 public def controlEnableCli (sel : StoreSelection) (args : CliArgs) (json : Bool) : IO UInt32 := do
@@ -331,19 +331,25 @@ def printAudit (json : Bool) (ms : Array CleanModule) : IO CleanCounts := do
   else (counts.lines ms).forM IO.println
   return counts
 
-/-- Disables the cutoff of `store` for the confirmed mismatches of `ms`, conditionally on the control `c` read before
-the audit (its generation and identity), and prints what the disable did. -/
-def disableOnConfirmed (store : Store) (c : Control) (what : String) (ms : Array CleanModule) (commit : String)
-    (toolchain? : Option String) : IO Unit := do
-  let u ← IO.ofExcept (← disableControl store (confirmedReason what ms) (some commit) toolchain? (some c.generation)
-    c.store)
-  IO.println u.report.1
-
-/-- The parts of `files` (each with its part name), each with the SHA-256 of its bytes, `none` for a file that is not
-there. -/
-def partsOfFiles (files : Array (String × FilePath)) : IO (Array (String × Option Sha256)) :=
-  files.mapM fun (p, f) => do
-    if ← f.pathExists then return (p, some (← sha256File f)) else return (p, none)
+/--
+Disables the cutoff of `store` for the confirmed mismatches of `ms`, conditionally on the store identity of the control
+`c` read before the audit (`expectedStore?`), and on its generation too when `sameGeneration` (ingestion, where it
+refuses a replayed claim); prints what the disable did. Gives the command's exit code: 1 when the cutoff is off now
+(written here, or off already), 5 when the confirmed mismatch is not written (the control moved, could not be read, or
+the store refused the write).
+-/
+def disableOnConfirmed (store : Store) (c : Control) (sameGeneration : Bool) (what : String) (ms : Array CleanModule)
+    (commit : String) (toolchain : String) : IO UInt32 := do
+  let expected? := if sameGeneration then some c.generation else none
+  match ← (disableControl store (confirmedReason what ms) (some commit) (some toolchain) expected? c.store).toBaseIO with
+  | .ok (.ok u) =>
+    IO.println u.report.1
+    return match u with
+      | .written _ | .unchanged .. => 1
+      | _ => 5
+  | .ok (.error e) | .error e =>
+    IO.println s!"usage control: not written: {e}"
+    return 5
 
 /-- What `lake usage audit clean` needs of the workspace in Lake mode: it, the build configuration, and the `lake`
 that runs the clean build. -/
@@ -353,12 +359,14 @@ public structure CleanLakeMode where
   lake : FilePath
 
 /--
-The clean build of Lake mode (task 4.6): `lake build` in a child process in the workspace at `root`, with a store of its
-own whose control is off (every module compiles, `cutoff-disabled`), no artifact cache and no remote cache, its
-decisions in `dir`. Gives each module's compile identity from those decisions. A tree that has a build directory
-(`buildDir`) is refused: a clean build starts from nothing.
+The clean build of Lake mode: `lake build` in a child process in the workspace at `root`, with a store of its own whose
+control is off (every module compiles, `cutoff-disabled`), no artifact cache and no remote cache, its decisions in
+`dir`. Gives each module's compile identity from those decisions, and the store, where the build recorded each
+compile's entry: the parts the compile itself made, so that a module's code-generation outputs, which its build
+directory also holds when another module needed them, are not taken for the compile's. A tree that has a build
+directory (`buildDir`) is refused: a clean build starts from nothing.
 -/
-def cleanBuild (lake root buildDir dir : FilePath) : IO (NameMap Sha256) := do
+def cleanBuild (lake root buildDir dir : FilePath) : IO (NameMap Sha256 × Store) := do
   if ← buildDir.pathExists then
     throw <| IO.userError s!"a clean build needs a tree without a build directory, and {buildDir} exists"
   let cache := dir / "cache"
@@ -376,12 +384,30 @@ def cleanBuild (lake root buildDir dir : FilePath) : IO (NameMap Sha256) := do
   let text ← match ← (IO.FS.readFile decisions).toBaseIO with
     | .ok t => pure t
     | .error _ => pure ""
-  return (text.splitOn "\n").foldl (init := {}) fun m line =>
+  let identities := (text.splitOn "\n").foldl (init := {}) fun m line =>
     match Json.parse line >>= DecisionRecord.fromJson? with
     | .ok r => match r.identity with
       | some i => m.insert r.module i
       | none => m
     | .error _ => m
+  return (identities, store)
+
+/-- The entry of module `n` that `store` holds for the compile identity `identity`, as an audit compares it. -/
+def entryCompile? (store : Store) (n : Name) (identity : Sha256) : IO (Option CompileParts) := do
+  let .ok names ← store.lookup identity | return none
+  for name in names do
+    if let .ok e ← store.readEntry name then
+      if e.module == n then return some (CompileParts.ofEntry e)
+  return none
+
+/-- A fresh compile (`Module.recompileInto`) as an audit compares it: the identity of the spec it used, and each of
+`among` that it made, with its SHA-256; a part it did not make is left out. -/
+def freshCompile (r : Recompiled) (among : Array String) : IO CompileParts := do
+  let files := r.parts.filterMap (fun (p, fresh, _) => if among.contains p then some (p, fresh) else none)
+    ++ (r.qcontrib?.filter (fun _ => among.contains "qcontrib")).toArray.map ("qcontrib", ·)
+  let parts ← files.filterMapM fun (p, f) => do
+    if ← f.pathExists then return some (p, some (← sha256File f)) else return none
+  return {identity := r.identity?, parts}
 
 /-- The commit the workspace at `root` is checked out at (`git rev-parse HEAD`). -/
 def gitHead (root : FilePath) : IO String := do
@@ -391,19 +417,25 @@ def gitHead (root : FilePath) : IO String := do
   return out.stdout.trimAscii.copy
 
 /--
-`lake usage audit clean --commit SHA --manifest M… [--json] [--store URL|DIR]` (task 4.6): the modules some cutoff
-build of `SHA` kept, each compared with a clean compile of the same identity (`auditKept`); a mismatch is compiled twice
-more, and only one whose two fresh compiles agree with each other and differ from the kept outputs is confirmed, which
-disables the store's cutoff (`disableControl`, conditional on the control read before the audit) and exits 1.
-- Lake mode (`lake`): a clean build of the workspace, which must be at `SHA` (`cleanBuild`); the fresh compiles are
-  `Module.recompileInto`.
+`lake usage audit clean --commit SHA --manifest M… [--json] [--store URL|DIR]`: the modules some cutoff build of `SHA`
+kept, each compared with a clean compile of the same identity (`auditKept`); a mismatch is compiled twice more, and only
+one whose two fresh compiles agree with each other and differ from the kept outputs is confirmed, which disables the
+store's cutoff (`disableControl`, conditional on the store identity read before the audit, not on its generation: a
+confirmed wrong keep turns the cutoff off whatever else changed meanwhile).
+- Lake mode (`lake`): a clean build of the workspace, which must be at `SHA` (`cleanBuild`); the clean side is each
+  kept module's entry in that build's store (the parts its compile made), the fresh compiles are
+  `Module.recompileInto`, and the parts compared are `lakeAuditedParts` (the contribution record included). A module's
+  code-generation outputs are not the compile's: the clean build's entries and the fresh compiles leave them out, and
+  the code-generation job reads the contribution record, which is compared.
 - Manifest mode (`--clean-manifest FILE`, an external builder's clean build, same format): the fresh compiles are
   `--confirm-manifest A --confirm-manifest B`; without them, each mismatch prints `usage audit: needs confirmation:` and
-  the command exits 3.
-Both compare every part but the log (`auditedParts`).
+  the command exits 3. The parts compared are `auditedParts`. Every manifest must be of `SHA`.
 Each `M` is a manifest file or a shared store's manifest URL; with `--audit-run ID --target URL|DIR --staging URL|DIR`,
 `M` is the builder whose manifest of `SHA` the staging store holds, and the audit writes its record `ctl/audits/ID` in
-the target store (`AuditRecord`, created once; exit 4 when one is there). Exits 2, `UNKNOWN`, when it compared nothing.
+the target store (`AuditRecord`, created once). Exits: 0 nothing confirmed; 1 confirmed, and the cutoff is off now; 2
+`UNKNOWN`, nothing compared; 3 mismatches wait for confirmation; 4 a record of the run is there already; 5 confirmed,
+but the disable was not written (the control moved, could not be read, or the store refused); 6 with `--audit-run`,
+nothing confirmed but no record written (`usage audit: no record: <why>`).
 -/
 public def auditCleanCli (sel : StoreSelection) (args : CliArgs) (commit? : Option String) (json : Bool)
     (lakeMode? : Option CleanLakeMode) : IO UInt32 := do
@@ -418,7 +450,7 @@ public def auditCleanCli (sel : StoreSelection) (args : CliArgs) (commit? : Opti
       unless isPathComponent run do throw <| IO.userError s!"{cmd}: --audit-run {run.quote} is not one path component"
       pure (some (run, ← required cmd "--target" args.target?, ← required cmd "--staging" args.staging?))
   sel.withStore (record?.map (·.2.1) <|> args.store?) fun store => do
-  -- the control the audit answers to, read before it, which a disable and the record are conditional on
+  -- the control the audit answers to, read before it: a disable keeps its store identity, the record its generation
   let (c0, _) ← match ← readControlAt store with
     | .ok r => pure r
     | .error e =>
@@ -438,14 +470,19 @@ public def auditCleanCli (sel : StoreSelection) (args : CliArgs) (commit? : Opti
           return (builder, m, bytes)
         | .ok none => throw <| IO.userError s!"{staging}/{path}: there is no such manifest"
         | .error e => throw <| IO.userError s!"{staging}/{path}: {e}"
-  for (name, m, _) in manifests do
+  let ofCommit (name : String) (m : Manifest) : IO Unit := do
     unless m.commit == commit do throw <| IO.userError s!"{cmd}: {name} is a manifest of {m.commit}, not of {commit}"
+  for (name, m, _) in manifests do ofCommit name m
   let kept := manifests.foldl (init := #[]) fun acc (name, m, _) =>
     m.rows.foldl (init := acc) fun acc (n, row) => if row.kept then acc.push (name, n, CompileParts.ofManifest row) else acc
   let ms ← match args.cleanManifest?, lakeMode? with
     | some cleanArg, _ =>
       let (clean, _) ← loadManifestArg cleanArg
-      let confirms ← args.confirmManifests.mapM fun a => do return (← loadManifestArg a).1
+      ofCommit cleanArg clean
+      let confirms ← args.confirmManifests.mapM fun a => do
+        let (m, _) ← loadManifestArg a
+        ofCommit a m
+        return m
       let pick (a b : Manifest) (n : Name) : IO (Except String (CompileParts × CompileParts)) :=
         pure <| match a.modules.find? n, b.modules.find? n with
           | some x, some y => .ok (CompileParts.ofManifest x, CompileParts.ofManifest y)
@@ -458,31 +495,31 @@ public def auditCleanCli (sel : StoreSelection) (args : CliArgs) (commit? : Opti
       let head ← gitHead lm.ws.root.dir
       unless head == commit do
         throw <| IO.userError s!"{cmd}: the workspace is at {head}, not {commit}; a clean build is of the audited commit"
-      let among := auditedParts
+      let among := lakeAuditedParts
       IO.FS.withTempDir fun dir => do
-        let identities ← cleanBuild lm.lake lm.ws.root.dir (lm.ws.root.dir / lm.ws.root.buildDir) dir
-        let filesOf (mod : Module) := among.filterMap fun p => (p, ·) <$> mod.outputPartFile? p
+        let (identities, cleanStore) ← cleanBuild lm.lake lm.ws.root.dir (lm.ws.root.dir / lm.ws.root.buildDir) dir
         let clean (n : Name) : IO (Option CompileParts) := do
-          let some mod := lm.ws.findModule? n | return none
-          return some {identity := identities.find? n, parts := ← partsOfFiles (filesOf mod)}
+          let some identity := identities.find? n | return none
+          entryCompile? cleanStore n identity
         let confirm (n : Name) : IO (Except String (CompileParts × CompileParts)) := do
           let some mod := lm.ws.findModule? n | return .error "it is not a module of this workspace"
-          let both ← lm.ws.runBuild (show FetchM (Job (Array (Array (String × FilePath × FilePath)))) from do
+          let both ← lm.ws.runBuild (show FetchM (Job (Array Recompiled)) from do
             let j1 ← mod.recompileInto (dir / "fresh" / n.toString / "1")
             let j2 ← mod.recompileInto (dir / "fresh" / n.toString / "2")
             return Job.collectArray #[j1, j2] "audit") lm.cfg
-          let fresh (pairs : Array (String × FilePath × FilePath)) : IO CompileParts := do
-            return {identity := identities.find? n,
-                    parts := ← partsOfFiles (pairs.filterMap fun (p, f, _) => if among.contains p then some (p, f) else none)}
-          return .ok (← fresh both[0]!, ← fresh both[1]!)
+          let some r1 := both[0]? | return .error "no fresh compile"
+          let some r2 := both[1]? | return .error "no second fresh compile"
+          return .ok (← freshCompile r1 among, ← freshCompile r2 among)
         auditKept kept clean (some confirm) among
     | none, none => throw <| IO.userError s!"{cmd}: no workspace here for a clean build, and no --clean-manifest"
   let counts ← printAudit json ms
-  if counts.differ > 0 then
-    let toolchain? := kept.findSome? fun (_, n, _) =>
-      manifests.findSome? fun (_, m, _) => (m.modules.find? n).bind fun row => (row.check n).toOption.join.map (·.toolchain)
-    disableOnConfirmed store c0 s!"clean audit of {commit}" ms commit toolchain?
   let mut code := counts.exitCode
+  if counts.differ > 0 then
+    -- the toolchain of the wrong keep: its entry's, else `--toolchain`, else this Lake's
+    let toolchain := (kept.findSome? fun (_, n, _) =>
+      manifests.findSome? fun (_, m, _) => (m.modules.find? n).bind fun row => (row.check n).toOption.join.map (·.toolchain))
+      |>.getD (args.toolchain?.getD sel.env.leanGithash)
+    code ← disableOnConfirmed store c0 false s!"clean audit of {commit}" ms commit toolchain
   if let some (run, _, staging) := record? then
     code ← writeAuditRecord store c0 run (args.attempt?.getD 1) commit staging sel manifests counts code
   return code
@@ -490,13 +527,14 @@ where
   /-- Writes the audit's record `ctl/audits/<run>` in the target store `target`, whose control was `c0` when the audit
   started; prints why it writes none when one of its conditions fails. An audit whose mismatches wait for confirmation
   is not finished, so it writes none: the same run, called again with `--confirm-manifest`, writes the one record. Gives
-  the exit code (4 when a record of the run is there already). -/
+  the exit code: `code` with a record written; 4 when a record of the run is there already; with no record, 6 in place
+  of 0, so that a run asked for a record never exits 0 without one. -/
   writeAuditRecord (target : Store) (c0 : Control) (run : String) (attempt : Nat) (commit staging : String)
       (sel : StoreSelection) (manifests : Array (String × Manifest × ByteArray)) (counts : CleanCounts) (code : UInt32) :
       IO UInt32 := do
     let noRecord (why : String) : IO UInt32 := do
       IO.println s!"usage audit: no record: {why}"
-      return code
+      return if code == 0 then 6 else code
     unless counts.confirm.isEmpty do
       return ← noRecord s!"{counts.confirm.size} mismatch(es) wait for confirmation; run again with --confirm-manifest"
     if c0.enabled then return ← noRecord s!"the target's cutoff is enabled; a record answers a disable"
@@ -584,13 +622,16 @@ def Evidence.fromJson? (j : Json) : Except String Evidence := do
   return {run, attempt, commit, toolchain, generation, modules}
 
 /--
-`lake usage audit ingest --evidence FILE --commit SHA --run RUN --attempt N [--json] [--store URL|DIR]` (task 4.6, the
-controller job): the merge-queue sample's evidence, which the job's reconstruction made and which proves nothing by
-itself. `SHA`, `RUN` and `N` come from the workflow's authenticated metadata; evidence that names another run, attempt
-or commit, or another generation than the store's control now (a replay), is refused whole (exit 4, nothing written).
-Each module's kept entry is read from the store itself: it must be in the index of the evidence's identity, of that
-module, and of the evidence's toolchain, else the module is not comparable. Only a mismatch both fresh compiles agree on
-disables the cutoff (conditionally on the control read), and exits 1; lines and other exits as `lake usage audit clean`.
+`lake usage audit ingest --evidence FILE --commit SHA --run RUN --attempt N --toolchain HASH [--json] [--store
+URL|DIR]` (the controller job): the merge-queue sample's evidence, which the job's reconstruction made and which proves
+nothing by itself. `SHA`, `RUN`, `N` and the toolchain githash `HASH` come from the workflow's authenticated metadata;
+evidence that names another run, attempt, commit or toolchain, or another generation than the store's control now (a
+replay), is refused whole (exit 4, nothing written). Each module's kept entry is read from the store itself: it must be
+in the index of the evidence's identity, of that module, and of that toolchain, else the module is not comparable.
+Only the parts a fresh compile made are compared (a part listed `null`, or left out, is not), and only a mismatch both
+fresh compiles agree on disables the cutoff, conditionally on the control read (its store identity and generation); it
+exits 1 when the cutoff is off then, and 5 when the disable was not written. Lines and other exits as `lake usage audit
+clean`.
 -/
 public def auditIngestCli (sel : StoreSelection) (args : CliArgs) (commit? : Option String) (json : Bool) :
     IO UInt32 := do
@@ -599,6 +640,7 @@ public def auditIngestCli (sel : StoreSelection) (args : CliArgs) (commit? : Opt
   let commit ← required cmd "--commit" commit?
   let run ← required cmd "--run" args.run?
   let attempt ← required cmd "--attempt" args.attempt?
+  let toolchain ← required cmd "--toolchain" args.toolchain?
   let ev ← match Json.parse (← IO.FS.readFile file) >>= Evidence.fromJson? with
     | .ok e => pure e
     | .error e => throw <| IO.userError s!"{file}: {e}"
@@ -614,6 +656,7 @@ public def auditIngestCli (sel : StoreSelection) (args : CliArgs) (commit? : Opt
   if ev.run != run then return ← refuse s!"it is the evidence of run {ev.run}, not {run}"
   if ev.attempt != attempt then return ← refuse s!"it is the evidence of attempt {ev.attempt}, not {attempt}"
   if ev.commit != commit then return ← refuse s!"it is the evidence of commit {ev.commit}, not {commit}"
+  if ev.toolchain != toolchain then return ← refuse s!"it is the evidence of toolchain {ev.toolchain}, not {toolchain}"
   if ev.generation != c.generation then
     return ← refuse s!"it was made under control generation {ev.generation}; the store's is {c.generation}"
   let ms ← ev.modules.mapM fun (n, identity, name, f1, f2) => do
@@ -627,25 +670,26 @@ public def auditIngestCli (sel : StoreSelection) (args : CliArgs) (commit? : Opt
       | .error (.unreadable why) => return ← notComparable s!"its entry {name} cannot be read: {why}"
     unless entry.module == n && entry.identity == identity do
       return ← notComparable s!"its entry {name} is not of {n} with identity {identity}"
-    unless entry.toolchain == ev.toolchain do
-      return ← notComparable s!"its entry {name} is of toolchain {entry.toolchain}, not {ev.toolchain}"
+    unless entry.toolchain == toolchain do
+      return ← notComparable s!"its entry {name} is of toolchain {entry.toolchain}, not {toolchain}"
     match ← store.lookup identity with
     | .ok names => unless names.contains name do
         return ← notComparable s!"the store's index of {identity} does not name entry {name}"
     | .error e => return ← notComparable s!"the store's index of {identity}: {e}"
-    -- only the parts a fresh compile lists (`null`: it did not make it) are compared; a part neither lists, such as the
-    -- IR record of a module that postpones code generation, can be neither confirmed nor cleared
-    let made := auditedParts.filter fun p => f1.any (·.1 == p) || f2.any (·.1 == p)
+    -- only the parts a fresh compile made are compared; one neither made (listed `null` or left out), such as the IR
+    -- record of a module that postpones code generation, can be neither confirmed nor cleared
+    let made := auditedParts.filter fun p => f1.any (fun (q, d?) => q == p && d?.isSome) ||
+      f2.any (fun (q, d?) => q == p && d?.isSome)
     let d12 := partsDiffering made f1 f2
     let dk := partsDiffering made entry.outputs f1
     let outcome : CleanOutcome :=
-      if made.isEmpty then .notComparable "its fresh compiles list no part"
+      if made.isEmpty then .notComparable "its fresh compiles made no part"
       else if !d12.isEmpty then .nondeterministic d12 else if !dk.isEmpty then .confirmed dk else .same
     return {module := n, source, outcome}
   let counts ← printAudit json ms
   if counts.differ > 0 then
-    disableOnConfirmed store c s!"merge-queue sample of {commit} (run {run}, attempt {attempt}, ingested)" ms commit
-      (some ev.toolchain)
+    return ← disableOnConfirmed store c true
+      s!"merge-queue sample of {commit} (run {run}, attempt {attempt}, ingested)" ms commit toolchain
   return counts.exitCode
 
 end Lake.Usage

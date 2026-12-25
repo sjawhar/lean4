@@ -56,14 +56,16 @@ public def sampleOf (xs : Array α) (n seed : Nat) : Array α := Id.run do
     pool := pool.eraseIdxIfInBounds i
   return out
 
-/-- The parts among `pairs` (each part with its fresh and its kept file) whose bytes differ or that one side lacks. -/
+/--
+The parts among `pairs` (each part with its fresh and its kept file) whose bytes differ, of those the fresh compile made:
+a part only the module's build wrote (the code-generation outputs of a module that postpones code generation, which its
+code-generation job writes, not its compile) is not the compile's, so it is not compared.
+-/
 def differingParts (pairs : Array (String × FilePath × FilePath)) : IO (Array String) :=
   pairs.filterMapM fun (part, fresh, kept) => do
-    let digest (f : FilePath) : IO (Option Sha256) := do
-      if (← f.pathExists) then some <$> sha256File f else pure none
-    let a ← digest fresh
-    let b ← digest kept
-    return if a.isSome && a == b then none else some part
+    unless ← fresh.pathExists do return none
+    let b ← if (← kept.pathExists) then some <$> sha256File kept else pure none
+    return if b == some (← sha256File fresh) then none else some part
 
 /--
 Audits `n` kept modules of the workspace, chosen by `seed` (`sampleOf`): each compiled again into its own directory under
@@ -78,7 +80,8 @@ public def auditSample (n seed : Nat) (dir : FilePath) : FetchM (Job AuditResult
   let kept ← keptModules mods
   let sample := sampleOf kept n seed
   let jobs ← sample.mapM fun mod => do
-    (← mod.recompileInto (dir / mod.name.toString)).mapM fun pairs =>
+    (← mod.recompileInto (dir / mod.name.toString)).mapM fun r => do
+      let pairs := r.parts
       return {module := mod.name, differs := ← differingParts pairs : AuditOutcome}
   return (Job.collectArray jobs "audit").map fun sampled => {seed, kept := kept.size, sampled}
 
@@ -298,12 +301,23 @@ public structure CompileParts where
   identity : Option Sha256
   parts : Array (String × Option Sha256)
 
+/-- A manifest row's compile: its identity, each output part, and its contribution record as the part `qcontrib`. -/
 public def CompileParts.ofManifest (m : ManifestModule) : CompileParts :=
-  {identity := some m.identity, parts := m.parts.map fun (p, d?) => (p, d?.map (·.sha256))}
+  {identity := some m.identity,
+   parts := m.parts.map (fun (p, d?) => (p, d?.map (·.sha256))) |>.push ("qcontrib", m.contrib.map (·.sha256))}
+
+/-- An entry's compile: its identity, each output part, and its contribution record as the part `qcontrib`. -/
+public def CompileParts.ofEntry (e : Entry) : CompileParts :=
+  {identity := some e.identity, parts := e.outputs.push ("qcontrib", some e.contrib)}
 
 /-- The output parts an audit compares: every part but the log, which no importer reads and which names paths of the
 machine that compiled. -/
 public def auditedParts : Array String := outputParts.filter (· != "log")
+
+/-- The parts a Lake-mode audit compares (`lake usage audit clean` in a workspace): `auditedParts` and the contribution
+record `qcontrib`, which the clean build's entries and the fresh compiles both make; the record is what the importers'
+decisions read, and what a postponed module's code-generation job reads. -/
+public def lakeAuditedParts : Array String := auditedParts.push "qcontrib"
 
 def partOf (parts : Array (String × Option Sha256)) (p : String) : Option Sha256 :=
   (parts.findSome? fun (q, d?) => if q == p then some d? else none).join
@@ -349,16 +363,17 @@ public def compareClean (kept : CompileParts) (clean? : Option CompileParts) (am
 
 /--
 The outcome of a kept module whose clean compile differs on `differs`, given two more fresh compiles of it. Only the
-parts of `among` that a fresh compile lists are compared: a part that the fresh path does not make (in Lake mode, the IR
-record `ir.qcontrib` of a module that postpones code generation, which its code-generation job writes, not its compile)
-can be neither confirmed nor cleared, so a mismatch on such parts alone is not comparable, never a disable.
+parts of `among` that a fresh compile made (a digest, not `none` and not left out) are compared: a part that the fresh
+path does not make (in Lake mode, the code-generation outputs of a module that postpones code generation, its IR record
+`ir.qcontrib` included, which its code-generation job writes, not its compile) can be neither confirmed nor cleared, so
+a mismatch on such parts alone is not comparable, never a disable.
 -/
 public def confirmMismatch (kept : CompileParts) (differs : Array String) (f1 f2 : CompileParts) (among : Array String) :
     CleanOutcome :=
   if f1.identity != kept.identity || f2.identity != kept.identity then
     .notComparable "a fresh compile is of another identity"
   else
-    let made := among.filter fun p => f1.parts.any (·.1 == p) || f2.parts.any (·.1 == p)
+    let made := among.filter fun p => (partOf f1.parts p).isSome || (partOf f2.parts p).isSome
     if !differs.any made.contains then
       .notComparable s!"its fresh compiles do not make {", ".intercalate differs.toList}"
     else
@@ -369,7 +384,7 @@ public def confirmMismatch (kept : CompileParts) (differs : Array String) (f1 f2
         if dk.isEmpty then .nondeterministic differs else .confirmed dk
 
 /--
-The clean audit's comparison (task 4.6): each kept module (`kept`, with the name of the manifest that says so) against
+The clean audit's comparison: each kept module (`kept`, with the name of the manifest that says so) against
 its clean compile (`clean`), over the parts `among`; each mismatch against two more fresh compiles (`confirm`, which
 gives `.error why` when they cannot be had for the module), or, without `confirm`, left for confirmation.
 -/

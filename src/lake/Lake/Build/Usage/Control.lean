@@ -137,7 +137,7 @@ public def rfc3339OfSecs (secs : Nat) : String :=
 public def auditRecordVersion : Nat := 1
 
 /--
-`ctl/audits/<run-id>` (C4, PC-C4-audits r2): one clean audit's result, created once by the auditor in the store whose
+`ctl/audits/<run-id>` (C4): one clean audit's result, created once by the auditor in the store whose
 `ctl/cutoff` it may re-enable (`target`), and read by `lake usage control enable --audit-run <run-id>`. `disable*` is
 that store's control when the audit started; `staging*` and `manifest*` name the audited run, made with the cutoff on
 in a staging store of its own; the counts are the audit's.
@@ -214,7 +214,7 @@ public def auditVerdict (kept compared notComparable differ nondeterministic : N
 
 /--
 Why `lake usage control enable --audit-run run` may not re-enable the store at `target` (whose shared store's root is
-`shared?`) with the record `r`, given its control `c` now; `none` when it may (PC-C4-audits r2, checks 2 to 7; check 1,
+`shared?`) with the record `r`, given its control `c` now; `none` when it may (checks 2 to 7 of enable; check 1,
 the record's existence, version and run, is the reader's): `target` is that store; the control is off, at the
 generation and time the audit started under; the pass condition holds from the counts, not from `verdict` alone; the
 audited run used a staging store of its own; its toolchain is not the one the disable names; and the record is later
