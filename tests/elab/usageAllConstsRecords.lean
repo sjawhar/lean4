@@ -3,48 +3,36 @@ import all Lean.Util.ModuleUsage.ContribWriter  -- for `OwnData`, the toolchain 
 import all Lean.Environment  -- for the module data the compile loaded and each module's effective import
 import all Lean.ConstTrie  -- for `SealedData.get`
 public meta import Lean
-/-! Diagnostic (never merged): for the first modules whose record item differs from the one from their data, the view,
-the record's views, the row counts and the first differing row. -/
+/-! Diagnostic (never merged): the record's allConsts item against the one from the data, each module in the view the
+writer serves it at (`Selector.view? .loaded`), split by view. -/
 open Lean ModuleUsage
 
 meta def diag : CoreM Unit := do
   let env ← getEnv
   let libDir ← getLibDir (← getBuildDir)
   let data := env.header.moduleDataSealed.get
-  let mut shown := 0
-  let mut differ := 0
+  let mut counts : Std.HashMap String (Nat × Nat × Array Name) := {}
   for i in [0:data.size] do
     let m := env.header.moduleNamesRaw[i]!
     let d := data[i]!
     let imp := env.header.modulesRaw[i]!
-    let view : View := if !d.isModule then .plain else if imp.importAll then .private else .exported
+    let entry : ClosureEntry := {
+      module := m, importAll := imp.importAll, isExported := imp.isExported, isMeta := imp.isMeta
+      irPhases := imp.irPhases, hasData := imp.hasData, hasIR := imp.hasIR, isModule := d.isModule }
+    let view := (Selector.view? .loaded d.isModule entry).getD .plain
     let path := modToFilePath libDir m "qcontrib"
     unless ← path.pathExists do continue
     let r ← IO.ofExcept (Contrib.decode? (← IO.FS.readBinFile path))
-    let own := OwnData.ofModuleData m view d fun _ => none
-    if r.allConstsItem? view == own.allConstsItem? then continue
-    differ := differ + 1
-    if shown ≥ 6 then continue
-    shown := shown + 1
-    let views := (r.consts.map (·.view.label)).toList.eraseDups
-    let recRows := r.consts.filter fun x => x.view == view && x.semantic != .absent
-    let names := (own.constNames ++ own.extraConstNames).qsort Name.quickLt |>.eraseReps
-    let ownRows := names.filterMap fun x => (own.constItem x).map fun h => (x, h)
-    IO.println s!"{m}: view {view.label}, importAll {imp.importAll}, isModule {d.isModule}, record views {views}, \
-      record rows {recRows.size}, own rows {ownRows.size}, own consts {own.constNames.size}, \
-      own extra {own.extraConstNames.size}"
-    let recNames := recRows.map (·.name)
-    let ownNames := ownRows.map (·.1)
-    let onlyRec := recNames.filter (!ownNames.contains ·)
-    let onlyOwn := ownNames.filter (!recNames.contains ·)
-    IO.println s!"  only in the record: {onlyRec.toList.take 5}; only from the data: {onlyOwn.toList.take 5}"
-    for (x, j) in recRows.zipIdx do
-      match ownRows[j]? with
-      | some (n, h) =>
-        if n != x.name || h != x.semantic || h != x.exact then
-          IO.println s!"  row {j}: record {x.name} sem {x.semantic.hex} ex {x.exact.hex}; data {n} {h.hex}"
-          break
-      | none => IO.println s!"  row {j}: record {x.name}, no row from the data"; break
-  IO.println s!"differ: {differ}"
+    -- the writer's old item: `ownIn?` gives the `ir` view no constants
+    let ownItem := if view == .ir then none else (OwnData.ofModuleData m view d fun _ => none).allConstsItem?
+    let recItem := r.allConstsItem? view
+    let (n, k, ms) := counts.getD view.label (0, 0, #[])
+    counts := counts.insert view.label
+      (n + 1, if recItem == ownItem then k else k + 1, if recItem == ownItem || ms.size ≥ 5 then ms else ms.push m)
+    if recItem != ownItem && ms.size == 0 then
+      let rows := r.consts.filter fun x => x.view == view && x.semantic != .absent
+      IO.println s!"{m} ({view.label}): record rows {rows.size}, record item {recItem.isSome}, data item {ownItem.isSome}"
+  for (v, (n, k, ms)) in counts.toList do
+    IO.println s!"view {v}: modules {n}, differ {k}, first {ms}"
 
 #eval diag
