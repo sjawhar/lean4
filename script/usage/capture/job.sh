@@ -220,7 +220,9 @@ json.dump({'phase': name, 'commit': inputs[side], 'targets': inputs['targets'], 
            'modules_with_outputs': len(outputs['modules']) if isinstance(outputs, dict) else outputs,
            'source_manifest': read('manifest.json'), 'pod_memory_peak_bytes': peak, 'overlay': overlay,
            'records': read('records-count.json', f'{d}/records.tar.zst'), 'store': read('store-count.json'),
-           'decisions': read('decisions-count.json')},
+           'decisions': read('decisions-count.json'),
+           'replay': {s: json.load(open(f'{d}/replay-{s}.json')) for s in ('identities', 'decide')
+                      if os.path.exists(f'{d}/replay-{s}.json')}},
           open(f'{d}/result.json', 'w'), indent=1, sort_keys=True)
 PY
 }
@@ -266,6 +268,30 @@ partial() {  # NAME DIR: on SIGTERM (the deadline, or a delete), the build log's
   [ -d "$S/profile" ] && cp "$S/profile"/* "$2/partial/"
   publish "$1/partial"
   exit 143
+}
+
+replay_step() {  # DIR STEP CMD...: CMD in the tree's build environment; DIR/replay-STEP.json holds its status, exit code
+  # and last lines, and a decisions file a failed `decide` left is set aside as replay-decisions.failed.jsonl
+  local dir=$1 step=$2 rc=0
+  shift 2
+  stamp "$(basename "$dir"): replay $step"
+  (cd "$TREE" && benv "$@") > "$dir/replay-$step.log" 2>&1 || rc=$?
+  if [ "$rc" != 0 ] && [ "$step" = decide ] && [ -f "$dir/replay-decisions.jsonl" ]; then
+    mv "$dir/replay-decisions.jsonl" "$dir/replay-decisions.failed.jsonl"
+  fi
+  python3 - "$dir/replay-$step.json" "$step" "$rc" "$dir/replay-$step.log" <<'PY'
+import json, sys
+out, step, rc, log = sys.argv[1:]
+tail = open(log, errors='replace').read().splitlines()[-20:]
+status = 'ok' if rc == '0' else f'UNKNOWN: lake usage replay {step} exited {rc}'
+json.dump({'step': step, 'status': status, 'exit': int(rc), 'tail': tail}, open(out, 'w'), indent=1)
+PY
+  stamp "$(basename "$dir"): replay $step exit $rc"
+}
+replay_not_run() {  # DIR STEP WHY: DIR/replay-STEP.json for a step that did not run
+  python3 -c 'import json, sys
+json.dump({"step": sys.argv[2], "status": "UNKNOWN: not run: " + sys.argv[3], "exit": None, "tail": []},
+          open(sys.argv[1], "w"), indent=1)' "$1/replay-$2.json" "$2" "$3"
 }
 
 phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its outputs, records and log
@@ -347,6 +373,30 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
   python3 "$S/truth.py" store "$CACHE/usage/v1" "$dir/store.tar.zst" > "$dir/store-count.json"
   python3 "$S/truth.py" decisions "$dir/decisions.jsonl" > "$dir/decisions-count.json"
   [ -f "$dir/decisions.jsonl" ] && zstd -q -T0 --rm -f "$dir/decisions.jsonl"
+  # the replay's capture side (script/usage/replay/README.md), while the tree is on disk: each built module's compile
+  # identity, and for the head each built module decided as `lake build` decides it, against the base build's store as
+  # store.tar.zst holds it. A step that fails does not fail the capture: replay_step records it, and the summary counts
+  # it UNKNOWN, so that the replay scores no capture whose decisions are missing.
+  if [ "$code" != 0 ]; then
+    replay_not_run "$dir" identities "the build exited $code"
+    [ "$name" = head ] && replay_not_run "$dir" decide "the build exited $code"
+  else
+    replay_step "$dir" identities lake usage replay identities --out "$dir/identities.jsonl"
+    if [ "$name" = head ]; then
+      if [ ! -f "$OUT/base/store.tar.zst" ] || [ ! -f "$OUT/base/identities.jsonl" ]; then
+        replay_not_run "$dir" decide "no base store or base identities"
+      else
+        rm -rf "$S/base-store" && mkdir -p "$S/base-store" &&
+          zstd -dc -q "$OUT/base/store.tar.zst" | tar -x -C "$S/base-store"
+        mapfile -t extra < <(python3 -c 'import json
+[print(a) for a in json.load(open("/scratch/inputs.json")).get("replay_decide_args", [])]')
+        replay_step "$dir" decide lake usage replay decide --base-store "$S/base-store" \
+          --base-identities "$OUT/base/identities.jsonl" --plant all --causes --commands ${extra[@]+"${extra[@]}"} \
+          --out "$dir/replay-decisions.jsonl"
+        [ -f "$dir/replay-decisions.jsonl" ] && zstd -q -T0 --rm -f "$dir/replay-decisions.jsonl"
+      fi
+    fi
+  fi
   tail -n 200 "$dir/build.log" > "$dir/build-tail.log"
   zstd -q -T0 --rm -f "$dir/build.log"
   result "$dir" "$name" "$side" "$code" "$start"
@@ -397,9 +447,21 @@ summary['overlay'] = {'identity': inputs['overlay']['identity'], 'commits': inpu
 summary['status'] = 'failed' if failed or unknown or kept or summary['overlay']['unplaced_sites'] or set(
     summary['phases']) != set(inputs['phases'] + (['head-aa'] if inputs['aa'] else [])) else 'ok'
 summary['failed_phases'], summary['records_unknown'], summary['phases_with_keeps'] = failed, unknown, kept
+# the replay's capture side (replay_step): each step that did not end ok is a counted UNKNOWN, named with its phase; the
+# replay scores only a capture whose head `decide` step is ok (script/usage/replay/README.md)
+steps = [(p, s, v) for p, r in summary['phases'].items() for s, v in r.get('replay', {}).items()]
+decide = summary['phases'].get('head', {}).get('replay', {}).get('decide')
+summary['replay'] = {
+    'unknown': sum(1 for _, _, v in steps if v['status'] != 'ok'),
+    'steps': {f'{p} {s}': {'status': v['status'], 'exit': v['exit'], 'tail': v['tail'][-5:]} for p, s, v in steps},
+    'decisions': ('head/replay-decisions.jsonl.zst' if decide and decide['status'] == 'ok'
+                  else 'UNKNOWN: ' + decide['status'] if decide
+                  else 'none: a capture of ' + ', '.join(inputs['phases']) if 'base' not in inputs['phases']
+                  or 'head' not in inputs['phases'] else 'UNKNOWN: no decide step recorded')}
 json.dump(summary, open(f'{out}/summary.json', 'w'), indent=1, sort_keys=True)
 print('status', summary['status'], 'failed', failed, 'records unknown', unknown, 'phases with keeps', kept,
-      'overlay sites not placed', summary['overlay']['unplaced_sites'])
+      'overlay sites not placed', summary['overlay']['unplaced_sites'], 'replay steps unknown',
+      summary['replay']['unknown'], 'replay decisions', summary['replay']['decisions'])
 sys.exit(0 if summary['status'] == 'ok' else 1)
 PY
 stamp "done failed=$failed"

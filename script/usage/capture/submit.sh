@@ -26,6 +26,9 @@
 #   --profile MODULE      the module's compile, Lake's own command, runs with Lean's profiler
 #                         (-Dprofiler=true -Dprofiler.threshold=1000); its output and time go up with the build, or
 #                         with the partial log of a terminated build; the corpus is CORPUS.rDIGEST, no truth of the run
+#   --replay-arg ARG      an argument added to the head's `lake usage replay decide` (repeat it); the corpus is
+#                         CORPUS.xDIGEST. For the replay's controls, e.g. `--replay-arg --plant --replay-arg no-such-kind`
+#                         makes the step fail, so that the capture's summary reads its decisions UNKNOWN
 #   --dry-run             render and dry-run the Job; create nothing
 # The session that owns the Job is CAPTURE_SESSION (default OMP_SESSION_ID), titled CAPTURE_SESSION_TITLE. Prints the
 # run directory (under CAPTURE_RUNS, default $TMPDIR/usage-capture): inputs.json, job.json and job-record.txt. An
@@ -45,7 +48,7 @@ OVERLAY_DEFAULT=c2c0ca2190ab0cf3a5ac8027d8078a22b3273e72..7e4899c03b7e6b998905e6
 die() { echo "submit.sh: $*" >&2; exit 2; }
 run='' base='' head='' rev='' aa=false dry=false source_from=store toolchain='' toolchain_from=release exts=$EXTS_DEFAULT
 kernel_facts=false overlay=$OVERLAY_DEFAULT phases=base,head profile=''
-targets=() envs=() patches=()
+targets=() envs=() patches=() replay_args=()
 cpu=60 memory=240Gi scratch=600Gi deadline=43200 klass=default
 while [ $# -gt 0 ]; do
   case $1 in
@@ -74,6 +77,7 @@ while [ $# -gt 0 ]; do
     --class) klass=$2 ;;
     --phases) phases=$2 ;;
     --profile) profile=$2 ;;
+    --replay-arg) replay_args+=("$2") ;;
     *) die "unknown argument '$1' (see the header of $0)" ;;
   esac
   shift 2
@@ -166,6 +170,7 @@ done
 [ "$kernel_facts" = false ] || corpus=$corpus.kf
 [ "$phases" = base,head ] || corpus=$corpus.h$phases
 [ -z "$profile" ] || corpus=$corpus.r$(printf '%s' "$profile" | sha256sum | cut -c1-8)
+[ ${#replay_args[@]} -eq 0 ] || corpus=$corpus.x$(printf '%s\n' "${replay_args[@]}" | sha256sum | cut -c1-8)
 
 # The compatibility overlay: the range's commits in order, each with its mode and its diff under in/. The first submit
 # of a range stores its diffs and in/overlay/BASE-TIP.json from CAPTURE_MACHCSL_REPO; later ones read that JSON.
@@ -281,8 +286,9 @@ mkdir -p "${CAPTURE_RUNS:-${TMPDIR:-/tmp}/usage-capture}"
 RUN_DIR=$(mktemp -d "${CAPTURE_RUNS:-${TMPDIR:-/tmp}/usage-capture}/$corpus-$rev12-$overlay12.XXXXXX")
 printf '%s\n' "${targets[@]}" > "$work/targets.txt"
 printf '%s\n' "${envs[@]}" > "$work/envs.txt"
+printf '%s\n' "${replay_args[@]+"${replay_args[@]}"}" > "$work/replay-args.txt"
 env RUN="$run" CORPUS="$corpus" BASE="$base" HEAD="$head" REV="$rev" AA="$aa" PHASES="$phases" PROFILE="$profile" \
-  EXTS="$exts" \
+  EXTS="$exts" REPLAY_ARGS="$work/replay-args.txt" \
   TC_OBJ="$tc_obj" TC_GEN="$tc_gen" TC_SHA="$tc_sha" BASE_OBJ="$base_obj" BASE_GEN="$(describe "$base_obj" generation)" \
   BASE_SIZE="$(describe "$base_obj" size)" HEAD_OBJ="$head_obj" HEAD_GEN="$(describe "$head_obj" generation)" \
   HEAD_SIZE="$(describe "$head_obj" size)" SOURCE_FROM="$source_from" PREFIX="$prefix" SESSION="$session" \
@@ -298,6 +304,7 @@ inputs = {
     'targets': open(targets).read().split(), 'rev': e['REV'], 'rev12': e['REV'][:12], 'aa': e['AA'] == 'true',
     'phases': e['PHASES'].split(','), 'profile': e['PROFILE'] or None,
     'exts': e['EXTS'].split(),
+    'replay_decide_args': [a for a in open(e['REPLAY_ARGS']).read().splitlines() if a],
     'build_env': dict(line.split('=', 1) for line in open(envs).read().splitlines() if line),
     'toolchain': {'object': e['TC_OBJ'], 'generation': e['TC_GEN'], 'sha256': e['TC_SHA'], 'kind': e['TC_KIND']},
     'patches': [dict(zip(('dir', 'object', 'generation', 'sha256'), line.split('\t')))
