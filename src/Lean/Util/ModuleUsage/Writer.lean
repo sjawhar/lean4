@@ -474,14 +474,30 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
   | .index | .code => (.absent, #[s!"unrecorded kind:{q.kind.label}"])
   | _ => ((q.closureAnswer c.entries).getD .absent, #[])
 
-/-- The local part (C1 R4) of `q`'s answer for command `k`, which started from `env`, in the current module's own data;
-`none` where it is absent or not computed. Computed over the commands before `k` (R4): constants that `env` holds
+private unsafe def sameStateImpl (a b : EnvExtensionState) : Bool := ptrEq a b
+
+/-- Whether `a` and `b` are one object in memory (`ptrEq`); `false` in the logic, where a caller then recomputes. -/
+@[implemented_by sameStateImpl] private def sameState (_ _ : EnvExtensionState) : Bool := false
+
+/-- The current module's own entries of one declaration-keyed extension, grouped by key, as of an extension state
+(`localPart`): the state, and for each key its entries of the private-level export in their order. -/
+private abbrev OwnEntryIndex := EnvExtensionState × Std.HashMap Name (Array EnvExtensionEntry)
+
+/-- The local part (C1 R4) of `q`'s answer for a command that started from `env`, in the current module's own data;
+`none` where it is absent or not computed. Computed over the commands before that one (R4): constants that `env` holds
 (their digests and providers, which the final environment holds once a constant exists, as its type and value do:
 the module's digests and provides are stored only at its end, `setLocalDigests`, so they are read from `final`),
-namespaces and declaration entries. A constant a later command adds (a derived constant realized after `k`, e.g. an
-equation lemma of an earlier definition) has no local part for `k`. -/
-private def localPart (final env : Environment) (k : Nat) (q : Question)
-    (entriesCache : IO.Ref (Std.HashMap (Name × Nat) (Array EnvExtensionEntry))) (exts : NameMap ExtInfo) :
+namespaces and declaration entries. A constant a later command adds (a derived constant realized after the command,
+e.g. an equation lemma of an earlier definition) has no local part for it.
+
+A declaration entry's local part reads `index`, the extension's own entries grouped by key once per extension state:
+commands whose environments hold the same state object of the extension (most commands add no entry to a given
+extension) share one export and one grouping, so a question costs one lookup, not a pass over the module's entries; a
+command that changed the state regroups once. This takes an extension's private-level export to be a function of its
+state, as every exporter in Lean's tree makes it (`«private» := all`; only the exported and server levels consult the
+environment). -/
+private def localPart (final env : Environment) (q : Question)
+    (index : IO.Ref (Std.HashMap Name OwnEntryIndex)) (exts : NameMap ExtInfo) :
     BaseIO (Option Digest) := do
   let n := q.names[0]?.getD .anonymous
   let st := ext.getStateRaw (asyncMode := .mainOnly) final
@@ -511,15 +527,19 @@ private def localPart (final env : Environment) (k : Nat) (q : Question)
   | .entry =>
     let some x := exts.find? n | return none
     let some key := x.ext.entryKey? | return none
-    let ck := (n, k)
-    let all ← match (← entriesCache.get)[ck]? with
-      | some es => pure es
-      | none => do
+    let mode := match x.ext.toEnvExtension.asyncMode with | .async _ => .sync | m => m
+    let xs := x.ext.getStateRaw (asyncMode := mode) env
+    let cached := (← index.get)[n]?.bind fun (xs', gs) => if sameState xs xs' then some gs else none
+    let groups ← match cached with
+      | some gs => pure gs
+      | none =>
+        -- the extension's private-level export at `env`, grouped by key, kept under its state `xs`
         let es := (x.ext.exportedEntriesForOutput env).get .private
-        entriesCache.modify (·.insert ck es)
-        pure es
-    let group := all.filter (key · == q.names[1]!)
-    return if group.isEmpty then none else some (entryDigest (keyedEntriesValue group))
+        let gs := es.foldl (init := ({} : Std.HashMap Name (Array EnvExtensionEntry))) fun gs e =>
+          gs.alter (key e) fun g? => some ((g?.getD #[]).push e)
+        index.modify (·.insert n (xs, gs))
+        pure gs
+    return (groups[q.names[1]!]?).map fun group => entryDigest (keyedEntriesValue group)
   | _ => return none
 
 /-- The trace flags of the compile, each with its detail, sorted by tag and detail, each once. -/
@@ -648,14 +668,14 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   for (q, as) in byQuestion.toArray do
     for a in as do byAttribution := byAttribution.alter a fun is? => some ((is?.getD #[]).push ids[q]!)
   -- per command, the questions it asked and their local parts
-  let entriesCache ← IO.mkRef {}
+  let ownEntries ← IO.mkRef {}
   let mut commands := #[]
   for cmd in cmds do
     let qs := ((byAttribution[cmd.idx.toUInt64 + 2]?).getD #[]).qsort (· < ·) |>.eraseReps
     let mut locals : Array (Nat × Digest) := #[]
     if let some cmdEnv := inputs.cmdEnvs[cmd.idx]? then
       for i in qs do
-        if let some d ← localPart env cmdEnv cmd.idx questions[i]! entriesCache exts then
+        if let some d ← localPart env cmdEnv questions[i]! ownEntries exts then
           if d != .absent then locals := locals.push (i, d)
     commands := commands.push { cmd with questions := qs, localAnswers := locals }
   let commandCount := cmds.size.toUInt64
