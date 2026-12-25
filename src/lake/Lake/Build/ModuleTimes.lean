@@ -291,7 +291,7 @@ def decodeKey (s : String) (kb ke : Nat) (ordered : Bool) (prev : PrevName) :
   return (name, {start := kb, stop := ke, ends, prefixes})
 
 /-- Parses a record. -/
-def parseModuleTimes (s : String) : Except String ModuleTimeRecord := do
+public def parseModuleTimes (s : String) : Except String ModuleTimeRecord := do
   let size := s.utf8ByteSize
   let hdrEnd := findByte s 10 0 size
   let hdr := slice s 0 hdrEnd
@@ -368,6 +368,12 @@ def importIndices (s : String) (b e : Nat) : Array Nat := Id.run do
       digits := true
   if digits then out := out.push n
   return out
+
+/-- The record's modules, each with its compile time and the names of its imports (`lake usage replay score`). -/
+public def ModuleTimeRecord.entries (r : ModuleTimeRecord) : Array ModuleTimeEntry :=
+  r.rows.map fun row => {
+    name := row.name, ms := row.ms
+    imports := (importIndices r.contents row.impStart row.impStop).filterMap fun i => r.rows[i]?.map (·.name) }
 
 /--
 Writes `contents` to the record file through a temporary file, so a reader sees the old file or
