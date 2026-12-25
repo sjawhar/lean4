@@ -68,13 +68,15 @@ public abbrev IoCheck := EntryName → IoResult
 
 /--
 Where a decision reads the files it checks beside the records: the SHA-256 of each part `importArts` names (C5 step 3),
-the path of each toolchain part with every symbolic link resolved, and each file check of a candidate entry, observed
-again (step 6): `none` if it holds, else what differs.
+the path of each toolchain part with every symbolic link resolved, whether a path's last component is itself a symbolic
+link (an `lstat`, for `checkClosure`'s resolution of a file through its resolved directory), and each file check of a
+candidate entry, observed again (step 6): `none` if it holds, else what differs.
 -/
 public structure DecideFiles where
   partSha256 : Memo → FilePath → IO Sha256
   realPath : FilePath → IO FilePath
   check : ReadRoots → ReadCheck → IO (Option String)
+  isLink : FilePath → IO Bool := fun p => return (← p.symlinkMetadata).type == .symlink
 
 /-- The files on disk, each part hashed once per build (`Memo.sha256File`). -/
 public def DecideFiles.disk : DecideFiles where
@@ -213,6 +215,10 @@ durable commit record are the defense in depth
 against a swap (doc/dev/usage-trace.md, "Admission for decisions"). A link inside the toolchain to another module's
 files is refused (its record names that module, or its binding is not the manifest's line), and a copy of the
 toolchain at another path, whose paths are relative to its root, is not.
+
+A file's resolved path is its directory's resolved path, resolved once per call for all the files in it, joined with
+its name, when an `lstat` shows that the name is not itself a symbolic link: `realpath` gives that same path, but walks
+every component of every file's path again. A name that is a link, or whose `lstat` fails, is resolved whole.
 -/
 public def checkClosure (spec : CompileSpec) (store : Store) (adm : Admission) (c : Closure)
     (files : DecideFiles := .disk) : DecideM Unit := do
@@ -222,6 +228,18 @@ public def checkClosure (spec : CompileSpec) (store : Store) (adm : Admission) (
       | .ok r => pure (some r)
       | .error e => refuse {rule := .binding, detail := s!"{adm.root}: {e}"}
     else pure none
+  -- each directory's resolved path, for this call only
+  let dirs ← IO.mkRef ({} : Std.HashMap FilePath FilePath)
+  let resolve (path : FilePath) : IO FilePath := do
+    let (some dir, some name) := (path.parent, path.fileName) | files.realPath path
+    if name == "." || name == ".." || dir.toString.isEmpty then return ← files.realPath path
+    match ← (files.isLink path).toBaseIO with
+    | .ok false =>
+      if let some real := (← dirs.get)[dir]? then return real / name
+      let real ← files.realPath dir
+      dirs.modify (·.insert dir real)
+      return real / name
+    | _ => files.realPath path
   for cm in c.modules do
     let contrib := cm.loaded.contrib
     let fail (detail : String) : DecideM Unit := refuse {rule := .binding, provider? := cm.name, detail}
@@ -241,7 +259,7 @@ public def checkClosure (spec : CompileSpec) (store : Store) (adm : Admission) (
       let some root := root? | fail s!"no toolchain for {cm.name}"
       let exact? := adm.exact?
       let inside (what : String) (path : FilePath) : DecideM Unit := do
-        match ← (files.realPath path).toBaseIO with
+        match ← (resolve path).toBaseIO with
         | .ok real =>
           unless real.toString.startsWith (root.toString ++ System.FilePath.pathSeparator.toString) do
             fail s!"{cm.name}'s {what} {path} is {real}, outside the admitted toolchain {root}"
