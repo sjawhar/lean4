@@ -11,7 +11,9 @@ comparison can fail.
 
 import hashlib
 import os
+import resource
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -190,6 +192,48 @@ def pair(name, same, a, b):
     case(name, (da == db) == same, f"{da[:12]} {'==' if da == db else '!='} {db[:12]}")
 
 
+def snapshot(root):
+    """Every file under `root` with its bytes."""
+    out = {}
+    for d, _, files in os.walk(root):
+        for f in files:
+            with open(os.path.join(d, f), "rb") as h:
+                out[os.path.relpath(os.path.join(d, f), root)] = h.read()
+    return out
+
+
+def stamped(data, stamp):
+    """`data` with `stamp` in each place `compiler-digest.py` stamps: an `.olean` header's field, and the 40 bytes after
+    each marker of a binary."""
+    if data[:5] == b"olean" and len(data) >= 88:
+        return data[:40] + stamp + data[80:]
+    out, i = bytearray(data), data.find(MARKER)
+    while i != -1:
+        out[i + len(MARKER):i + len(MARKER) + 40] = stamp
+        i = data.find(MARKER, i + 1)
+    return bytes(out)
+
+
+def temporaries(root):
+    """The stamp step's temporary files under `root`, this writer's names and the pid-named ones of the writer before."""
+    return sorted(os.path.join(d, f) for d, _, files in os.walk(root) for f in files if ".stamp-tmp" in f)
+
+
+# `build` run so that the kernel kills it at its first write past LIMIT bytes of one file (SIGXFSZ, which Python ignores
+# unless told otherwise): only the large module's new file reaches it
+LIMIT = 4 << 20
+KILLED_AT_LIMIT = ("import runpy, signal, sys; signal.signal(signal.SIGXFSZ, signal.SIG_DFL); sys.argv = sys.argv[1:]; "
+                   "runpy.run_path(sys.argv[0], run_name='__main__')")
+
+
+def build_killed_at_limit(root):
+    src = root + "-src"
+    return subprocess.run(
+        [sys.executable, "-c", KILLED_AT_LIMIT, SCRIPT, "build", root, "--githash", G1, "--sources", src,
+         "--sources", src + "/lake", "--readback-lean", FAKE_LEAN],
+        capture_output=True, text=True, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (LIMIT, LIMIT)))
+
+
 def main():
     os.makedirs(WORK, exist_ok=True)
     with open(FAKE_LEAN, "w") as f:
@@ -297,6 +341,55 @@ def main():
     r = build(root)
     case("rebuild after it runs the steps", r.returncode == 0 and "stamped" in r.stdout,
          r.stdout.strip().replace("\n", "; "))
+
+    # The write discipline (C2): each stamped file is a new file, created exclusively beside its name and renamed over
+    # it, never written in place, so an inode that held the old bytes (a hard link a cache or a running compile holds)
+    # keeps them
+    root = tree("discipline")
+    prelude = os.path.join(root, "lib/lean/Init/Prelude.olean")
+    held = os.path.join(WORK, "discipline-held.olean")
+    if os.path.exists(held):
+        os.remove(held)
+    os.link(prelude, held)
+    with open(held, "rb") as f:
+        old = f.read()
+    r = build(root)
+    with open(os.path.join(root, "lib/lean/compiler-digest"), "rb") as f:
+        stamp = f.read()[:40]
+    with open(held, "rb") as f:
+        kept = f.read()
+    with open(prelude, "rb") as f:
+        new = f.read()
+    case("stamp writes a new file: a held link to the old one keeps its bytes",
+         r.returncode == 0 and kept == old and new == stamped(old, stamp) and new != old,
+         f"held {'kept' if kept == old else 'changed'}, name {'stamped' if new == stamped(old, stamp) else 'not stamped'}")
+
+    # An interrupted stamp: the build is killed while it writes the stamped copy of a module larger than LIMIT. Each file
+    # is then its old bytes or its stamped bytes, never a partial write (the large one keeps its old bytes), and the next
+    # build removes the temporary the killed one left and completes
+    root = tree("interrupted")
+    write(root, "lib/lean/Init/Big.olean", olean(G1, b"Init.Big body " * (LIMIT // 7)))
+    write(root + "-src", "Init/Big.lean", b"module\n")
+    before = snapshot(root)
+    r = build_killed_at_limit(root)
+    left = temporaries(root)
+    case("control: the killed build died writing the large module's new file",
+         r.returncode == -signal.SIGXFSZ and any("Big.olean" in os.path.basename(t) for t in left),
+         f"exit {r.returncode}; temporaries {[os.path.basename(t) for t in left]}")
+    with open(os.path.join(root, "lib/lean/compiler-digest"), "rb") as f:
+        stamp = f.read()[:40]
+    now = snapshot(root)
+    torn = [p for p, b in before.items() if now.get(p) not in (b, stamped(b, stamp))]
+    case("interrupted stamp: each file is its old bytes or its stamped bytes", not torn and
+         now["lib/lean/Init/Big.olean"] == before["lib/lean/Init/Big.olean"], f"neither: {torn[:3]}")
+    r = build(root)
+    after = snapshot(root)
+    case("interrupted stamp: the next build completes, stamps every file and leaves no temporary",
+         r.returncode == 0 and not temporaries(root) and
+         all(after[p] == stamped(b, stamp) for p, b in before.items() if b[:5] == b"olean"),
+         (r.stdout + r.stderr).strip().replace("\n", "; "))
+    r = run("check", root)
+    case("interrupted stamp: check passes after the next build", r.returncode == 0, r.stdout.strip().split("\n")[-1])
 
     # The tree of test.sh's admission rows: the same, with a `bin/lean` that runs (`RUNNABLE_LEAN`)
     r = build(tree("admit", runnable=True))
