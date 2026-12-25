@@ -429,13 +429,13 @@ def mkDecisionSink? : BaseIO (Option DecisionSink) := do
     discard <| (IO.eprintln s!"LAKE_USAGE_DECISIONS: cannot open {path}: {e}").toBaseIO
     return none
 
-/-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, its memo
-seeded with the store's toolchain index (`Lake.Usage.ToolchainIndex.load`), the control it holds now, the directory
-beside the store where the toolchain's verification goes when the toolchain's own directory is not writable, the
-toolchain's admission now, with its pin (`Lean.Toolchain.admitPinned`; none for a toolchain without `compilerDigest`),
-the manifest that admission read (`.error` without one), the build's one read of it, and `lean --runtime-digest` in the
-environment a compile gets, started first in a task of its own, which the build's runtime pin takes
-(`Lake.localRuntimeDigest`), so that the process overlaps the index load and the admission. -/
+/-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, whose memo the
+store's toolchain index seeds when the first decision or self-check needs it (`ensureToolchainIndex`), the control it
+holds now, the directory beside the store where the toolchain's verification goes when the toolchain's own directory is
+not writable, the toolchain's admission now, with its pin (`Lean.Toolchain.admitPinned`; none for a toolchain without
+`compilerDigest`), which every reuse route asks before it reuses anything, trace-current replays included, the manifest
+that admission read (`.error` without one), the build's one read of it, and `lean --runtime-digest` in the environment
+a compile gets, started first in a task of its own, which the build's runtime pin takes (`Lake.localRuntimeDigest`). -/
 def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
   let runtimeEnv := (← compileEnvOf ws.lakeEnv.leanEnv ws.lakeEnv.lean.sysroot).push
     ("PATH", leanCompilePath ws.lakeEnv.lean.lean)
@@ -464,14 +464,17 @@ def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
   if let (.ok m, some stamp) := (manifest, before) then
     if (← Lean.Toolchain.stampOf manifestFile) == some stamp then
       discard <| (primeListedFiles lean.sysroot stamp m).toBaseIO
-  -- The stored index's key needs the admitted manifest
-  let toolchainIndex ← Lake.Usage.ToolchainIndex.load store.root lean.sysroot manifest store.memo
+  -- The memo takes the admitted manifest's projection now (cheap: no file is read), which every setup's walk of the
+  -- toolchain's modules reads (`toolchainImportArts`); the stored index seeds the rest of the memo when the build first
+  -- needs it (`ensureToolchainIndex`): a build whose every module is trace-current decides nothing and loads none
+  if let .ok m := manifest then store.memo.toolchain.set (some (lean.sysroot.toString, m.exact?))
   return {
     store, control, start, toolchain := ← Std.Mutex.new none, verifiedFallback
     contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[], pending := ← Std.Mutex.new #[]
     storeUnwritable := ← Std.Mutex.new none, checkFailed := ← Std.Mutex.new none
     stopCheckpoints := ← IO.mkRef false, checkpointWarnings := ← Std.Mutex.new #[], runtimes := ← Std.Mutex.new {}
-    checkpointNow := ← IO.mkRef (pure ()), toolchainIndex, manifest, runtimeDigest, runtimeDigestKey
+    checkpointNow := ← IO.mkRef (pure ()), toolchainIndex := ← Std.Mutex.new none, manifest, runtimeDigest
+    runtimeDigestKey
   }
 
 def mkBuildContext
@@ -714,11 +717,12 @@ def Workspace.startBuild
 
 /--
 Reports how the build found the store's toolchain index (`Lake.Usage.ToolchainIndex.load`), and saves a new one when the
-build's memo indexed more of the toolchain than it was seeded with (`Lake.Usage.ToolchainIndex.save`). A store that
+build's memo indexed more of the toolchain than it was seeded with (`Lake.Usage.ToolchainIndex.save`). A build that
+never needed the memo (`ensureToolchainIndex`: every module trace-current) loaded none and saves none. A store that
 cannot be written saves none; a failed save fails no build, and is reported.
 -/
 def writeToolchainIndex (bctx : BuildContext) (logger : MonadLog BaseIO) : BaseIO Unit := do
-  let state := bctx.usage.toolchainIndex
+  let some state ← bctx.usage.toolchainIndex.atomically get | return
   unless state.note.isEmpty do logger.logEntry (.trace state.note)
   if (← bctx.usage.storeUnwritable.atomically get).isSome then return
   match ← (Lake.Usage.ToolchainIndex.save bctx.usage.store.root state bctx.usage.store.memo).toBaseIO with

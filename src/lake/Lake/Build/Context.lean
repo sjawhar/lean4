@@ -265,9 +265,11 @@ public structure UsageContext where
   /-- The build's checkpoint (`Lake.commitCheckpoint`), which an input lock's release runs when another Lake process
   waits on the lock (`Lake.InputLock.releasePublishing`); nothing before the build starts its checkpoints. -/
   checkpointNow : IO.Ref (BaseIO Unit)
-  /-- How the build found the store's toolchain index (`Lake.Usage.ToolchainIndex.load`), which seeded the store's memo;
-  the build saves a new one at its end if it indexed more (`Lake.Usage.ToolchainIndex.save`). -/
-  toolchainIndex : Lake.Usage.ToolchainIndexState := {}
+  /-- How the build found the store's toolchain index (`Lake.Usage.ToolchainIndex.load`), which seeds the store's memo:
+  `none` until the first decision or self-check of the build needs the memo (`Lake.ensureToolchainIndex`), so that a
+  build whose every module is trace-current loads no index; the build saves a new one at its end if it indexed more
+  (`Lake.Usage.ToolchainIndex.save`). -/
+  toolchainIndex : Std.Mutex (Option Lake.Usage.ToolchainIndexState)
   /-- The toolchain's manifest, read and parsed once per build (`mkBuildContext`), or why it could not be: what the
   toolchain facts, the toolchain traces, the stored index's key and the read checks take of it. A manifest changed
   during the build fails the admission at its end (`writeUsageEntries`), which then writes no entry. -/
