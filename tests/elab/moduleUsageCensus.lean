@@ -1523,7 +1523,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
       query returns): the discrimination-tree queries made of each of its tries (noteTreeRoot, \
       noteTreeKey, noteTreeEnd, noteTreeBucket in DiscrTree/Main.lean, each with its tree), the entries they return \
       (noteTreeReturned), the names it is asked about (noteTreeName), the grind symbols found (noteTreeSymbol) and the \
-      simprocs run (noteTreeSimproc) stand for the read", [
+      simprocs run (noteSimprocTried) stand for the read", [
     `Lean.Meta.SimpExtension.getTheoremsByKey,
     `Lean.Meta.Simp.getSimprocsByKey,
     `Lean.Meta.Grind.Extension.getStateByKey,

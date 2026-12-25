@@ -615,17 +615,6 @@ private def usageTreeCompleteNative : BaseIO Bool := pure false
 /-- Whether the recorder kept every distinct query (it keeps at most 100,000). -/
 @[inline] def usageTreeComplete : BaseIO Bool :=
   if Internal.isStage0 () then pure false else usageTreeCompleteNative
-@[extern "lean_usage_tree_keyed"]
-private def usageTreeKeyedNative : BaseIO (Array Name) := pure #[]
-/-- The indexed extensions read by key (`noteTreeKeyed`). -/
-@[inline] def usageTreeKeyed : BaseIO (Array Name) :=
-  if Internal.isStage0 () then pure #[] else usageTreeKeyedNative
-@[extern "lean_usage_tree_names"]
-private def usageTreeNamesNative (_symbols : UInt8) : BaseIO (Array UInt64) := pure #[]
-/-- The hashes of the names a reader asked an index about (`noteTreeName`), with `symbols := 1` those of the grind
-symbols it found (`noteTreeSymbol`). -/
-@[inline] def usageTreeNames (symbols : UInt8) : BaseIO (Array UInt64) :=
-  if Internal.isStage0 () then pure #[] else usageTreeNamesNative symbols
 @[extern "lean_usage_tree_whole_reads"]
 private def usageTreeWholeReadsNative : BaseIO (Array (UInt64 × UInt64)) := pure #[]
 /-- The whole reads of indexed extensions that a running simp set's accessors made (`noteTreeWhole`): each
