@@ -27,7 +27,7 @@ public def removeFileIfExists (path : FilePath) : IO Unit := do
     | e => throw e
 
 /-- Counts the temporary names returned in this process, so that each is new. -/
-builtin_initialize tmpPathCount : IO.Ref Nat ← IO.mkRef 0
+initialize tmpPathCount : IO.Ref Nat ← IO.mkRef 0
 
 /--
 Returns a new suffix for a temporary file, {lit}`.<pid>.<n>.<random>.tmp`, where {lit}`<n>` counts
@@ -49,6 +49,13 @@ followed by {lean}`uniqueTmpSuffix`, with the same uniqueness.
 -/
 public def uniqueTmpPath (path : FilePath) : IO FilePath :=
   return path.toString ++ (← uniqueTmpSuffix)
+
+public def withStagedFile [Monad m] [MonadFinally m] [MonadLiftT IO m] [MonadLiftT BaseIO m]
+    (file : FilePath) (act : FilePath → m α) : m α := do
+  createParentDirs file
+  let tmp ← uniqueTmpPath file
+  try act tmp finally
+    discard <| (removeFileIfExists tmp).toBaseIO
 
 /-- Writes {lean}`content` to a new temporary file next to {lean}`path`, then releases its handle. -/
 partial def writeBinFileToNewTmp (path : FilePath) (content : ByteArray) : IO FilePath := do
