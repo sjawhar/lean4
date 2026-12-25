@@ -24,4 +24,4 @@ LAKE_REMOTE_EXEC_LAZY=0 remote_build off "$W/switch" T.C
 test_cmd_eq '' requests off run
 match_text '0 cached (0 from manifest), 0 executed' "$W/off.out"
 lazy_check same-outputs "$W/seed" "$W/switch" "${chain[@]}"
-for mod in A B C; do match_text "lib/lean/T/$mod.olean" <(materialized off); done
+lazy_check all-fetched "$W/off.requests" "$W/switch" "${chain[@]}"

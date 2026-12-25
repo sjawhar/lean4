@@ -466,6 +466,7 @@ public inductive Rule where
   | incompleteClosure
   | sealBreach
   | storeUnreadable
+  | heldRecords
   | version
   | noEntry
   /-- The entry's trace carries this flag (C1's trace flags). -/
@@ -485,6 +486,7 @@ public def Rule.toString : Rule → String
   | .incompleteClosure => "incomplete-closure"
   | .sealBreach => "seal-breach"
   | .storeUnreadable => "store-unreadable"
+  | .heldRecords => "held-records"
   | .version => "version"
   | .noEntry => "no-entry"
   | .uncacheable _ => "uncacheable"
@@ -514,7 +516,7 @@ public def Rule.isDecision : Rule → Bool
 /-- Every rule, `uncacheable` once with each trace flag: what DECISION.json's `rule` and `flag` can name. -/
 public def Rule.all : Array Rule :=
   #[.cutoffDisabled, .ineligible, .binding, .sealedClosure, .incompleteClosure, .sealBreach, .storeUnreadable, .version,
-    .noEntry, .question, .io, .toolchainUnverified, .selfCheckMiss] ++ traceFlags.map .uncacheable
+    .heldRecords, .noEntry, .question, .io, .toolchainUnverified, .selfCheckMiss] ++ traceFlags.map .uncacheable
 
 /-- The rule DECISION.json's `rule` and `flag` name, from C5's rule set as the parser's own table (not the producer's
 `Rule.toString`, so that a producer that writes another form is refused, not followed); `none` for a name outside the
@@ -528,6 +530,7 @@ public def Rule.ofFields? (rule : String) (flag? : Option String) : Option Rule 
   | "incomplete-closure", none => some .incompleteClosure
   | "seal-breach", none => some .sealBreach
   | "store-unreadable", none => some .storeUnreadable
+  | "held-records", none => some .heldRecords
   | "version", none => some .version
   | "no-entry", none => some .noEntry
   | "uncacheable", some f => (traceFlags.find? (·.label == f)).map .uncacheable

@@ -213,7 +213,10 @@ public def checkClosure (spec : CompileSpec) (store : Store) (adm : Admission) (
     match cm.origin with
     | .workspace =>
       for (part, path) in importParts cm.arts do
-        let sha256 ← files.partSha256 store.memo path
+        -- A service descriptor can name a held blob before Lake has read its bytes.
+        let sha256 ← match ← (files.partSha256 store.memo path).toBaseIO with
+          | .ok sha256 => pure sha256
+          | .error e => refuse {rule := .binding, provider? := cm.name, detail := s!"{path}: {e}"}
         unless boundOutput? contrib part == some sha256.hex do
           fail s!"{path} is not the {part} its record binds"
     | .toolchain =>

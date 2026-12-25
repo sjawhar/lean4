@@ -28,9 +28,6 @@ arguments of the compile, which show the effective target (`__AVX2__`, `__OPTIMI
 Likewise the trace of a link includes an identity of what links it: the driver's `--version` text
 and executable, `gcc`'s `collect2`, and the linker that the link's arguments choose and the driver
 finds. An identity does not depend on where the compiler is installed or on the name it is run by.
-A Lake process computes the compiler's once per compiler and language, the macros once per set of
-arguments, and the linker's once per driver, linker and program search arguments; each once more
-where service mode's lookup asks for it with a time limit (`runCompiler`).
 -/
 
 open System
@@ -188,10 +185,8 @@ def outputWithin (args : IO.Process.SpawnArgs) (timeLimitMs : Nat) : IO IO.Proce
 
 /--
 Runs the compiler `cc` with `args` (with no standard input) and returns its output. As every C
-compiler command of a build, it runs in a build slot (`withBuildSlot`), and with a native action's
-environment (`nativeSpawnArgs`), so that the identity is the compiler's as a compile runs it. With
-`timeLimited`, it runs with `outputWithin` and `ccLookupTimeLimitMs`, whose time starts once it holds
-the slot. (Because of its own session, a Ctrl-C that stops Lake does not reach it.)
+compiler command of a build, it runs in a build slot and with the environment of a native action.
+The optional deadline starts when it holds the slot.
 -/
 def runCompiler
   (cc : FilePath) (args : Array String) (timeLimited : Bool)
@@ -223,7 +218,7 @@ tool it looks up on its `PATH` (with `bare`, Lake looks it up there too: `native
 Clang prints a bare `cc1`, which it runs within itself. Fails if the driver cannot be run.
 -/
 def findDriverTool?
-  (cc : FilePath) (tool : String) (bare timeLimited : Bool) (search : Array String := #[])
+  (cc : FilePath) (tool : String) (bare : Bool) (search : Array String) (timeLimited := false)
 : ExceptT String BaseIO (Option FilePath) := do
   let out ← match (← runCompiler cc (search.push s!"-print-prog-name={tool}") timeLimited) with
     | .ok out => pure out
@@ -254,9 +249,9 @@ def findCompilerExecutables
   (cc : FilePath) (lang : String) (search : Array String) (timeLimited : Bool)
 : ExceptT String BaseIO (Array FilePath) := do
   let driver := (← findProgram? cc).toArray
-  let some proper ← findDriverTool? cc (compilerProper lang) (bare := false) timeLimited search
+  let some proper ← findDriverTool? cc (compilerProper lang) (bare := false) search timeLimited
     | return driver
-  return driver.push proper ++ (← findDriverTool? cc "as" (bare := true) timeLimited search).toArray
+  return driver.push proper ++ (← findDriverTool? cc "as" (bare := true) search timeLimited).toArray
 
 /-- Lines of Clang's `--version` text that name where it is installed. -/
 def isInstallPathLine (line : String) : Bool :=
@@ -299,8 +294,7 @@ public def programSearchArgs (args : Array String) : Array String := Id.run do
 
 /-- The hash of the compiler `cc` for language `lang`, with the program search arguments `search`
 (`programSearchArgs`): its `--version` text and executables. -/
-def computeCompilerHash (cc : FilePath) (lang : String) (search : Array String) (timeLimited : Bool) :
-    ExceptT String BaseIO Hash := do
+def computeCompilerHash (cc : FilePath) (lang : String) (search : Array String) (timeLimited : Bool) : ExceptT String BaseIO Hash := do
   let version ← captureCompiler cc #["--version"] timeLimited
   let mut hash := Hash.ofString (normalizeVersion cc version)
   for exe in (← findCompilerExecutables cc lang search timeLimited) do
@@ -334,9 +328,9 @@ public def linkerProgram (args : Array String) : String := Id.run do
 /--
 The hash of what the C compiler driver `cc` runs to link with the program search arguments `search`
 (`programSearchArgs`) and the linker `linker` (`linkerProgram`): the driver's `--version` text and
-executable, `gcc`'s `collect2`, which runs the linker, and the linker's executable, each run with
-`timeLimited` (`runCompiler`). A linker that the driver does not find fails, as the link would (on
-Windows, where Lake does not look a bare name up, its name alone is hashed).
+executable, `gcc`'s `collect2`, which runs the linker, and the linker's executable. A linker that
+the driver does not find fails, as the link would (on Windows, where Lake does not look a bare name
+up, its name alone is hashed).
 -/
 def computeLinkerHash (cc : FilePath) (search : Array String) (linker : String) (timeLimited : Bool) :
     ExceptT String BaseIO Hash := do
@@ -344,13 +338,13 @@ def computeLinkerHash (cc : FilePath) (search : Array String) (linker : String) 
   let mut hash := Hash.ofString (normalizeVersion cc version)
   for exe in (← findProgram? cc).toArray do
     hash := hash.mix (← hashExecutable exe)
-  if let some collect2 ← findDriverTool? cc "collect2" (bare := false) timeLimited search then
+  if let some collect2 ← findDriverTool? cc "collect2" (bare := false) search timeLimited then
     hash := hash.mix (← hashExecutable collect2)
   let mut found : Option FilePath := none
   if linker.contains '/' then
     found ← findProgram? ⟨linker⟩
   else
-    found ← findDriverTool? cc linker (bare := true) timeLimited search
+    found ← findDriverTool? cc linker (bare := true) search timeLimited
   match found with
   | some ld => return hash.mix (.ofString linker) |>.mix (← hashExecutable ld)
   | none =>
@@ -485,11 +479,7 @@ public def addCcTrace (cc : FilePath) (args : Array String) (lang : String) : Jo
   | .ok trace => addTrace trace
   | .error e => error s!"failed to identify the C compiler: {e}"
 
-/--
-The trace that `addLinkerTrace` mixes in for what the C compiler driver `cc` runs to link with the
-arguments `args`, computed once per Lake process and `timeLimited` (`runCompiler`), or why the
-driver could not report its version or found no linker.
--/
+/-- The local linker identity without logging or failing the job when only checking for a cache hit. -/
 public def linkerTrace (cc : FilePath) (args : Array String) (timeLimited := false) :
     BaseIO (Except String BuildTrace) := do
   let linker := linkerProgram args

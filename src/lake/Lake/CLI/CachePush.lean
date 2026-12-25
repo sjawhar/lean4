@@ -14,6 +14,8 @@ import Lake.Build.Common
 import Lake.Build.Module
 import Lake.Build.RemoteCache
 import Lake.Build.Claim
+import Lake.Build.Usage.Store
+import Lake.Config.Workspace
 import Lake.Util.IO
 import Lake.Util.JsonObject
 import Lake.Util.Proc
@@ -415,9 +417,19 @@ def stageModule
   IO.FS.createDirAll irDir
   for (descr, inIrDir) in files, bytes in contents do
     IO.FS.writeBinFile ((if inIrDir then irDir else libDir) / fileName descr.ext) bytes
+  let qtraceSize ← match descrs.qtraceSha256? with
+    | none => pure 0
+    | some hex => do
+      let some sha := Sha256.ofHex? hex | error s!"{entry.target}: invalid question-trace SHA-256"
+      let store ← Usage.Store.local (usageStoreCache ctx.env ctx.cache) "."
+      let bytes ← match ← store.readBlob sha with
+        | .ok bytes => pure bytes
+        | .error e => error s!"{entry.target}: cannot archive its question trace: {e}"
+      IO.FS.writeBinFile (libDir / fileName "qtrace") bytes
+      pure bytes.size
   (BuildMetadata.ofFetch entry.inputHash (toJson descrs) entry.log).writeFile (libDir / fileName "trace")
   let ltar := dir / "outputs.ltar"
-  let args := ltarPackArgs files fileName libDir irDir ltar
+  let args := ltarPackArgs files fileName libDir irDir ltar (includeQTrace := descrs.qtraceSha256?.isSome)
   proc (quiet := true) {cmd := ctx.env.lean.leantar.toString, args}
   let bytes ← IO.FS.readBinFile ltar
   let descr := artifactWithExt (Hash.ofByteArray bytes) "ltar"
@@ -425,7 +437,7 @@ def stageModule
   let artifact := {path := ltar, url := service.remoteArtifactUrl entry.remoteScope digest, hash := descr.hash}
   stageMapping dir idx entry service (toJson descr)
     (({} : Sha256Map).insert descr.relPath.toString digest) #[artifact]
-    (contents.foldl (· + ·.size) bytes.size)
+    (contents.foldl (· + ·.size) (bytes.size + qtraceSize))
 
 /--
 The file name stem of a module's outputs (the last component of its name), if `target` names a

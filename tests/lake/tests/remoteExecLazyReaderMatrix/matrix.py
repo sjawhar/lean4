@@ -20,7 +20,8 @@ import tempfile
 
 W = os.environ['W']
 ROOTS = sorted({W, os.path.realpath(W)}, key=len, reverse=True)
-OUTPUT_EXTS = ('olean.server', 'olean.private', 'olean', 'ilean', 'ir.sig', 'ir', 'c', 'bc', 'qtrace', 'qcontrib', 'qtimes')
+OUTPUT_EXTS = ('olean.server', 'olean.private', 'olean', 'ilean', 'ir.sig', 'ir', 'c', 'bc',
+               'reads.json', 'qtrace', 'qcontrib', 'qtimes')
 
 
 def sha(data):
@@ -275,15 +276,14 @@ def cmd_check_b(on_before, on_after, on_log, off_before, off_after, off_log, rec
 
 
 def cmd_check_c(requests):
-    """(c): a reader sends only `hello` and `materialize`: no `run`, so no replay of a record, no `<module>:hashes` and
-    no promotion."""
+    """A revision probe and verified downloads may precede a reader. A compile may not."""
     reqs = [r for r in rows(requests) if 'method' in r]
     bad = []
     for r in reqs:
         if r['method'] == 'run':
             p = r['params']
             bad.append(f'run {p.get("mnemonic")} {p.get("target")}{"!" if p.get("skipCacheLookup") else ""}')
-        elif r['method'] not in ('hello', 'materialize'):
+        elif r['method'] != 'materialize':
             bad.append(f'method {r["method"]}')
     print('requests:', ' '.join(r['method'] for r in reqs) or 'none')
     for line in bad:
@@ -423,47 +423,44 @@ def cmd_compare(what, ref, got, *fields):
 def cmd_fault(kind, requests, *args):
     """(e): the fake's log shows the fault."""
     rs = rows(requests)
-    answers = [r for r in rs if r.get('answer') == 'materialize']
-    hellos = [r for r in rs if r.get('answer') == 'hello']
+    answers = [r for r in rs if r.get('answer') == 'download']
+    probes = [r for r in rs if r.get('answer') == 'probe']
     ok = False
     if kind == 'down':
-        ok = any(h.get('reachable') is False for h in hellos)
+        ok = any(p.get('reachable') is False for p in probes)
     elif kind == 'back':
-        i = next((n for n, r in enumerate(rs) if r.get('answer') == 'hello' and r.get('reachable') is False), None)
-        ok = i is not None and any((r.get('answer') == 'hello' and r.get('reachable')) or
-                                   (r.get('answer') == 'materialize' and 'result' in r) for r in rs[i + 1:])
+        i = next((n for n, r in enumerate(rs) if r.get('answer') == 'probe' and r.get('reachable') is False), None)
+        ok = i is not None and any((r.get('answer') == 'probe' and r.get('reachable') and r.get('exitCode') == 0) or
+                                   (r.get('answer') == 'download' and 'result' in r) for r in rs[i + 1:])
     elif kind == 'timeout':
-        ok = any((a.get('error') or {}).get('code') == 'TIMEOUT' for a in answers)
+        assert len(args) == 1 and '/' in args[0], args
+        ok = any((a.get('error') or {}).get('code') == 'TIMEOUT' and a['digest'] == args[0] for a in answers)
     elif kind == 'lost':
-        want = {d.split('/')[0] for d in args}
-        ok = any(want & {d.split('/')[0] for d in (a.get('error') or {}).get('missing', [])} for a in answers)
+        assert args and all('/' in d for d in args), args
+        ok = any(a['digest'] in args and (a.get('error') or {}).get('code') == 'NOT_FOUND' for a in answers)
     elif kind == 'mismatch':
-        # A hello that the service answered with ARGS[0]'s toolchain, another Lean than the client's, so unverified
-        ok = any(h.get('reachable') and h.get('toolchainVerified') is False and h.get('toolchainGithash') == args[0]
-                 for h in hellos)
+        ok = any(p.get('reachable') and p.get('exitCode') == 0 and p.get('revision') == args[0] for p in probes)
     elif kind == 'fetched':
-        ok = any('result' in a and a['result'].get('written', 0) > 0 for a in answers)
+        ok = any(a.get('result', {}).get('written', 0) > 0 for a in answers)
     elif kind == 'no-fetch':
         ok = not any(r.get('method') == 'materialize' for r in rs)
+    elif kind == 'no-record-fetch':
+        assert len(args) == 2 and all('/' in d for d in args), args
+        ok = not any(f['digest'] in args for r in rs if r.get('method') == 'materialize' for f in r['params']['files'])
     elif kind == 'refused':
-        # A hello that the service answered with the client's own Lean but did not verify
-        clients = {r['params'].get('leanGithash') for r in rs if r.get('method') == 'hello'}
-        ok = any(h.get('reachable') and h.get('toolchainVerified') is False and h.get('toolchainGithash') in clients
-                 for h in hellos)
-    elif kind == 'hello-only':
-        # A guard of the client, which refuses every request after a refused or mismatched hello before it writes it
-        methods = [r['method'] for r in rs if 'method' in r]
-        ok = bool(methods) and set(methods) == {'hello'}
+        ok = any(p.get('reachable') and p.get('exitCode') != 0 and p.get('revision') == args[0] for p in probes)
+    elif kind == 'probe-only':
+        work = [r for r in rs if r.get('method') in ('run', 'materialize', 'digest')]
+        ok = bool(probes) and not work
         if not ok:
-            print('requests:', ' '.join(methods) or 'none')
+            print('revision probes and unexpected work:', probes, work)
     else:
         print(f'unknown fault check {kind}')
         sys.exit(2)
     if not ok:
         print(f'(e) the fake\'s log does not show: {kind} {" ".join(args)}')
-        for h in hellos:
-            print(f'hello answer: reachable {h.get("reachable")}, toolchainVerified {h.get("toolchainVerified")}, '
-                  f'toolchainGithash {h.get("toolchainGithash")}')
+        for probe in probes:
+            print('native probe receipt:', probe)
         sys.exit(1)
     print(f'fault shown: {kind}')
 
@@ -508,16 +505,20 @@ def baseline_diff(want, got, want_names=None, got_names=None):
         a, b = want.get(k), got.get(k)
         if k == 'writes':
             a = sorted(host_free(w, want_names) for w in a or [])
-            b = sorted(host_free(w, got_names) for w in b or [])
+        elif k == 'requests':
+            a = ['probe' if item == 'hello' else item for item in a or []]
+            b = b or []
         if a != b:
             bad.append(k)
     return bad
 
 
 def request_list(requests):
-    """The fake's requests, sorted: `hello`, `materialize` with the paths it asks for, `run <mnemonic> <target>`."""
+    """Native revision probes, compile requests and downloads."""
     out = []
     for r in rows(requests):
+        if r.get('answer') == 'probe':
+            out.append('probe')
         m = r.get('method')
         if not m:
             continue
@@ -529,6 +530,56 @@ def request_list(requests):
         else:
             out.append(m)
     return sorted(out)
+
+
+def no_build_failures(fault, status, text, events, before, after, records):
+    """Check the native refusal and the no-build checkout and cache invariants."""
+    bad = []
+    if status not in (1, 3, 75):
+        bad.append(f'(a) expected a Lake failure without rebuilding, got exit {status}')
+    changed = changes(before, after)
+    if changed:
+        bad.append(f'(b) no-build changed {", ".join(describe(p, c) for p, c in changed.items())}')
+    work = [r for r in events if r.get('method') in ('run', 'digest')]
+    if work:
+        bad.append(f'(c) no-build sent a compilation or hash action: {work}')
+    held = set()
+    for mod, record in records.items():
+        stem = mod.replace('.', '/')
+        for ext, key in record['outputs'].items():
+            directory = 'ir' if ext in ('c', 'bc') else 'lib/lean'
+            path = f'.lake/build/{directory}/{stem}.{ext}'
+            if ext in OUTPUT_EXTS and path not in before:
+                held.add(key)
+    if not held:
+        bad.append('(e) the start has no recorded held output')
+    probes = [r for r in events if r.get('answer') == 'probe']
+    downloads = [r for r in events if r.get('answer') == 'download']
+    if fault == 'F9':
+        revision = '0' * 40
+        if not any(p.get('reachable') and p.get('exitCode') == 0 and p.get('revision') == revision for p in probes):
+            bad.append('(e) no native probe returned the planted revision')
+        if any(r.get('method') == 'materialize' for r in events):
+            bad.append('(c) the mismatched worker was asked to supply a blob')
+        if f'runs Lean {revision}' not in text and 'runs another Lean' not in text:
+            bad.append('(a) Lake did not report the worker revision mismatch')
+    else:
+        unavailable = any(p.get('reachable') is False and
+                          (p.get('error') or {}).get('code') == 'UNAVAILABLE' for p in probes)
+        missing = any(r.get('digest') in held and
+                      (r.get('error') or {}).get('code') == 'NOT_FOUND' for r in downloads)
+        if not (unavailable or missing):
+            bad.append('(e) no native unavailable probe or missing held digest')
+        if not ((unavailable and 'did not answer' in text) or
+                (missing and ('is missing from the build service' in text or 'the build service lost it' in text))):
+            bad.append('(a) Lake did not report the observed outage or missing output')
+    return bad
+
+
+def recorded_no_build_outage(cell, record):
+    return '-nobuild:' in cell and any('did not answer' in e for e in record['errors'])
+
+
 
 
 def cmd_baseline(cell, baseline_file, status, out, requests, on_before, on_after, *opts):
@@ -552,6 +603,19 @@ def cmd_baseline(cell, baseline_file, status, out, requests, on_before, on_after
     if want is None:
         print(f'(a) no record at c180a1e4 of {cell} in {Path(baseline_file).name}')
         sys.exit(1)
+    if recorded_no_build_outage(cell, want):
+        assert not want['writes'] and want['exit'] != 0, (cell, want)
+        assert '--records' in opts, f'{cell}: missing pre-command service records'
+        records_file = opts[opts.index('--records') + 1]
+        bad = no_build_failures(cell.split(':')[1], got['exit'], text, rows(requests),
+                                json.loads(Path(on_before).read_text()),
+                                json.loads(Path(on_after).read_text()),
+                                json.loads(Path(records_file).read_text()))
+        if bad:
+            print('\n'.join(bad))
+            sys.exit(1)
+        print('native no-build refusal: observed fault, no action and no checkout or cache changes')
+        return
     want_names = json.loads(Path(baseline_file).with_name('baseline-names.json').read_text())['names']
     bad = baseline_diff(want, got, want_names)
     for k in bad:
@@ -600,7 +664,34 @@ def cmd_baseline_selftest():
          dict(host, writes=plain + ['added cache/outputs/other/4444444444444444.json']), names, False),
         ('a mapping write of another kind',
          dict(host, writes=plain + ['changed cache/outputs/cutoff/4444444444444444.json']), names, False),
+        ('an extra probe', dict(host, requests=['probe']), names, False),
+        ('an unexpected download', dict(host, requests=['materialize']), names, False),
     ]
+    if baseline_diff(dict(want, requests=['hello']), dict(host, requests=['probe']), want_names, names):
+        print('baseline control: the revision probe did not replace hello')
+        sys.exit(1)
+    key = '1' * 64 + '/12'
+    records = {'T.B': {'outputs': {'olean': key}}}
+    trace = '.lake/build/lib/lean/T/B.trace'
+    original = {'sha': 'original', 'raw': 'original', 'mode': '0o644'}
+    before = {trace: original}
+    outage = {'answer': 'probe', 'reachable': False, 'error': {'code': 'UNAVAILABLE'}}
+    lost = {'answer': 'download', 'digest': key, 'error': {'code': 'NOT_FOUND'}}
+    down = 'build service did not answer'
+    missing = 'the build service lost it'
+    controls = [
+        (down, [outage], before, False),
+        (down, [], before, True),
+        (down, [outage, {'method': 'run'}], before, True),
+        (down, [outage], {trace: dict(original, sha='changed', raw='changed')}, True),
+        (missing, [lost], before, False),
+        (missing, [dict(lost, digest='2' * 64 + '/12')], before, True),
+    ]
+    for text, events, after, should_fail in controls:
+        faults = no_build_failures('F1', 75, text, events, before, after, records)
+        if bool(faults) != should_fail:
+            print(f'native no-build control failed: {events}, {after}, {faults}')
+            sys.exit(1)
     bad = []
     for name, got, got_names, same, *record in cases:
         diff = baseline_diff(want, got, record[0] if record else want_names, got_names)
@@ -790,6 +881,16 @@ def json_data(p):
     return out.get('data', out) if isinstance(out, dict) else None
 
 
+def usage_entries(cache):
+    store = cache / 'usage' / 'v1'
+    for listing in sorted((store / 'idx').glob('*')):
+        if '.tmp.' in listing.name:
+            continue
+        ids = json.loads(listing.read_text())
+        entries = [(name, json.loads((store / 'cas' / name).read_text())) for name in ids]
+        assert ids and all(e['identity'] == listing.name for _, e in entries), (listing, ids)
+        yield listing, entries
+
 def cmd_drop_module(tree, cache, module, input_hash):
     """Removes MODULE from TREE's build directory (each `<Module/Path>.*` under `lib/lean` and `ir`) and from the Lake
     cache CACHE: its mappings of INPUT_HASH and of its saved trace's input hash, each entry that they or the trace name
@@ -805,10 +906,14 @@ def cmd_drop_module(tree, cache, module, input_hash):
         if other != module:
             descrs -= descrs_in((saved_trace(tree, other) or {}).get('outputs'))
     gone += [cache / 'artifacts' / d for d in sorted(descrs)]
-    index = cache / 'usage-index'
-    for p in sorted(index.rglob('*.json')) if index.is_dir() else []:
-        if descrs_in(json_data(p)) & descrs:
-            gone += [p, p.with_suffix('.pre')]
+    for listing, entries in usage_entries(cache):
+        left = [name for name, entry in entries if entry['module'] != module]
+        if len(left) == len(entries):
+            continue
+        if left:
+            listing.write_text(json.dumps(left))
+        else:
+            gone.append(listing)
     for sub in ('lib/lean', 'ir'):
         gone += sorted((build / sub).glob(module.replace('.', '/') + '.*'))
     for p in gone:
@@ -827,10 +932,9 @@ def cmd_shared_only(tree, cache, mappings, input_hash, module):
     found += [f'cache/{p.relative_to(cache)}' for p in sorted((cache / 'outputs').glob(f'*/{input_hash}.json'))]
     shared = descrs_in(json_data(Path(mappings) / f'{input_hash}.json'))
     found += [f'cache/artifacts/{d}' for d in sorted(shared) if (cache / 'artifacts' / d).exists()]
-    index = cache / 'usage-index'
-    for p in sorted(index.rglob('*.json')) if index.is_dir() else []:
-        if descrs_in(json_data(p)) & shared:
-            found.append(f'cache/{p.relative_to(cache)}')
+    for listing, entries in usage_entries(cache):
+        if any(entry['module'] == module for _, entry in entries):
+            found.append(f'cache/{listing.relative_to(cache)}')
     print(f'{module} of input hash {input_hash} outside the mock shared cache (whose mapping names {len(shared)} '
           f'outputs): {", ".join(found) or "nothing"}', file=sys.stderr)
     print('elsewhere' if found or not shared else 'only')

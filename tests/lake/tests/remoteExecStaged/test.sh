@@ -1,201 +1,161 @@
 #!/usr/bin/env bash
-# Copyright (c) 2026 Theorem Labs. All rights reserved.
-# Released under Apache 2.0 license as described in the file LICENSE.
-
-# A module whose compile on the build service reads a file of the action's input root that Lake did not hand it (a
-# file the service's client staged from `build-remote.json`: a declared file, an import's source) is not kept from
-# Lake's own key: each build in service mode sends its request again, and the service's action digest decides, its
-# action cache answering when nothing changed (LINUX-2693, layer 1, item 2). The fake stages `build-remote.json` as the
-# client does (`files`, `dirs`, `importSources`). Each case builds once, changes one thing, and builds again; the
-# module prints a value it read, and a kept module replays the value of its last compile:
-#   declared  T.D reads `data/input.txt`, which `build-remote.json` declares for it; the file changes alone
-#   source    T.S reads `src/T/A.lean`, the source of its import, which `importSources` stages; a comment-only edit of
-#             T.A, which leaves T.A's digests as they were, so the decision alone would keep T.S
-#   removed   T.D's declaration of `data/input.txt` is removed (the file stays), so the input root lacks it
-#   added     T.P probes `data/flag`, which exists but no declaration names (the input root lacks it); a declaration of
-#             it is added
-#   held      T.D's compile reads `data/input.txt` (`one`), and the file changes (`two`) after the service ran the
-#             action and before it answered (FAKE_ANSWER_BARRIER)
-#   shared    a second tree, with `data/input.txt` changed and the first tree's Lake cache, builds T.D: it must not
-#             restore the first tree's outputs without the service deciding
-# Each is GAP when the second build printed the value of the first state, NO GAP when it printed the new one (the
-# module's request went to the service again), INVALID otherwise. Three controls must hold, with no request for the
-# module in the second build (else RESENT):
-#   handed    T.R reads only `data/handed.txt`, a file its library `needs`, which the request hands it: kept, and its
-#             record known (else NOT KNOWN). (A compile-time read of its own source is not keyed: Lake's source hash
-#             leaves out line endings, which a read of its bytes sees; LINUX-2693.)
-#   imports   T.I imports T.A and reads nothing at compile time: kept, also after an unused edit of T.A (by its decision)
-#   unread    T.U has a declared file `data/unread.txt` that it never reads; the file changes alone: kept
-
 source ../common.sh
 ./clean.sh
 source ../remoteExec/usage-cutoff.sh
+source ../remoteExec/typed-needs.sh
 
-make_staged() {
-  local tree=$1
-  make_pkg "$tree" staged
-  printf 'needs = ["handed"]\n\n[[input_file]]\nname = "handed"\npath = "data/handed.txt"\n' >> "$tree/lakefile.toml"
-  write_a "$tree"
-  mkdir -p "$tree/data"
-  printf 'handed\n' > "$tree/data/handed.txt"
-  printf 'one\n' > "$tree/data/input.txt"
-  printf 'unread one\n' > "$tree/data/unread.txt"
-  printf 'flag\n' > "$tree/data/flag"
-  cat > "$tree/build-remote.json" <<'JSON'
-{"moduleInputs": {"T.D": {"files": ["data/input.txt"]}, "T.S": {"importSources": true},
-                  "T.U": {"files": ["data/unread.txt"]}}}
-JSON
-  cat > "$tree/T/D.lean" <<'LEAN'
-/-! Reads `data/input.txt`, which only its declaration puts in the action's input root, or `missing` without it. -/
+fresh_case() {
+  local label=$1
+  shift
+  T="$W/$label"
+  export LAKE_CACHE_DIR="$T.cache" FAKE_CAS="$T.cas"
+  mkdir -p "$T/T" "$T/data"
+  typed_config "$T" staged "$@"
+  write_a "$T"
+  printf 'handed\n' > "$T/data/handed.txt"
+  printf 'one\n' > "$T/data/input.txt"
+  printf 'unread one\n' > "$T/data/unread.txt"
+  printf 'flag\n' > "$T/data/flag"
+  cat > "$T/T/D.lean" <<'LEAN'
 #eval show IO Unit from do
-  let p : System.FilePath := "data/input.txt"
-  let v ← if ← p.pathExists then IO.FS.readFile p else pure "missing"
-  IO.println s!"STAGED-VALUE: {v.trimAscii.copy}"
+  let value ← try IO.FS.readFile "data/input.txt" catch _ => pure "missing"
+  IO.println s!"STAGED-VALUE: {value.trimAscii.copy}"
 def d : Nat := 1
 LEAN
-  cat > "$tree/T/S.lean" <<'LEAN'
+  cat > "$T/T/S.lean" <<'LEAN'
 import T.A
-/-! Prints the length of the source of its import `T.A`, which only `importSources` puts in the input root. -/
 #eval show IO Unit from do
-  IO.println s!"STAGED-VALUE: {(← IO.FS.readFile "src/T/A.lean").length}"
+  IO.println s!"STAGED-VALUE: {(← IO.FS.readBinFile "T/A.lean").size}"
 def s : Nat := a + 1
 LEAN
-  cat > "$tree/T/P.lean" <<'LEAN'
-/-! Probes `data/flag`, which the input root holds only with a declaration. -/
+  cat > "$T/T/P.lean" <<'LEAN'
 #eval show IO Unit from do
   IO.println s!"STAGED-VALUE: {if ← System.FilePath.pathExists "data/flag" then "present" else "absent"}"
 def p : Nat := 1
 LEAN
-  cat > "$tree/T/R.lean" <<'LEAN'
-/-! Prints `data/handed.txt`, a file its library needs, which the request hands it. -/
+  cat > "$T/T/R.lean" <<'LEAN'
 #eval show IO Unit from do
   IO.println s!"STAGED-VALUE: {(← IO.FS.readFile "data/handed.txt").trimAscii.copy}"
 def r : Nat := 1
 LEAN
-  printf 'import T.A\n/-! Imports `T.A` and reads nothing at compile time. -/\ndef i : Nat := a + 1\n' > "$tree/T/I.lean"
-  printf '/-! Has a declared file that it never reads. -/\ndef u : Nat := 1\n' > "$tree/T/U.lean"
+  printf 'import T.A\ndef i : Nat := a + 1\n' > "$T/T/I.lean"
+  printf 'def u : Nat := 1\n' > "$T/T/U.lean"
 }
 
-# The value the build LABEL printed last (a kept module replays the value of its last compile)
-value() {
-  { grep -o 'STAGED-VALUE: .*' "$W/$1.out" || true; } | tail -n 1 | cut -d' ' -f2-
+changed_action() {
+  local before=$1 after=$2 tree=$3 module=$4
+  shift 4
+  local key
+  key=$(typed_action "$after" "$tree" "$module" "$@")
+  test_exp "$before" != "$key"
+  match_pat "^${module//./\\.}$" <(run_targets "$after")
+  echo "LAYER1-RESULT[$after]: state and action changed"
 }
 
-results=()
-report() {  # report CASE FIRST SECOND NEW LABEL MODULE: the second build's value against the first and the new one
-  local case=$1 first=$2 second=$3 new=$4 label=$5 mod=$6 status
-  if [ "$first" = "$new" ] || [ -z "$second" ]; then status=INVALID
-  elif [ "$second" = "$first" ]; then status=GAP
-  elif [ "$second" = "$new" ]; then status="NO GAP"
-  else status=INVALID
-  fi
-  echo "LAYER1-RESULT[$case]: $status: first=$first second=$second new=$new; second build's $mod:" \
-    "$({ remote_results "$label" | grep " $mod\$" || true; } | tr '\n' ' ')"
-  results+=("$case=$status")
-}
-
-control() {  # control CASE LABEL MODULE: no run request for MODULE in the build LABEL
-  local case=$1 label=$2 mod=$3 status=KEPT reqs
-  reqs=$(run_targets "$label")
-  if grep -qx "$mod" <<< "$reqs"; then status=RESENT; fi
-  echo "LAYER1-RESULT[$case]: $status: requests of $label: $(tr '\n' ' ' <<< "$reqs")"
-  results+=("$case=$status")
-}
-
-# fresh_case NAME: a tree of its own, with its own Lake cache and service store
-fresh_case() {
-  T=$W/$1
-  export LAKE_CACHE_DIR="$T.cache" FAKE_CAS="$T.cas"
-  make_staged "$T"
-}
-
-# declared
-fresh_case declared
-remote_build declared-1 "$T" T.D:elabArts || true
-first=$(value declared-1)
+# declared: only the bytes of the input_file change.
+fresh_case declared data/input.txt
+remote_build declared-1 "$T" T.D:elabArts
+match_text 'STAGED-VALUE: one' "$W/declared-1.out"
+key=$(typed_action declared-1 "$T" T.D data/input.txt -src/data/input.txt)
+test_cmd typed_reads "$T/$OUT/D.reads.json" known
 printf 'two\n' > "$T/data/input.txt"
-remote_build declared-2 "$T" T.D:elabArts || true
-report declared "$first" "$(value declared-2)" two declared-2 T.D
+remote_build declared-2 "$T" T.D:elabArts
+match_text 'STAGED-VALUE: two' "$W/declared-2.out"
+changed_action "$key" declared-2 "$T" T.D data/input.txt
+usage_has_entry "$(usage_store)" T.D
 
-# source
-fresh_case source
-remote_build source-1 "$T" T.S:elabArts || true
-first=$(value source-1)
+# source: the import's spelling comes from an explicit input_file.
+fresh_case source T/A.lean
+remote_build source-1 "$T" T.S:elabArts
+match_text "STAGED-VALUE: $(wc -c < "$T/T/A.lean" | tr -d ' ')" "$W/source-1.out"
+key=$(typed_action source-1 "$T" T.S T/A.lean -src/T/A.lean)
 printf '\n-- a comment, which changes no declaration\n' >> "$T/T/A.lean"
-new=$(wc -c < "$T/T/A.lean" | tr -d ' ')
-remote_build source-2 "$T" T.S:elabArts || true
-report source "$first" "$(value source-2)" "$new" source-2 T.S
+remote_build source-2 "$T" T.S:elabArts
+match_text "STAGED-VALUE: $(wc -c < "$T/T/A.lean" | tr -d ' ')" "$W/source-2.out"
+changed_action "$key" source-2 "$T" T.S T/A.lean -src/T/A.lean
 
-# removed
-fresh_case removed
-remote_build removed-1 "$T" T.D:elabArts || true
-first=$(value removed-1)
-printf '{"moduleInputs": {"T.S": {"importSources": true}, "T.U": {"files": ["data/unread.txt"]}}}\n' > "$T/build-remote.json"
-remote_build removed-2 "$T" T.D:elabArts || true
-report removed "$first" "$(value removed-2)" missing removed-2 T.D
+# removed: the file survives on the caller and disappears from the input root.
+fresh_case removed data/input.txt
+remote_build removed-1 "$T" T.D:elabArts
+match_text 'STAGED-VALUE: one' "$W/removed-1.out"
+key=$(typed_action removed-1 "$T" T.D data/input.txt)
+typed_config "$T" staged
+test_exp -s "$T/data/input.txt"
+remote_build removed-2 "$T" T.D:elabArts
+match_text 'STAGED-VALUE: missing' "$W/removed-2.out"
+changed_action "$key" removed-2 "$T" T.D -data/input.txt
 
-# added
+# added: the same probe sees the file only with a typed need.
 fresh_case added
-remote_build added-1 "$T" T.P:elabArts || true
-first=$(value added-1)
-printf '{"moduleInputs": {"T.D": {"files": ["data/input.txt"]}, "T.P": {"files": ["data/flag"]}}}\n' \
-  > "$T/build-remote.json"
-remote_build added-2 "$T" T.P:elabArts || true
-report added "$first" "$(value added-2)" present added-2 T.P
+remote_build added-1 "$T" T.P:elabArts
+match_text 'STAGED-VALUE: absent' "$W/added-1.out"
+key=$(typed_action added-1 "$T" T.P -data/flag)
+typed_config "$T" staged data/flag
+remote_build added-2 "$T" T.P:elabArts
+match_text 'STAGED-VALUE: present' "$W/added-2.out"
+changed_action "$key" added-2 "$T" T.P data/flag
 
-# held: the file changes after the service ran the action and before it answered
-fresh_case held
+# held: the staged digest names the first version, while the changed host
+# file disqualifies that result from the usage store.
+fresh_case held data/input.txt
 FAKE_ANSWER_BARRIER="$W/held" FAKE_ANSWER_BARRIER_TARGET=T.D remote_build held-1 "$T" T.D:elabArts &
 pid=$!
+trap 'touch "$W/held.answer"; wait "$pid" || true' EXIT
 await_marker "$W/held.ran" "$pid"
+key=$(typed_action held-1 "$T" T.D data/input.txt)
 printf 'two\n' > "$T/data/input.txt"
 touch "$W/held.answer"
-wait "$pid" || true
-first=$(value held-1)
-remote_build held-2 "$T" T.D:elabArts || true
-report held "$first" "$(value held-2)" two held-2 T.D
+wait "$pid"
+trap - EXIT
+match_text 'STAGED-VALUE: one' "$W/held-1.out"
+test_cmd typed_reads "$T/$OUT/D.reads.json" unknown
+remote_build held-2 "$T" T.D:elabArts
+match_text 'STAGED-VALUE: two' "$W/held-2.out"
+changed_action "$key" held-2 "$T" T.D data/input.txt
+usage_has_entry "$(usage_store)" T.D
 
-# shared: the second tree has the first tree's Lake cache, written by its service build
-fresh_case shared
-export LAKE_ARTIFACT_CACHE=true
-remote_build shared-1 "$T" T.D:elabArts || true
-first=$(value shared-1)
-make_staged "$W/shared-b"
-printf 'two\n' > "$W/shared-b/data/input.txt"
-remote_build shared-2 "$W/shared-b" T.D:elabArts || true
-report shared "$first" "$(value shared-2)" two shared-2 T.D
-export LAKE_ARTIFACT_CACHE=false
+# shared: both checkouts use the same cache and sources, but different input bytes.
+fresh_case shared data/input.txt
+export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+remote_build shared-1 "$T" T.D:elabArts
+key=$(typed_action shared-1 "$T" T.D data/input.txt)
+cache=$LAKE_CACHE_DIR cas=$FAKE_CAS
+fresh_case shared-b data/input.txt
+export LAKE_CACHE_DIR=$cache FAKE_CAS=$cas
+printf 'two\n' > "$T/data/input.txt"
+remote_build shared-2 "$T" T.D:elabArts
+match_text 'STAGED-VALUE: two' "$W/shared-2.out"
+changed_action "$key" shared-2 "$T" T.D data/input.txt
 
-# handed: nothing changes
-fresh_case handed
-remote_build handed-1 "$T" T.R:elabArts || true
-remote_build handed-2 "$T" T.R:elabArts || true
-control handed handed-2 T.R
-if grep -q '"known":true' "$T/$OUT/R.reads.json" 2>/dev/null; then results+=("handed-record=KEPT")
-else echo "LAYER1-RESULT[handed-record]: NOT KNOWN: $(cat "$T/$OUT/R.reads.json" 2>&1)"; results+=("handed-record=NOT KNOWN")
-fi
+# handed: the cold receipt controls the subsequent absence query.
+fresh_case handed data/handed.txt
+remote_build handed-1 "$T" T.R:elabArts
+typed_action handed-1 "$T" T.R data/handed.txt
+remote_build handed-2 "$T" T.R:elabArts
+match_text 'STAGED-VALUE: handed' "$W/handed-2.out"
+test_cmd typed_reads "$T/$OUT/R.reads.json" known
+test_cmd_eq '' remote_results handed-2 executed
+test_cmd_eq '' remote_results handed-2 cached
 
-# imports: nothing changes, then an unused edit of T.A
+# imports: changing an unused definition keeps its importer.
 fresh_case imports
-remote_build imports-1 "$T" T.I:elabArts || true
-remote_build imports-2 "$T" T.I:elabArts || true
-control imports imports-2 T.I
+remote_build imports-1 "$T" T.I:elabArts
+typed_action imports-1 "$T" T.I
+remote_build imports-2 "$T" T.I:elabArts
+test_cmd_eq '' remote_results imports-2 executed
+test_cmd_eq '' remote_results imports-2 cached
 unused_edit "$T"
-remote_build imports-3 "$T" T.I:elabArts || true
-control imports-unused imports-3 T.I
-if usage_kept "$(decisions imports-3)" T.I; then results+=("imports-decision=KEPT")
-else results+=("imports-decision=NOT KEPT"); fi
+remote_build imports-unused "$T" T.I:elabArts
+test_cmd_eq T.A run_targets imports-unused
+test_cmd usage_kept "$(decisions imports-unused)" T.I
 
-# unread: the declared file that T.U never reads changes alone
-fresh_case unread
-remote_build unread-1 "$T" T.U:elabArts || true
+# unread: a typed need affects the action even if the compiler never reads it.
+fresh_case unread data/unread.txt
+remote_build unread-1 "$T" T.U:elabArts
+key=$(typed_action unread-1 "$T" T.U data/unread.txt)
+cp "$T/$OUT/U.olean" "$W/unread.olean"
 printf 'unread two\n' > "$T/data/unread.txt"
-remote_build unread-2 "$T" T.U:elabArts || true
-control unread unread-2 T.U
-
-echo "LAYER1-SUMMARY: [$(printf '"%s", ' "${results[@]}" | sed 's/, $//')]"
-ok=1
-for r in "${results[@]}"; do
-  case "$r" in *="NO GAP"|*=KEPT) ;; *) ok=0 ;; esac
-done
-[ "$ok" = 1 ]
+remote_build unread-2 "$T" T.U:elabArts
+changed_action "$key" unread-2 "$T" T.U data/unread.txt
+test_cmd cmp "$W/unread.olean" "$T/$OUT/U.olean"
+test_cmd typed_reads "$T/$OUT/U.reads.json" known
