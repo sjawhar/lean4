@@ -833,14 +833,15 @@ public def Workspace.checkNoBuild
   return result.isOk && retracted?.isNone -- `isOk` means no failures, and thus no `--no-build` failures
 
 /--
-Runs `build` as `checkNoBuild` checks it, without the workspace's build lock and building nothing (a job that would
-build fails instead, `noBuild`), and returns its value, or why it failed (also when the last checkpoint retracted its
-results). `lake usage audit sample` gathers its compiles so: it never waits for a `lake build` of the same workspace,
-nor makes one wait. Its failures are reported as `cfg` says (by default only failing jobs, on stderr).
+Runs `build` under `--no-build` (`BuildConfig.noBuild`) and gives its result, or `none` when a job failed, as when a
+module of it is not up to date, or when the last checkpoint retracted its results: the build compiles nothing, keeps
+nothing from the store and sets no stamp. Takes no build lock and finishes no build (no push, no outputs file); it ends
+the stamp writes and the commit that `startBuild` started, as `checkNoBuild` does. `lake usage audit sample` gathers its
+compiles so, without the lock: it never waits for a `lake build` of the same workspace, nor makes one wait.
 -/
-public def Workspace.runNoBuild
-  (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {verbosity := .quiet})
-: IO (Except String α) := do
+public def Workspace.tryNoBuild
+  (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {})
+: IO (Option α) := do
   let jobs ← mkJobQueue
   let cfg := {cfg with noBuild := true}
   let mctx ← mkMonitorContext cfg jobs
@@ -848,8 +849,8 @@ public def Workspace.runNoBuild
   let job ← startBuild bctx build
   let result ← monitorBuild mctx job
   writeStamps
-  if let some why ← settleBuild bctx mctx.logger then return .error why
-  return result.out
+  if (← settleBuild bctx mctx.logger).isSome then return none
+  return result.out.toOption
 
 /-- Run a build function in the Workspace's context and await the result. -/
 public def Workspace.runBuild

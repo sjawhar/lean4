@@ -3218,7 +3218,7 @@ def Module.decideModule (mod : Module) (presetup : ModulePreSetup) (depTrace : B
     if let some keep := keep? then
       if let some (arts, parts) ← mod.keepFromStore presetup depTrace name keep then
         appendDecision record
-        if let .error e ← (writeBinAtomic mod.keepRecordFile (record.line ++ "\n").toUTF8).toBaseIO then
+        if let .error e ← (IO.FS.writeFile mod.keepRecordFile (record.line ++ "\n")).toBaseIO then
           logWarning s!"{mod.name}: could not write the record of its keep ({mod.keepRecordFile}): {e}"
         (← getBuildContext).usage.store.noteKept name
         logVerbose s!"Kept {mod.name} ({record.questions} questions hold)"
@@ -3252,41 +3252,6 @@ public structure Recompiled where
   qcontrib? : Option FilePath
 
 /--
-Compiles `mod` again into the directory `dir` (`lake usage audit sample`, `lake usage audit clean`), with the setup,
-arguments and environment of the compile `lake build` runs, the question trace and contribution record flags included
-(the contribution writer writes digests into the `.olean` parts), writing nothing of the module's own: every output
-part goes to `dir`. Only the compile runs: a module that postpones code generation gets no code-generation outputs
-here.
--/
-public def Module.recompileInto (mod : Module) (dir : FilePath) : FetchM (Job Recompiled) := do
-  (← mod.presetup.fetch).mapM fun presetup => do
-    let setup ← mkModuleSetup mod presetup
-    let finals := mod.mkArtifacts presetup.srcFile presetup.isModule
-    let place (f : FilePath) : FilePath := dir / (f.fileName.getD f.toString)
-    let outputs : ModuleArtifacts := {finals with
-      olean? := finals.olean?.map place, oleanServer? := finals.oleanServer?.map place
-      oleanPrivate? := finals.oleanPrivate?.map place, ilean? := finals.ilean?.map place
-      irSig? := finals.irSig?.map place, ir? := finals.ir?.map place, c? := finals.c?.map place
-      bc? := finals.bc?.map place}
-    IO.FS.createDirAll dir
-    let srcName := mod.sourceName presetup.srcFile
-    let spec? := (← mod.usageSpec presetup setup).toOption
-    let usageArgs := match spec? with
-      | some spec => #[s!"--qtrace={place mod.qtraceFile}", s!"--qcontrib={place mod.qcontribFile}",
-          s!"--qtimes={place mod.qtimesFile}", s!"--qtrace-identity={(Lake.Usage.compileIdentity spec).hex}"]
-      | none => #[]
-    withJobBuildSlot do
-      compileLeanModule srcName srcName setup (dir / "setup.json") outputs
-        (mod.weakLeanArgs ++ mod.leanArgs ++ usageArgs) (← getLeanPath) (← getLean) (takeSlot := false)
-        (cwd? := some mod.pkg.dir) (leanEnv := ← compileEnv)
-    let parts := Lake.Usage.outputParts.filterMap fun part => (part, ·) <$> mod.outputPartFile? part
-    let parts ← parts.filterMapM fun (part, file) => do
-      let fresh := place file
-      if (← fresh.pathExists) || (← file.pathExists) then return some (part, fresh, file) else return none
-    return {identity? := spec?.map Lake.Usage.compileIdentity, parts,
-            qcontrib? := spec?.map fun _ => place mod.qcontribFile}
-
-/--
 A compile of a module as the build would run it, gathered without running it (`Module.compilePlan`), so that it can run
 later outside the build, from copies of its inputs (`lake usage audit sample`): its source as the compile names it in
 its package's directory, its setup, `lean`'s arguments and environment, the outputs the compile writes (`finals`, at the
@@ -3301,7 +3266,7 @@ public structure CompilePlan where
   setup : ModuleSetup
   finals : ModuleArtifacts
   leanArgs : Array String
-  leanPath : SearchPath
+  leanPath : System.SearchPath
   lean : FilePath
   leanEnv : Array (String × String)
   spec? : Option Lake.Usage.CompileSpec
@@ -3315,9 +3280,9 @@ public structure CompilePlan where
   qtimesName : String
 
 /--
-The compile `lake build` would run for `mod` now, as a plan (`CompilePlan`): its presetup and setup are fetched, as
-`Module.recompileInto` fetches them, and nothing runs. In a build that may not build (`noBuild`), a module whose imports
-are not up to date fails here instead.
+The compile `lake build` would run for `mod` now, as a plan (`CompilePlan`): its presetup and setup are fetched, and
+nothing runs. `Module.recompileInto` runs its plan, and `lake usage audit sample` runs it from copies of its inputs. In
+a build that may not build (`noBuild`), a module whose imports are not up to date fails here instead.
 -/
 public def Module.compilePlan (mod : Module) : FetchM (Job CompilePlan) := do
   (← mod.presetup.fetch).mapM fun presetup => do
@@ -3332,6 +3297,37 @@ public def Module.compilePlan (mod : Module) : FetchM (Job CompilePlan) := do
       postponeCompile := presetup.isModule && Compiler.compiler.postponeCompile.get setup.options.toOptions
       partNames := Lake.Usage.outputParts.filterMap fun part => (part, name ·) <$> mod.outputPartFile? part
       qtraceName := name mod.qtraceFile, qcontribName := name mod.qcontribFile, qtimesName := name mod.qtimesFile }
+
+/--
+Compiles `mod` again into the directory `dir` (`lake usage audit clean`): the compile `Module.compilePlan` gathers, the
+question trace and contribution record flags included (the contribution writer writes digests into the `.olean` parts),
+writing nothing of the module's own: every output part goes to `dir`. Only the compile runs: a module that postpones code
+generation gets no code-generation outputs here.
+-/
+public def Module.recompileInto (mod : Module) (dir : FilePath) : FetchM (Job Recompiled) := do
+  (← mod.compilePlan).mapM fun plan => do
+    let place (f : FilePath) : FilePath := dir / (f.fileName.getD f.toString)
+    let finals := plan.finals
+    let outputs : ModuleArtifacts := {finals with
+      olean? := finals.olean?.map place, oleanServer? := finals.oleanServer?.map place
+      oleanPrivate? := finals.oleanPrivate?.map place, ilean? := finals.ilean?.map place
+      irSig? := finals.irSig?.map place, ir? := finals.ir?.map place, c? := finals.c?.map place
+      bc? := finals.bc?.map place}
+    IO.FS.createDirAll dir
+    let usageArgs := match plan.spec? with
+      | some spec => #[s!"--qtrace={dir / plan.qtraceName}", s!"--qcontrib={dir / plan.qcontribName}",
+          s!"--qtimes={dir / plan.qtimesName}", s!"--qtrace-identity={(Lake.Usage.compileIdentity spec).hex}"]
+      | none => #[]
+    withJobBuildSlot do
+      compileLeanModule plan.srcName plan.srcName plan.setup (dir / "setup.json") outputs
+        (plan.leanArgs ++ usageArgs) plan.leanPath plan.lean (takeSlot := false) (cwd? := some plan.pkgDir)
+        (leanEnv := plan.leanEnv)
+    let parts ← plan.partNames.filterMapM fun (part, name) => do
+      let some file := mod.outputPartFile? part | return none
+      let fresh := dir / name
+      if (← fresh.pathExists) || (← file.pathExists) then return some (part, fresh, file) else return none
+    return {identity? := plan.spec?.map Lake.Usage.compileIdentity, parts,
+            qcontrib? := plan.spec?.map fun _ => dir / plan.qcontribName}
 
 /--
 The entry of a fresh compile of `spec` whose outputs are the files `files` (each with its part of

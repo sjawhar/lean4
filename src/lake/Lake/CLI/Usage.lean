@@ -88,6 +88,8 @@ public structure CliArgs where
   evidence? : Option String := none
   /-- `--report`: the file `lake usage audit sample` appends its JSON lines to. -/
   report? : Option String := none
+  /-- `--decisions`: the decision records of the build whose keeps `lake usage audit sample` samples. -/
+  decisions? : Option String := none
   deriving Inhabited
 
 /-- The value `v?` of the option `opt`; an error naming the command `cmd` if it is missing. -/
@@ -239,30 +241,42 @@ def SampledModule.line (m : SampledModule) : String :=
   | .interrupted why => s!"audit: {m.module}: interrupted: {why}"
 
 /--
-`lake usage audit sample --n N [--seed S] [--json] [--report FILE]`: audits `N` kept modules of the workspace, chosen by
-`S` (random by default), as a step of its own after a build, which never makes a `lake build` of the workspace wait:
-- it takes no lock: a build that builds nothing gathers each sampled module's compile (`Workspace.runNoBuild`,
+`lake usage audit sample [--decisions FILE] [--n N] [--seed S] [--json] [--report FILE]`: audits kept modules of the
+workspace, as a step of its own after a build, which never makes a `lake build` of the workspace wait. With `FILE` (the
+`LAKE_USAGE_DECISIONS` file of the build just run) it samples only the modules that build kept (`keepsOfDecisions`),
+each with its decision record from there; `N` is by default max(32, ⌈2% of those⌉), all of them when fewer, and `S`
+the SHA-256 of `FILE`. Without it, `N` is required and `S` is random by default.
+- it takes no lock: a build that builds nothing gathers each sampled module's compile (`Workspace.tryNoBuild`,
   `auditSamplePlan`), and each compile runs from copies of its inputs into a scratch directory under `.lake/audit`
   (`auditSampled`); it writes nothing else but, on a confirmed wrong keep, the local store's `ctl/cutoff`;
 - while a `lake build` of the workspace runs (it holds `.lake/build.lock`, `lockHeld?`), it does not start, and once
   one starts, it stops its compile and reports `interrupted`, never a pass.
-A mismatch with the keep's entry is compiled once more: confirmed when the two fresh compiles agree with each other and
+A mismatch with the keep's entry is compiled twice more from clean: confirmed when those two agree with each other and
 differ from the entry, which disables the store's cutoff (`disableControl`: one generation later, so every keep before
-it compiles again); nondeterministic when they differ from each other (the cutoff stays on).
+it compiles again); nondeterministic otherwise (the cutoff stays on).
 
 Prints one line per sampled module (`audit: <M>: same | confirmed: <parts> | nondeterministic: <parts> | not comparable:
-<why> | interrupted: <why>`) and a summary, or with `json` none of them. Each confirmed or nondeterministic module also
-gets a JSON line (`SampledModule.toJson`: the module, its keep's DECISION.json record and each part's kept and fresh
-digests; a confirmed one with the control after the disable), on stdout and appended to `FILE`, and so does the summary
+<why> | interrupted: <why>`) and `usage audit: <N> kept modules recompiled, <D> differ` (`usage audit: UNKNOWN: <why>`
+when nothing was compared), or with `json` none of them. Each confirmed or nondeterministic module also gets a JSON line
+(`SampledModule.toJson`: the module, its keep's DECISION.json record and each part's kept and fresh digests; a
+confirmed one with the control after the disable), on stdout and appended to `FILE`, and so does the summary
 (`SampleCounts.toJson`). Exits 0 (pass), 1 (confirmed; the cutoff is off now), 2 (`UNKNOWN`: no kept module, or none
 could be compared: never a pass), 3 (interrupted), 5 (confirmed, but the disable was not written) or 6
 (nondeterministic).
 -/
 public def auditSampleCli (ws : Workspace) (sel : StoreSelection) (args : CliArgs) (json : Bool) : IO UInt32 := do
-  let n ← required "lake usage audit sample" "--n" args.n?
-  let seed ← match args.seed? with
-    | some s => pure s
-    | none => pure <| (← IO.getRandomBytes 4).foldl (fun acc b => acc * 256 + b.toNat) (0 : Nat)
+  let decisions? ← args.decisions?.mapM fun f => do
+    let bytes ← IO.FS.readBinFile f
+    let some text := String.fromUTF8? bytes | throw <| IO.userError s!"{f}: not UTF-8"
+    return (keepsOfDecisions text, sha256Bytes bytes)
+  let n ← match args.n?, decisions? with
+    | some n, _ => pure n
+    | none, some (keeps, _) => pure (max 32 ((keeps.size * 2 + 99) / 100))
+    | none, none => required "lake usage audit sample" "--n" none
+  let seed ← match args.seed?, decisions? with
+    | some s, _ => pure s
+    | none, some (_, d) => pure (seedOfDigest d)
+    | none, none => pure <| (← IO.getRandomBytes 4).foldl (fun acc b => acc * 256 + b.toNat) (0 : Nat)
   let building : BaseIO Bool := return (← lockHeld? (ws.root.lakeDir / "build.lock")) == some true
   let emit (j : Json) : IO Unit := do
     IO.println j.compress
@@ -274,13 +288,12 @@ public def auditSampleCli (ws : Workspace) (sel : StoreSelection) (args : CliArg
       if let some f := args.report? then appendLine f summary.compress
       let detail? := extra.lookup "detail" |>.bind (·.getStr?.toOption)
       IO.println <| match counts.verdict, detail? with
-        | "UNKNOWN", some d => s!"audit: UNKNOWN: {d}"
+        | "UNKNOWN", some d => s!"usage audit: UNKNOWN: {d}"
         | "UNKNOWN", none =>
-          if counts.kept == 0 then "audit: UNKNOWN: no kept module to sample"
-          else s!"audit: UNKNOWN: none of the {counts.sampled} sampled modules could be compared"
-        | _, _ => s!"audit: sampled {counts.sampled} of {counts.kept} kept modules: {counts.same} same, \
-          {counts.confirmed} confirmed, {counts.nondeterministic} nondeterministic, {counts.notComparable} not \
-          comparable, {counts.interrupted} interrupted"
+          if counts.kept == 0 then "usage audit: UNKNOWN: no kept module to sample"
+          else s!"usage audit: UNKNOWN: none of the {counts.sampled} sampled modules could be compared"
+        | _, _ => s!"usage audit: {counts.same + counts.confirmed + counts.nondeterministic} kept modules \
+          recompiled, {counts.confirmed + counts.nondeterministic} differ"
     return code
   let none' : SampleCounts := {kept := 0, sampled := 0, same := 0, confirmed := 0, nondeterministic := 0,
     notComparable := 0, interrupted := 0}
@@ -292,9 +305,9 @@ public def auditSampleCli (ws : Workspace) (sel : StoreSelection) (args : CliArg
     unless json do IO.println "audit: interrupted: a build of the workspace runs"
     let counts := {none' with interrupted := 1}
     return ← finish counts [("detail", .str "a build of the workspace runs")] counts.exitCode
-  let (kept, picks) ← match ← ws.runNoBuild (auditSamplePlan n seed) with
-    | .ok r => pure r
-    | .error e => return ← finish none' [("detail", .str s!"the sample could not be gathered: {e}")] 2
+  let (kept, picks) ← match ← ws.tryNoBuild (auditSamplePlan n seed (decisions?.map (·.1))) {verbosity := .quiet} with
+    | some r => pure r
+    | none => return ← finish none' [("detail", .str "the sample could not be gathered under --no-build")] 2
   sel.withStore none fun store => do
   let (c0, _) ← match ← readControlAt store with
     | .ok r => pure r

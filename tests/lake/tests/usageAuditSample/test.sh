@@ -3,10 +3,13 @@
 # - unknown: a workspace with no kept module: UNKNOWN, exit 2, in the JSON and the report; never a pass.
 # - pass: three kept modules, each compiled again from copies of its inputs: same, exit 0; the audit writes nothing of
 #   the workspace's (every file under .lake/build unchanged).
+# - decisions: `--decisions FILE` samples only the modules that build's decision records list as kept, takes each
+#   keep's record from FILE (the keep.json beside the trace is not read), and by default samples max(32, 2%) of them
+#   (all three here) with the SHA-256 of FILE as the seed.
 # - confirmed: a planted wrong keep (the store held an entry whose .olean is another module's, and the build kept B from
-#   it): confirmed by two fresh compiles that agree, the local ctl/cutoff disabled one generation later (read back), one
-#   JSON line with the keep's record and each part's kept and fresh digests (stdout and --report), exit 1; the next
-#   `lake build` compiles every module kept before (`cutoff-disabled`).
+#   it): a difference compiled twice more from clean, those two agree: confirmed, the local ctl/cutoff disabled one
+#   generation later (read back), one JSON line with the keep's record and each part's kept and fresh digests (stdout
+#   and --report), exit 1; the next `lake build` compiles every module kept before (`cutoff-disabled`).
 # - nondeterministic: a kept module whose compile writes its time into its .olean: its two fresh compiles differ from
 #   each other: nondeterministic, exit 6, the cutoff stays on.
 # - no-block: a `lake build` started while the audit compiles is not delayed (no wait on the build lock; measured
@@ -97,7 +100,7 @@ if [ $rc = 2 ] && [ "$(jfield "$work/unknown.out" verdict)" = UNKNOWN ] && [ "$(
 then ok "unknown: a workspace with no kept module: UNKNOWN, exit 2, in the JSON and the report"
 else fail "unknown: exit $rc: $(cat "$work/unknown.out")"; fi
 audit unknown-text "$u" --n 3 --seed 1
-[ $rc = 2 ] && grep -q '^audit: UNKNOWN: no kept module to sample' "$work/unknown-text.out" &&
+[ $rc = 2 ] && grep -q '^usage audit: UNKNOWN: no kept module to sample' "$work/unknown-text.out" &&
   ok "unknown: the text says UNKNOWN" || fail "unknown (text): exit $rc: $(cat "$work/unknown-text.out")"
 
 ## pass: B, C, D kept and audited
@@ -115,13 +118,34 @@ done
 before=$(build_files "$p")
 audit pass "$p" --n 10 --seed 1
 if [ $rc = 0 ] && grep -q '^audit: B: same' "$work/pass.out" && grep -q '^audit: C: same' "$work/pass.out" &&
-    grep -q '^audit: D: same' "$work/pass.out" && grep -q 'sampled 3 of 3 kept modules: 3 same' "$work/pass.out"
+    grep -q '^audit: D: same' "$work/pass.out" && grep -qx 'usage audit: 3 kept modules recompiled, 0 differ' "$work/pass.out"
 then ok "pass: three kept modules compiled again from copies of their inputs: same, exit 0"
 else fail "pass: exit $rc: $(cat "$work/pass.out")"; fi
 [ "$(build_files "$p")" = "$before" ] && ok "pass: no file under .lake/build changed" ||
   fail "pass: the audit changed files under .lake/build: $(diff <(echo "$before") <(build_files "$p") | head -n 8)"
 [ -z "$(ls -A "$p/.lake/audit/" 2> /dev/null)" ] && ok "pass: the audit removed its scratch directory" ||
   fail "pass: the audit left $(ls -A "$p/.lake/audit/")"
+
+## decisions: only the build's keeps, their records from the decisions file, the default count and seed
+for m in B C D; do mv "$p/.lake/build/lib/lean/$m.keep.json" "$work/$m.keep.json.saved"; done
+audit decisions "$p" --decisions "$work/p2.dec" --json
+seed=$(python3 -c 'import hashlib,sys; print(int(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()[:15], 16))' "$work/p2.dec")
+if [ $rc = 0 ] && [ "$(jfield "$work/decisions.out" kept)" = 3 ] && [ "$(jfield "$work/decisions.out" sampled)" = 3 ] &&
+    [ "$(jfield "$work/decisions.out" same)" = 3 ] && [ "$(jfield "$work/decisions.out" seed)" = "$seed" ]
+then ok "decisions: the three keeps the decision records list, each audited with its record from the file: same, exit 0"
+else fail "decisions: exit $rc (seed $seed): $(cat "$work/decisions.out")"; fi
+python3 - "$work/p2.dec" > "$work/p2-b.dec" <<'EOF'
+import json, sys
+for line in open(sys.argv[1], encoding="utf-8"):
+    if line.strip() and json.loads(line).get("module") == "B":
+        print(line.strip())
+EOF
+audit decisions-b "$p" --decisions "$work/p2-b.dec"
+if [ $rc = 0 ] && grep -q '^audit: B: same' "$work/decisions-b.out" && ! grep -q '^audit: [CD]:' "$work/decisions-b.out" &&
+    grep -qx 'usage audit: 1 kept modules recompiled, 0 differ' "$work/decisions-b.out"
+then ok "decisions: records that keep only B: only B is audited"
+else fail "decisions (B only): exit $rc: $(cat "$work/decisions-b.out")"; fi
+for m in B C D; do mv "$work/$m.keep.json.saved" "$p/.lake/build/lib/lean/$m.keep.json"; done
 
 ## confirmed: a planted wrong keep
 c=$work/c
@@ -170,9 +194,10 @@ else fail "confirmed: exit $rc: $(cat "$work/confirmed.out"); ctl/cutoff: $(cat 
 for f in "$work/confirmed.out" "$work/confirmed.report"; do
   if [ "$(modline "$f" B verdict)" = confirmed ] && [ "$(modline "$f" B keep entry)" = "$planted_name" ] &&
       [ "$(modline "$f" B keep verdict)" = keep ] && [ "$(modline "$f" B parts olean kept)" = "$c_olean" ] &&
-      [ "$(modline "$f" B parts olean fresh 0)" = "$(modline "$f" B parts olean fresh 1)" ] &&
-      [ "$(modline "$f" B parts olean fresh 0)" != "$c_olean" ] && [ "$(modline "$f" B control enabled)" = false ]
-  then ok "confirmed: the JSON line in $(basename "$f") has the keep's record and each part's kept and both fresh digests"
+      [ "$(modline "$f" B parts olean fresh 1)" = "$(modline "$f" B parts olean fresh 2)" ] &&
+      [ "$(modline "$f" B parts olean fresh 1)" != "$c_olean" ] && [ -n "$(modline "$f" B parts olean fresh 0 2> /dev/null)" ] &&
+      [ "$(modline "$f" B control enabled)" = false ]
+  then ok "confirmed: the JSON line in $(basename "$f") has the keep's record, the kept digest and three fresh ones"
   else fail "confirmed: the JSON line in $f: $(grep '"module":"B"' "$f")"; fi
 done
 [ "$(jfield "$work/confirmed.report" verdict)" = confirmed ] && ok "confirmed: the report's summary says confirmed" ||

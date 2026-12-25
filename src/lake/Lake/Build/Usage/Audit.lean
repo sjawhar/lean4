@@ -21,8 +21,8 @@ A keep claims that the module's outputs are the ones a fresh compile would make.
 audit sample`) takes that claim at its word for a sample of the workspace's kept modules: a build that builds nothing and
 takes no lock gathers each one's compile (`auditSamplePlan`); each compile then runs from copies of its inputs into a
 scratch directory (`auditSampled`), and every output part it makes is compared with the keep's store entry. A
-difference is compiled once more: two fresh compiles that agree with each other and differ from the entry confirm it;
-two that differ from each other make the module nondeterministic.
+difference is compiled twice more from clean: two that agree with each other and differ from the entry confirm it;
+otherwise the module is nondeterministic.
 
 A confirmed wrong keep turns the cutoff off (`disableControl`): `ctl/cutoff` goes off one generation later, through a
 write conditional on the control the writer read, so that two writers never lose each other's change.
@@ -52,31 +52,59 @@ public def sampleOf (xs : Array α) (n seed : Nat) : Array α := Id.run do
     pool := pool.eraseIdxIfInBounds i
   return out
 
+/-- A sample's seed from a digest (`lake usage audit sample --decisions FILE`: the SHA-256 of `FILE`): its first 15
+hexadecimal digits as a number. -/
+public def seedOfDigest (d : Sha256) : Nat :=
+  (d.hex.toList.take 15).foldl (init := 0) fun acc c =>
+    acc * 16 + if c.isDigit then c.toNat - '0'.toNat else c.toNat - 'a'.toNat + 10
+
 /--
-One sampled kept module as the build gathered it (`auditSamplePlan`): the keep its trace names, where the keep's
-decision record is (`Module.keepRecordFile`), and its compile (`Module.compilePlan`), or why the build could not gather
-it (a job failed: in a build that builds nothing, one whose inputs are not up to date).
+One sampled kept module as the build gathered it (`auditSamplePlan`): the keep its trace names, its keep's decision
+record (`keepRecord?`, from a build's decision records, else the file `Module.keepRecordFile`), and its compile
+(`Module.compilePlan`), or why the build could not gather it (a job failed: in a build that builds nothing, one whose
+inputs are not up to date).
 -/
 public structure SamplePick where
   module : Name
   keep : UsageKeep
   keepFile : FilePath
+  keepRecord? : Option Json
   plan : Except String CompilePlan
 
 /--
-The number of the workspace's kept modules, and `n` of them chosen by `seed` (`sampleOf`), each with its compile plan.
-Run by `Workspace.runNoBuild`, it builds nothing: a module whose compile would need a build first gets the reason.
+The decision records of `text` (a build's `LAKE_USAGE_DECISIONS` file, one DECISION.json line each) that keep: of each
+module, its last decision, when that decision keeps, as its JSON.
 -/
-public def auditSamplePlan (n seed : Nat) : FetchM (Job (Nat × Array SamplePick)) := do
+public def keepsOfDecisions (text : String) : NameMap Json :=
+  (text.splitOn "\n").foldl (init := {}) fun m line =>
+    match Json.parse line with
+    | .ok j => match DecisionRecord.fromJson? j with
+      | .ok r =>
+        if r.record matches .decision then
+          if r.verdict == some "keep" then m.insert r.module j else m.erase r.module
+        else m
+      | .error _ => m
+    | .error _ => m
+
+/--
+The number of the workspace's kept modules, and `n` of them chosen by `seed` (`sampleOf`), each with its compile plan.
+Given a build's keeps (`only?`, `keepsOfDecisions`), only those of them whose trace a keep still wrote are kept modules,
+each with its record from there. Run by `Workspace.tryNoBuild`, it builds nothing: a module whose compile would need a
+build first gets the reason.
+-/
+public def auditSamplePlan (n seed : Nat) (only? : Option (NameMap Json) := none) :
+    FetchM (Job (Nat × Array SamplePick)) := do
   let mut mods : Array Module := #[]
   for pkg in (← getWorkspace).packages do
     for lib in pkg.leanLibs do
       for m in (← (← lib.modules.fetch).await) do
         unless mods.any (·.name == m.name) do mods := mods.push m
+  if let some only := only? then mods := mods.filter (only.contains ·.name)
   let kept ← keptModules mods
   let jobs ← (sampleOf kept n seed).mapM fun (mod, keep) => do
     let pick (plan : Except String CompilePlan) : SamplePick :=
-      {module := mod.name, keep, keepFile := mod.keepRecordFile, plan}
+      {module := mod.name, keep, keepFile := mod.keepRecordFile, keepRecord? := only?.bind (·.find? mod.name)
+       plan}
     let stale := "its compile cannot be gathered without building: an input is not up to date"
     return (← mod.compilePlan).mapResult (sync := true) fun
       | .ok p s => .ok (pick (.ok p)) s
@@ -567,7 +595,7 @@ def runPlan (plan : CompilePlan) (setup : ModuleSetup) (inputs out : FilePath) (
     if let some f := plan.finals.c? then args := args ++ #["-c", (place f).toString]
   if let some f := plan.finals.bc? then args := args ++ #["-b", (place f).toString]
   args := args ++ #["--setup", setupFile.toString, "--json"]
-  let leanPath : SearchPath := ((plan.lean.parent.bind (·.parent)).map (· / "lib" / "lean")).toList
+  let leanPath : System.SearchPath := ((plan.lean.parent.bind (·.parent)).map (· / "lib" / "lean")).toList
   let env : Array (String × Option String) :=
     #[("LEAN_PATH", some leanPath.toString)] ++
     (if plan.leanEnv.any (·.1 == "PATH") then #[] else #[("PATH", some (leanCompilePath plan.lean))]) ++
@@ -640,21 +668,27 @@ public def SampledModule.toJson (m : SampledModule) : Json :=
       (p, Json.mkObj [("kept", digestJson k), ("fresh", .arr (fs.map digestJson))]))]
 
 /--
-The audit of one sampled module (`auditSampled`). Its keep's record (`SamplePick.keepFile`) must be of the keep its
-trace names, its compile as the build gathered it must have the identity that keep was decided for, and the keep's entry
-is read from `store`. Then the compile runs from copies of its inputs (`snapshotInputs`, `runPlan`) into `dir / "1"`,
-and each part it makes (`lakeAuditedParts`) is compared with the entry's. A difference is compiled once more, into
-`dir / "2"`: confirmed when the two fresh compiles agree with each other and differ from the entry, nondeterministic
-when they differ from each other. Interrupted when `yield?` says a build of the workspace started.
+The audit of one sampled module (`auditSampled`). Its keep's record (`SamplePick.keepRecord?`, else the file
+`SamplePick.keepFile`) must be of the keep its trace names, its compile as the build gathered it must have the identity
+that keep was decided for, and the keep's entry is read from `store`. Then the compile runs from copies of its inputs
+(`snapshotInputs`, `runPlan`) into `dir / "1"`, and each part it makes (`lakeAuditedParts`) is compared with the
+entry's. A difference is compiled twice more from clean, into `dir / "2"` and `dir / "3"`: confirmed when those two
+agree with each other and differ from the entry, nondeterministic otherwise. Interrupted when `yield?` says a build of
+the workspace started.
 -/
 def auditPick (store : Store) (p : SamplePick) (dir : FilePath) (yield? : BaseIO Bool) : IO SampledModule := do
   let ret (outcome : SampleOutcome) (keep? : Option Json)
       (digests : Array (String × Option Sha256 × Array (Option Sha256))) : IO SampledModule :=
     return {module := p.module, outcome, keep?, digests}
-  let text ← match ← (IO.FS.readFile p.keepFile).toBaseIO with
-    | .ok t => pure t
-    | .error _ => return ← ret (.notComparable "no record of its keep") none #[]
-  let some json := (Json.parse text).toOption | return ← ret (.notComparable "its keep's record does not parse") none #[]
+  let json ← match p.keepRecord? with
+    | some j => pure j
+    | none =>
+      let text ← match ← (IO.FS.readFile p.keepFile).toBaseIO with
+        | .ok t => pure t
+        | .error _ => return ← ret (.notComparable "no record of its keep") none #[]
+      match Json.parse text with
+      | .ok j => pure j
+      | .error _ => return ← ret (.notComparable "its keep's record does not parse") none #[]
   let .ok record := DecisionRecord.fromJson? json
     | return ← ret (.notComparable "its keep's record does not parse") none #[]
   let keep? := some json
@@ -697,13 +731,20 @@ def auditPick (store : Store) (p : SamplePick) (dir : FilePath) (yield? : BaseIO
   if made.isEmpty then return ← ret (.notComparable "its fresh compile made no part") keep? (shown #[f1])
   let differs := made.filter fun q => partOf kept q != partOf f1 q
   if differs.isEmpty then return ← ret .same keep? (shown #[f1])
+  -- a difference is compiled twice more from clean: confirmed only when those two agree with each other and differ
+  -- from the keep's entry
   let f2 ← match ← compile "2" with
     | .ok f => pure f
     | .error o => return ← ret o keep? (shown #[f1])
-  let made := lakeAuditedParts.filter fun q => (partOf f1 q).isSome || (partOf f2 q).isSome
-  let d12 := made.filter fun q => partOf f1 q != partOf f2 q
-  if !d12.isEmpty then return ← ret (.nondeterministic d12) keep? (shown #[f1, f2])
-  ret (.confirmed (made.filter fun q => partOf kept q != partOf f1 q)) keep? (shown #[f1, f2])
+  let f3 ← match ← compile "3" with
+    | .ok f => pure f
+    | .error o => return ← ret o keep? (shown #[f1, f2])
+  let made := lakeAuditedParts.filter fun q => (partOf f2 q).isSome || (partOf f3 q).isSome
+  let d23 := made.filter fun q => partOf f2 q != partOf f3 q
+  if !d23.isEmpty then return ← ret (.nondeterministic d23) keep? (shown #[f1, f2, f3])
+  let dk := made.filter fun q => partOf kept q != partOf f2 q
+  if dk.isEmpty then return ← ret (.nondeterministic differs) keep? (shown #[f1, f2, f3])
+  ret (.confirmed dk) keep? (shown #[f1, f2, f3])
 
 /--
 The sampled audit's compiles (`auditPick`), one module after another, each in its own directory under `dir`. An
@@ -758,7 +799,8 @@ public def SampleCounts.exitCode (c : SampleCounts) : UInt32 :=
 public def SampleCounts.toJson (c : SampleCounts) (seed : Nat) : Json :=
   Json.mkObj [("audit", .str "sample"), ("verdict", .str c.verdict), ("seed", Lean.toJson seed),
     ("kept", Lean.toJson c.kept), ("sampled", Lean.toJson c.sampled), ("same", Lean.toJson c.same),
-    ("differ", Lean.toJson c.confirmed), ("confirmed", Lean.toJson c.confirmed),
+    ("recompiled", Lean.toJson (c.same + c.confirmed + c.nondeterministic)),
+    ("differ", Lean.toJson (c.confirmed + c.nondeterministic)), ("confirmed", Lean.toJson c.confirmed),
     ("nondeterministic", Lean.toJson c.nondeterministic), ("notComparable", Lean.toJson c.notComparable),
     ("interrupted", Lean.toJson c.interrupted)]
 

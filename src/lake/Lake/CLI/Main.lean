@@ -500,6 +500,9 @@ def lakeLongOption : (opt : String) → CliM PUnit
 | "--report" => do
   let file ← takeOptArg "--report" "report file"
   modifyThe LakeOptions ({· with usage.report? := some file})
+| "--decisions" => do
+  let file ← takeOptArg "--decisions" "decision records file"
+  modifyThe LakeOptions ({· with usage.decisions? := some file})
 -- Store options (`lake cache usage-*`)
 | "--outputs" => do
   let dir ← takeOptArg "--outputs" "directory of a compile's outputs"

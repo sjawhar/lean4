@@ -318,7 +318,8 @@ def helpUsage :=
 USAGE:
   lake usage dump <file>
   lake usage identity --compile <COMPILE.json>
-  lake usage audit sample --n <N> [--seed <S>] [--json] [--report <file>]
+  lake usage audit sample [--decisions <file>] [--n <N>] [--seed <S>] [--json]
+    [--report <file>]
   lake usage audit clean --commit <SHA> --manifest <M>... [--json]
     [--clean-manifest <file> [--confirm-manifest <file> --confirm-manifest <file>]]
     [--audit-run <ID> --target <dir>|<url> --staging <dir>|<url> [--attempt <N>]]
@@ -335,22 +336,28 @@ dump       prints a question trace (.qtrace), a contribution record
            (.qcontrib) or an ENTRY.json for people
 identity   prints the compile identity of a COMPILE.json (64 hex digits)
 audit sample
-           audits N kept modules of the workspace, as a step of its own after
+           audits kept modules of the workspace, as a step of its own after
            a build, which never makes a `lake build` wait: it takes no lock
            (a check that builds nothing gathers each module's compile), each
            compile runs from copies of its inputs into `.lake/audit`, and when
-           a `lake build` of the workspace starts, it stops (interrupted). A
-           module whose fresh compile differs from its keep's store entry is
-           compiled once more: when the two agree with each other, the wrong
+           a `lake build` of the workspace starts, it stops (interrupted).
+           With --decisions (the build's LAKE_USAGE_DECISIONS file) it samples
+           only the modules that build kept, N is by default max(32, 2% of
+           them), all when fewer, and S the SHA-256 of the file; without it,
+           --n is required. A module whose fresh compile differs from its
+           keep's store entry is compiled twice more from clean: when those
+           two agree with each other and differ from the entry, the wrong
            keep is confirmed and the store's cutoff is disabled (one
            generation later, so every module kept before compiles again);
-           when they differ from each other, it is nondeterministic and the
-           cutoff stays on. Prints `audit: <module>: same | confirmed:
-           <parts> | nondeterministic: <parts> | not comparable: <why> |
-           interrupted: <why>` and a summary; a confirmed or nondeterministic
-           module also gets a JSON line (the module, its keep's DECISION.json
-           record, each part's kept and fresh digests), and so does the
-           summary, on stdout (--json: only the JSON lines) and appended to
+           otherwise it is nondeterministic and the cutoff stays on. Prints
+           `audit: <module>: same | confirmed: <parts> | nondeterministic:
+           <parts> | not comparable: <why> | interrupted: <why>` and `usage
+           audit: N kept modules recompiled, D differ` (`usage audit:
+           UNKNOWN: <why>` when it compared nothing); a confirmed or
+           nondeterministic module also gets a JSON line (the module, its
+           keep's DECISION.json record, each part's kept and fresh digests),
+           and so does the summary, on stdout (--json: only the JSON lines)
+           and appended to
            --report. Exits 0 (pass), 1 (confirmed; the cutoff is off), 2
            (`UNKNOWN`: no kept module, or none compared), 3 (interrupted), 5
            (confirmed, but the disable was not written) or 6
