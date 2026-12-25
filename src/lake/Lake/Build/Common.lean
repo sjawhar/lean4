@@ -570,10 +570,10 @@ def BuildMetadata.replayCached (data : BuildMetadata) : JobM Unit := do
     data.log.replay
 
 /--
-Write a trace for fetched outputs and replay their build log. The trace keeps the cache entry's service record
-and archive mark, or records a checked shared-cache restore with `fromRemoteCache`. It also keeps a keep entry's
-control generation `usageKeep?`, so that a build of another generation takes the trace as stale. The trace is tagged
-`TraceCommit.restored`, since only a committed build publishes a cache mapping.
+Write a trace for fetched outputs and replay their build log. The trace is tagged `TraceCommit.restored`,
+since only a committed build publishes a cache mapping. It keeps the cache entry's service record, archive
+mark, and keep generation. A later build with a different generation runs the keep decision again.
+The mark `fromRemoteCache` records a checked shared-cache restore and belongs to the trace alone.
 -/
 public def writeFetchTrace
   (path : FilePath) (inputHash : Hash) (outputs : Json) (log : Log) (localHash? : Option Hash := none)
@@ -669,6 +669,11 @@ If so, replays the log of the trace if available.
   (oldTrace := depTrace.mtime)
 : JobM Bool := (·.isUpToDate) <$> savedTrace.replayIfUpToDate' info depTrace oldTrace
 
+@[inline] public def SavedTrace.hasInputHash (self : SavedTrace) (inputHash : Hash) : Bool :=
+  match self with
+  | .ok data => data.depHash == inputHash
+  | _ => false
+
 /--
 Returns `true` if the saved trace exists and its hash matches `inputHash`.
 
@@ -739,7 +744,7 @@ log and the build time still span them.
     let waitedBefore := (← getThe JobState).slotWait
     try
       let iniPos ← getLogPos
-      let a ← toJobK build -- fatal errors will abort here
+      let a ← toJobK build
       if saveTrace a then
         let log := (← getLog).takeFrom iniPos
         let (trace, localHash?) ← finalize.getD (pure (finalTrace a, finalLocalHash a))
@@ -760,12 +765,9 @@ Runs `build` as a build action of kind `action`.
 The build's input trace (`depTrace`, or the trace that `finalTrace` gives for the result of `build`: that of an action
 whose inputs changed while it ran, as the promotion of a service action's inputs changes them), JSON description of the
 result of `build`, and log are saved to `traceFile` (with `localHash?`, see `BuildMetadata.localHash?`, and the service
-record that `remote?` gives for the result, see `BuildMetadata.remote?`; `finalLocalHash` gives the local hash for the
-result in place of `localHash?`) if the build completes without a fatal error
-(i.e., it does not `throw`) and `saveTrace` accepts the result. `finalize`, if given, gives the trace and local hash to
-save in their place once `build` has run (a module's compile whose read record extends its key, `Module.buildLean`).
-Then, for an action of kind `.build`, it sets the job's `JobState.built`, even if no trace was saved: set after `build`
-returns, so a site within `build` that clears the flag cannot clear it for this action.
+record that `remote?` gives for the result, see `BuildMetadata.remote?`) if the build completes without a fatal error
+and `saveTrace` accepts the result. For an action of kind `.build`, it then sets `JobState.built`, even if no trace
+was saved.
 -/
 @[inline] public def buildAction
   [ToOutputJson α]
@@ -1065,16 +1067,11 @@ Lake has just hashed to `descr.hash`. `bytes` are what the entry holds: those co
 normalized line endings if `text`.
 
 A file that already has the entry's name is kept if it is `file` itself (e.g., `file` was restored
-from the entry as a hard link) or has the artifact's hash, or if it cannot be read. When it has the
-artifact's hash and is another file (another module's output with the same bytes, such as a read
-record, `Lake.ModuleReads`, which many modules share), `file` is replaced by a hard link to it
-(`linkToEntry`), so that each output is the cache's entry, as the outputs stamp requires
-(`Module.unchangedOutputs?`). Any other file there (e.g., the first part of the output, left by a
-write that stopped part way) is moved into the quarantine directory, with a warning, and replaced.
-Without this, the build would map its input to those bytes, and every later restore would serve
-them. If that file cannot be moved, the insert fails, where a restore only reports it
-(`describeQuarantine`): the file would keep the entry's name, and the build would map its input to
-it.
+from the entry as a hard link) or has the artifact's hash, or if it cannot be read. An unpinned
+binary output with an existing entry is linked to it so it can satisfy the outputs stamp
+(`Module.unchangedOutputs?`). A private pin stays attached to the file that was checked. Lake
+quarantines an entry holding other bytes so future restores cannot serve them. If quarantine
+fails, the insert cannot publish a mapping because the entry would still name the wrong bytes.
 
 A new binary entry is a hard link to `file` where the file system allows it. A text entry is always
 written, because its normalized bytes can differ from those of `file` (e.g., in line endings).
@@ -1105,8 +1102,7 @@ def Cache.insertEntry
     match (← (IO.FS.readBinFile entry).toBaseIO) with
     | .ok held =>
       if hashBytes? held text == some descr.hash then
-        -- A text entry holds normalized bytes, which can differ from `file`'s
-        unless text do linkToEntry entry file
+        unless text || file != shown do linkToEntry entry file
         return some false
       match (← (cache.quarantine entry descr.relPath.toString).toBaseIO) with
       | .ok moved =>
@@ -1422,6 +1418,7 @@ bytes its name records; else `none`.
 public def entryId? (file entry : FilePath) : BaseIO (Option (UInt64 × UInt64)) := do
   let e ← fileId? entry
   return if e.isSome && (← fileId? file) == e then e else none
+
 /-- How a save of a build output takes the file that it saves (`Cache.saveArtifactIfMatches`). -/
 public inductive SavePin where
   /-- The file at the output's path, read and linked into the cache by that path. -/
@@ -1566,8 +1563,7 @@ public def Cache.saveArtifactIfMatches
     return hash == descr.hash && (mismatch? bytes hash).isNone
   let removed := "but it was removed while Lake saved it"
   let replaced := "but another file replaced it while Lake saved it"
-  -- Renaming or linking a file changes its status-change time, which the object Lake stores with its hash records
-  -- (`storedObj?`)
+  -- Pinning changes the status-change time of even an already-verified cache entry.
   let pin ← match pin, expected? with
     | .unpinned, _ | _, none => pure pin
     | _, some expected =>
@@ -1623,12 +1619,15 @@ public def saveMaterializedArtifact (cache? : Option Cache) (out : RemoteExec.Re
     unless (mode &&& 0o111 != 0) == out.executable do return none
     return some bytes
   let save (src : FilePath) : LogIO Bool := do
-    let some bytes ← check src | return false
+    let (some bytes, readObj?) ← withFileObj src (check src) | return false
     if let some cache := cache? then
       cacheIO <| setAccessRightsIfChanged src ⟨r, r, r⟩
-      -- An entry that is `src` itself got its mode above
-      if (← cache.insertEntry descr src bytes false (shown := file)) == some false then
-        cacheIO <| setAccessRightsIfChanged (cache.artifactDir / descr.relPath) ⟨r, r, r⟩
+      let entry? ← cache.insertEntry descr src bytes false (shown := file)
+      if let some same := entry? then
+        let entry := cache.artifactDir / descr.relPath
+        unless same do cacheIO <| setAccessRightsIfChanged entry ⟨r, r, r⟩
+        unless (← storeEntryStat entry readObj?) do
+          pendingEntryStats.modify (·.push (entry, descr.hash, false))
     return true
   let matched ← if cache?.isSome then
       match ← withLinkedFile file save with
@@ -1638,6 +1637,29 @@ public def saveMaterializedArtifact (cache? : Option Cache) (out : RemoteExec.Re
     else save file
   if matched && writeHash then writeFileHash file descr.hash
   return matched
+/-- Link a service output from Lake's cache only after checking the exact inode being restored. -/
+public def Cache.restoreServiceOutput (cache : Cache) (out : RemoteExec.RecordOutput)
+    (descr : ArtifactDescr) (file : FilePath) : JobM Bool := do
+  let entry := cache.artifactDir / descr.relPath
+  unless ← entry.pathExists do return false
+  createParentDirs file
+  let tmp ← uniqueTmpPath file
+  match ← (IO.FS.hardLink entry tmp).toBaseIO with
+  | .error (.noFileOrDirectory ..) => return false
+  | .error err => error s!"cannot restore shared service output {file} from {entry}: {err}"
+  | .ok _ => pure ()
+  try
+    let some (_, hash) ← serviceOutputBytes? tmp out | return false
+    let some mode ← ModuleUsage.fileMode tmp | return false
+    unless hash == descr.hash && ((mode &&& 0o111 != 0) == out.executable) do return false
+    let r : IO.AccessRight := {read := true, write := false, execution := out.executable}
+    setAccessRightsIfChanged tmp ⟨r, r, r⟩
+    IO.FS.rename tmp file
+    writeFileHash file descr.hash
+    return true
+  finally
+    removeFileIfExists tmp
+
 
 /--
 Copies `file` to the Lake cache with the file extension `ext`, and
@@ -1737,7 +1759,6 @@ an entry it cannot accept without removing another process's local mapping.
       but some output(s) have issues:"
     let msg := log.entries.foldl (s!"{·}\n- {·.message}") msg
     -- Must be `trace` to avoid breaking `--wfail` / `--iofail` builds
-    -- TODO: Figure out a way to split cache and build failures
     logVerbose msg
   let resolve (out : CacheOutput) (fromRemoteCache : Bool) : JobM (Option (CacheHit α)) := do
     -- A mapping a keep wrote under another control generation is stale (C4): the module goes to the decision
@@ -1786,7 +1807,7 @@ open ResolveOutputs in
 Retrieve artifacts from the Lake cache using only the outputs stored in the saved trace file.
 
 If the cache is writable, saves the input-to-output mapping derived from the trace
-(with the trace's log, service record and archive mark) to the cache, unless a mapping for the `inputHash` already
+(with its log, service record, archive mark and keep generation) unless a mapping for the `inputHash` already
 exists. The trace's own status decides (PC14 r11, `traceCommitted`): a mapping is built only from a trace whose build's
 commit record covers it, or that is `restored` (from a mapping of the current namespace: no other is read). A trace of
 the running build counts through the queue: the mapping is a pending publication (`publishAfterAdmission`), which the
@@ -1801,11 +1822,13 @@ checkpoint whose record covers the trace writes, since the trace was written bef
     if data.depHash == inputHash && (← traceCommitted data.commit?) then
       if let some out := data.outputs? then
         try
+          unless ← usageKeepCurrent data.usageKeep? do return none
           let arts ← resolveOutputs (CacheOutput.ofData out data.remote?)
           if (← pkg.isArtifactCacheWritable) then
             publishAfterAdmission s!"the cache mapping of {inputHash}" <|
               (← getLakeCache).writeOutputs pkg.cacheScope inputHash out
-                (log := data.log) (remote? := data.remote?) (fromArchive := data.fromArchive) (overwrite := false)
+                (log := data.log) (remote? := data.remote?) (fromArchive := data.fromArchive)
+                (usageKeep? := data.usageKeep?) (overwrite := false)
           return some arts
         catch e =>
           dropLogFrom e
@@ -1832,6 +1855,7 @@ With `remoteRead := false`, the shared cache is not read (see `getArtifactsUsing
         log := savedTrace.log
         remote? := savedTrace.remote?
         fromArchive := savedTrace.fromArchive
+        usageKeep? := savedTrace.usageKeep?
         fromRemoteRestore := savedTrace.fromRemoteCache
         commit
       }
@@ -1979,9 +2003,8 @@ it is moved into the cache's quarantine directory, with a warning; if the link f
 stays as it is, and if its rename fails, `file` stays with the entry's mode); if it does not, it
 was changed after it was produced, and it is replaced by the cache entry, with a warning.
 
-To restore `file`, the function attempts to create it as hard link to the artifact. If this fails
-(e.g., because the artifact and path are on differets drives and/or file systems), falls back to
-copying the artifact to the new path.
+Try a hard link first, then copy when the files cannot be linked. A cache entry removed before
+either can read it is a miss, not a restore error.
 
 With `writeHash := false`, no `.hash` file is written for `file` (as for `Cache.saveArtifact`).
 
@@ -1992,15 +2015,15 @@ keyed by it (`Lake.Module.recordImportIds`), so a copy without one would leave e
 
 **For internal use.**
 -/
-public def restoreArtifact
+public def restoreArtifact?
   (file : FilePath) (art : Artifact) (exe text := false) (writeHash := true)
-: JobM Artifact := do
-  if art.held?.isSome then return art.useLocalFile file
+: JobM (Option Artifact) := do
+  if art.held?.isSome then return some (art.useLocalFile file)
   let isEntry ← if art.path == file then file.pathExists else
     (· matches .ok true) <$> (file.isSameFile art.path).toBaseIO
   if isEntry then
-    if art.path == file then return {art.useLocalFile file with id? := art.id?}
-    return {art.useLocalFile file with id? := ← entryId? file art.path}
+    if art.path == file then return some {art.useLocalFile file with id? := art.id?, state? := art.state?}
+    return some {art.useLocalFile file with id? := ← entryId? file art.path}
   -- The identity of `file` where it is the entry; else that of the object whose bytes `fid?` hashed, if it still is
   let idOf (fid? : Option (UInt64 × UInt64)) : BaseIO (Option (UInt64 × UInt64)) := do
     if let some e ← entryId? file art.path then return some e
@@ -2038,7 +2061,7 @@ public def restoreArtifact
         logWarning s!"{art.path}: could not read the cache entry to link {file} to it; \
           keeping the file: {e}"
       if writeHash then writeFileHash file art.hash
-      return {art.useLocalFile file with id? := ← idOf fid?}
+      return some {art.useLocalFile file with id? := ← idOf fid?}
     logWarning s!"{file}: does not match the cache entry its trace names; restoring the entry\
       \n  cache entry: {art.path}"
     removeFileIfExists file
@@ -2048,7 +2071,11 @@ public def restoreArtifact
   let mut copied? : Option (UInt64 × UInt64) := none
   if let .error e ← (IO.FS.hardLink art.path file).toBaseIO then
     logVerbose s!"could not hard link artifact, copying from cache instead; error: {e}"
-    copyFile art.path file
+    match ← (copyFile art.path file).toBaseIO with
+    | .ok _ => pure ()
+    | .error e@(.noFileOrDirectory path ..) =>
+      if path == art.path.toString then return none else error e.toString
+    | .error e => error e.toString
     let (bytes, fid?) ← withFileId file (IO.FS.readBinFile file)
     copied? := if hashBytes? bytes text == some art.hash then fid? else none
     -- make the local file unwritable where possible to discourage users from
@@ -2062,7 +2089,16 @@ public def restoreArtifact
     setAccessRightsIfChanged file ⟨r, r, r⟩
   logVerbose s!"restored artifact from cache to: {file}"
   if writeHash then writeFileHash file art.hash
-  return {art.useLocalFile file with id? := ← idOf copied?}
+  return some {art.useLocalFile file with id? := ← idOf copied?}
+
+
+/-- Restore an artifact for a caller that has no build with which to replace a missing entry. -/
+public def restoreArtifact
+  (file : FilePath) (art : Artifact) (exe text := false) (writeHash := true)
+: JobM Artifact := do
+  let some restored ← restoreArtifact? file art exe text writeHash
+    | error s!"cache entry disappeared while restoring {file}: {art.path}"
+  return restored
 
 /-- **For internal use only.** -/
 @[inline] public def Internal.getOutputsRef? [Functor m] [MonadBuild m] (pkg : Package) : m (Option CacheRef) :=
@@ -2133,13 +2169,12 @@ public def buildArtifactUnlessUpToDate
           getArtifactsUsingCache? (α := XArtifact exe) inputHash pkg target none remoteRead (localRead := false)
         | return none
       let art := hit.arts
+      unless savedTrace.hasInputHash inputHash do removeFileIfExists file
+      let some restored ← if restore then restoreArtifact? file art exe text else pure (some art)
+        | return none
       unless (← savedTrace.replayCachedIfUpToDate inputHash) do
-        removeFileIfExists file
         writeFetchTrace traceFile inputHash (toJson art.descr) hit.log (remote? := hit.remote?)
-      if restore then
-        some <$> restoreArtifact file art exe text
-      else
-        return some art
+      return some restored
     let art ← id do
       if (← pkg.isArtifactCacheWritable) then
         let restore := restore || (← pkg.restoreAllArtifacts)
@@ -2249,9 +2284,9 @@ Restores `file`, a native artifact of service mode, under `inputHash`, the plain
 trace up to date with that key names, else from the local mapping, or else from the shared remote cache, with that
 route's checks. A build outside service mode writes no service record of its own, so a trace or an entry with one under
 that key is an output of service mode: Lake skips such a trace, and after such an entry reads the shared remote cache
-alone (`localRead := false`). A trace that is not up to date, or has a service record, is written again, with the
-shared-cache mark (`BuildMetadata.fromRemoteCache`) when the mapping came from the shared remote cache. Returns the
-artifact and whether its mapping came from the shared remote cache.
+alone (`localRead := false`). After a successful restore, Lake replays an up-to-date plain trace or writes a new
+trace. A fresh shared mapping always gets the shared-cache mark (`BuildMetadata.fromRemoteCache`) on a new trace.
+Returns the artifact and whether this build read its mapping from the shared remote cache.
 -/
 public def restorePlainNative?
   (pkg : Package) (inputHash : Hash) (savedTrace : SavedTrace) (file traceFile : FilePath)
@@ -2265,11 +2300,14 @@ public def restorePlainNative?
   let some hit ← if hit.remote?.isNone then pure (some hit) else
       getArtifactsUsingCache? (α := XArtifact false) inputHash pkg target none (localRead := false)
     | return none
-  let replayed ← if savedTrace.remote?.isNone then savedTrace.replayCachedIfUpToDate inputHash else pure false
-  unless replayed do
-    removeFileIfExists file
-    writeFetchTrace traceFile inputHash (toJson hit.arts.descr) hit.log (fromRemoteCache := hit.fromRemoteCache)
-  return some (← restoreArtifact file hit.arts, hit.fromRemoteCache)
+  let sameInput := savedTrace.remote?.isNone && savedTrace.hasInputHash inputHash
+  unless sameInput do removeFileIfExists file
+  let some art ← restoreArtifact? file hit.arts | return none
+  if sameInput && !hit.fromRemoteCache then
+    discard <| savedTrace.replayCachedIfUpToDate inputHash
+  else
+    writeFetchTrace traceFile inputHash (toJson art.descr) hit.log (fromRemoteCache := hit.fromRemoteCache)
+  return some (art, hit.fromRemoteCache)
 
 /--
 **For internal use only.**
@@ -2287,10 +2325,11 @@ public def restoreServiceArtifact?
       getArtifacts? inputHash savedTrace pkg target none (remoteRead := false)
     | return none
   let some record := hit.remote? | return none
+  unless savedTrace.hasInputHash inputHash do removeFileIfExists file
+  let some art ← restoreArtifact? file hit.arts (record.executable recordExt) | return none
   unless (← savedTrace.replayCachedIfUpToDate inputHash) do
-    removeFileIfExists file
-    writeFetchTrace traceFile inputHash (toJson hit.arts.descr) hit.log (remote? := record)
-  return some (← restoreArtifact file hit.arts (record.executable recordExt), record)
+    writeFetchTrace traceFile inputHash (toJson art.descr) hit.log (remote? := record)
+  return some (art, record)
 
 /--
 **For internal use only.**
@@ -2298,18 +2337,17 @@ Saves `file`, the output `out` of a service action whose record is `record`, to 
 `buildArtifactUnlessUpToDate` saves a build's artifact, with the build's `log` and `record` in its cache entry, taking
 the file as `pin` says (`Cache.saveArtifactIfMatches`). The artifact keeps the path `file`. Its bytes must have
 `expected?`, the hash that Lake took of them when it checked them against `out`'s digest, or without one, that digest.
-Without a writable Lake cache, a file with no `expected?` is checked and hashed. Returns the artifact, or what the file
-held instead.
+Without a writable Lake cache, the digest is checked on the file itself before recording its hash.
 -/
 public def saveServiceArtifact?
   (pkg : Package) (inputHash : Hash) (file : FilePath) (ext : String) (out : RemoteExec.RecordOutput)
   (record : RemoteExec.Record) (log : Log) (pin : SavePin) (expected? : Option Hash := none)
 : JobM (Except String Artifact) := do
   unless (← pkg.isArtifactCacheWritable) do
-    if expected?.isSome then return .ok (← computeArtifact file ext)
-    let some (_, hash) ← serviceOutputBytes? file out
+    let (some (_, hash), obj?) ← withFileObj file (serviceOutputBytes? file out)
       | return .error "but its bytes do not have the build service's digest"
-    return .ok (← computeArtifactOfHash file hash ext)
+    if expected?.any (hash != ·) then return .error s!"got {hash}"
+    return .ok (← computeArtifactOfHash file hash ext obj?)
   let cache ← getLakeCache
   let digest? := if expected?.isSome then none else some out
   match ← cache.saveArtifactIfMatches file expected? ext (exe := out.executable) (useLocalFile := true) (pin := pin)
@@ -2341,7 +2379,8 @@ public def replayServiceArtifact
   unless (← pkg.isArtifactCacheWritable) do
     return some (← computeArtifact file ext, record?)
   if let some (art : XArtifact exe) ← getArtifactsUsingTrace? inputHash savedTrace pkg then
-    return some (← restoreArtifact file art exe, record?)
+    if let some restored ← restoreArtifact? file art exe then
+      return some (restored, record?)
   let some descr := savedTrace.artifactDescr? | return none
   let some art ← recacheArtifact? (some target) file descr.hash ext (exe := exe) (useLocalFile := true) (pin := .link)
     | return none
@@ -2367,6 +2406,14 @@ If `text := true`, `file` is handled as a text file rather than a binary file.
 
 /-! ## Common Builds -/
 
+def noteStagedFile (path : FilePath) : JobM Unit := do
+  if (← getLakeEnv).remoteExec?.isSome then
+    let mode := (← Lean.ModuleUsage.fileMode path).getD 0
+    let executable := (mode &&& 0x49) != 0
+    modifyTrace fun t =>
+      let trace := t.mix (BuildTrace.ofHash (Hash.ofHashable executable) "executable")
+      {trace with stagedInput? := some (.file path executable)}
+
 /--
 A build job for a binary file that is expected to already exist (e.g., a data blob).
 
@@ -2374,6 +2421,7 @@ Any byte difference in a binary file will trigger a rebuild of its dependents.
 -/
 public def inputBinFile (path : FilePath) : SpawnM (Job FilePath) := Job.async do
   setTrace (← computeTrace path)
+  noteStagedFile path
   return path
 
 /--
@@ -2383,6 +2431,7 @@ Text file traces have normalized line endings to avoid unnecessary rebuilds acro
 -/
 public def inputTextFile (path : FilePath) : SpawnM (Job FilePath) := Job.async do
   setTrace (← computeTrace (TextFilePath.mk path))
+  noteStagedFile path
   return path
 
 /--
@@ -2421,7 +2470,14 @@ public def inputDir
     let files ← ps.mapM (inputFile · text)
     let root := path.toString.push System.FilePath.pathSeparator
     let names := ps.map fun p => (p.toString.dropPrefix root).toString
+    let stage := (← getLakeEnv).remoteExec?.isSome
     (Job.collectArray files (traceCaption := path.toString)).mapM (sync := true) fun ps => do
+      if stage then
+        modifyTrace fun t =>
+          let inputs := t.stagedInputs.filterMap fun
+            | .file path mode => some (path, mode)
+            | .directory .. => none
+          {t with stagedInput? := some (.directory path inputs)}
       addPureTrace names "files"
       return ps
 
@@ -2635,7 +2691,7 @@ transitive `deps`).
   let libs ← if linkDeps then mkLinkOrder libs else pure #[]
   return mkLinkObjArgs objs libs
 
-@[inline] def mkLeanLinkArgs
+@[inline] public def mkLeanLinkArgs
   (objs : Array FilePath) (libs : Array Dynlib) (args : Array String)
   (linkDeps := Platform.isWindows) (sharedLean := true)
 : JobM (Array String) := do
@@ -2712,9 +2768,9 @@ public def buildSharedLib
 
 /--
 **For internal use only.**
-Mixes the trace of a shared library that `buildLeanSharedLibSync` links into the current job's trace, but for the
-identity of the linker (`Internal.addLeanSharedLibLinkerTrace`), which `buildLeanSharedLibSync` adds: the build
-service links with its own (`RemoteSession.mixNativeTools`).
+Mixes the trace of a shared library that `buildLeanSharedLibSync` links into the current job's trace.
+The local linker contributes its identity separately (`Internal.addLeanSharedLibLinkerTrace`).
+A service link uses the worker image and its configured tools.
 -/
 public def Internal.addLeanSharedLibTrace : JobM PUnit := do
   addLeanTrace
@@ -2780,6 +2836,7 @@ public def buildLeanSharedLibSync
   (args : Array String := #[]) (plugin := false)
   (linkDeps := Platform.isWindows)
   (macosxDeploymentTarget? : Option String := none)
+  (prepare : JobM Unit := pure ())
 : JobM Dynlib := do
   Internal.addLeanSharedLibTrace
   let tools ← Internal.addLeanSharedLibLinkerTrace args linkDeps
@@ -2787,6 +2844,7 @@ public def buildLeanSharedLibSync
   -- and thus need to restored from the cache with that name
   let art ← buildArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true)
       (reuse := ← Internal.nativeReuse tools) do
+    prepare
     Internal.linkLeanSharedLib libFile linkObjs linkLibs args linkDeps macosxDeploymentTarget?
   return {name := libName, path := art.path, deps := linkLibs, plugin}
 
@@ -2835,6 +2893,7 @@ public def buildLeanExeSync
   (exeFile : FilePath) (linkObjs : Array FilePath) (linkLibs : Array Dynlib)
   (args : Array String := #[]) (sharedLean : Bool := false)
   (macosxDeploymentTarget? : Option String := none)
+  (prepare : JobM Unit := pure ())
 : JobM FilePath := do
   addLeanTrace
   addNativeLinkTrace
@@ -2850,6 +2909,7 @@ public def buildLeanExeSync
     addPureTrace ver "MACOSX_DEPLOYMENT_TARGET"
   let art ← buildArtifactUnlessUpToDate exeFile (ext := FilePath.exeExtension) (exe := true) (restore := true)
       (reuse := ← Internal.nativeReuse tools) do
+    prepare
     compileExe exeFile linkArgs (← getLeanCc) macosxDeploymentTarget?
   return art.path
 

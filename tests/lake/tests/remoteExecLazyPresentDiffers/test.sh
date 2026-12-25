@@ -7,35 +7,32 @@ source ../remoteExec/lazy.sh
 # output file of the module is in the build directory with other bytes than its service record gives (README, "Outputs
 # the service holds"), and neither the messages that a build prints nor its exit, with the service down or when an
 # output file there cannot be read or hashed or its `.hash` is stale or read-only. Each row makes one state, runs the
-# same `lake` commands on a copy of it with the setting on and on another copy with the setting off, and compares what
-# they leave or print. A compile on this machine gives other bytes than the service's through `skew_toolchain`.
+# same `lake` commands on copies of it with the setting on and off, then compares their results.
+# The keyed skew variable makes the ordinary and worker builds produce different bytes.
 export LAKE_REMOTE_EXEC_LAZY=1
 
-# skew_toolchain: the tested Lake beside a `lean` that, while the file $SKEW_ON exists, compiles T/B.lean with one more
-# definition, gives the source back its bytes and modification time, and appends its path to $SKEW_LOG. The fake service
-# compiles with the sysroot's own `lean`.
-skew_toolchain() {
-  with_toolchain skew
-  rm "$W/skew/bin/lean"
-  cat > "$W/skew/bin/lean" <<'SH'
-#!/usr/bin/env bash
-skew=
-if [ -e "$SKEW_ON" ]; then
-  for a in "$@"; do case $a in */T/B.lean | T/B.lean) skew=$a ;; esac; done
-fi
-if [ -z "$skew" ]; then exec "$REAL_LEAN" "$@"; fi
-cp -p -- "$skew" "$skew.orig"
-printf '\ndef localSkew : Nat := 7\n' >> "$skew"
-st=0
-"$REAL_LEAN" "$@" || st=$?
-mv -f -- "$skew.orig" "$skew"
-echo "$skew" >> "$SKEW_LOG"
-exit "$st"
-SH
-  chmod +x "$W/skew/bin/lean"
-  export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean" SKEW_ON="$W/skew-on" SKEW_LOG="$W/skew.log"
+export LAKE_LEAN_ENV=LAKE_TEST_SKEW LAKE_TEST_SKEW=local FAKE_ACTION_ENV=LAKE_TEST_SKEW=service
+eval "chain_$(declare -f make_chain)"
+make_chain() {
+  chain_make_chain "$1"
+  cat > "$1/T/B.lean" <<'LEAN'
+import T.A
+import Lean
+/-! An importer with a distinguishable ordinary and worker compile. -/
+def b : Nat := a + 1
+#eval s!"B-eval-marker a={a}"
+open Lean Elab Command in
+elab "skew_def" : command => do
+  let side ← IO.getEnv "LAKE_TEST_SKEW"
+  match side with
+  | some "local" =>
+    logInfo "SKEW-SIDE: local"
+    elabCommand (← `(def localSkew : Nat := 7))
+  | some "service" => logInfo "SKEW-SIDE: service"
+  | _ => throwError "expected a keyed fixture compiler environment"
+skew_def
+LEAN
 }
-skew_toolchain
 
 # file_digest FILE: the SHA-256 and size of FILE, as a service record gives them, or `missing`
 file_digest() {
@@ -136,15 +133,20 @@ held_seed() {
   new_chain "$1"
   if [ -n "${3:-}" ]; then LAKE_REMOTE_EXEC_LAZY=0 remote_build "$1-seed-first" "$W/$1" "$3"; fi
   remote_build "$1-seed" "$W/$1" T.B
+  match_text 'SKEW-SIDE: service' "$W/$1-seed.out"
+  test_cmd "$PYTHON" -c 'import json, sys
+with open(sys.argv[1]) as log:
+    rows = [json.loads(line) for line in log]
+requests = [row["params"] for row in rows if row.get("method") == "run" and row["params"]["target"] == "T.B"]
+assert len(requests) == 1 and requests[0]["env"].get("LAKE_TEST_SKEW") == "local", requests' "$W/$1-seed.requests"
   test_exp ! -e "$W/$1/$2"
 }
 
 # local_skew NAME: T.B of the chain $W/NAME-local, compiled on this machine with other bytes than the service's
 local_skew() {
   make_chain "$W/$1-local"
-  touch "$SKEW_ON"
   LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR="$W/$1-local-cache" build_at "$1-local" "$W/$1-local" T.B
-  rm "$SKEW_ON"
+  match_text 'SKEW-SIDE: local' "$W/$1-local.out"
 }
 
 # record_bytes TREE: each output file of T.B in the build directory has the bytes of the service record that T.B's trace
@@ -171,8 +173,8 @@ olean_state() {
   local tree=$W/$1 record
   held_seed "$1" "${3:-$OUT/B.olean}" "${4:-}"
   record=$(remote_digest "$tree" T.B olean)
-  # A seed can hold T.B's `.olean` as a read-only link to its Lake cache entry, which keeps its bytes; the state writes a
-  # file of its own.
+  # With the usage cutoff the seed fetches T.B's `.olean` as a read-only link to its Lake cache entry, which keeps its
+  # bytes.
   rm -f "$tree/$OUT/B.olean" "$tree/$OUT/B.olean.hash"
   if [ "$2" = other ]; then
     local_skew "$1"
@@ -190,10 +192,10 @@ present_olean() {
   match_pat '^[0-9a-f]{16} ' "$W/$1-on.facts"
 }
 
-# Row olean-other-cache: olean-other with the artifact cache on and LAKE_RESTORE_ARTIFACTS=false, the seed holding T.B's
-# `.c`; then `lake build T.C`
+# Row olean-other-cache: olean-other on the usage cutoff's cache-first path (the cutoff on, the artifact cache on,
+# LAKE_RESTORE_ARTIFACTS=false), where the seed fetches T.B's `.olean` and holds its `.c`; then `lake build T.C`
 present_olean_cache() {
-  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=false
+  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=false
   olean_state "$1" other .lake/build/ir/T/B.c
   on_off "$1" present_facts 'build T.C'
   match_pat '^[0-9a-f]{16} ' "$W/$1-on.facts"
@@ -208,13 +210,14 @@ held_steps() {
   on_off "$name" held_facts "$@"
 }
 
-# A present `.c` (rows c-*): the held chain built with an artifact cache that the build directory does not mirror
-# (LAKE_RESTORE_ARTIFACTS=false), so that a build takes T.B from the cache's mapping without reading T.B's files in the
-# build directory; T.B's `.c` there with the bytes of the local compile (c-other) or of the record (c-record); then
-# `lake build +T.B:c.o.export`, whose C compile takes that file.
+# A present `.c` (rows c-*): the held chain built with the usage cutoff and an artifact cache that the build directory does
+# not mirror (LAKE_RESTORE_ARTIFACTS=false), so that a build takes T.B from the cache's mapping without reading T.B's
+# files in the build directory; T.B's `.c` there with the bytes of the local compile (c-other) or of the record
+# (c-record); then `lake build +T.B:c.o.export`, whose C compile takes that file. The usage cutoff fetches T.B's
+# `.olean`; its `.c` stays held.
 present_c() {
   local name=$1 tree=$W/$1 record
-  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=false
+  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=false
   held_seed "$name" .lake/build/ir/T/B.c
   record=$(remote_digest "$tree" T.B c)
   mkdir -p "$tree/.lake/build/ir/T"
@@ -229,17 +232,15 @@ present_c() {
   match_pat '^[0-9a-f]{16} ' "$W/$name-on.facts"
 }
 
-# outage: the held chain; with the service down and LAKE_REMOTE_EXEC_FALLBACK=local, `lake build T.C` compiles T.B on this
-# machine with other bytes than its record, which the build refuses. T.B then keeps no output file with other bytes than
-# a service record that its trace names, and from that state the setting changes nothing.
+# With the worker down, the dependent must fail before publishing bytes that
+# differ from the saved service record. Compare eager and lazy recovery.
 outage() {
   local tree=$W/outage
   held_seed outage "$OUT/B.olean"
-  rm -f "$SKEW_LOG"
-  touch "$SKEW_ON" "$W/outage.down"
-  FAKE_DOWN_FILE="$W/outage.down" LAKE_REMOTE_EXEC_FALLBACK=local remote_build outage-build "$tree" T.C || true
-  rm "$SKEW_ON" "$W/outage.down"
-  match_text T/B.lean "$SKEW_LOG"
+  touch "$W/outage.down"
+  FAKE_DOWN_FILE="$W/outage.down" LAKE_REMOTE_EXEC_FALLBACK=fail \
+    test_cmd_fails remote_build outage-build "$tree" T.C
+  rm "$W/outage.down"
   test_cmd record_bytes "$tree"
   on_off outage present_facts 'build T.B' 'build T.C'
 }
@@ -258,9 +259,8 @@ for line in text.splitlines():
 # Rows down-local and down-fail: from olean_state with a local compile's bytes and T.A built first with the setting
 # off, so that T.B alone has held outputs, among them its `.ilean`, which no Lake cache entry holds (the artifact cache
 # is off); from copies of that state, `lake build T.C` with the service down and LAKE_REMOTE_EXEC_FALLBACK=FALLBACK,
-# with the setting on and with it off. The exit and the messages printed, T.B's saved log among them, are the same, and
-# T.B's message prints MARKERS times: once, from its compile here, under `local`, and never under `fail`, whose error
-# ends T.B's job before any replay.
+# The exit and diagnostics must agree across modes. Both must suppress B's
+# replayed messages because its build could not use the old outputs.
 present_down() {
   local name=$1 fallback=$2 markers=$3 setting lazy status failures=0
   olean_state "$name" other "$OUT/B.olean" T.A
@@ -277,6 +277,11 @@ present_down() {
     LAKE_REMOTE_EXEC_LAZY=$lazy LAKE_REMOTE_EXEC_FALLBACK=$fallback FAKE_DOWN_FILE="$W/$name-$setting.down" \
       LAKE_CACHE_DIR="$W/$name-$setting-cache" service_at "$name-$setting" "$W/$name-$setting" build T.C || status=$?
     messages "$name-$setting" "$W/$name-$setting" "$status" > "$W/$name-$setting.messages"
+    test_exp "$status" != 0
+    if [ "$fallback" = local ]; then
+      match_text 'must be wait or fail' <(cat "$W/$name-$setting.stdout" "$W/$name-$setting.stderr")
+      test_exp ! -e "$W/$name-$setting.requests"
+    fi
   done
   test_cmd diff -u "$W/$name-on.messages" "$W/$name-off.messages" || failures=$((failures + 1))
   test_exp "$(grep -c B-eval-marker "$W/$name-on.messages" || true)" = "$markers" || failures=$((failures + 1))
@@ -378,7 +383,6 @@ present_damaged() {
 failed=()
 row() {
   echo "### row $1"
-  rm -f "$SKEW_ON"
   ("${@:2}") &
   if wait "$!"; then echo "row $1: pass"; else echo "row $1: FAIL"; failed+=("$1"); fi
 }
@@ -386,7 +390,7 @@ row() {
 row olean-record present_olean olean-record record
 row olean-other present_olean olean-other other
 row olean-other-cache present_olean_cache olean-other-cache
-row down-local present_down down-local local 1
+row down-local present_down down-local local 0
 row down-fail present_down down-fail fail 0
 row unhashable-record present_damaged unhashable-record 1 'permission denied (error code: 13)'
 row dir-record present_damaged dir-record 1 'inappropriate type (error code: 21, illegal operation on a directory)'

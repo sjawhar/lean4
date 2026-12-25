@@ -5,11 +5,8 @@ source ../remoteExec/usage-cutoff.sh
 source ../remoteExec/usage-keep.sh
 source ../remoteCache/lib.sh
 
-# The service compiles T.B; then, outside service mode, an edit of T.A that T.B does not use keeps T.B from the usage
-# store, where the service compile left its entry (C4), with the `.olean` the service gave it. The keep publishes the
-# kept outputs under T.B's new input hash as a compile does (task 1.14): a Lake cache mapping and a line in the remote
-# cache's queue, each with the keep's control generation (`usageKeep`), which a build of another generation takes as
-# stale.
+# An ordinary writer can keep a service compile after an unused edit.
+# Both published mappings carry the generation that authorized the keep.
 export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 export LAKE_CACHE_DIR="$W/alias-cache"
 tree="$W/alias"
@@ -19,24 +16,59 @@ test_cmd_eq $'executed T.A\nexecuted T.B' remote_results service
 stem="$tree/$OUT/B"
 compiled=$(dep_hash "$stem.trace")
 cp "$stem.olean" "$W/original.olean"
+generation=3
+store=$(usage_store)
+mkdir -p "$store/ctl"
+printf '{"at":null,"commit":null,"enabled":true,"generation":%s,"reason":"test","toolchain":null}\n' "$generation" > "$store/ctl/cutoff"
 unused_edit "$tree"
 export LAKE_REMOTE_CACHE=ok LAKE_REMOTE_CACHE_QUEUE=true LAKE_REMOTE_CACHE_CLAIMS=false
 build_at writer "$tree" -v T.B
 match_text 'Replayed T.B' "$W/writer.out"
 test_cmd usage_kept "$(decisions writer)" T.B
+test_cmd_eq "$generation" usage_decision "$(decisions writer)" T.B generation
 test_cmd usage_trace_kept "$stem.trace"
 new=$(dep_hash "$stem.trace")
 test_exp "$new" != "$compiled"
 test_cmd cmp "$W/original.olean" "$stem.olean"
-kept_mapping "$LAKE_CACHE_DIR" "$tree" T.B
-"$PYTHON" - "$LAKE_CACHE_DIR/push.jsonl" "$new" "$stem.trace" <<'PY'
+test_cmd kept_mapping "$LAKE_CACHE_DIR" "$tree" T.B
+"$PYTHON" - "$LAKE_CACHE_DIR" "$stem.trace" "$compiled" "$new" "$generation" <<'PY'
 import json, sys
 from pathlib import Path
 
-path, new, trace = sys.argv[1:]
-keep = json.loads(Path(trace).read_text())['usageKeep']
-rows = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
-assert [r for r in rows if r['target'] == 'T.A' and 'usageKeep' not in r], ('the control: T.A, compiled here', rows)
-kept = [r for r in rows if r['target'] == 'T.B' and r['inputHash'] == new]
-assert len(kept) == 1 and kept[0].get('usageKeep') == keep, (kept, keep)
+cache, trace = map(Path, sys.argv[1:3])
+compiled, new = sys.argv[3:5]
+generation = int(sys.argv[5])
+trace = json.loads(trace.read_text())
+keep = trace['usageKeep']
+assert keep['generation'] == generation and trace['depHash'] == new, trace
+mapping = json.loads((cache / 'outputs' / 'cutoff' / f'{new}.json').read_text())
+original = json.loads((cache / 'outputs' / 'cutoff' / f'{compiled}.json').read_text())
+assert original.get('remote') and not original.get('usageKeep'), original
+rows = [json.loads(line) for line in (cache / 'push.jsonl').read_text().splitlines() if line.strip()]
+assert any(r['target'] == 'T.A' and 'usageKeep' not in r for r in rows), rows
+kept, = [r for r in rows if r['target'] == 'T.B' and r['inputHash'] == new]
+assert kept['srcHash'] and kept['usageKeep'] == keep and kept['data']['o'] == mapping['data']['o'], kept
 PY
+
+# The same input restores directly under the current generation. A new
+# generation with keeps disabled requires an actual compile.
+for label in current-generation stale-generation; do
+  reader="$W/$label"
+  make_chain "$reader"
+  unused_edit "$reader"
+  if [ "$label" = stale-generation ]; then
+    printf '{"at":null,"commit":null,"enabled":false,"generation":%s,"reason":"test","toolchain":null}\n' \
+      "$((generation + 1))" > "$store/ctl/cutoff"
+  fi
+  LAKE_REMOTE_CACHE= LAKE_REMOTE_CACHE_QUEUE=false build_at "$label" "$reader" -v T.B
+  test_cmd cmp "$W/original.olean" "$reader/$OUT/B.olean"
+  if [ "$label" = current-generation ]; then
+    test_cmd usage_undecided "$(decisions "$label")" T.B
+    test_cmd usage_trace_kept "$reader/$OUT/B.trace"
+    test_cmd_eq "$new" dep_hash "$reader/$OUT/B.trace"
+  else
+    match_text 'Built T.B' "$W/$label.out"
+    test_cmd usage_compiled "$(decisions "$label")" T.B cutoff-disabled
+    no_match_text '"usageKeep"' "$reader/$OUT/B.trace"
+  fi
+done

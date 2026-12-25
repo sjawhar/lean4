@@ -37,23 +37,14 @@ module compile that waits for a slot. When Lake's other jobs run at `Task.Priori
 compiles at their own priority (as with the module-times record), this is the order in which the
 task pool would have started them.
 
-In service mode, a module's job waits for a slot to hash its outputs or to copy them into the cache
-holding no worker of the task pool (`Lake.JobK`, `MonadWaitTask.waitHolding`): once the job has its
-slot, the code that holds the slot runs on a thread of its own, and the job's code after it as a
-task of the pool. No slot waits for a worker: a slot that went to code waiting for one would not
-come back once every worker waits for a slot (below). Every other wait blocks its thread
-(`takeBuildSlot`).
-Once the build reads the shared remote cache or sends a request to the build service
-(`Lake.lendingWorkers`), neither such a wait nor a job whose command holds a slot keeps a worker of
-the task pool from other jobs: the wait and the command (`Lake.outputLending`) each lend their
-worker. So while every slot is busy and jobs wait for one, the pool still starts the jobs that become
-ready (the reads of a module whose imports are done, a job on the critical path), and such a job asks
-for a slot at its own priority. The slots bound the commands; the pool's workers bound Lake's own
-work in jobs (trace checks, hashing, usage decisions), which runs beside the commands. Two waits
-keep their worker: a blocking slot wait beyond `maxLentSlotWaits`, and the hashing of a downloaded
-artifact, which holds a slot without a command. A build that does neither lends no worker for slots:
-its commands run on the calling thread and its blocking slot waits keep their worker, so the pool's
-workers bound its commands and Lake's own work together.
+In service mode, the job that hashes or saves module outputs acquires its slot without holding a
+pool worker. Its slot's work runs on a dedicated thread so that a slot cannot sit idle waiting for
+a worker when every worker is waiting for a slot (`MonadWaitTask.waitHolding`).
+
+Requests to the shared remote cache or build service enable `Lake.lendingWorkers`. A job whose
+command holds a slot lends its pool worker while waiting for the command. Slot waits themselves
+lend workers up to `maxLentSlotWaits`. The same slot bound applies while the pool starts other
+ready jobs, including trace checks and reuse decisions.
 -/
 
 namespace Lake

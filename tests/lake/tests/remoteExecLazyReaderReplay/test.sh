@@ -112,7 +112,7 @@ ri_one() (
   if [ -n "$outage" ]; then
     down="$W/$name.down"
     touch "$down"
-    FAKE_DOWN_FILE=$down LAKE_REMOTE_EXEC_FALLBACK=local reader "$name-read" "$tree" "$rd" || status=$?
+    FAKE_DOWN_FILE=$down LAKE_REMOTE_EXEC_FALLBACK=fail reader "$name-read" "$tree" "$rd" || status=$?
     rm -f "$down"
   else
     reader "$name-read" "$tree" "$rd" || status=$?
@@ -206,8 +206,7 @@ up_row() {
   reader_message "$pre-l1-read" "$W/$pre-l1" T.B olean
 }
 
-# outage_one LAZY READER: a tree built with the setting LAZY, the service down, LAKE_REMOTE_EXEC_FALLBACK=local, READER;
-# its exit and the files under .lake/build/lib before and after in files
+# Compare each reader's exit and library files while the worker is unavailable.
 outage_one() (
   local lazy=$1 rd=$2 name tree status=0
   name=outage-local-$2-l$1
@@ -217,7 +216,7 @@ outage_one() (
   remote_build "$name" "$tree" T.C
   lib_state "$tree" > "$W/$name.lib-before"
   touch "$W/$name.down"
-  FAKE_DOWN_FILE="$W/$name.down" LAKE_REMOTE_EXEC_FALLBACK=local reader "$name-read" "$tree" "$rd" || status=$?
+  FAKE_DOWN_FILE="$W/$name.down" LAKE_REMOTE_EXEC_FALLBACK=fail reader "$name-read" "$tree" "$rd" || status=$?
   rm -f "$W/$name.down"
   echo "$status" > "$W/$name-read.status"
   lib_state "$tree" > "$W/$name.lib-after"
@@ -305,6 +304,7 @@ if want rc-env || want rc-pack || want rc-upload || want rc-shake; then
   else
     source ../remoteCache/lib.sh
     source "$HERE/../remoteExec/restore.sh"
+    export LAKE_USAGE_CUTOFF=0
     new_chain rc-push
     push_build rc-push "$W/rc-push" T.C
     for rd in env pack upload shake; do

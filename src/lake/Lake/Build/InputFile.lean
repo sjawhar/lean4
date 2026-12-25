@@ -36,19 +36,20 @@ configured path, absolute or computed, is still hashed and builds the dependents
 spelling of the same file builds again once, and directory separators are kept as written, so a trace need not match
 across platforms.
 -/
-def inputPathKey (path : FilePath) : Array String :=
-  #[path.toString]
+def addInputPathTrace (path : FilePath) : JobM PUnit := do
+  modifyTrace fun trace => {trace with stagedInput? := trace.inputs.back?.bind (·.stagedInput?)}
+  addPureTrace #[path.toString] "path"
 
 /-! ## Input File -/
 
-/-- The job of the input file, whose trace holds its configured path (`inputPathKey`) as well as its bytes. Its caption
+/-- The job of the input file, whose trace holds its configured path as well as its bytes. Its caption
 is the file's path, as a stock input file's (`inputFile`), so a dependent's trace names the file. -/
 def InputFile.recFetch (t : InputFile) : FetchM (Job FilePath) :=
   withRegisterJob s!"{t.name}" do
-  (← inputFile t.path t.text).mapM (sync := true) fun p => do
-    addPureTrace (inputPathKey t.config.path) "path"
-    setTraceCaption p.toString
-    return p
+  (← inputFile t.path t.text).mapM (sync := true) fun file => do
+    addInputPathTrace t.config.path
+    setTraceCaption file.toString
+    return file
 
 /-- The facet configuration for the builtin `ExternLib.staticFacet`. -/
 public def InputFile.defaultFacetConfig : KFacetConfig InputFile.facetKind defaultFacet :=
@@ -64,15 +65,15 @@ public def InputFile.initFacetConfigs : DNameMap (KFacetConfig InputFile.facetKi
 
 /-! ## Input Directory -/
 
-/-- The job of the input directory, whose trace holds its configured path (`inputPathKey`) as well as its files and
+/-- The job of the input directory, whose trace holds its configured path as well as its files and
 their paths below it (`inputDir`), which determine the paths it returns. Its caption is the directory's path, as a
 stock input directory's (`inputDir`). -/
 def InputDir.recFetch (t : InputDir) : FetchM (Job (Array FilePath)) :=
   withRegisterJob s!"{t.name}" do
-  (← inputDir t.path t.text t.filter).mapM (sync := true) fun ps => do
-    addPureTrace (inputPathKey t.config.path) "path"
+  (← inputDir t.path t.text t.filter).mapM (sync := true) fun files => do
+    addInputPathTrace t.config.path
     setTraceCaption t.path.toString
-    return ps
+    return files
 
 /-- The facet configuration for the builtin `ExternLib.staticFacet`. -/
 public def InputDir.defaultFacetConfig : KFacetConfig InputDir.facetKind defaultFacet :=

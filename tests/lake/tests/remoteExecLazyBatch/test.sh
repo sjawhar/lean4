@@ -29,8 +29,7 @@ reader_args() {
   esac
 }
 
-# Each import's import files are present with the bytes of the service's record (in the fake's action cache, apart
-# from Lake's trace) and of KIND's seed, with the seed's Lake hash, and nothing else is.
+# Check that each imported file came from the worker and matches the eager reference.
 assert_fetched() {
   local tree=$1 kind=$2 mod ext specs=()
   shift 2
@@ -42,12 +41,14 @@ assert_fetched() {
   held_only "$tree" T.Root
 }
 
-# The client's limits come from build-remote's config.json: K = casConcurrency / 4, and request bytes in flight.
-mkdir -p "$W/limits" "$W/limits-k1" "$W/limits-zero"
-printf '{"casConcurrency": 256, "requestMiBInFlight": 256}\n' > "$W/limits/config.json"
-printf '{"casConcurrency": 4}\n' > "$W/limits-k1/config.json"
-printf '{"casConcurrency": 0}\n' > "$W/limits-zero/config.json"
-export BUILD_REMOTE_CONFIG_DIR="$W/limits" LAKE_REMOTE_EXEC_LAZY=1
+transfer_specs() {
+  local mod ext
+  for mod; do
+    for ext in "${exts[@]}"; do printf '%s:%s\n' "$mod" "$ext"; done
+  done
+}
+
+export LAKE_REMOTE_EXEC_LAZY=1
 for kind in plain module; do
   exts=(olean)
   if [ "$kind" = module ]; then exts=(olean olean.server olean.private ir.sig ir); fi
@@ -57,7 +58,9 @@ for kind in plain module; do
   make_closure "$W/$kind-held" "$kind"
   export LAKE_CACHE_DIR="$W/$kind-held-cache"
   remote_build "$kind-held" "$W/$kind-held" T.Root:elabArts
-  test_cmd_eq '' requests "$kind-held" materialize
+  assert_held "$kind-held" "$W/$kind-held" "${closure[@]}" T.Root
+  mapfile -t specs < <(transfer_specs "${closure[@]}")
+  limit=$(((${#specs[@]} + 31) / 32))
   for reader in env setup lean; do
     label="$kind-$reader"
     read -r -a args <<< "$(reader_args "$reader")"
@@ -69,23 +72,81 @@ for kind in plain module; do
     match_command "$label-eager" "$W/$kind-seed" "$label" "$W/$label"
     if [ "$reader" != setup ]; then match_text 'c1 + c2 + c3 + c4 : Nat' "$W/$label.stdout"; fi
     test_cmd_eq '' requests "$label" run
+    lazy_check transfers "$W/$label.requests" "$W/$label" "$limit" 1 - "${specs[@]}"
     assert_fetched "$W/$label" "$kind" "${exts[@]}"
   done
 done
 
-# With casConcurrency 4, K = 1: the 60 files of the module-system closure go in one request.
-cp -r "$W/module-held" "$W/module-k1"
-export LAKE_CACHE_DIR="$W/module-k1-cache"
-BUILD_REMOTE_CONFIG_DIR="$W/limits-k1" service_at module-k1 "$W/module-k1" env lean T/Root.lean
-match_command module-env-eager "$W/module-seed" module-k1 "$W/module-k1"
-assert_fetched "$W/module-k1" module olean olean.server olean.private ir.sig ir
+# Two disjoint 30-file closures exercise the native one-request-at-a-time arm.
+exts=(olean olean.server olean.private ir.sig ir)
+cp -a "$W/module-held" "$W/module-k1"
+for half in 1 2; do
+  if [ "$half" = 1 ]; then pair=(1 2); else pair=(3 4); fi
+  modules=()
+  for grade in A B C; do
+    for i in "${pair[@]}"; do modules+=("T.$grade$i"); done
+  done
+  mapfile -t specs < <(transfer_specs "${modules[@]}")
+  test_exp "${#specs[@]}" = 30
+  source_name="T/Sub$half.lean"
+  for tree in "$W/module-seed" "$W/module-k1"; do
+    printf 'module\npublic import T.C%s\npublic import T.C%s\n#check c%s + c%s\n' \
+      "${pair[0]}" "${pair[1]}" "${pair[0]}" "${pair[1]}" > "$tree/$source_name"
+  done
+  LAKE_CACHE_DIR="$W/module-seed-cache" LAKE_REMOTE_EXEC_LAZY=0 \
+    service_at "module-k1-$half-eager" "$W/module-seed" env lean "$source_name"
+  LAKE_CACHE_DIR="$W/module-k1-cache" service_at "module-k1-$half" "$W/module-k1" env lean "$source_name"
+  match_command "module-k1-$half-eager" "$W/module-seed" "module-k1-$half" "$W/module-k1"
+  test_cmd_eq '' requests "module-k1-$half" run
+  lazy_check transfers "$W/module-k1-$half.requests" "$W/module-k1" 1 1 - "${specs[@]}"
+done
+assert_fetched "$W/module-k1" module "${exts[@]}"
 
-# The daemon takes casConcurrency 0 as its default of 256, so K = 64 here too, not 1.
-cp -r "$W/module-held" "$W/module-zero"
+# Hold both groups before allowing a reply. This distinguishes overlap from
+# two transfers observed only after they finish.
+cp -a "$W/module-held" "$W/module-zero"
 export LAKE_CACHE_DIR="$W/module-zero-cache"
-BUILD_REMOTE_CONFIG_DIR="$W/limits-zero" service_at module-zero "$W/module-zero" env lean T/Root.lean
+mapfile -t specs < <(transfer_specs "${closure[@]}")
+test_exp "${#specs[@]}" = 60
+two_waiting() {
+  "$PYTHON" - "$W/module-zero.requests" <<'PY'
+import json, sys
+from pathlib import Path
+
+rows = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+waiting = {f['digest'] for r in rows if r.get('method') == 'materialize' for f in r['params']['files']}
+sys.exit(0 if len(waiting) >= 2 and not any(r.get('answer') == 'download' for r in rows) else 1)
+PY
+}
+FAKE_DOWNLOAD_BARRIER="$W/module-zero-gate" service_at module-zero "$W/module-zero" env lean T/Root.lean &
+pid=$!
+trap 'touch "$W/module-zero-gate.release"; wait "$pid" || true' EXIT
+await_marker "$pid" module-zero two_waiting
+touch "$W/module-zero-gate.release"
+wait "$pid"
+trap - EXIT
+test_cmd_eq '' requests module-zero run
 match_command module-env-eager "$W/module-seed" module-zero "$W/module-zero"
-assert_fetched "$W/module-zero" module olean olean.server olean.private ir.sig ir
+lazy_check transfers "$W/module-zero.requests" "$W/module-zero" 2 2 - "${specs[@]}"
+assert_fetched "$W/module-zero" module "${exts[@]}"
+
+# Exercise the counter against an actual zero-transfer reader and a duplicate
+# request/reply pair planted in a copy of the successful receipt.
+service_at module-zero-replay "$W/module-zero" env lean T/Root.lean
+test_cmd_eq '' requests module-zero-replay run materialize
+test_cmd_fails lazy_check transfers "$W/module-zero-replay.requests" "$W/module-zero" 2 1 - "${specs[@]}"
+test_cmd "$PYTHON" - "$W/module-zero.requests" "$W/module-zero-duplicate.requests" <<'PY'
+import json, sys
+from pathlib import Path
+
+source, out = map(Path, sys.argv[1:])
+rows = [json.loads(line) for line in source.read_text().splitlines()]
+start = next(r for r in rows if r.get('method') == 'materialize')
+key = start['params']['files'][0]['digest']
+end, = [r for r in rows if r.get('answer') == 'download' and r['digest'] == key]
+out.write_text(source.read_text() + json.dumps(start) + '\n' + json.dumps(end) + '\n')
+PY
+test_cmd_fails lazy_check transfers "$W/module-zero-duplicate.requests" "$W/module-zero" 2 1 - "${specs[@]}"
 
 # The service lost T.A1's .olean: the reader sends no run, writes no trace, marker or `.nobuild` file, keeps the eleven
 # files that came back and fails with the reader message for T.A1's. After the build it names, it succeeds with no run.
@@ -97,37 +158,9 @@ lazy_check trace-state "$W/lost" > "$W/lost.state"
 lost_status=0
 service_at lost "$W/lost" env lean T/Root.lean || lost_status=$?
 
-# Materialize requests per closure: min(K, ceil(files / M)) with M = 32 files and K = 64 requests,
-# whatever the closure's depth. 12 plain imports have 12 files (1 request); 12 module-system
-# imports have 60 (2 requests). Lake at f4dcc527 sends one request per import, 12 each.
-# The lost row's first reader run sends the batch (12 files, answered NOT_FOUND for T.A1's .olean), then the batch again
-# without T.A1 (11), and no request for T.A1's alone.
-test_cmd "$PYTHON" - "$W" "$lost" <<'PY'
-import json, pathlib, sys
-root, lost = pathlib.Path(sys.argv[1]), sys.argv[2]
-
-def requests(label):
-    rows = [json.loads(line) for line in (root / f'{label}.requests').read_text().splitlines()]
-    return [row['params']['files'] for row in rows if row.get('method') == 'materialize']
-
-want = {}
-for kind, files in (('plain', 12), ('module', 60)):
-    for reader in ('env', 'setup', 'lean'):
-        want[f'{kind}-{reader}'] = (files, min(64, -(-files // 32)))
-want['module-k1'] = (60, min(1, -(-60 // 32)))
-want['module-zero'] = (60, min(64, -(-60 // 32)))
-got = {label: requests(label) for label in want}
-for label, reqs in got.items():
-    print(f'BATCH_COUNT {label} requests={len(reqs)} files={sum(map(len, reqs))}', flush=True)
-lost_reqs = requests('lost')
-print(f'BATCH_COUNT lost requests={len(lost_reqs)} sizes={[len(r) for r in lost_reqs]}', flush=True)
-for label, (files, count) in want.items():
-    reqs = got[label]
-    assert len({f['path'] for r in reqs for f in r}) == sum(map(len, reqs)) == files, (label, reqs)
-    assert len(reqs) == count, ('materialize requests', label, len(reqs), count)
-assert [len(r) for r in lost_reqs] == [12, 11], ('lost materialize requests', lost_reqs)
-assert lost in {f['digest'] for f in lost_reqs[0]} and lost not in {f['digest'] for f in lost_reqs[1]}, lost_reqs
-PY
+exts=(olean)
+mapfile -t specs < <(transfer_specs "${closure[@]}")
+lazy_check transfers "$W/lost.requests" "$W/lost" 1 1 "$lost" "${specs[@]}"
 test_exp "$lost_status" != 0
 test_cmd_eq '' requests lost run
 lazy_check reader-message "$W/lost" T.A1:olean "$W/lost.stdout" "$W/lost.stderr"
