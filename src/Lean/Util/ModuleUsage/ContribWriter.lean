@@ -301,6 +301,15 @@ def constItem (d : OwnData) (n : Name) : Option Digest :=
   let owner := ownerOf (fun c => (d.find? c).isSome) n
   (d.find? owner).map localHash
 
+/-- The view's `allConsts` item (C1 row 13) from its data: each of its kernel constants and compiled names, in
+`Name.quickLt` order, with its `constItem` as both its `semantic` and its `exact` digest; `none` when none has one. The
+toolchain's record of the module (C3 step 4) holds the same item (`Contrib.allConstsItem?`), which the trace writer
+answers from; this computes it again, one `localHash` per constant. -/
+def allConstsItem? (d : OwnData) : Option Digest :=
+  let names := (d.constNames ++ d.extraConstNames).qsort Name.quickLt |>.eraseReps
+  let consts := names.filterMap fun x => (d.constItem x).map fun h => (x, h, h)
+  if consts.isEmpty then none else some (Answer.allConstsItem consts)
+
 /-- The kind bits under which the view lists `n` (`kernelKind`, `extraKind`). -/
 def kinds (d : OwnData) (n : Name) : UInt8 :=
   (if (d.find? n).isSome then kernelKind else 0) ||| (if d.isExtra n then extraKind else 0)
