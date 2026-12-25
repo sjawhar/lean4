@@ -363,9 +363,9 @@ class ModuleRef (μ : Type) where
 
 instance : ModuleRef ModuleHandle := ⟨fun _ h => some h⟩
 
-instance : ModuleRef ModuleIdx := ⟨fun hdr p => hdr.moduleIdxs[p.toNat]?⟩
+instance : ModuleRef ModuleIdx := ⟨fun hdr p => hdr.moduleIdxsRaw[p.toNat]?⟩
 
-instance : ModuleRef Nat := ⟨fun hdr p => hdr.moduleIdxs[p]?⟩
+instance : ModuleRef Nat := ⟨fun hdr p => hdr.moduleIdxsRaw[p]?⟩
 
 /--
 The modules of `modules` for which `importAll` is `true`, in their order; in a non-`module` file, all of them. A read
