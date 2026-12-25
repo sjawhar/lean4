@@ -9,6 +9,8 @@ public import Init.System.IO
 public import Lake.Config.Env
 public import Lake.Config.UsageSetup
 import Lake.Config.UsagePlan
+import Lake.Build.Usage.Store
+import Lake.Build.Usage.Decide
 import Lake.Util.FilePath
 import Lean.Data.Json.Parser
 import Init.Data.Array.QSort
@@ -70,18 +72,60 @@ def writeNamedRecord (dir : FilePath) (j : Json) : IO Unit := do
   let bytes := UsagePlan.recordBytes j
   IO.FS.writeBinFile (dir / UsagePlan.recordFileName bytes) bytes
 
+/-- The contribution record beside a workspace module's files, as the build places it (`Module.qcontribFile`, beside its
+`.olean` in the library directory): from its `.olean`'s path, else from its `.ir.sig`'s. -/
+def recordBeside (arts : ImportArtifacts) : Option FilePath :=
+  match arts.olean?, arts.irSig? with
+  | some o, _ => some (o.withExtension "qcontrib")
+  | none, some s => some ((s.withExtension "").withExtension "qcontrib")
+  | none, none => none
+
+/--
+`setup` with its `importArts` completed as the build completes a compile's (`Module.mkModuleSetup`): each workspace
+entry with the contribution record beside it, then, when every toolchain module the compile loads has trusted files
+under `sysroot` (`Usage.Memo.toolchainModule?`, as `toolchainImportArts` walks them from the toolchain imports of the
+module, `p.mentions`, and of each workspace module, its record's imports), each workspace entry with the origin
+`workspace`, each toolchain module's entry with its files and record relative to the toolchain's library directory and
+the origin `toolchain`, and `importArtsComplete`.
+-/
+def completeImportArts (p : UsagePlan.ModulePlan) (setup : ModuleSetup) (sysroot : FilePath) : IO ModuleSetup := do
+  let mut withContribs : NameMap ImportArtifacts := {}
+  for (n, arts) in setup.importArts do
+    withContribs := withContribs.insert n {arts with contrib? := recordBeside arts}
+  let memo ← Usage.Memo.new
+  let libDir := sysroot / "lib" / "lean"
+  let exact? := ((← memo.toolchainExact sysroot).toOption).getD fun _ => none
+  let mut todo : Array Name := p.mentions.filterMap fun m => if m.provider?.isNone then some m.module else none
+  for (_, arts) in withContribs do
+    if let some record := arts.contrib? then
+      if let .ok (.ok (_, imports)) ←
+          (Usage.decodeFileHead record Lean.ModuleUsage.Contrib.decodeImports?).toBaseIO then
+        todo := todo ++ imports.filterMap fun i => if withContribs.contains i.module then none else some i.module
+  let mut toolchain : NameMap ImportArtifacts := {}
+  repeat
+    let some n := todo.back? | break
+    todo := todo.pop
+    if toolchain.contains n || withContribs.contains n then continue
+    let some tm ← memo.toolchainModule? libDir exact? n | return {setup with importArts := withContribs}
+    toolchain := toolchain.insert n {toArrays := tm.arts, contrib? := tm.contrib?, origin? := some .toolchain}
+    todo := todo ++ tm.imports.map (·.module)
+  let workspace := withContribs.foldl (init := {}) fun m n arts => m.insert n {arts with origin? := some .workspace}
+  let importArts := toolchain.foldl (init := workspace) fun m n arts => m.insert n arts
+  return {setup with importArts, importArtsComplete := true}
+
 /--
 Writes the setup that the module plan `planFile` describes, with the files of `bindingsFile`
-(`UsagePlan.serializeSetup`), to `out`, as the build writes a setup (`UsagePlan.writeSetupFile`). The plan must be of
-this toolchain (`toolchain`).
+(`UsagePlan.serializeSetup`) and the toolchain under `sysroot` (`completeImportArts`), to `out`, as the build writes a
+setup (`UsagePlan.writeSetupFile`). The plan must be of this toolchain (`toolchain`).
 -/
-public def writeUsageSetupFile (toolchain : String) (planFile bindingsFile out : FilePath) : IO Unit := do
+public def writeUsageSetupFile (toolchain : String) (sysroot : FilePath) (planFile bindingsFile out : FilePath) :
+    IO Unit := do
   let p ← ofRefusal <| UsagePlan.ModulePlan.ofJson? (← readJsonFile planFile)
   unless p.toolchain == toolchain do
     throw <| IO.userError s!"usage-setup-file: the plan is of the toolchain {p.toolchain}, this one is {toolchain}"
   let bindings ← ofRefusal <| UsagePlan.SetupBindings.ofJson? (← readJsonFile bindingsFile)
   let setup ← ofRefusal <| UsagePlan.serializeSetup p bindings
-  UsagePlan.writeSetupFile setup out
+  UsagePlan.writeSetupFile (← completeImportArts p setup sysroot) out
 
 /--
 Plans the modules of one planning unit (`UsagePlan.prepare`, `UsagePlan.planModule`) and writes to `outDir` the plan of
