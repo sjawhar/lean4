@@ -387,7 +387,7 @@ def cleanBuild (lake root buildDir dir : FilePath) : IO (NameMap Sha256 × Store
   let text ← match ← (IO.FS.readFile decisions).toBaseIO with
     | .ok t => pure t
     | .error _ => pure ""
-  let identities := (text.splitOn "\n").foldl (init := {}) fun m line =>
+  let identities : NameMap Sha256 := (text.splitOn "\n").foldl (init := {}) fun m line =>
     match Json.parse line >>= DecisionRecord.fromJson? with
     | .ok r => match r.identity with
       | some i => m.insert r.module i
