@@ -8,9 +8,9 @@ source ../remoteExec/usage-cutoff.sh
 source ../remoteExec/usage-source.sh
 
 # Hold B's run before the fake reads its inputs and again before Lake
-# receives the answer. The bytes and mtime are back in place by the second release.
+# receives the answer. The bytes and mtime are back in place by the second release. Exits with the build's status.
 barrier_race() (
-  local label=$1 tree=$2 barrier="$W/$1.barrier" pid
+  local label=$1 tree=$2 barrier="$W/$1.barrier" pid rc=0
   shift 2
   FAKE_INPUT_BARRIER="$barrier" FAKE_INPUT_BARRIER_TARGET=T.B \
     FAKE_ANSWER_BARRIER="$barrier" FAKE_ANSWER_BARRIER_TARGET=T.B \
@@ -23,8 +23,9 @@ barrier_race() (
   await_marker "$pid" "$label" test -e "$barrier.ran"
   cp -p "$tree/B.first" "$tree/T/B.lean"
   touch "$barrier.answer"
-  wait "$pid"
+  wait "$pid" || rc=$?
   trap - EXIT
+  exit "$rc"
 )
 
 # Report the source form of each run of the target, including requests the fake refused. The source is under both of
@@ -97,49 +98,39 @@ compare_fresh_b() {
   copy_source_reference "$tree" "$reference"
   LAKE_CACHE_DIR="$reference.cache" FAKE_CAS="$reference.cas" remote_build "$label-reference" "$reference" T.B:elabArts
   test_cmd cmp "$tree/$OUT/B.olean" "$reference/$OUT/B.olean"
-  test_cmd "$PYTHON" - "$(usage_store)" "$reference/$OUT/B.olean" <<'PY'
-import hashlib, json, os, sys
-store, olean = sys.argv[1:]
-want = hashlib.sha256(open(olean, 'rb').read()).hexdigest()
-idx = os.path.join(store, 'idx')
-for listing in (os.listdir(idx) if os.path.isdir(idx) else []):
-    if '.tmp.' in listing:
-        continue
-    for name in json.load(open(os.path.join(idx, listing))):
-        e = json.load(open(os.path.join(store, 'cas', name)))
-        assert e['module'] != 'T.B' or e['outputs']['olean'] == want, ('an entry of T.B binds another .olean', name, e)
-print('every entry of T.B binds the fresh compile of its first source')
-PY
+  entries_bind_olean T.B "$reference/$OUT/B.olean"
 }
 
-# The fake compiles the replacement it reads by path. The raced compile gets no usage store entry, and the race leaves
-# B's source identity as it was: an unused edit of A then compiles B again, against its first source.
+# The fake compiles the replacement it reads by path, and the first source is put back with `cp -p` (same bytes and
+# modification time) before Lake reads the answer. Lake finds the source's stamp moved (`Module.sourceChanged?`
+# compares the whole stamp), discards the outputs and fails the build, as a local compile does: the raced compile gets
+# no usage store entry, and the race leaves B's source identity as it was, so an unused edit of A then compiles B
+# again, against its first source, and no entry of B holds the raced bytes.
 (
   echo 'race of a source sent by path, compared with the release Lake'
   export LAKE_CACHE_DIR="$W/race.cache" FAKE_CAS="$W/race.cas"
   tree="$W/race"
   make_source_race "$tree"
-  barrier_race race "$tree" T.B:elabArts
+  status=0
+  barrier_race race "$tree" T.B:elabArts || status=$?
+  test_exp "$status" = 1
   test_cmd_eq path source_forms race T.B "$tree"
   match_text 'compiled rewritten B' "$W/race.out"
+  match_text 'T/B.lean: source file was modified during the build' "$W/race.out"
   if [ -z "${C_SOURCE_REFERENCE_LAKE:-}" ]; then
     echo 'REFERENCE NOT RUN: the comparison of the race requires C_SOURCE_REFERENCE_LAKE (release Lake)'
   else
+    # The requests are the release Lake's, and A's outputs too (B's outputs are discarded here)
     test_exp -x "$C_SOURCE_REFERENCE_LAKE"
     release="$W/race-release"
     make_source_race "$release"
     LAKE="$C_SOURCE_REFERENCE_LAKE" LAKE_CACHE_DIR="$release.cache" FAKE_CAS="$release.cas" \
       barrier_race race-release "$release" T.B:elabArts
     test_cmd_eq path source_forms race-release T.B "$release"
-    check_lines race --modules T.A,T.B --expect '*:result=executed,action=digest,outputs=digests' \
-      --same-as "$W/race-release.jsonl:action,outputs"
-    for mod in A B; do
-      for ext in olean ilean; do
-        test_cmd cmp "$tree/$OUT/$mod.$ext" "$release/$OUT/$mod.$ext"
-      done
-      test_cmd cmp "$tree/.lake/build/ir/T/$mod.c" "$release/.lake/build/ir/T/$mod.c"
-    done
-    echo 'compiler outputs and action digests match the release Lake'
+    check_lines race --modules T.A,T.B --same-as "$W/race-release.jsonl:action"
+    for ext in olean ilean; do test_cmd cmp "$tree/$OUT/A.$ext" "$release/$OUT/A.$ext"; done
+    test_cmd cmp "$tree/.lake/build/ir/T/A.c" "$release/.lake/build/ir/T/A.c"
+    echo 'action digests and the outputs of A match the release Lake'
   fi
   assert_no_source_key T.B
   check_preserved_source "$tree"
@@ -147,15 +138,19 @@ PY
   compare_fresh_b "$tree" race-edit
 )
 
-# The replacement reaches B before Lake prepares the request, not just
-# before the fake reads the source. Start with no usage store entry of B.
+# The replacement reaches B before Lake prepares the request, not just before the fake reads the source, and B's
+# compile puts the first source back with `cp -p`: Lake finds the source's stamp moved and fails the build, with no
+# usage store entry of B.
 (
   echo 'race before Lake prepared the request for B'
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   export LAKE_CACHE_DIR="$W/race-before-request.cache" FAKE_CAS="$W/race-before-request.cas"
   tree="$W/race-before-request"
   make_import_race "$tree" -p
-  remote_build race-before-request "$tree" T.B:elabArts
+  status=0
+  remote_build race-before-request "$tree" T.B:elabArts || status=$?
+  test_exp "$status" = 1
+  match_text 'T/B.lean: source file was modified during the build' "$W/race-before-request.out"
   assert_no_source_key T.B
   test_exp ! -e "$tree/$OUT/B.trace"
   match_text 'compiled rewritten B' "$W/race-before-request.out"
@@ -208,7 +203,9 @@ PY
 )
 
 # Use the outage ordering of remoteExecUsagePromoted and of `row_N15` in remoteExec/cases/native.sh. W imports B,
-# so B has already built locally when W brings the fake back. C's service action requires promotions.
+# so B has already built locally when W brings the fake back. C's service action requires promotions, and the
+# promotion of B reads the replacement and finds B's source stamp moved: it writes nothing and fails the build, so no
+# module takes the raced B, which keeps the outputs and the entry of its local compile of the first source.
 (
   echo 'race B during a promotion for C'
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true LAKE_REMOTE_EXEC_FALLBACK=local
@@ -242,10 +239,13 @@ example : b = 2 := rfl
 def c : Nat := b + w
 LEAN
   touch "$FAKE_DOWN_FILE"
-  barrier_race race-promotion "$tree" T.C:elabArts
+  status=0
+  barrier_race race-promotion "$tree" T.C:elabArts || status=$?
+  test_exp "$status" = 1
+  match_text 'promoting T.B: T/B.lean: source file was modified during the build' "$W/race-promotion.out"
   check_preserved_source "$tree"
-  test_cmd_eq $'executed T.C\nlocal T.A\nlocal T.B\nlocal T.W' remote_results race-promotion
-  test_cmd_eq $'T.A\nT.B\nT.W\nT.C' run_targets race-promotion
+  match_pat '^local T\.B$' <(remote_results race-promotion)
+  match_pat '^T\.B$' <(run_targets race-promotion)
   test_cmd_eq path source_forms race-promotion T.B "$tree"
   compare_fresh_b "$tree" race-promotion
 )
@@ -264,7 +264,8 @@ LEAN
   match_text 'containing non UTF-8 data' "$W/not-utf8.out"
   match_text 'error: build failed' "$W/not-utf8.out"
   test_cmd_eq '' source_forms not-utf8 T.B "$tree"
-  assert_no_source_key T.B
+  # The failed build wrote no store entry at all, so none of B
+  test_exp ! -e "$(usage_store)/idx"
   test_exp ! -e "$tree/$OUT/B.trace"
   test_exp ! -e "$tree/$OUT/B.olean"
 )
