@@ -920,8 +920,8 @@ ud_flat_changed_used_obs=Fix.N
 ud_flat_changed_used_buildfails=1
 # The header kind of a direct import (usageCutoffCompiled's md_t45, found by S5f): the `module` file T.N `public
 # import`s T.M, which turns from a `module` file into a plain `prelude` file. A `module` file cannot import a plain one
-# (`importModulesCore`), so a clean N fails and N must compile. Twin: T.M stays a `module` file and changes only its
-# text: N is kept. Both print N's questions of T.M at state 0.
+# (`importModulesCore`), so a clean N fails and N must compile. Twin: T.M stays a `module` file and gains a public
+# inductive that N never names, so N is decided and kept. Both print N's questions of T.M at state 0.
 hk_files() {
   uf_lib; printf 'module\nimport T.N\n' > T.lean
   uf_w T/N.lean 'module' 'public import T.M' 'public def n : Nat := 0'; uf_w T/M.lean 'module' 'prelude'
@@ -935,7 +935,7 @@ hk_to_plain_s1() { hk_questions; uf_w T/M.lean 'prelude'; }
 hk_to_plain_check() { uf_expect T.N compile; }
 hk_to_plain_buildfails=1
 hk_to_plain_twin_s0() { hk_files; }
-hk_to_plain_twin_s1() { hk_questions; uf_w T/M.lean 'module' 'prelude' '-- edited'; }
+hk_to_plain_twin_s1() { hk_questions; uf_w T/M.lean 'module' 'prelude' 'public inductive MyT where' '  | a'; }
 hk_to_plain_twin_check() { uf_expect T.N keep; }
 
 ud_rows_files() {
