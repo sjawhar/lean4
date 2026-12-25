@@ -839,7 +839,7 @@ private def ownReadDigestsAt (env : Environment) (exports : Array ExtExport) (le
         else {}
       for (n, i) in indices do
         let group := groups[i]!
-        if ext.name == originalKindsExtName && group.all fun e => levelKinds[n]? == some (originalKindOf e) then
+        if false && group.all fun e => levelKinds[n]? == some (originalKindOf e) then
           continue
         ownEntries := ownEntries.alter (ownerOf nodes.contains n) fun es? =>
           some ((es?.getD #[]).push (ext.name, n, keyedEntriesValue group))
