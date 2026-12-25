@@ -46,7 +46,8 @@ def settings(directory):
             if path.resolve() != here / "fake_reclient.py":
                 raise
     launcher = os.environ.get("LAKE_REMOTE_EXEC_LAUNCHER")
-    launcher = Path(launcher).resolve(strict=True) if launcher else built_launcher(tools)
+    # A launcher that does not exist is passed on as named: Lake must refuse it
+    launcher = Path(launcher).absolute() if launcher else built_launcher(tools)
     return {
         "LAKE_REMOTE_EXEC_RECLIENT_DIR": str(tools),
         "LAKE_REMOTE_EXEC_LAUNCHER": str(launcher),
