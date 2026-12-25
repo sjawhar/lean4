@@ -218,6 +218,21 @@ public def usageKeyedTestEnv : BaseIO (Array (String × String)) :=
   usageKeyedTestVars.filterMapM fun name => return (← IO.getEnv name).map (name, ·)
 
 /--
+The variables a module's compile gets besides `LEAN_PATH` and `PATH` (`Lake.compileEnv`), from the Lake environment's
+`leanEnv` (`LAKE_LEAN_ENV`) and the toolchain at `sysroot`: those, the usage recorders' test switches and the runtime's
+variables (`usageTestEnv`, `leanRuntimeEnv`), and on Linux the toolchain's library directory first on
+`LD_LIBRARY_PATH`.
+-/
+public def compileEnvOf (leanEnv : Array (String × String)) (sysroot : FilePath) :
+    BaseIO (Array (String × String)) := do
+  let env := leanEnv ++ (← usageTestEnv) ++ (← leanRuntimeEnv)
+  unless Platform.isLinux do return env
+  let lib := (sysroot / "lib" / "lean").toString
+  if env.any (·.1 == "LD_LIBRARY_PATH") then
+    return env.map fun (n, v) => if n == "LD_LIBRARY_PATH" then (n, s!"{lib}:{v}") else (n, v)
+  return env.push ("LD_LIBRARY_PATH", lib)
+
+/--
 The variables of a compile's environment whose value its key holds, or stands for: `PATH` (Lake's own, a constant of
 the machine), those `leanEnv` names (`LAKE_LEAN_ENV`), and Lean's runtime variables and the usage recorders' test
 switches the key holds (`leanRuntimeVars`, `usageKeyedTestVars`), each in the key when set. A compile's read of any

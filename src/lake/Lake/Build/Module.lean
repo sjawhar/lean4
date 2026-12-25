@@ -1084,12 +1084,7 @@ plugin linked against it (`computeModuleDeps`). The compile identity drops that 
 (`Lake.Usage.identityEnv`).
 -/
 def compileEnv : JobM (Array (String × String)) := do
-  let env := (← getLakeEnv).leanEnv ++ (← usageTestEnv) ++ (← leanRuntimeEnv)
-  unless Platform.isLinux do return env
-  let lib := ((← getLeanSysroot) / "lib" / "lean").toString
-  if env.any (·.1 == "LD_LIBRARY_PATH") then
-    return env.map fun (n, v) => if n == "LD_LIBRARY_PATH" then (n, s!"{lib}:{v}") else (n, v)
-  return env.push ("LD_LIBRARY_PATH", lib)
+  compileEnvOf (← getLakeEnv).leanEnv (← getLeanSysroot)
 
 /-- A value unique to this Lake process, which the key of a module holds when the runtime cannot be measured
 (`ModulePreSetup.runtimeKeyTrace`). -/
@@ -1100,11 +1095,12 @@ builtin_initialize unmeasuredRuntimeNonce : String ← do
 
 /--
 The Lean runtime that runs the build's compiles: `lean --runtime-digest`, run in the environment a compile gets
-(`compileEnv`), `none` where it cannot be measured (`measureRuntime`). The first measurement in the build, per `lean`
-and environment, is the build's pin (`UsageContext.runtimes`), which every later call returns and every check of the
-build measures again (`Lake.commitCheckpoint`): a runtime replaced during the build fails the check, so nothing keyed by
-the old one commits. Both the compile identity (`usageToolchain`) and the module's key (`Module.recFetchPreSetup`,
-`ModulePreSetup.withRuntime`) take it, so they bind the same runtime (C3, plan task 4.21).
+(`compileEnv`), `none` where it cannot be measured (`measureRuntime`); for the build's own `lean` and compile
+environment, the measurement the build started when it began (`UsageContext.runtimeDigest`). The first measurement in
+the build, per `lean` and environment, is the build's pin (`UsageContext.runtimes`), which every later call returns and
+every check of the build measures again (`Lake.commitCheckpoint`): a runtime replaced during the build fails the check,
+so nothing keyed by the old one commits. Both the compile identity (`usageToolchain`) and the module's key
+(`Module.recFetchPreSetup`, `ModulePreSetup.withRuntime`) take it, so they bind the same runtime (C3, plan task 4.21).
 -/
 def localRuntimeDigest : JobM (Option Sha256) := do
   let lean ← getLean
@@ -1112,7 +1108,8 @@ def localRuntimeDigest : JobM (Option Sha256) := do
   let key := s!"{lean}\n{env}"
   let runtimes := (← getBuildContext).usage.runtimes
   if let some p := (← runtimes.atomically (m := BaseIO) get)[key]? then return p.digest?.bind Sha256.ofHex?
-  let digest? ← measureRuntime lean env
+  let usage := (← getBuildContext).usage
+  let digest? ← if key == usage.runtimeDigestKey then IO.wait usage.runtimeDigest else measureRuntime lean env
   let pin : RuntimePin := {lean, env, digest?}
   -- The first measurement of the build pins it: one that loses a race takes the winner's
   let p ← runtimes.atomically (m := BaseIO) <| modifyGet fun m => match m[key]? with
