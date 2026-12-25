@@ -4,7 +4,8 @@
 # toolchain builds whole (`registerScopedEntryArrayExtension`, `registerLocalStateExtension`) records nothing at the
 # import, so an importer that reads nothing of the extension keeps when `J` joins with an entry. A callback that runs
 # the workspace's own code records the extension's imported entries, so an importer compiles when they change, and must:
-# that code can throw on an entry (the planted case). Uses the base package of `cases.sh` (`jr_*`).
+# that code can throw on an entry (the planted case). In the attribute cases `E` instead adds an entry to the toolchain's
+# attribute extension. Uses the base package of `cases.sh` (`jr_*`).
 
 # `J`: imports `E`, then the lines `$@`.
 s5c_j() { uf_w T/J.lean 'import T.E' 'open Lean' "$@"; }
@@ -76,10 +77,20 @@ initialize lExt : PersistentEnvExtension Nat Nat (Array Nat) ←
   }
 EOF
 }
+# An entry of the toolchain's attribute extension with the builder fields `$1`; its importers build the attribute
+# `zzforged_parser` from it at their first lookup, or none when its builder is unknown or refuses it.
+s5c_forge_entry() {
+  uf_w T/E.lean 'import Lean' 'open Lean' 'run_cmd modifyEnv fun env => attributeExtension.addEntry env' \
+    "  ({ $1, ref := \`zzForged }," \
+    '   { ref := `zzForged, name := `zzforged_parser, descr := "forged", add := fun _ _ _ => pure () })'
+}
+s5c_e_forge() { s5c_forge_entry 'builderId := `zzNoBuilder, args := []'; }
 
-# B's bodies: one that prints the size of an extension's state, one that prints the number of `J`'s entries of `lExt`.
+# B's bodies: one that prints the size of an extension's state, one that prints the number of `J`'s entries of `lExt`,
+# and one that applies `@[simp]` and logs what the lookup of `zzforged_parser` answers.
 s5c_b_state() { printf 'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"%s: {(%s.getState (← Lean.getEnv)).size}"' "$1" "$1"; }
 s5c_b_mod=$'import Lean\nopen Lean\ndef b0 : Nat := x0\n#eval show CoreM Unit from do\n  let env ← getEnv\n  let some i := env.getModuleIdx? `T.J | throwError "no T.J"\n  logInfo m!"lExt of J: {(lExt.getModuleEntries env i).size}"'
+s5c_b_attr=$'import Lean\nopen Lean\ndef b0 : Nat := x0\n@[simp] theorem b1 : (1 : Nat) = 1 := rfl\n#eval show CoreM Unit from do\n  match getAttributeImpl (← getEnv) `zzforged_parser with\n  | .ok _ => logInfo "zzforged_parser: found"\n  | .error e => logInfo m!"zzforged_parser: {e}"'
 
 ## The planted case. `J` is in `X`'s imports in both states and changes its entry of `thrExt` from 4 to 5, on which E's
 ## callback throws: X compiles (it asked `whole T.thrExt` at its import) and fails, as a clean build fails. Twin: `J`
@@ -134,5 +145,18 @@ s5c_local_own_s0() { s5c_files localown "$jr_b_plain"; }
 s5c_local_own_s1() { s5c_local_join_s1; }
 s5c_local_own_check() { uf_expect T.B compile question '^whole T\.lExt( |$)'; }
 
+## The attribute extension's import builds no attribute, and an imported entry that builds none is skipped, so every
+## lookup must record the extension's entries. `E` adds an entry whose builder `zzNoBuilder` no code registers; state 1
+## fixes it: builder `parserAttr` with the arguments it accepts. `s5c_attr_fix`: B applies `@[simp]` and logs its lookup
+## of the fixed entry's attribute: B compiles on `whole Lean.attributeExtension`, as a clean build finds the attribute.
+## Twin: B looks up no attribute: B and C keep.
+s5c_attr_fix_s0() { s5c_files forge "$s5c_b_attr"; }
+s5c_attr_fix_s1() { s5c_forge_entry 'builderId := `parserAttr, args := [.ofName `zzforged_parser, .ofName `zzforged]'; }
+s5c_attr_fix_check() { uf_expect T.B compile question '^whole Lean\.attributeExtension( |$)'; }
+s5c_attr_fix_obs=T.B
+s5c_attr_fix_twin_s0() { s5c_files forge "$jr_b_plain"; }
+s5c_attr_fix_twin_s1() { s5c_attr_fix_s1; }
+s5c_attr_fix_twin_check() { uf_keep_bc; }
+
 s5c_cases="s5c_throw s5c_throw_twin s5c_scoped_join s5c_scoped_used s5c_scoped_own s5c_local_join s5c_local_state
-  s5c_local_mod s5c_local_erase s5c_local_own"
+  s5c_local_mod s5c_local_erase s5c_local_own s5c_attr_fix s5c_attr_fix_twin"
