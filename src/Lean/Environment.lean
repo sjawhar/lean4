@@ -404,6 +404,36 @@ def EnvironmentHeader.importOf (self : EnvironmentHeader) (idx : ModuleHandle) :
   | some h => self.modulesRaw[h.idx]!
   | none => default
 
+/-- The direct imports of module `idx.module`, as its header lists them; none when this closure does not hold it. The
+module is found through `ownHandle?`, by name when the handle's position holds another module (a handle of another
+closure, or `default`), so the data read is always the recorded module's. A read records a `header` question for that
+module (`noteUsageHeaders`), whose answer is the digest of its header, so another module's header changing changes
+nothing this read asked. -/
+@[noinline] def EnvironmentHeader.importsOf (self : EnvironmentHeader) (idx : ModuleHandle) : Array Import :=
+  -- usage selector: loaded; class: wholeRead
+  noteUsageHeaders #[idx.module] <| match self.ownHandle? idx with
+    | some h => (self.moduleDataSealed.get[h.idx]!).imports
+    | none => #[]
+
+/-- The names of the constants module `idx.module` declares, in its order; none when this closure does not hold it.
+The module is found through `ownHandle?`, as in `importsOf`. A read records a `header` question for that module
+(`noteUsageHeaders`), whose answer covers its constant names: the header digest hashes the module's private-level
+constant names in this order, of which the names at a lower level are the exported subset sorted by name. -/
+@[noinline] def EnvironmentHeader.constNamesOf (self : EnvironmentHeader) (idx : ModuleHandle) : Array Name :=
+  -- usage selector: loaded; class: wholeRead
+  noteUsageHeaders #[idx.module] <| match self.ownHandle? idx with
+    | some h => (self.moduleDataSealed.get[h.idx]!).constNames
+    | none => #[]
+
+/-- The handles of the imported modules whose names have the prefix `pfx` (`Name.isPrefixOf`, quoted components
+included), in import order. Records the `list` field of the `modulesUnder` question about `pfx`
+(`noteModulesUnderList`): the ordered digest of those modules with their whole effective imports, so a module under
+another prefix joining or leaving changes nothing this read asked. -/
+@[noinline] def EnvironmentHeader.modulesUnder (self : EnvironmentHeader) (pfx : Name) : Array ModuleHandle :=
+  -- usage selector: closure; class: exact
+  noteModulesUnderList pfx <|
+    self.moduleIdxsRaw.filter fun i => pfx.isPrefixOf i.module
+
 /-- Whether some module whose name has the prefix `pfx` (`Name.isPrefixOf`) has IR for the runtime phase
 (`irPhases != .comptime`). Records the `anyRuntimeIR` question about the modules under `pfx`
 (`noteModulesUnderAnyRuntimeIR`), so that modules under other prefixes joining or leaving change nothing. -/
@@ -1320,7 +1350,7 @@ private builtin_initialize const2ModHandleCacheRef :
   -- The memo is shared by all threads, and which of them computes the map depends on scheduling, so
   -- neither the computation nor the memo's upkeep counts as heartbeats of the calling thread (see
   -- `ImportedConsts.forceShared`).
-  let heartbeats ← IO.getNumHeartbeats
+  let heartbeats ← IO.getNumHeartbeatsUnobserved
   let m ← match (← const2ModHandleCacheRef.get).find? (ptrEq ·.1 consts) with
     | some (_, m) => pure m
     | none =>
@@ -1991,6 +2021,10 @@ structure ImportReadPolicy where
   constants. Any other replay receives the imported state and can decide from it which entries the module keeps and
   exports, so running it records a read of the extension's imported entries (`replayConsts.replayKernel`). -/
   pureReplay : Bool := false
+  /-- Whether each entry is stored with its key (`KeyedEntry`), which a command computed when it added the entry, and
+  every read is by key (`KeyedEntriesExtension.findEntries`): a read of key `k` depends only on the closure modules'
+  entries stored under `k`, from any module (PC-S3-entries). -/
+  keyedEntries : Bool := false
   deriving Inhabited
 
 /--
@@ -2431,6 +2465,24 @@ def getGen (ext : EnvExtension σ) (env : Environment) : Nat :=
 
 end EnvExtension
 
+/-- The module whose initializers `runInitAttrs` is running, while it runs them (LINUX-2693): the registrar of an
+extension registered meanwhile (`extensionRegistrar?`). -/
+private builtin_initialize initializingModuleRef : IO.Ref (Option Name) ← IO.mkRef none
+
+/-- Each extension's registrar, by the extension's name (`extensionRegistrar?`). -/
+private builtin_initialize extensionRegistrarsRef : IO.Ref (NameMap Name) ← IO.mkRef {}
+
+/-- Runs `x`, module `mod`'s initializers: an extension registered meanwhile is `mod`'s (`extensionRegistrar?`). -/
+def withInitializingModule {α : Type} (mod : Name) (x : IO α) : IO α := do
+  let prev ← initializingModuleRef.swap (some mod)
+  try x finally initializingModuleRef.set prev
+
+/-- The registrar of the extension named `extName`: the module whose initializers registered it
+(`withInitializingModule`), or `Name.anonymous` when the toolchain registered it while the process initialized; `none`
+for an extension registered at any other time, or not at all. Strict mode keys its `whole` check on it. -/
+def extensionRegistrar? (extName : Name) : BaseIO (Option Name) :=
+  return (← extensionRegistrarsRef.get).find? extName
+
 /-- Environment extensions can only be registered during initialization.
    Reasons:
    1- Our implementation assumes the number of extensions does not change after an environment object is created.
@@ -2464,6 +2516,8 @@ def registerEnvExtension {σ : Type} (mkInitial : IO σ)
   -- safety: `EnvExtensionState` is opaque, so we can upcast to it
   EnvExtension.envExtensionsRef.modify fun exts => exts.push (unsafe unsafeCast ext)
   unless Internal.isStage0 () do EnvExtension.registerUsageDescriptorNative idx 0 ext
+  if let some mod ← initializingModuleRef.get then extensionRegistrarsRef.modify (·.insert name mod)
+  else if (← IO.initializing) then extensionRegistrarsRef.modify (·.insert name .anonymous)
   pure ext
 
 private def mkInitialExtensionStates : IO (Array EnvExtensionState) := EnvExtension.mkInitialExtStates
@@ -2857,16 +2911,27 @@ private def getStateRaw {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExt
   (ext.toEnvExtension.getStateRaw (asyncMode := asyncMode) (asyncDecl := asyncDecl)
     (genRecorded := genRecorded) env).state
 
+/-- The refusal of `getState` on a keyed-entries extension (`ImportReadPolicy.keyedEntries`): such an extension's
+entries are read only by key (`KeyedEntriesExtension.findEntries`), and a read of the whole state would be recorded as
+no question describes it. A panic, `fallback` for the read, and a record of the refusal (`noteUsageRefused`), so that no
+compile that was refused a read is kept (PC-S3-entries). -/
+@[noinline] def refuseKeyedState {α : Type} (name : Name) (fallback : α) : α :=
+  have : Inhabited α := ⟨fallback⟩
+  noteUsageRefused name <| panic! s!"environment extension '{name}' holds keyed entries: read them by key \
+    (`KeyedEntriesExtension.findEntries`); `getState` is refused"
+
 /--
 Get the current state of the given extension in the given environment. For `genRecorded`, see
 `EnvExtension.getState`. Records a read of the extension's imported state (`recordStateRead`) when its registration
-says that the state holds imported data.
+says that the state holds imported data. While reads are recorded, refused for a keyed-entries extension
+(`refuseKeyedState`), whose policy it looks up only then, so an unrecorded compile pays nothing for the check.
 -/
 @[noinline]
 def getState {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ) (env : Environment)
     (asyncMode := ext.toEnvExtension.asyncMode) (asyncDecl : Name := .anonymous)
     (genRecorded := false) : σ :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name default else
+  if usageReadsEnabled () && ext.usagePolicy.keyedEntries then refuseKeyedState ext.name default else
   ext.getStateRaw (ext.recordStateRead env) asyncMode asyncDecl genRecorded
 
 /--
@@ -4207,7 +4272,7 @@ def realizeValue [BEq α] [Hashable α] [TypeName α] (env : Environment) (forCo
     (realize : Environment → Options → BaseIO Dynamic) : IO Dynamic := do
   -- the following code is inherently non-deterministic in number of heartbeats, reset them at the
   -- end
-  let heartbeats ← IO.getNumHeartbeats
+  let heartbeats ← IO.getNumHeartbeatsUnobserved
   -- find `RealizationContext` for `forConst` in `importRealizationCtx?` or `localRealizationCtxMap`
   let ctx ← if env.isImportedConst forConst then
     env.importRealizationCtx?.getDM <|

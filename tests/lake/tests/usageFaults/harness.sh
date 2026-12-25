@@ -35,6 +35,18 @@ uf_fail() {
   echo "FAILURE: $UF_CASE: $*"
   echo "$*" >> "$UF_OUT.fails"
 }
+# A difference from the clean build: a failure, except in an out-of-model case (`$1` nonempty), where it is the wrong
+# keep the case documents, reported and kept in `$UF_OUT.oom` for the case's control.
+uf_cmp_fail() {
+  local oom=$1
+  shift
+  if [ -n "$oom" ]; then
+    echo "OUT-OF-MODEL: $UF_CASE: $*"
+    echo "$*" >> "$UF_OUT.oom"
+  else
+    uf_fail "$@"
+  fi
+}
 
 # The build whose decisions `uf_expect` and `uf_expect_field` read (default 1).
 uf_at() { uf_cur=$1; }
@@ -316,6 +328,13 @@ run_case() {
       echo "TAG $s-keep: this case's keep needs ${s^^}'s finer question; S1 requires the compile it checks"
     fi
   done
+  local oom=
+  if [[ " ${out_of_model_cases:-} " == *" $c "* ]]; then
+    oom=1
+    echo "TAG out-of-model: outside the model's trust boundary (plan task 3.3): the keep is wrong and documented; the" \
+      "clean comparison must show it, and a difference is reported, not failed"
+  fi
+  : > "$UF_OUT.oom"
   if ! (cd "$UF_DIR" && "${c}_s0"); then
     echo "FAILURE: $c: state 0's files could not be written"
     return 2
@@ -375,7 +394,7 @@ run_case() {
     uf_fail "the clean build is no clean build (every record must be a compile): $vc"
   fi
   if ! diff -u "$UF_OUT.clean.obs" "$UF_OUT.obs"; then
-    uf_fail "the final build's outcome or messages (above as +++) differ from the clean build's (---)"
+    uf_cmp_fail "$oom" "the final build's outcome or messages (above as +++) differ from the clean build's (---)"
   fi
   # The self-check (D8) of every compile of every build: a recorded answer that the closure's records do not give is a
   # fault of the writer or the answerer, whatever the verdicts, so a case with a `selfCheckMiss` record fails.
@@ -399,11 +418,16 @@ run_case() {
     elif [ ! -e "$UF_DIR/$f" ]; then
       echo "SKIP ${f#./}: only the final tree holds it (left over; the clean build makes no such part)"
     elif [ ! -e "$UF_OUT.kept/$f" ]; then
-      if [ $lastrc = 0 ] && [ $rc = 0 ]; then uf_fail "${f#./} is made by the clean build only"; fi
+      if [ $lastrc = 0 ] && [ $rc = 0 ]; then uf_cmp_fail "$oom" "${f#./} is made by the clean build only"; fi
     elif ! cmp -s "$UF_OUT.kept/$f" "$UF_DIR/$f"; then
-      uf_fail "${f#./} differs from the clean build's: $(cmp "$UF_OUT.kept/$f" "$UF_DIR/$f" 2>&1 || true)"
+      uf_cmp_fail "$oom" "${f#./} differs from the clean build's: $(cmp "$UF_OUT.kept/$f" "$UF_DIR/$f" 2>&1 || true)"
     fi
   done
+  # An out-of-model case's control: its wrong keep must show; one that no longer shows has moved inside the model
+  if [ -n "$oom" ] && [ ! -s "$UF_OUT.oom" ]; then
+    uf_fail "out-of-model case: the final build equals the clean build, so the keep it documents is no longer wrong;" \
+      "move it out of out_of_model_cases"
+  fi
   uf_obs_snap "$UF_OUT.s1obs" "$UF_OUT.clean.log"
   uf_obs_check
   rm -rf "$UF_OUT.kept"

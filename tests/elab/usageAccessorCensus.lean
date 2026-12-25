@@ -29,7 +29,8 @@ def recorders : Array (String × Array UInt8) := #[
   ("noteUsageHeaders", #[8]), ("noteFoundAll", #[10]), ("noteAllResolved", #[11]), ("noteModuleMember", #[12]),
   ("noteModuleHeaderKind", #[43]),
   ("noteModuleList", #[13]), ("noteModuleIdx", #[14]), ("noteModuleOrder", #[15]), ("noteToolchainInfo", #[16]),
-  ("getGithash", #[16]), ("noteModulesUnderAnyRuntimeIR", #[17]), ("noteImportAllModules", #[23])]
+  ("getGithash", #[16]), ("noteModulesUnderAnyRuntimeIR", #[17]), ("noteImportAllModules", #[23]),
+  ("noteTreeKeyed", #[28]), ("noteTreeWhole", #[6]), ("noteModulesUnderList", #[29])]
 
 /-- The slice of the plan that delivers each finer kind (C1, "Precision class"), by `shapeLabel`: a `coarsePending`
 class names one of these kinds, and an `exact` site that records one needs its slice registered. -/

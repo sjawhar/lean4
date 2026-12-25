@@ -205,6 +205,17 @@ def checkSystem : SynthM Unit := do
 instance : Inhabited (SynthM α) where
   default := fun _ _ => default
 
+/-- Records each instance in `cs` from position `i` as returned by a retrieval on the tree `tree`
+(`noteTreeReturned`), for the self-check of reads by key. Called once per lookup; it allocates nothing. -/
+@[noinline] private partial def noteInstancesReturned (tree : UInt64) (i : Nat) (cs : Array InstanceEntry) :
+    Array InstanceEntry :=
+  if h : i < cs.size then
+    let cs' := match cs[i].globalName? with
+      | some n => noteTreeReturned tree n cs
+      | none => cs
+    noteInstancesReturned tree (i + 1) cs'
+  else cs
+
 /-- The head constant of the root key the instance index gives `type`, when it is not the class `className` itself. The
 index keys a lookup (`getUnify`), and files each instance, under `DiscrTree.reduceDT`'s root reduction, which stops before
 an unfolding into a `let` or a beta redex: a reducible alias of a class with such a body
@@ -216,9 +227,11 @@ private def indexKeyClass? (type : Expr) (className : Name) : MetaM (Option Name
   | .const c _ => return if c == className then none else some c
   | _ => return none
 
-/-- Return globals and locals instances that may unify with `type`. The usage record reads the instances of the class,
-and of the alias the instance index keys `type` under when that differs (`indexKeyClass?`): the alias's instances are
-filed under it. -/
+/-- Return globals and locals instances that may unify with `type`. The instance table is read by key
+(`noteTreeKeyed`, LINUX-4034): the unification query `getUnifyIn` records, with metavariables (the outParams
+`synthInstance` replaced) as wildcards; the instances of the class, and of the alias the index keys `type` under when
+that differs (`indexKeyClass?`), are recorded too (`noteUsageInstance`), and their `inst` questions stand for the read
+by key (`classReads`). -/
 @[noinline]
 def getInstances (type : Expr) : MetaM (Array Instance) := do
   -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
@@ -232,10 +245,13 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
       -- usage selector: loaded; class: coarsePending(index, S5a)
       let env := noteUsageInstance className (← getEnv)
       -- usage selector: loaded; class: coarsePending(index, S5a)
+      let env := noteTreeKeyed instanceExtension.ext.name env
+      -- usage selector: loaded; class: coarsePending(index, S5a)
       let env := if let some c := keyClass? then noteUsageInstance c env else env
       let instances := instanceExtension.getStateRaw (genRecorded := true) env
       let globalInstances := instances.discrTree
-      let result ← globalInstances.getUnify type
+      let tree := usageTreeId (usageTreeTag instanceExtension.ext.name) 0
+      let result := noteInstancesReturned tree 0 (← globalInstances.getUnifyIn type tree)
       -- Using insertion sort because it is stable and the array `result` should be mostly sorted.
       -- Most instances have default priority.
       let result := result.insertionSort fun e₁ e₂ => e₁.priority < e₂.priority
@@ -265,6 +281,28 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
           result := result.push { val := linst.fvar, synthOrder }
       trace[Meta.synthInstance.instances] result.map (·.val)
       return result
+
+/-- The global instances whose discrimination keys may unify with `type`, a class application under binders or not, for
+code that inspects the instance table without synthesis (`(← getGlobalInstancesIndex).getUnify type` returns the same
+entries). Erased instances stay in, as there. The table is read by key, as `getInstances` reads it (LINUX-4034): the
+unification query, `type`'s metavariables as wildcards, stands for the read, the entries it returns are recorded for
+the self-check of reads by key, and the class, with the alias the index keys `type` under when that differs
+(`indexKeyClass?`), is recorded, and its `inst` questions stand for the read by key (`classReads`). -/
+@[noinline]
+def _root_.Lean.Meta.getGlobalInstancesByKey (type : Expr) : MetaM (Array InstanceEntry) := do
+  recordExtGenAccess instanceExtension.ext.toEnvExtension
+  forallTelescopeReducing type fun _ type => do
+    let some className ← isClass? type | throwError "type class instance expected{indentExpr type}"
+    let keyClass? ← indexKeyClass? type className
+    -- usage selector: loaded; class: coarsePending(index, S5a)
+    let env := noteUsageInstance className (← getEnv)
+    -- usage selector: loaded; class: coarsePending(index, S5a)
+    let env := noteTreeKeyed instanceExtension.ext.name env
+    -- usage selector: loaded; class: coarsePending(index, S5a)
+    let env := if let some c := keyClass? then noteUsageInstance c env else env
+    let tree := usageTreeId (usageTreeTag instanceExtension.ext.name) 0
+    let index := (instanceExtension.getStateRaw (genRecorded := true) env).discrTree
+    return noteInstancesReturned tree 0 (← index.getUnifyIn type tree)
 
 def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
   let mvarType  ← inferType mvar
@@ -1306,7 +1344,7 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
       unless debug.synthInstance.checkCacheHits.get (← getOptionsUnrestricted) do return
       -- The recomputation must not affect the elaboration it checks: its state changes are
       -- discarded and its heartbeats are not charged to the enclosing computation.
-      let heartbeats ← IO.getNumHeartbeats
+      let heartbeats ← IO.getNumHeartbeatsUnobserved
       let fresh? : Except String (Option AbstractMVarsResult) ← withoutModifyingState do
         -- A fresh heartbeat budget, and a throwing search counts as a divergence.
         try .ok <$> withCurrHeartbeats do
