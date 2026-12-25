@@ -362,7 +362,7 @@ def stageMapping
 : IO StagedEntry := do
   let mapping : RemoteCacheMapping := {entry.toRemoteOutputs with data, sha256}
   let path := dir / "mapping.json"
-  IO.FS.writeFile path mapping.toJson.compress
+  writeFileFlushed path mapping.toJson.compress
   let url := service.remoteMappingUrl entry.remoteScope entry.inputHash
   let claim? := entry.claimGeneration?.map fun generation =>
     (service.remoteClaimUrl entry.remoteScope entry.inputHash, generation)
@@ -387,7 +387,7 @@ def stageOutputs
   for descr in descrs, bytes in contents do
     -- A private copy, so the upload sends exactly the bytes that were verified
     let path := dir / descr.relPath
-    IO.FS.writeBinFile path bytes
+    writeBinFileFlushed path bytes
     let digest := sha256Bytes bytes
     sha256 := sha256.insert descr.relPath.toString digest
     artifacts := artifacts.push {
@@ -422,7 +422,7 @@ def stageModule
   IO.FS.createDirAll libDir
   IO.FS.createDirAll irDir
   for (descr, inIrDir) in files, bytes in contents do
-    IO.FS.writeBinFile ((if inIrDir then irDir else libDir) / fileName descr.ext) bytes
+    writeBinFileFlushed ((if inIrDir then irDir else libDir) / fileName descr.ext) bytes
   -- The records stay out of the trace, as in every trace that a restore writes: they are files of
   -- the build directory, and a kept module's `.usekey` is rewritten later
   let traceDescrs := descrs.withoutRecords
