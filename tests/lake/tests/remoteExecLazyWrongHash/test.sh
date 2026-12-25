@@ -24,35 +24,34 @@ planted() {
   held_only "$W/$1" T.B
 }
 
-# The integrity error of a build that fetched T.B's `.olean`, which says that T.B's trace goes
-ERROR="B.olean: the build service's bytes do not match the digest or hash recorded for T.B; its trace is removed, so that the next build rebuilds it"
+ERROR="B.olean: the build service's bytes do not match the digest or hash recorded for T.B; its service record was rejected, so that the next build rebuilds it"
 
-# trace_state TREE: whether T.B's trace is still in TREE. Each row checks it only after the next build, so that a Lake
-# that keeps the trace fails at that build, as every later build would.
-trace_state() {
-  if [ -e "$1/$OUT/B.trace" ]; then echo kept; else echo removed; fi
+# A rejected record cannot justify a replay, even while its trace stays in the checkout.
+check_rejection() {
+  test_cmd cmp "$W/trace-before" "$1/$OUT/B.trace"
+  test_exp "$(find "$1/$OUT" -name 'B.trace.remote-rejected-*' | wc -l)" -eq 1
 }
 
 # facet
 tree=$W/facet
 planted facet
+cp "$tree/$OUT/B.trace" "$W/trace-before"
 remote_status 1 facet-2 "$tree" +T.B:olean
 match_text "$ERROR" "$W/facet-2.out"
-after=$(trace_state "$tree")
+check_rejection "$tree"
 remote_build facet-3 "$tree" +T.B:olean
 match_pat '^T\.B!?$' <(module_runs facet-3)
 held_only "$tree" T.B olean
-test_exp "$after" = removed
 
 # importer
 tree=$W/importer
 planted importer
+cp "$tree/$OUT/B.trace" "$W/trace-before"
 LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNAVAILABLE_TARGET=T.C remote_status 1 importer-2 "$tree" T.C
 match_text "$ERROR" "$W/importer-2.out"
 test_exp ! -e "$tree/$OUT/C.olean"
-after=$(trace_state "$tree")
+check_rejection "$tree"
 LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNAVAILABLE_TARGET=T.C remote_build importer-3 "$tree" T.C
 match_pat '^T\.B!?$' <(module_runs importer-3)
 match_text 'local T.C' <(remote_results importer-3)
 test_exp -f "$tree/$OUT/C.olean"
-test_exp "$after" = removed

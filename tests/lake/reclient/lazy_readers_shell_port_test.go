@@ -28,7 +28,7 @@ func shellReaderCommand(c *cachePolicyCase, t *testing.T, root, stdin string, en
 		"LAKE_REMOTE_EXEC=grpc://"+c.fake.address, "LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:"+strings.Repeat("0", 64),
 		"LAKE_REMOTE_EXEC_LAUNCHER="+c.launcher, "LAKE_REMOTE_EXEC_RECLIENT_DIR="+c.tools,
 		"LAKE_REMOTE_EXEC_LAZY=1", "LAKE_REMOTE_EXEC_FALLBACK=fail", "LAKE_USAGE_CUTOFF=0",
-		"LAKE_ARTIFACT_CACHE=1", "LAKE_RESTORE_ARTIFACTS=1", "LAKE_NO_BUILD_LOCK=0", "LEAN_PATH=", "LEAN_SRC_PATH=")
+		"LAKE_ARTIFACT_CACHE=1", "LAKE_RESTORE_ARTIFACTS=1", "LAKE_NO_INPUT_LOCK=0", "LEAN_PATH=", "LEAN_SRC_PATH=")
 	cmd.Env = append(cmd.Env, env...)
 	out, err := cmd.CombinedOutput()
 	return string(out), err

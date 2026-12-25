@@ -9,7 +9,7 @@ prelude
 public import Lake.Util.Log
 import Lake.Util.Proc
 import Lake.Util.FilePath
-import Lake.Util.IO
+public import Lake.Util.IO
 import Lake.Util.BuildSlots
 public import Lake.Util.Url
 import Lake.Util.CacheToken
@@ -28,10 +28,9 @@ open Lean hiding SearchPath
 
 namespace Lake
 
-public def compileLeanIR
+public def compileLeanIRTo
   (setupFile irFile cFile : FilePath)
-  (leanPath : SearchPath := [])
-  (leanir : FilePath := "leanir")
+  (leanPath : SearchPath) (leanir : FilePath)
 : LogIO Unit := do
   createParentDirs irFile
   createParentDirs cFile
@@ -41,6 +40,16 @@ public def compileLeanIR
     args := #[setupFile.toString, irFile.toString, cFile.toString]
     env := #[("LEAN_PATH", leanPath.toString)]
   }
+
+public def compileLeanIR
+  (setupFile irFile cFile : FilePath)
+  (leanPath : SearchPath := [])
+  (leanir : FilePath := "leanir")
+: LogIO Unit := do
+  withStagedFiles #[irFile, cFile] fun stage => do
+    compileLeanIRTo setupFile (stage irFile) (stage cFile) leanPath leanir
+    for file in #[irFile.addExtension "sig", irFile, cFile] do
+      publishStagedFile (stage file) file
 
 /--
 Replays the stdout and stderr of a Lean module compile into the build log and fails on a bad
@@ -82,9 +91,9 @@ public def logLeanOutput (stdout stderr : String) (exitCode : Int) (relLeanFile 
 Compiles a Lean module with `lean`, in a build slot (`withBuildSlot`), unless `takeSlot` is false:
 then the caller holds one for it (`withJobBuildSlot`).
 -/
-public def compileLeanModule
+public def compileLeanModuleTo
   (leanFile relLeanFile : FilePath)
-  (setup : ModuleSetup) (setupFile : FilePath)
+  (setup : ModuleSetup) (setupFile privateSetupFile : FilePath)
   (arts : ModuleArtifacts)
   (leanArgs : Array String := #[])
   (leanPath : SearchPath := [])
@@ -107,9 +116,10 @@ public def compileLeanModule
   if let some bcFile := arts.bc? then
     createParentDirs bcFile
     args := args ++ #["-b", bcFile.toString]
-  createParentDirs setupFile
-  IO.FS.writeFile setupFile (toJson setup).pretty
-  args := args ++ #["--setup", setupFile.toString]
+  let setupJson := (toJson setup).pretty
+  IO.FS.writeFile privateSetupFile setupJson
+  writeBinFileReplacing setupFile setupJson.toUTF8
+  args := args ++ #["--setup", privateSetupFile.toString]
   args := args.push "--json"
   withLogErrorPos do
   let run := rawProc (lend := true) {
@@ -122,7 +132,80 @@ public def compileLeanModule
   let out ← if takeSlot then withBuildSlot run else run
   logLeanOutput out.stdout out.stderr (Int.ofNat out.exitCode.toNat) relLeanFile
 
-public def compileO
+public def stageModuleOutputs (arts : ModuleArtifacts) (stage : FilePath → FilePath) :
+    ModuleArtifacts :=
+  {arts with
+    olean? := arts.olean?.map stage
+    ilean? := arts.ilean?.map stage
+    c? := arts.c?.map stage
+    bc? := arts.bc?.map stage}
+
+def oleanCompanions (file : FilePath) : Array FilePath :=
+  #[file.addExtension "server", file.addExtension "private", file.withExtension "ir.sig", file.withExtension "ir"]
+
+private def leanOutputPaths (args : Array String) :
+    Array (Nat × String × FilePath) × Array FilePath := Id.run do
+  let flags := #[("-o", "--o", false), ("-i", "--i", false), ("-c", "--c", false), ("-b", "--bc", false),
+    ("-U", "--usage", true), ("-Y", "--incr-save", true), ("-H", "--incr-header-save", true)]
+  let mut paths : Array (Nat × String × FilePath) := #[]
+  let mut companions : Array FilePath := #[]
+  let mut next := 0
+  for i in [:args.size] do
+    if i < next then continue
+    let arg := args[i]!
+    if arg == "--" then break
+    let some (short, long, _) := flags.find? (fun (short, long, separate) =>
+        arg.startsWith short || arg.startsWith (long ++ "=") || (separate && arg == long))
+      | continue
+    let (index, argPrefix, value) :=
+      if arg == short || arg == long then (i + 1, "", args[i + 1]?.getD "")
+      else if arg.startsWith short then (i, short, (arg.drop short.length).toString)
+      else (i, long ++ "=", (arg.drop (long.length + 1)).toString)
+    next := index + 1
+    if index ≥ args.size || value.isEmpty then continue
+    let file := FilePath.mk value
+    paths := paths.push (index, argPrefix, file)
+    companions := companions ++
+      (if short == "-o" then oleanCompanions file
+       else if short == "-U" then #[file.withExtension "resolved"]
+       else if short == "-Y" || short == "-H" then #[file.addExtension "deps"]
+       else #[])
+  return (paths, companions)
+
+/-- Lean arguments supplied by callers can request outputs outside Lake's artifact layout. -/
+public def withLeanOutputArgs [Monad m] [MonadFinally m] [MonadLiftT IO m] [MonadLiftT BaseIO m]
+    (args : Array String) (act : Array String → m α) : m α := do
+  let (paths, companions) := leanOutputPaths args
+  if paths.isEmpty then return ← act args
+  withStagedFiles (paths.map (·.2.2)) fun stage => do
+    let args := paths.foldl (fun args (i, argPrefix, file) => args.set! i (argPrefix ++ (stage file).toString)) args
+    let result ← act args
+    for file in companions ++ paths.map (·.2.2) do
+      if ← (stage file).pathExists then
+        publishStagedFile (stage file) file
+    return result
+
+/-- Compiles a Lean module, publishing its output files after Lean exits successfully. -/
+public def compileLeanModule
+  (leanFile relLeanFile : FilePath)
+  (setup : ModuleSetup) (setupFile : FilePath)
+  (arts : ModuleArtifacts)
+  (leanArgs : Array String := #[])
+  (leanPath : SearchPath := [])
+  (lean : FilePath := "lean")
+  (takeSlot := true)
+: LogIO Unit := do
+  let direct := #[arts.olean?, arts.ilean?, arts.c?, arts.bc?].filterMap id
+  let implicit := arts.olean?.elim #[] oleanCompanions
+  withLeanOutputArgs leanArgs fun leanArgs =>
+  withStagedFiles (direct.push setupFile) fun stage => do
+    compileLeanModuleTo leanFile relLeanFile setup setupFile (stage setupFile)
+      (stageModuleOutputs arts stage) leanArgs leanPath lean takeSlot
+    for file in implicit ++ direct do
+      if ← (stage file).pathExists then
+        publishStagedFile (stage file) file
+
+public def compileOTo
   (oFile srcFile : FilePath)
   (moreArgs : Array String := #[]) (compiler : FilePath := "cc")
 : LogIO Unit := do
@@ -132,6 +215,14 @@ public def compileO
     cmd := compiler.toString
     args := #["-c", "-o", oFile.toString, srcFile.toString] ++ moreArgs
   }
+
+public def compileO
+  (oFile srcFile : FilePath)
+  (moreArgs : Array String := #[]) (compiler : FilePath := "cc")
+: LogIO Unit := do
+  withStagedFiles #[oFile] fun stage => do
+    compileOTo (stage oFile) srcFile moreArgs compiler
+    publishStagedFile (stage oFile) oFile
 
 /-- The contents of a response file (`@file`) that holds `args`: each argument quoted on a line of its own. -/
 public def rspContents (args : Array String) : String :=
@@ -149,47 +240,74 @@ public def mkArgs (basePath : FilePath) (args : Array String) : LogIO (Array Str
   -- On Windows this is always needed; on macOS/Linux this is needed for large
   -- projects like Mathlib where the number of object files exceeds ARG_MAX.
   let rspFile := basePath.addExtension "rsp"
-  let h ← IO.FS.Handle.mk rspFile .write
-  h.putStr (rspContents args)
+  writeBinFileReplacing rspFile (rspContents args).toUTF8
   return #[s!"@{rspFile}"]
+
+private def withResponseFile (file : FilePath) (args : Array String)
+    (act : Array String → LogIO Unit) : LogIO Unit := do
+  withStagedFile (file.addExtension "rsp") fun rsp => do
+    IO.FS.writeFile rsp (rspContents args)
+    act #[s!"@{rsp}"]
+
+public def compileStaticLibTo
+  (libFile : FilePath) (oFiles : Array FilePath)
+  (ar : FilePath := "ar") (thin := false)
+: LogIO Unit := do
+  withResponseFile libFile (oFiles.map toString) fun rsp => do
+    let args := if thin then #["rcs", "--thin"] else #["rcs"]
+    let args := args.push libFile.toString ++ rsp
+    withBuildSlot <| proc (lend := true) {cmd := ar.toString, args}
 
 public def compileStaticLib
   (libFile : FilePath) (oFiles : Array FilePath)
   (ar : FilePath := "ar") (thin := false)
 : LogIO Unit := do
-  createParentDirs libFile
-  -- `ar rcs` does not remove old files from the archive, so it must be deleted first
-  removeFileIfExists libFile
-  let args := #["rcs"]
-  let args := if thin then args.push "--thin" else args
-  let args := args.push libFile.toString ++ (← mkArgs libFile <| oFiles.map toString)
-  withBuildSlot <| proc (lend := true) {cmd := ar.toString, args}
+  -- Thin archives store member paths relative to the archive's directory.
+  withStagedFile libFile fun tmp => do
+    compileStaticLibTo tmp oFiles ar thin
+    publishStagedFile tmp libFile
+
+public def compileSharedLibTo
+  (libFile : FilePath) (linkArgs : Array String)
+  (linker : FilePath := "cc") (macosxDeploymentTarget? : Option String := none)
+  (installName? : Option FilePath := none)
+: LogIO Unit := do
+  let installArgs := if Platform.isOSX then
+    installName?.elim #[] fun name => #["-Xlinker", "-install_name", "-Xlinker", name.toString]
+    else #[]
+  withResponseFile libFile (installArgs ++ linkArgs) fun rsp => do
+    withBuildSlot <| proc (lend := true) {
+      cmd := linker.toString
+      args := #["-shared", "-o", libFile.toString] ++ rsp
+      env := macosxDeploymentTarget?.elim #[] fun ver => #[("MACOSX_DEPLOYMENT_TARGET", some ver)]
+    }
 
 public def compileSharedLib
   (libFile : FilePath) (linkArgs : Array String)
   (linker : FilePath := "cc") (macosxDeploymentTarget? : Option String := none)
 : LogIO Unit := do
-  createParentDirs libFile
-  withBuildSlot do
-  proc (lend := true) {
-    cmd := linker.toString
-    args := #["-shared", "-o", libFile.toString] ++ (← mkArgs libFile linkArgs)
-    -- See `BuildConfig.macosxDeploymentTarget?` for details
-    env := macosxDeploymentTarget?.elim #[] fun ver => #[("MACOSX_DEPLOYMENT_TARGET", some ver)]
-  }
+  withStagedFiles #[libFile] fun stage => do
+    compileSharedLibTo (stage libFile) linkArgs linker macosxDeploymentTarget? (some libFile)
+    publishStagedFile (stage libFile) libFile
+
+public def compileExeTo
+  (binFile : FilePath) (linkArgs : Array String)
+  (linker : FilePath := "cc") (macosxDeploymentTarget? : Option String := none)
+: LogIO Unit := do
+  withResponseFile binFile linkArgs fun rsp => do
+    withBuildSlot <| proc (lend := true) {
+      cmd := linker.toString
+      args := #["-o", binFile.toString] ++ rsp
+      env := macosxDeploymentTarget?.elim #[] fun ver => #[("MACOSX_DEPLOYMENT_TARGET", some ver)]
+    }
 
 public def compileExe
   (binFile : FilePath) (linkArgs : Array String)
   (linker : FilePath := "cc") (macosxDeploymentTarget? : Option String := none)
 : LogIO Unit := do
-  createParentDirs binFile
-  withBuildSlot do
-  proc (lend := true) {
-    cmd := linker.toString
-    args := #["-o", binFile.toString] ++ (← mkArgs binFile linkArgs)
-    -- See `BuildConfig.macosxDeploymentTarget?` for details
-    env :=  macosxDeploymentTarget?.elim #[] fun ver => #[("MACOSX_DEPLOYMENT_TARGET", some ver)]
-  }
+  withStagedFiles #[binFile] fun stage => do
+    compileExeTo (stage binFile) linkArgs linker macosxDeploymentTarget?
+    publishStagedFile (stage binFile) binFile
 
 /--
 Download a file using `curl`, replacing any existing file.

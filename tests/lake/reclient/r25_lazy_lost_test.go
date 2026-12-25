@@ -170,7 +170,7 @@ func TestR25EagerLostOutputReplayAccounting(t *testing.T) {
 				if !strings.Contains(out, "run `lake build P.B`") || len(r25LostMarkers(t, root, "B")) != 1 || row.Outputs["olean"] == b.String() || row.Outputs["olean"] == "" {
 					t.Fatalf("the different result did not retire B and report its returned digest: %+v\n%s", row, out)
 				}
-				integrityAbsent(t, trace)
+				integrityEqual(t, trace, before)
 			} else if tc.exit != 0 {
 				integrityEqual(t, trace, before)
 			}
@@ -440,6 +440,8 @@ func TestR25LostKeptSetupFileUsesOnlyVerifiedEnabledCache(t *testing.T) {
 			f.requireCompiles(t, 2, "A")
 			r25LostRowAction(t, logOutcomeAssert(t, nativeRouteLog(t, keepLog), "P.B", "kept", ""), oldAction)
 			_, keptRecord, keptInputs := lostReaderAction(t, root, "B")
+			trace := lostReaderFile(root, "B", "trace")
+			keptTrace := integrityRead(t, trace)
 			if oldAction != seed[1].action || !bytes.Equal(oldRecord, keptRecord) || bytes.Equal(oldInputs, keptInputs) {
 				t.Fatal("the unused edit did not keep B's original action under changed imports")
 			}
@@ -507,7 +509,7 @@ func TestR25LostKeptSetupFileUsesOnlyVerifiedEnabledCache(t *testing.T) {
 			requireReaderFailure(t, out, err, "run `lake build P.B`")
 			f.requireMiss(t, b)
 			integrityAbsent(t, file)
-			integrityAbsent(t, lostReaderFile(root, "B", "trace"))
+			integrityEqual(t, trace, keptTrace)
 			if len(r25LostMarkers(t, root, "B")) != 1 {
 				t.Fatal("setup-file did not retire the incompatible kept record")
 			}

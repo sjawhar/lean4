@@ -140,7 +140,7 @@ func (f *lazyReaderFixture) checkout(t *testing.T) (string, []string) {
 func (f *lazyReaderFixture) lakeRun(t *testing.T, root string, service bool, env []string, args ...string) (string, error) {
 	t.Helper()
 	return f.run(t, root, service, append([]string{
-		"LAKE_REMOTE_EXEC_LAZY=1", "LAKE_REMOTE_EXEC_FALLBACK=fail", "LAKE_NO_BUILD_LOCK=0",
+		"LAKE_REMOTE_EXEC_LAZY=1", "LAKE_REMOTE_EXEC_FALLBACK=fail", "LAKE_NO_INPUT_LOCK=0",
 		"LEAN_PATH=", "LEAN_SRC_PATH=",
 	}, env...), args...)
 }

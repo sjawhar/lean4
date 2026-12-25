@@ -51,7 +51,7 @@ public structure Reclient where
 -- Reclient subprocesses write to scratch paths; only Lake can publish their output in the checkout.
 def runProgram (exe : FilePath) (args : Array String)
     (env : Array (String × Option String) := #[]) : IO IO.Process.Output :=
-  outputProc {cmd := exe.toString, args, env} (inheritBuildLock := false)
+  outputProc (inheritCacheLock := false) {cmd := exe.toString, args, env}
 
 public def Reclient.stop (r : Reclient) : IO Unit := do
   r.downloads.atomically (m := IO) do
@@ -142,13 +142,13 @@ def fetchBlob (r : Reclient) (serial : Nat) (digest : Digest) (path : FilePath) 
     IO IO.Process.Output := do
   let child ← r.downloads.atomically (m := IO) do
     let some downloads ← get | throw (IO.userError "the reclient session was stopped")
-    let child ← spawnProc {
+    let child ← spawnProc (inheritCacheLock := false) {
       cmd := r.remotetool.toString
       args := r.casFlags ++ #["--operation=download_blob", s!"--digest={digest}",
         s!"--path={path}", "--overwrite", s!"--log_dir={r.logDir}", "--rpc_timeouts=default=30s"]
       env := #[("RBE_cfg", none), ("FLAG_cfg", none)]
       stdin := .null, stdout := .piped, stderr := .piped
-    } (inheritBuildLock := false)
+    }
     set (some (downloads.insert serial child))
     return child
   let out ← IO.asTask child.stdout.readToEnd Task.Priority.dedicated
@@ -330,10 +330,10 @@ def runStaged (r : Reclient) (a : ReclientAction) (temp : FilePath) : IO Reclien
     let line := s!"lake: launching {r.rewrapper} sha256:{r.wrapperDigest} for {a.target} (exec_root={root})"
     IO.FS.writeFile (log.addExtension "launch") (line ++ "\n")
     IO.eprintln line
-  let output ← outputProc {
+  let output ← outputProc (inheritCacheLock := false) {
     cmd := r.rewrapper.toString, args, cwd := some (root / wdLabel)
     env := (a.env.map fun (name, value) => (name, some value)) ++ #[("RBE_cfg", none), ("FLAG_cfg", none)]
-  } (inheritBuildLock := false)
+  }
   let actionLog ← match ← (IO.FS.readFile log).toBaseIO with
     | .ok contents => pure (parseReclientLog contents)
     | .error err => pure (.error s!"rewrapper did not write an action log: {err}")

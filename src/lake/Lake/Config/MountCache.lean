@@ -478,7 +478,7 @@ public def startCacheEviction (env : Env) (cache : Cache) : BaseIO Unit := do
   discard <| claim.unlock.toBaseIO
   let .ok self ← IO.appPath.toBaseIO
     | return
-  let spawn := spawnProc (inheritBuildLock := false) {
+  let spawn := spawnProc (inheritCacheLock := false) {
     cmd := env.pushShell.toString
     args := #["-c", detachedScript "lake cache evict", "sh", cache.evictLogFile.toString, "nice", "-n", "19",
       self.toString, "cache", "evict"]

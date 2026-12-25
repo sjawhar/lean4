@@ -435,7 +435,7 @@ func TestLakeCanStopWaitingWhileTheWorkerProbeIsHeld(t *testing.T) {
 	})
 	root := writeCacheTestTree(t, "session", map[string]string{"P.lean": "def p : Nat := 1\n"})
 	build := startArchivePromotionBuild(t, archivePromotionFixture{c: c, root: root},
-		[]string{"LAKE_REMOTE_EXEC_FALLBACK=wait", "LAKE_NO_BUILD_LOCK=0", "LAKE_ARTIFACT_CACHE=0", "LAKE_RESTORE_ARTIFACTS=0"}, "build", "+P")
+		[]string{"LAKE_REMOTE_EXEC_FALLBACK=wait", "LAKE_NO_INPUT_LOCK=0", "LAKE_ARTIFACT_CACHE=0", "LAKE_RESTORE_ARTIFACTS=0"}, "build", "+P")
 	select {
 	case <-arrived:
 	case <-build.done:
@@ -450,7 +450,6 @@ func TestLakeCanStopWaitingWhileTheWorkerProbeIsHeld(t *testing.T) {
 	if socket == "" {
 		t.Fatal("did not observe a live reproxy before interrupting Lake")
 	}
-	requireServiceWorkspaceLock(t, root, true)
 	integrityOK(t, build.cmd.Process.Signal(syscall.SIGTERM))
 	select {
 	case <-build.done:
@@ -460,7 +459,6 @@ func TestLakeCanStopWaitingWhileTheWorkerProbeIsHeld(t *testing.T) {
 	out, err := build.wait(t)
 	nativeRouteExit(t, out, err, 128+int(syscall.SIGTERM))
 	integrityAbsent(t, filepath.Dir(socket))
-	requireServiceWorkspaceLock(t, root, false)
 	requireSessionOutput(t, root, "P", false)
 	integrityAbsent(t, filepath.Join(root, ".lake/build/lib/lean/P.trace"))
 	if probes, compiles := traffic.requests(sessionProbe), traffic.requests("P"); len(probes) != 2 || len(compiles) != 0 {

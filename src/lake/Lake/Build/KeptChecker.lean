@@ -38,7 +38,7 @@ to `maxSpawns` start attempts per build; after that every request is a reject. R
 by one task per checker, outside the client's lock, so a checker that stops reading cannot block the
 jobs that ask it, nor the watchdog that kills it; a request that cannot be written is a reject.
 
-The checker does not inherit the workspace build lock (`spawnProc`). Its session is its own, so a
+The checker runs in its own session, so a
 terminal's interrupt does not reach it; when Lake exits, however it exits, the checker's standard
 input reaches its end, and a checker is expected to stop then.
 
@@ -194,7 +194,7 @@ partial def watch (self : KeptChecker) : IO Unit := do
 def start (self : KeptChecker) (gen : Nat) : IO Running := do
   -- The writer task writes to this child's `stdin`: the child `Child.takeStdin` returns has lost
   -- `setsid`, so its `kill` would reach the checker only
-  let proc ← spawnProc (inheritBuildLock := false) {
+  let proc ← spawnProc (inheritCacheLock := false) {
     cmd := self.cmd
     env := #[("LEAN_SYSROOT", some self.sysroot.toString)]
     stdin := .piped, stdout := .piped, stderr := .inherit

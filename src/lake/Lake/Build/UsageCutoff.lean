@@ -2073,7 +2073,7 @@ def maxParsedUsages : Nat := 64
 
 /--
 Makes the module's `.usekey` from the `.usage` Lean just wrote, and returns its bytes, which the caller packs with the
-`.usage` and the `.resolved` (`Lake.UsagePack`, `Module.packUsageRecords`): the digest of the `.usage` bytes, the
+`.usage` and the `.resolved` (`Lake.UsagePack`): the digest of the `.usage` bytes, the
 module's local trace hash, the hash of its `.olean`, the `modsysHash` of its closure, the `closureHash` of its direct
 imports, for each workspace `extra` module, the hash of its `.olean` and its current `moduleDigest`, and the `.usage`
 fields its importers read (`UsageSidecar.importerJson`). Each `.olean` hash is of its bytes (`contentHash`).
@@ -2105,14 +2105,15 @@ Counted in `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
 public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (modsysBefore : ModuleUsage.Digest) (untrustedBefore? : Option Name)
     (oleanDigest? : Option ModuleUsage.Digest := none) (inputHash? : Option Hash := none)
-    (usageArt? : Option Hash := none) (usageBytes? : Option ByteArray := none) :
+    (usageArt? : Option Hash := none) (usageBytes? : Option ByteArray := none)
+    (usageFile : FilePath := mod.usageFile) :
     JobM (Option ByteArray) := countedInFlight do
   let some stamp := presetup.srcStamp? | return none
   let some mdata ← sourceKeyMetadata? presetup.srcFile | return none
   unless sourceStampIdentity mdata == stamp do return none
   let read := match usageBytes? with
-    | some bytes => parseUsageBytes mod.usageFile bytes (ModuleUsage.Digest.ofBytes bytes)
-    | none => readOwnUsage mod.usageFile
+    | some bytes => parseUsageBytes usageFile bytes (ModuleUsage.Digest.ofBytes bytes)
+    | none => readOwnUsage usageFile
   let some (usage, usageDigest) ← read | return none
   unless usage.coversClosure importArts do return none
   let hashes ← ContentHashes.new

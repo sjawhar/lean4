@@ -27,9 +27,8 @@
   restore_check.py add-archive-mark TRACE            adds the archive mark to the trace TRACE, which has the
                                                      shared-cache mark, so that it has both
   restore_check.py retire TRACE CACHE                rejects the service record of the trace TRACE, which the Lake
-                                                     cache CACHE's mapping of the trace's input also holds, as
-                                                     `Module.retireRecord` does: writes the rejection's marker
-                                                     beside TRACE and removes TRACE
+                                                     cache CACHE's mapping of the trace's input also holds
+                                                     (`Module.retireRecord`), with a marker beside TRACE
   restore_check.py shared-reads LOG INPUT COUNT      exactly COUNT GETs of INPUT's mapping, or at most one when
                                                      COUNT is at-most-one
   restore_check.py natives TREE                      each native artifact in TREE (a `.c.o.export`, `.c.o.noexport`
@@ -233,7 +232,6 @@ def retire(trace, cache):
     key = hashlib.sha256(json.dumps(record, separators=(',', ':'), sort_keys=True).encode()).hexdigest()
     marker = Path(f'{trace}.remote-rejected-{key}')
     marker.touch()
-    Path(trace).unlink()
     print(marker, 'rejects the record of', mapping)
 
 

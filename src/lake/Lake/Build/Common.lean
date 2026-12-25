@@ -354,7 +354,7 @@ public def readTraceFile (path : FilePath) : LogIO SavedTrace := do
 /-- Write a trace file containing the metadata. -/
 public def BuildMetadata.writeFile (path : FilePath) (data : BuildMetadata) : IO Unit := do
   createParentDirs path
-  IO.FS.writeFile path (toJson data).pretty
+  writeBinFileReplacing path (toJson data).pretty.toUTF8
 
 /--
 Replays the log of an up-to-date trace, setting the current build action to `replay`,
@@ -541,7 +541,7 @@ log and the build time still span them.
       if saveTrace a then
         let log := (← getLog).takeFrom iniPos
         writeBuildTrace traceFile (finalTrace a) (toOutputJson a) log localHash? (remote? a)
-      removeFileIfExists noBuildTraceFile
+        removeFileIfExists noBuildTraceFile
       if action matches .build then
         modify ({· with built := true})
       return a
@@ -558,8 +558,9 @@ The build's input trace (`depTrace`, or the trace that `finalTrace` gives for th
 whose inputs changed while it ran, as the promotion of a service action's inputs changes them), JSON description of the
 result of `build`, and log are saved to `traceFile` (with `localHash?`, see `BuildMetadata.localHash?`, and the service
 record that `remote?` gives for the result, see `BuildMetadata.remote?`) if the build completes without a fatal error
-and `saveTrace` accepts the result. For an action of kind `.build`, it then sets `JobState.built`, even if no trace
-was saved.
+and `saveTrace` accepts the result. The action manages the final trace and its `.nobuild` marker
+when it supplies `saveTrace := fun _ => false`. For an action of kind `.build`, it sets `JobState.built`
+even if no trace was saved.
 -/
 @[inline] public def buildAction
   [ToOutputJson α]
@@ -570,6 +571,14 @@ was saved.
   (saveTrace : α → Bool := fun _ => true)
 : JobM α :=
   Internal.buildActionK depTrace traceFile build action localHash? remote? finalTrace saveTrace
+
+/-- Serializes commits to the same output paths across Lake processes. -/
+public def Internal.withOutputPublicationLock (file : FilePath) (act : JobM α) : JobM α := do
+  createParentDirs file
+  let handle ← IO.FS.Handle.mk file .append
+  unless (← handle.tryLock) do
+    IO.ofExcept <| ← IO.wait <| ← IO.asTask (prio := .dedicated) handle.lock
+  try act finally discard <| handle.unlock.toBaseIO
 
 /--
 **For internal use only.**
@@ -625,11 +634,11 @@ See `buildUnlessUpToDate?` for more details on how Lake determines whether
 : JobM PUnit := do
   discard <| buildUnlessUpToDate? info depTrace traceFile build action oldTrace
 
-/-- Saves the hash of a file and to its `.hash` file. -/
+/-- Saves the hash of a file to its `.hash` file. -/
 public def writeFileHash (file : FilePath) (hash : Hash) : IO Unit := do
   let hashFile := FilePath.mk <| file.toString ++ ".hash"
   createParentDirs hashFile
-  IO.FS.writeFile hashFile hash.toString
+  writeBinFileReplacing hashFile hash.toString.toUTF8
 
 /--
 Computes the hash of a file and saves it to a `.hash` file.
@@ -1149,7 +1158,7 @@ public def Cache.restoreServiceOutput (cache : Cache) (out : RemoteExec.RecordOu
     unless hash == descr.hash && ((mode &&& 0o111 != 0) == out.executable) do return false
     let r : IO.AccessRight := {read := true, write := false, execution := out.executable}
     setAccessRightsIfChanged tmp ⟨r, r, r⟩
-    IO.FS.rename tmp file
+    publishStagedFile tmp file
     writeFileHash file descr.hash
     return true
   finally
@@ -1443,6 +1452,28 @@ public def computeArtifactOfHash (path : FilePath) (hash : Hash) (ext := "art") 
   let mtime := (← getMTime path |>.toBaseIO).toOption.getD 0
   return {descr := artifactWithExt hash ext, name := path.toString, path, mtime}
 
+/-- Hash or cache a build output while its path is still private to this attempt. -/
+public def prepareStagedArtifact (file : FilePath) (ext : String) (cache : Bool)
+    (hash? : Option Hash := none) (exe text := false) : JobM Artifact := do
+  if cache then
+    return ← cacheArtifact file ext (exe := exe) (text := text) (writeHash := false)
+  let hash ← hash?.getDM (computeFileHash file text)
+  return {descr := artifactWithExt hash ext, path := file, mtime := ← getMTime file}
+
+public def publishStagedArtifact (file tmp : FilePath) (art : Artifact) (useLocalFile : Bool)
+    (writeHash := true) (linkCache := true) : JobM Artifact := do
+  if linkCache && art.path != tmp then
+    let link ← uniqueTmpPath tmp
+    try
+      if let .ok _ ← (IO.FS.hardLink art.path link).toBaseIO then
+        publishStagedFile link tmp
+    finally
+      discard <| (removeFileIfExists link).toBaseIO
+  clearFileHash file
+  publishStagedFile tmp file
+  if writeHash then writeFileHash file art.hash
+  return {art with name := file.toString, path := if useLocalFile || art.path == tmp then file else art.path}
+
 /--
 Moves the cache entry of `art` into the cache's quarantine directory if it is an entry of the
 cache's artifact directory, and describes what happened to it.
@@ -1475,24 +1506,23 @@ With `writeHash := false`, no `.hash` file is written for `file` (as for `Cache.
 **For internal use.**
 -/
 public def restoreArtifact?
-  (file : FilePath) (art : Artifact) (exe text := false) (writeHash := true)
+  (file : FilePath) (art : Artifact) (exe text := false) (writeHash := true) (replace := false)
 : JobM (Option Artifact) := do
   if art.held?.isSome then return some (art.useLocalFile file)
   let isEntry ← if art.path == file then file.pathExists else
     (· matches .ok true) <$> (file.isSameFile art.path).toBaseIO
   if isEntry then
     return some (art.useLocalFile file)
-  if art.path != file && (← file.pathExists) then
+  if !replace && art.path != file && (← file.pathExists) then
     if hashBytes? (← IO.FS.readBinFile file) text == some art.hash then
       -- Link it to the entry, so that later builds take the identity path above, but only to an
       -- entry with the same hash: the file's own bytes say nothing about the entry's
       match (← (IO.FS.readBinFile art.path).toBaseIO) with
       | .ok entry =>
         if hashBytes? entry text == some art.hash then
-          let tmp := file.addExtension "relink"
-          removeFileIfExists tmp
+          let tmp := (← uniqueTmpPath file).addExtension "relink"
           if let .ok _ ← (IO.FS.hardLink art.path tmp).toBaseIO then
-            match (← (IO.FS.rename tmp file).toBaseIO) with
+            match (← (publishStagedFile tmp file).toBaseIO) with
             | .ok _ =>
               if exe then
                 let r := {read := true, write := false, execution := exe}
@@ -1517,29 +1547,24 @@ public def restoreArtifact?
       return some (art.useLocalFile file)
     logWarning s!"{file}: does not match the cache entry its trace names; restoring the entry\
       \n  cache entry: {art.path}"
-    removeFileIfExists file
-    clearFileHash file
   logVerbose s!"found artifact in cache: {art.path}"
-  createParentDirs file
-  if let .error e ← (IO.FS.hardLink art.path file).toBaseIO then
-    logVerbose s!"could not hard link artifact, copying from cache instead; error: {e}"
-    match ← (copyFile art.path file).toBaseIO with
-    | .ok _ => pure ()
-    | .error e@(.noFileOrDirectory path ..) =>
-      if path == art.path.toString then return none else error e.toString
-    | .error e => error e.toString
-    -- make the local file unwritable where possible to discourage users from
-    -- writing to such paths as this can corrupt the cache if the file was hard linked instead
+  withStagedFile file fun tmp => do
     let r := {read := true, write := false, execution := exe}
-    setAccessRightsIfChanged file ⟨r, r, r⟩
-  else if exe then
-    -- Ensure restored executables are executable
-    -- They may not have been if acquired through `lake cache get`
-    let r := {read := true, write := false, execution := exe}
-    setAccessRightsIfChanged file ⟨r, r, r⟩
-  logVerbose s!"restored artifact from cache to: {file}"
-  if writeHash then writeFileHash file art.hash
-  return some (art.useLocalFile file)
+    if let .error e ← (IO.FS.hardLink art.path tmp).toBaseIO then
+      logVerbose s!"could not hard link artifact, copying from cache instead; error: {e}"
+      match ← (copyFile art.path tmp).toBaseIO with
+      | .ok _ => pure ()
+      | .error e@(.noFileOrDirectory path ..) =>
+        if path == art.path.toString then return none else error e.toString
+      | .error e => error e.toString
+      setAccessRightsIfChanged tmp ⟨r, r, r⟩
+    else if exe then
+      setAccessRightsIfChanged tmp ⟨r, r, r⟩
+    clearFileHash file
+    publishStagedFile tmp file
+    logVerbose s!"restored artifact from cache to: {file}"
+    if writeHash then writeFileHash file art.hash
+    return some (art.useLocalFile file)
 
 /-- Restore an artifact for a caller that has no build with which to replace a missing entry. -/
 public def restoreArtifact
@@ -1562,6 +1587,30 @@ public def Internal.withTraceMTime (art : Artifact) (traceFile : FilePath) : Job
     return art
   | .error e =>
     error s!"failed to retrieve artifact modification time: {e}"
+
+private def restoreNativeCacheHit? (file traceFile : FilePath) (inputHash : Hash)
+    (hit : CacheHit Artifact) (restore exe text : Bool) (fromRemoteCache := false) :
+    JobM (Option Artifact) := Internal.withOutputPublicationLock (traceFile.addExtension "lock") do
+  let art := hit.arts
+  let current ← readTraceFile traceFile
+  let recordKey (record : RemoteExec.Record) := (toJson record).compress
+  let replayed := current.hasInputHash inputHash && current.artifactDescr?.any (·.hash == art.hash) &&
+    current.remote?.map recordKey == hit.remote?.map recordKey
+  unless replayed do
+    removeFileIfExists traceFile
+    unless restore do
+      removeFileIfExists file
+      clearFileHash file
+  let some restored ← if restore then
+      restoreArtifact? file art exe text (replace := !replayed)
+    else pure (some art)
+    | return none
+  if replayed then
+    discard <| current.replayCachedIfUpToDate inputHash
+  else
+    writeFetchTrace traceFile inputHash art.descr hit.log (remote? := hit.remote?)
+      (fromRemoteCache := fromRemoteCache)
+  return some restored
 
 /--
 Uses the current job's trace to search Lake's local artifact cache for an artifact
@@ -1590,6 +1639,7 @@ public def buildArtifactUnlessUpToDate
   (file : FilePath) (build : JobM PUnit)
   (text := false) (ext := "art") (restore := false) (exe := false)
   (platformIndependent := false) (remoteRead := true)
+  (buildTo? : Option (FilePath → JobM PUnit) := none) (sameParent := false)
 : JobM Artifact := do
   -- Whether this call completes a build action (not a job it continues)
   let builtHere ← trackBuilds
@@ -1609,13 +1659,7 @@ public def buildArtifactUnlessUpToDate
       let some hit ← if !plainRoute || hit.remote?.isNone then pure (some hit) else
           getArtifactsUsingCache? (α := XArtifact exe) inputHash pkg target none remoteRead (localRead := false)
         | return none
-      let art := hit.arts
-      unless savedTrace.hasInputHash inputHash do removeFileIfExists file
-      let some restored ← if restore then restoreArtifact? file art exe text else pure (some art)
-        | return none
-      unless (← savedTrace.replayCachedIfUpToDate inputHash) do
-        writeFetchTrace traceFile inputHash (toJson art.descr) hit.log (remote? := hit.remote?)
-      return some restored
+      restoreNativeCacheHit? file traceFile inputHash {hit with arts := hit.arts} restore exe text
     let art ← id do
       if (← pkg.isArtifactCacheWritable) then
         let restore := restore || (← pkg.restoreAllArtifacts)
@@ -1631,20 +1675,15 @@ public def buildArtifactUnlessUpToDate
             | .found art => return art
             | .compile c? => claim? := c?
           withClaim claim? do
-            unless status.isUpToDate do
-              discard <| doBuild depTrace traceFile
             if status.isCacheable then
-              let art ← id do
-                -- On a replay, `file` is the one the saved trace describes, unless it changed since;
-                -- with no hash recorded there is nothing to check it against, so rebuild it
+              let (art, log) ← id do
                 if status.isUpToDate then
                   if let some descr := savedTrace.artifactDescr? then
                     if let some art ← recacheArtifact? none file descr.hash ext text exe restore then
-                      return art
-                  discard <| doBuild depTrace traceFile
-                cacheArtifact file ext text exe restore
-              -- The trace holds the log of the action that produced `file`: its replay or its build
-              let log := (← readTraceFile traceFile).log
+                      return (art, savedTrace.log)
+                let pos ← getLogPos
+                let art ← doBuild depTrace traceFile true restore
+                return (art, (← getLog).takeFrom pos)
               -- Queued before the local mapping is written: a build that finds the mapping never
               -- compiles (or queues) this input. After a crash between the two, the next build
               -- restores the outputs through the trace without queueing them, so they stay queued once.
@@ -1656,14 +1695,14 @@ public def buildArtifactUnlessUpToDate
                 (← getLakeCache).writeOutputs pkg.cacheScope inputHash art.descr (log := log)
               return art
             else
-              computeArtifact file ext text
+              if status.isUpToDate then computeArtifact file ext text else doBuild depTrace traceFile false restore
       else if (← savedTrace.replayIfUpToDate file depTrace) then
         computeArtifact file ext text
       else
         if (← pkg.isArtifactCacheReadable) then
           if let some art ← fetchArt? (restore := true) then
             return art
-        doBuild depTrace traceFile
+        doBuild depTrace traceFile false true
     if let some ref ← Internal.getOutputsRef? pkg then
       ref.insert inputHash art.descr platformIndependent
     setTrace art.trace
@@ -1673,17 +1712,41 @@ public def buildArtifactUnlessUpToDate
       if (← savedTrace.replayIfUpToDate file depTrace) then
         computeArtifact file ext text
       else
-        doBuild depTrace traceFile
+        doBuild depTrace traceFile false true
     setTrace art.trace
     Internal.withTraceMTime art traceFile
 where
-  doBuild depTrace traceFile :=
-    inline <| buildAction depTrace traceFile do
-      removeFileIfExists file
-      build
-      clearFileHash file
-      removeFileIfExists traceFile
-      computeArtifact file ext text
+  doBuild depTrace traceFile cache restore :=
+    if let some buildTo := buildTo? then
+      inline <| buildAction depTrace traceFile (saveTrace := fun _ => false) do
+        let pos ← getLogPos
+        let run tmp := do
+          buildTo tmp
+          let art ← prepareStagedArtifact tmp ext cache (exe := exe) (text := text)
+          Internal.withOutputPublicationLock (traceFile.addExtension "lock") do
+            removeFileIfExists traceFile
+            let art ← publishStagedArtifact file tmp art restore (linkCache := !text)
+            writeBuildTrace traceFile depTrace art.descr ((← getLog).takeFrom pos)
+            removeFileIfExists (traceFile.addExtension "nobuild")
+            return art
+        if sameParent then
+          withStagedFile file run
+        else
+          withStagedFiles #[file] fun stage => run (stage file)
+    else
+      inline <| buildAction depTrace traceFile do
+        removeFileIfExists file
+        build
+        clearFileHash file
+        if cache then cacheArtifact file ext text exe restore else computeArtifact file ext text
+
+/-- Builds a native artifact whose builder accepts a private output path. -/
+public def buildStagedArtifactUnlessUpToDate
+  (file : FilePath) (build : FilePath → JobM PUnit) (ext := "art")
+  (restore exe sameParent := false) (remoteRead := true)
+: JobM Artifact :=
+  buildArtifactUnlessUpToDate file (pure ()) (ext := ext) (restore := restore) (exe := exe)
+    (remoteRead := remoteRead) (buildTo? := some build) (sameParent := sameParent)
 
 /-! ### Service mode's native artifacts
 
@@ -1740,11 +1803,10 @@ public def restorePlainNative?
   let some hit ← if hit.remote?.isNone then pure (some hit) else
       getArtifactsUsingCache? (α := XArtifact false) inputHash pkg target none (localRead := false)
     | return none
-  let replayed ← if savedTrace.remote?.isNone then savedTrace.replayCachedIfUpToDate inputHash else pure false
-  unless replayed do
-    removeFileIfExists file
-    writeFetchTrace traceFile inputHash (toJson hit.arts.descr) hit.log (fromRemoteCache := hit.fromRemoteCache)
-  return some (← restoreArtifact file hit.arts, hit.fromRemoteCache)
+  let some art ← restoreNativeCacheHit? file traceFile inputHash {hit with arts := hit.arts}
+    true false false hit.fromRemoteCache
+    | return none
+  return some (art, hit.fromRemoteCache)
 
 /--
 **For internal use only.**
@@ -1762,10 +1824,8 @@ public def restoreServiceArtifact?
       getArtifacts? inputHash savedTrace pkg target none (remoteRead := false)
     | return none
   let some record := hit.remote? | return none
-  unless savedTrace.hasInputHash inputHash do removeFileIfExists file
-  let some art ← restoreArtifact? file hit.arts (record.executable recordExt) | return none
-  unless (← savedTrace.replayCachedIfUpToDate inputHash) do
-    writeFetchTrace traceFile inputHash (toJson art.descr) hit.log (remote? := record)
+  let some art ← restoreNativeCacheHit? file traceFile inputHash {hit with arts := hit.arts}
+    true (record.executable recordExt) false | return none
   return some (art, record)
 
 /--
@@ -1939,8 +1999,8 @@ which will be computed in the resulting `Job` before building.
     addPureTrace traceArgs "traceArgs"
     addCcTrace compiler args (ccLanguage compiler srcFile)
     addTrace (← extraDepTrace)
-    let art ← buildArtifactUnlessUpToDate oFile (ext := "o") do
-      compileO oFile srcFile args compiler
+    let art ← buildStagedArtifactUnlessUpToDate oFile (ext := "o") fun tmp =>
+      compileOTo tmp srcFile args compiler
     return art.path
 
 /--
@@ -2003,11 +2063,9 @@ Compiles the object file `oFile` of a Lean C file `srcFile` with the Lean toolch
 public def Internal.compileLeanO
   (oFile srcFile : FilePath) (args : Array String) (srcName? : Option FilePath)
 : JobM PUnit := do
-  -- The temporary copy is named after this job's object file, so the jobs that compile one
-  -- source (with and without exports) never share it
-  let tmp := FilePath.mk s!"{oFile}.{← IO.Process.getPID}.src.tmp"
+  let tmp ← uniqueTmpPath oFile
   let srcFile ← srcName?.elim (pure srcFile) (placeFileAs srcFile · tmp)
-  compileO oFile srcFile args (← getLeanInstall).cc
+  compileOTo oFile srcFile args (← getLeanInstall).cc
 
 /--
 **For internal use only.**
@@ -2031,9 +2089,9 @@ public def Internal.buildLeanO
   (← withCcIdentity lean.cc args srcJob).mapM fun srcFile => do
     Internal.addLeanOTrace traceArgs leanIncludeDir?
     addCcTrace lean.cc args (ccLanguage lean.cc srcFile)
-    let art ← buildArtifactUnlessUpToDate oFile (ext := "o") do
+    let art ← buildStagedArtifactUnlessUpToDate oFile (ext := "o") fun tmp => do
       fetchSource
-      Internal.compileLeanO oFile srcFile args srcName?
+      Internal.compileLeanO tmp srcFile args srcName?
     return art.path
 
 /--
@@ -2050,8 +2108,9 @@ public def buildStaticLib
   (libFile : FilePath) (oFileJobs : Array (Job FilePath)) (thin :=  false)
 : SpawnM (Job FilePath) :=
   (Job.collectArray oFileJobs "objs").mapM fun oFiles => do
-    let art ← buildArtifactUnlessUpToDate libFile (ext := "a") (restore := true) do
-      compileStaticLib libFile oFiles (← getLeanAr) thin
+    let art ← buildStagedArtifactUnlessUpToDate libFile (ext := "a") (restore := true)
+        (sameParent := thin) fun tmp => do
+      compileStaticLibTo tmp oFiles (← getLeanAr) thin
     return art.path
 
 /--
@@ -2141,9 +2200,9 @@ public def buildSharedLibSync
     addPureTrace ver "MACOSX_DEPLOYMENT_TARGET"
   -- Lean plugins are required to have a specific name
   -- and thus need to restored from the cache with that name
-  let art ← buildArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true) do
+  let art ← buildStagedArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true) fun tmp => do
     let baseArgs ← mkLinkArgs linkObjs linkLibs linkDeps
-    compileSharedLib libFile (baseArgs ++ args) linker macosxDeploymentTarget?
+    compileSharedLibTo tmp (baseArgs ++ args) linker macosxDeploymentTarget? (some libFile)
   return {name := libName, path := art.path, deps := linkLibs, plugin}
 
 /--
@@ -2190,10 +2249,13 @@ Links the shared library `libFile` with the Lean toolchain's linker (see `buildL
 public def Internal.linkLeanSharedLib
   (libFile : FilePath) (linkObjs : Array FilePath) (linkLibs : Array Dynlib)
   (args : Array String := #[]) (linkDeps := Platform.isWindows)
-  (macosxDeploymentTarget? : Option String := none)
+  (macosxDeploymentTarget? : Option String := none) (staged? : Option FilePath := none)
 : JobM PUnit := do
   let args ← mkLeanLinkArgs linkObjs linkLibs args linkDeps (sharedLean := true)
-  compileSharedLib libFile args (← getLeanCc) macosxDeploymentTarget?
+  if let some tmp := staged? then
+    compileSharedLibTo tmp args (← getLeanCc) macosxDeploymentTarget? (some libFile)
+  else
+    compileSharedLib libFile args (← getLeanCc) macosxDeploymentTarget?
 
 /--
 Build a shared library linking Lean by using the Lean toolchain's linker.
@@ -2218,9 +2280,9 @@ public def buildLeanSharedLibSync
   Internal.addLeanSharedLibTrace
   -- Lean plugins are required to have a specific name
   -- and thus need to restored from the cache with that name
-  let art ← buildArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true) do
+  let art ← buildStagedArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true) fun tmp => do
     prepare
-    Internal.linkLeanSharedLib libFile linkObjs linkLibs args linkDeps macosxDeploymentTarget?
+    Internal.linkLeanSharedLib libFile linkObjs linkLibs args linkDeps macosxDeploymentTarget? (some tmp)
   return {name := libName, path := art.path, deps := linkLibs, plugin}
 
 /--
@@ -2276,10 +2338,11 @@ public def buildLeanExeSync
     macosxDeploymentTarget? <|> (← getMacOSXDeploymentTarget?)
   if let some ver := macosxDeploymentTarget? then
     addPureTrace ver "MACOSX_DEPLOYMENT_TARGET"
-  let art ← buildArtifactUnlessUpToDate exeFile (ext := FilePath.exeExtension) (exe := true) (restore := true) do
+  let art ← buildStagedArtifactUnlessUpToDate exeFile (ext := FilePath.exeExtension) (exe := true)
+      (restore := true) fun tmp => do
     prepare
     let args ← mkLeanLinkArgs linkObjs linkLibs args (linkDeps := true) sharedLean
-    compileExe exeFile args (← getLeanCc) macosxDeploymentTarget?
+    compileExeTo tmp args (← getLeanCc) macosxDeploymentTarget?
   return art.path
 
 /--
