@@ -416,6 +416,13 @@ def Contrib.decodeImports? (bytes : ByteArray) : Except String (Name × Array Im
       { module := m, importAll := b &&& 1 != 0, isExported := b &&& 2 != 0, isMeta := b &&& 4 != 0 }
   return (module, imports)) bytes
 
+/-- The `allConsts` item of view `v` of `c` (C1 row 13): every constant of the view with a `semantic` digest, in the
+record's order, with its `semantic` and `exact` digests; `none` when the view has none (R2). `Contrib.items` gives it, and
+the trace writer answers a toolchain module's `allConsts` with it from the toolchain's record of the module. -/
+def Contrib.allConstsItem? (c : Contrib) (v : View) : Option Digest :=
+  let rows := c.consts.filter fun r => r.view == v && r.semantic != .absent
+  if rows.isEmpty then none else some (Answer.allConstsItem (rows.map fun r => (r.name, r.semantic, r.exact)))
+
 /-- `q` as `Contrib.items` keys it: its kind, key and field, whatever its selector, which chooses the view the item
 comes from (R6) rather than the item. An `entry` question's field chooses which holders count (C1 row 4), never the
 item, so its key has none. -/
@@ -447,10 +454,7 @@ def Contrib.items (c : Contrib) (v : View) (isExported : Bool) : Array (Question
   for (w, x, d) in c.code do if w == v then out := out.push ({ kind := .code, names := #[x] }, d)
   for (w, ws, d) in c.spec do if w == v then out := out.push ({ kind := .spec, words := ws }, d)
   for (w, x, d) in c.whole do if w == v then out := out.push ({ kind := .whole, names := #[x] }, d)
-  let withDigests := consts.filter (·.semantic != .absent)
-  unless withDigests.isEmpty do
-    out := out.push ({ kind := .allConsts },
-      Answer.allConstsItem (withDigests.map fun r => (r.name, r.semantic, r.exact)))
+  if let some d := c.allConstsItem? v then out := out.push ({ kind := .allConsts }, d)
   unless consts.isEmpty do
     out := out.push ({ kind := .allResolved }, Answer.allResolvedItem (consts.map fun r => (r.name, r.kinds)))
   for (w, d) in c.tables do if w == v then out := out.push ({ kind := .tables }, d)
