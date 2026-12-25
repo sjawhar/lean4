@@ -278,43 +278,173 @@ line. Exits 0 whatever the verdict.
 
 DECISION.json is one line of JSON: `v`, `module`, `identity`, `verdict`
 (`keep` or `compile`), `rule`, `question`, `old`, `new`, `provider`, `entry`,
-`candidates`, `questions`, `answerNs`, `generation`. `lake build` appends one
-line to the file LAKE_USAGE_DECISIONS names for each decision it makes."
+`candidates`, `questions`, `answerNs`, `generation`, `compile` (of a keep, the
+compile binding it was decided on). `lake build` appends one line
+to the file LAKE_USAGE_DECISIONS names for each decision it makes."
 
 def helpDecide :=
 "Decide one compile from its COMPILE.json
 
 USAGE:
   lake decide --compile <COMPILE.json> [--entry <ENTRY.json>]...
-              [--store <dir>] --out <DECISION.json>
+              [--graph-record <record>] [--part-digests <file>]
+              [--store <dir>|<url>] --out <DECISION.json>
 
 Decides the compile COMPILE.json describes, as `lake build` decides a module:
-against the store at <dir> (a `usage/v1` directory; by default the local
-store of the workspace in the current directory), with the given entries as
-its candidates (each put into the store's `cas/` first) or, with none, the
-entries the store's index holds for the compile's identity. Writes the
-DECISION.json line to <DECISION.json> whatever the verdict."
+against the store <dir> (a `usage/v1` directory, alone) or <url> (a shared
+store's `usage/v1` URL, read through the local store); by default the local
+store of the workspace in the current directory, read through to the shared
+store (see `lake cache help usage-entries`). Its candidates are the given
+entries (each put into the store's `cas/` first) or, with none, the entries
+the store's index holds for the compile's identity. With `--store`, it reads
+no workspace configuration; a store given so that has no `ctl/cutoff` naming
+its identity keeps nothing (`store-unreadable`).
+
+--graph-record: the module's OneGraph record (its line of lean-graph.jsonl).
+A record of another `version` compiles with rule `version`; one whose `name`,
+`components`, `is_module`, `prelude`, `precompile` or `imports` differ from
+COMPILE.json's, or whose `source` is not COMPILE.json's and the digest of the
+bytes at `source_path`, compiles with rule `binding`.
+
+--part-digests: a JSON object from each part path COMPILE.json's
+`importArts` names to its digest (`<sha256 hex>` or `<sha256 hex>:<size>`),
+which the binding check takes instead of hashing that part.
+
+Writes the DECISION.json line to <DECISION.json> whatever the verdict."
 
 def helpUsage :=
-"Read and audit the decision's records
+"Read and audit the decision's records, and turn the cutoff off and on
 
 USAGE:
   lake usage dump <file>
   lake usage identity --compile <COMPILE.json>
-  lake usage audit sample --n <N> [--seed <S>] [--json]
+  lake usage audit sample --decisions <file> [--n <N>] [--seed <S>] [--json]
+    [--report <file>]
+  lake usage audit clean --commit <SHA> --manifest <M>... [--json]
+    [--clean-manifest <file> [--confirm-manifest <file> --confirm-manifest <file>]]
+    [--audit-run <ID> --target <dir>|<url> --staging <dir>|<url> [--attempt <N>]]
+    [--toolchain <githash>] [--store <dir>|<url>]
+  lake usage audit ingest --evidence <file> --commit <SHA> --run <RUN>
+    --attempt <N> --toolchain <githash> [--json] [--store <dir>|<url>]
+  lake usage control show [--json] [--store <dir>|<url>]
+  lake usage control init [--store-id <ID>] [--json] [--store <dir>|<url>]
+  lake usage control disable --reason <R> [--commit <SHA>] [--toolchain <githash>]
+    [--generation <G>] [--store-id <ID>] [--json] [--store <dir>|<url>]
+  lake usage control enable --audit-run <ID> [--json] [--store <dir>|<url>]
 
 dump       prints a question trace (.qtrace), a contribution record
            (.qcontrib) or an ENTRY.json for people
 identity   prints the compile identity of a COMPILE.json (64 hex digits)
 audit sample
-           compiles N kept modules of the workspace again in a scratch
-           directory and compares every output part with the kept one;
-           prints `audit: <module>: same` or `audit: <module>: differs:
-           <parts>` for each, then `audit: sampled <K> of <M> kept modules;
-           <D> differ` (with --json, one object with `seed`, `kept`,
-           `sampled` and `differ`). Exits 0 when none differs, 1 when one
-           does, and 2, printing `audit: UNKNOWN: no kept module to sample`,
-           when the workspace has no kept module."
+           audits the keeps of the build whose LAKE_USAGE_DECISIONS file
+           --decisions names (required), as a step of its own after that
+           build, which never makes a `lake build` wait: it takes no lock
+           (a check that builds nothing gathers each module's compile), each
+           compile runs from copies of its inputs into `.lake/audit`, and when
+           a `lake build` of the workspace starts, before a gather or during a
+           compile, it stops (interrupted). N is by default max(32, 2% of the
+           keeps), all when fewer, and S the SHA-256 of the file. It takes the
+           kept modules in the order S gives until it compared N of them (all
+           when fewer): a stale or not comparable module is reported and the
+           next takes its place. Each module is bound to the build that kept
+           it: its compile binding (its identity, the toolchain's githash and
+           what it was handed of each import), computed again, must be the one
+           its keep was decided on, and each input (its source, its imports' files, the
+           files its compile observed, the libraries and plugins it loads) is
+           copied as the bytes whose digest was checked; else it is stale,
+           neither a difference nor a pass. A module whose fresh compile
+           differs from its keep's store entry (its blobs, not the files at its
+           output paths; a compile that fails differs too) is compiled twice
+           more from clean, from the same copies: when those two agree with
+           each other (two failures agree) and differ from the entry, the wrong
+           keep is confirmed and the store's cutoff is disabled (one
+           generation later, so every module kept before compiles again);
+           otherwise it is nondeterministic and the cutoff stays on. A compile
+           that cannot start or is killed by a signal, or a kept entry of
+           another runtime, is not comparable. Prints `audit: <module>:
+           same | confirmed: <parts> | nondeterministic: <parts> | not
+           comparable: <why> | stale: <why> | interrupted: <why>` and `usage
+           audit: N kept modules recompiled, D differ, S stale`, or short of
+           the full count `usage audit: UNKNOWN: compared N of T kept modules
+           (S stale, X not comparable, D differ)`; a confirmed or
+           nondeterministic module also gets a JSON line (the module, its
+           keep's DECISION.json record, each part's kept and fresh digests),
+           and so does the summary, on stdout (--json: only the JSON lines)
+           and appended to --report. Exits 0 (pass), 1 (confirmed; the cutoff
+           is off), 2 (`UNKNOWN`: no kept module, fewer than the full count
+           compared, or the audit failed), 3 (interrupted), 5 (confirmed, but
+           the disable was not written) or 6 (nondeterministic). Every audit
+           that fails exits 2, never 1.
+audit clean
+           compares each module a cutoff build of <SHA> kept (each --manifest:
+           a manifest file or a shared store's manifest URL) with a clean
+           compile of the same identity: a clean `lake build` of the workspace,
+           which must be at <SHA> and have no build directory, with the cutoff
+           and every cache off, whose store entries give the parts each compile
+           made; or --clean-manifest, an external builder's clean build (every
+           manifest must be of <SHA>). A mismatch is compiled twice more (in
+           Lake mode by Lake; else the two --confirm-manifest files), and only
+           the parts those compiles made are compared: when the two agree with
+           each other and differ from the kept outputs, it is confirmed and the
+           cutoff is disabled (with the kept entry's toolchain, else
+           --toolchain, else this Lake's); when they differ from each other, the
+           module is nondeterministic. Prints one line per mismatch,
+           nondeterministic or not comparable module, then `usage audit: <N>
+           kept modules recompiled, <D> differ`. With --audit-run, each
+           --manifest is the builder whose manifest of <SHA> the --staging store
+           holds, and the audit records its result as `ctl/audits/<ID>` in the
+           --target store, once. Exits 0, 1 (confirmed, and the cutoff is off
+           now), 2 (`UNKNOWN`: nothing could be compared), 3 (mismatches wait
+           for --confirm-manifest: `usage audit: needs confirmation: <module>`),
+           4 (a record of the run is there), 5 (confirmed, but the disable was
+           not written: the control moved, could not be read, or the store
+           refused) or 6 (--audit-run wrote no record: `usage audit: no record:
+           <why>`).
+audit ingest
+           the merge-queue sample's evidence, made by a job that ran the merge
+           group's code: refused whole (exit 4) unless its run, attempt, commit
+           and toolchain are the given ones and its control generation is the
+           store's now; each module's kept entry is read from the store itself,
+           only the parts a fresh compile made are compared, and only a mismatch
+           its two fresh compiles agree on disables the cutoff. Lines and exits
+           as `audit clean`.
+control show
+           prints the store's `ctl/cutoff`: `usage control: enabled,
+           generation <G>` or `usage control: disabled, generation <G>: <reason>
+           (...)`; with --json, the object itself, with the store's identity
+           (`store`; a store without a `ctl/cutoff` is enabled at generation 0
+           with none, and reading creates nothing). Prints `usage control:
+           UNKNOWN: <why>` and exits 2 when it cannot be read.
+control init
+           creates the store's `ctl/cutoff` if it has none: enabled, at
+           generation 0, with a fresh store identity (128 random bits). A build
+           does this for a local store on first use; a shared store's is created
+           by its auditor, and until then it keeps nothing.
+control disable
+           turns the cutoff off: `ctl/cutoff` becomes disabled one generation
+           later, with the reason, the commit and the toolchain githash (by
+           default this Lake's) of the wrong keep, so every module a build kept
+           goes to the decision again. The write is conditional on the control
+           it read; with --generation, it is made only while the control's
+           generation is <G>.
+control enable
+           turns the cutoff on again, one generation later, on the clean audit
+           recorded as `ctl/audits/<ID>`: the record must be of this store, of
+           the disable now in force (its generation and time), of a run made with
+           the cutoff on in a staging store of its own on a toolchain other than
+           the one the disable names, later than the disable, and pass by its
+           counts (it kept something, compared every kept module, and found none
+           differing, nondeterministic or not comparable).
+
+Every write keeps the store identity it reads: one given with --store-id that
+differs is refused before any write. The commands exit 0 when the control is as
+asked (also when nothing needed writing), 2 when it cannot be read, 3 when it
+moved and nothing was written, and 4 when the request was refused; with --json,
+init and disable print the control.
+
+The store is --store's (a `usage/v1` directory, or a shared store's root URL),
+else the workspace's local store read through to the shared store that
+`LAKE_REMOTE_CACHE` names, whose `ctl/cutoff` then wins."
 
 def helpQuery :=
 "Build targets and output results
@@ -730,6 +860,13 @@ COMMANDS:
   evict                 remove the artifacts of a shared cache that no workspace links
   services              print configured remote cache services
 
+STORE COMMANDS (the usage store, `usage/v1`):
+  usage-entries         list a compile's entries, or a build manifest's
+  usage-record          record compiles in the shared store
+  usage-fetch           fetch an entry's blobs into a directory
+  usage-manifest        upload a build's manifest to the shared store
+  usage-gc              delete the blobs nothing has referenced for 7 days
+
 STAGING COMMANDS:
   stage <map> <dir>     copy build outputs from the cache to a directory
   unstage <dir>         cache build outputs from a staging directory
@@ -1045,6 +1182,107 @@ another user could reach, and a run inside a Lake process that uses the cache
 cache starts one in the background at most once an hour; it writes its output
 to .lake-wrapper.evict.log in the cache."
 
+def helpCacheUsageEntries :=
+"List the usage store's entries of a compile, or of a build's manifest
+
+USAGE:
+  lake cache usage-entries --compile <COMPILE.json> [--store <dir>|<url>]
+                           [--json]
+  lake cache usage-entries --manifest <commit> [--builder <name>]
+                           [--store <dir>|<url>] --out <file>
+
+The usage store (`usage/v1`) holds the entries that `lake decide` and `lake
+build` keep modules from. Its local backend is in the workspace's Lake cache;
+its shared backend is below the `usageEndpoint` of the `s3` service that
+`LAKE_REMOTE_CACHE` names (a service without one has no shared backend), and
+requests to it carry the token of `LAKE_CACHE_TOKEN_CMD`. `--store` names a
+store instead: a `usage/v1` directory alone, or a shared store's `usage/v1` URL
+read through the local store. `--offline` reads the local backend only.
+
+With `--compile`, prints the names of the entries of the compile's identity,
+local then shared, one per line (or a JSON object with `--json`).
+
+With `--manifest`, reads `manifests/<commit>/<name>.json` (the builder
+defaults to `buck`) and writes one `usage-gate-entries/1` JSON line per module
+whose row names an entry: the entry's bytes, the digests (`<sha256>:<size>`)
+of the blobs it names, and its file checks' bytes. A row whose bytes do not
+hash to its digests is left out and named on stderr.
+
+Prints `UNKNOWN` and why, and exits 2, when it could not read what it lists."
+
+def helpCacheUsageRecord :=
+"Record compiles in the shared usage store
+
+USAGE:
+  lake cache usage-record --compile <COMPILE.json> --outputs <dir>
+                          [--commit <sha>] [--writer lake|buck]
+                          [--store <dir>|<url>] [--json]
+  lake cache usage-record --batch <file> [--commit <sha>] [--writer lake|buck]
+                          [--store <dir>|<url>] [--json]
+  lake cache usage-record --entry <sha256>... [--store <url>] [--json]
+
+Records the compile COMPILE.json describes, whose outputs are the files of
+<dir>: one per part (`olean`, `olean.server`, `olean.private`, `ilean`,
+`ir.sig`, `ir`, `c`, `bc`, `log`), its records `qtrace`, `qcontrib` and
+`qtimes`, its read record `reads.json`, and for a Buck compile `handed.json`.
+It refuses a <dir> without `olean` and `ilean`, and for a `module` file
+without `olean.server` and `olean.private`. Its question trace must name this
+compile, and each answer it recorded must be the one its closure's records
+give. With `--batch`, each line of <file> is `{\"compile\": <COMPILE.json>,
+\"outputs\": <dir>}`; a <file> that lists none is `UNKNOWN` (exit 2). With
+`--entry`, records entries of the workspace's local store that `lake build`
+wrote.
+
+Puts the blobs the shared store lacks, then the entry, then the entry's name
+first in its identity's index. Prints each entry's name (with `--json`, a line
+with its manifest row). A write that the store refuses (an identity that may
+not write it gets HTTP 403) fails: nothing is written elsewhere instead."
+
+def helpCacheUsageFetch :=
+"Fetch an entry's blobs from the usage store
+
+USAGE:
+  lake cache usage-fetch --entry <sha256> --into <dir> [--store <dir>|<url>]
+
+Writes the entry's blobs into <dir> in the layout `usage-record` reads, and
+the entry itself as `ENTRY.json`. Each blob's SHA-256 is checked."
+
+def helpCacheUsageManifest :=
+"Upload a build's manifest to the shared usage store
+
+USAGE:
+  lake cache usage-manifest --commit <sha> --builder <name> --file <manifest>
+                            [--store <dir>|<url>]
+
+Uploads <manifest> as `manifests/<sha>/<name>.json`: what one build of the
+commit made of each module (`{\"v\":1, \"commit\", \"builder\", \"modules\"}`),
+once each row's inline entry and file checks hash to its digests. A manifest
+that another run put there first is left as it is."
+
+def helpCacheUsageGc :=
+"Delete the usage store's blobs that nothing has referenced for a while
+
+USAGE:
+  lake cache usage-gc [--unreferenced-for <n>d|h|m|s] [--local]
+                      [--store <dir>|<url>]
+
+A blob is referenced when an index (`idx/`) names it as an entry, when such
+an entry names it, or when a manifest (`manifests/`) younger than 30 days names
+it. The collection lists `cas/`, reads every index and manifest, and marks each
+blob nothing references (`gc/unreferenced/<sha256>`) with the time it first
+saw it so. It deletes a blob only once its mark is older than
+`--unreferenced-for` (default 7d), and only if the blob is still the one it
+listed (its generation and metageneration; in a local store, its inode and
+modification time): a writer that reuses a marked blob rewrites it first. It
+removes the mark of a blob that is referenced again or rewritten, and deletes
+each manifest older than 30 days. An index, manifest or entry it cannot read
+stops it before it deletes anything.
+
+Without `--local` or a <dir>, it collects the shared store; with them, the
+local one (the workspace's, or <dir>), under its collection lock. Lake also
+collects the local store at a build's start, at most once a day. Prints what
+it did, and `UNKNOWN` (exit 2) when it listed no blob."
+
 def helpCacheServices :=
 "Print configured remote cache services
 
@@ -1066,6 +1304,11 @@ The configuration of the system cache could look something like the following:
   kind = \"s3\"
   artifactEndpoint = \"https://my-s3.com/a0\"
   revisionEndpoint = \"https://my-s3.com/r0\"
+  usageEndpoint = \"https://my-s3.com/u0\"
+
+An `s3` service's optional `usageEndpoint` is where its usage store lives
+(`lake cache help usage-entries`); a service without it holds no usage store,
+since every writer of its artifacts could write one there.
 
 If no `cache.defaultService` is configured, Lake will use Reservoir by default.
 
@@ -1088,10 +1331,11 @@ with every process it started, and fails. If the command fails, Lake reports
 the same error for 60 seconds without running it again (for 5 minutes if it
 was stopped after 60 seconds).
 
-The token goes only to the host of the service's artifact endpoint, as
-`Authorization: Bearer <token>`, and only through a temporary file that `curl`
-reads: never on a command line. That endpoint must use HTTPS, unless its host
-is a loopback address (`localhost`, `127.x.x.x`, `[::1]`). A request that
+The token goes only to the hosts of the service's artifact endpoint and of
+its `usageEndpoint` (if it has one), as `Authorization: Bearer <token>`, and
+only through a temporary file that `curl` reads: never on a command line.
+Those endpoints must use HTTPS, unless their host is a loopback address
+(`localhost`, `127.x.x.x`, `[::1]`). A request that
 carries the token follows no redirect (a redirect is an error) and ignores
 the user's `.curlrc`. A process Lake starts does not get the token, though
 it inherits both variables from Lake's environment.
@@ -1308,77 +1552,6 @@ already exists, Lake will error.
 Translation is lossy. It does not preserve comments or formatting and
 non-declarative configuration will be discarded."
 
-def helpUsageHeader :=
-"Write the header records of Lean sources, for Buck's compile planner
-
-USAGE:
-  lake usage-header <out-dir> <file>...
-
-Reads the header of each file with Lake's own header reader, without loading
-a workspace, and writes its header record to `out-dir`, in a file named by
-the SHA-256 digest of the record's bytes. A record holds the file's path as
-given, whether it is a `module` file, and each import mention in order with
-its flags. It does not depend on the file's body. Every file is read before
-any record is written: a file that cannot be read or parsed is an error, and
-then nothing is written."
-
-def helpUsageConfig :=
-"Print the workspace's config record, for Buck's compile planner
-
-USAGE:
-  lake usage-config [-K key=value]...
-
-Loads the workspace without writing or fetching anything: a configuration is
-elaborated in memory where a normal load would save it, and a dependency
-must already be in place, at the manifest's revision. Then prints, as one
-line of JSON, each package in workspace order with its libraries in
-declaration order: their source directories, roots, globs, precompilation
-settings, shared libraries, plugins, effective Lean options, server options
-and compile arguments, as Lake computes them, with the SHA-256 digest of
-each file the load read."
-
-def helpUsageToolchain :=
-"Print the toolchain inventory, for Buck's compile planner
-
-USAGE:
-  lake usage-toolchain
-
-Prints, as one line of JSON, the toolchain's Git hash and the module of each
-`.olean` in its library directory: the modules an import may name outside the
-workspace."
-
-def helpUsageSetup :=
-"Plan the setups of one planning unit's modules, for Buck's compile planner
-
-USAGE:
-  lake usage-setup <config> <inventory> <manifest> <headers> <summaries>
-                   <libraries> <out-dir> [<modules>]
-
-Reads the config record (`lake usage-config`), the toolchain inventory
-(`lake usage-toolchain`), the unit's source manifest (each source's path and
-module), the unit's header records (`lake usage-header`), and the summaries
-of the modules and the records of the libraries it reaches in other units.
-Writes `plans/<module>.json`, each module's resolved imports, import slots,
-shared libraries and plugins, setup fields and compile arguments, as Lake's
-build computes them; `summaries/`, the summary of each of its modules; and
-`libraries/`, the records of the libraries it holds wholly that its plans
-reach or that precompile. With <modules>, a file of module names one per
-line, only those modules are planned. A unit that cannot be planned is an
-error, and nothing is written."
-
-def helpUsageSetupFile :=
-"Write one module's compile setup from its plan, for Buck's compile planner
-
-USAGE:
-  lake usage-setup-file <plan> <bindings> <out>
-
-Reads a module's plan from <plan> (`lake usage-setup`) and the files bound
-to its import slots, shared libraries and plugins from <bindings>, and
-writes the `setup.json` that `lean --setup` reads, as Lake's build writes
-it. Refuses a plan of another toolchain, a plan whose shared libraries were
-refused, bindings that do not match the plan, and a module whose options
-postpone compilation, which takes a second setup."
-
 public def helpScript : (cmd : String) → String
 | "list"                => helpScriptList
 | "run"                 => helpScriptRun
@@ -1396,6 +1569,11 @@ public def helpCache : (cmd : String) → String
 | "evict"               => helpCacheEvict
 | "push"                => helpCachePush
 | "services"            => helpCacheServices
+| "usage-entries"       => helpCacheUsageEntries
+| "usage-record"        => helpCacheUsageRecord
+| "usage-fetch"         => helpCacheUsageFetch
+| "usage-manifest"      => helpCacheUsageManifest
+| "usage-gc"            => helpCacheUsageGc
 | _                     => helpCacheCli
 
 public def help : (cmd : String) → String
@@ -1426,12 +1604,7 @@ public def help : (cmd : String) → String
 | "samply"              => helpSamply
 | "lean"                => helpLean
 | "translate-config"    => helpTranslateConfig
-| "usage-header"        => helpUsageHeader
-| "usage-config"        => helpUsageConfig
-| "usage-toolchain"     => helpUsageToolchain
-| "usage-setup"         => helpUsageSetup
 | "explain"             => helpExplain
 | "decide"              => helpDecide
 | "usage"               => helpUsage
-| "usage-setup-file"    => helpUsageSetupFile
 | _                     => usage

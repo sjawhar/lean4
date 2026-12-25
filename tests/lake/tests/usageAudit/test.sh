@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# `lake usage audit sample` audits the kept outputs as it finds them and writes nothing of the workspace: it compiles
-# only in its scratch directory, and its build of the sampled modules' setups runs under `--no-build`. Package `aud`:
-# A, B (imports A), C (imports B); a new module N, which A imports, keeps B and C (the question-trace demo's step 2).
-# Untampered, the audit finds both the same. With one byte appended to B's kept `.ilean` (S5h's scenario 4,
-# LINUX-2693): B differs in its `.ilean` alone; C, whose setup would need B built again, is not compared (UNKNOWN); the
-# audit exits 1; and every output part under the build directory keeps its inode, modification time and size, B's
-# `.ilean` its tampered bytes.
+# `lake usage audit sample --decisions FILE` audits the keeps of the build whose decision records FILE holds and
+# writes nothing of the workspace: it compiles only in its scratch directory, from checked copies of the inputs, and
+# gathers each sampled module's compile under `--no-build`. Package `aud`: A, B (imports A), C (imports B); a new
+# module N, which A imports, keeps B and C (the question-trace demo's step 2). Untampered, the audit finds both the
+# same as their keeps' store entries. With one byte appended to B's kept `.ilean` (S5h's scenario 4, LINUX-2693), the
+# audit compares the fresh compiles with the keeps' entries, not with the files it finds, so the tampered file is no
+# wrong keep: B is the same as its entry; C, whose compile would need B built again, is stale; fewer than the sample's
+# full count (2) were compared, so the audit is UNKNOWN (exit 2), never a pass; and every output part under the build
+# directory keeps its inode, modification time and size, B's `.ilean` its tampered bytes.
 source ../common.sh
 here=$(pwd)
 rm -rf work
@@ -31,15 +33,18 @@ w() {
   printf '%s\n' "$@" > "$f"
 }
 build() {
-  (cd "$ws" && "$LAKE" build -v) > "work/build$1.log" 2>&1 || { fail "build $1 exits non-zero"; tail -n 40 "work/build$1.log"; }
+  (cd "$ws" && LAKE_USAGE_DECISIONS="$here/work/build$1.dec" "$LAKE" build -v) > "work/build$1.log" 2>&1 ||
+    { fail "build $1 exits non-zero"; tail -n 40 "work/build$1.log"; }
   sed -nE 's/^(trace: )?((Kept|Compiling) .*)/\2/p' "work/build$1.log"
 }
-# audit N [ARGS]: `lake usage audit sample --n 3 --seed 1 [ARGS]`, its output in work/auditN.out, its exit code in $rc
+# audit N [ARGS]: `lake usage audit sample --decisions work/build2.dec --n 3 --seed 1 [ARGS]`, its output in
+# work/auditN.out, its exit code in $rc
 audit() {
   local n=$1
   shift
   rc=0
-  (cd "$ws" && "$LAKE" usage audit sample --n 3 --seed 1 "$@") > "work/audit$n.out" 2>&1 || rc=$?
+  (cd "$ws" && "$LAKE" usage audit sample --decisions "$here/work/build2.dec" --n 3 --seed 1 "$@") \
+    > "work/audit$n.out" 2>&1 || rc=$?
   echo "-- audit $n (exit $rc):"
   cat "work/audit$n.out"
 }
@@ -66,7 +71,8 @@ done
 audit 0
 [ "$rc" = 0 ] || fail "untampered: the audit exits $rc, not 0"
 for m in B C; do grep -qx "audit: Aud.$m: same" work/audit0.out || fail "untampered: Aud.$m is not 'same'"; done
-grep -qx 'audit: sampled 2 of 2 kept modules; 0 differ' work/audit0.out || fail "untampered: no '0 differ' summary"
+grep -qx 'usage audit: 2 kept modules recompiled, 0 differ, 0 stale' work/audit0.out ||
+  fail "untampered: no '2 kept modules recompiled, 0 differ, 0 stale' summary"
 
 ilean=$ws/.lake/build/lib/lean/Aud/B.ilean
 if [ -f "$ilean" ]; then
@@ -81,11 +87,11 @@ tampered=$(sha256sum "$ilean" | cut -d' ' -f1)
 before=$(parts_stat)
 audit 1
 after=$(parts_stat)
-[ "$rc" = 1 ] || fail "tampered: the audit exits $rc, not 1"
-grep -qx 'audit: Aud.B: differs: ilean' work/audit1.out || fail "tampered: Aud.B is not reported as differing in its ilean alone"
-grep -qE '^audit: Aud\.C: UNKNOWN: ' work/audit1.out || fail "tampered: Aud.C, whose setup needs Aud.B built again, is not UNKNOWN"
-grep -qx 'audit: sampled 2 of 2 kept modules; 1 differ; 1 not compared' work/audit1.out ||
-  fail "tampered: no '1 differ; 1 not compared' summary"
+[ "$rc" = 2 ] || fail "tampered: the audit exits $rc, not 2"
+grep -qx 'audit: Aud.B: same' work/audit1.out || fail "tampered: Aud.B is not the same as its keep's entry"
+grep -qE '^audit: Aud\.C: stale: ' work/audit1.out || fail "tampered: Aud.C, whose compile needs Aud.B built again, is not stale"
+grep -qx 'usage audit: UNKNOWN: compared 1 of 2 kept modules (1 stale, 0 not comparable, 0 differ)' work/audit1.out ||
+  fail "tampered: no 'compared 1 of 2 kept modules (1 stale, ...)' summary"
 if grep -q 'removed it' work/audit1.out; then fail "tampered: the audit's build removed an output of the workspace"; fi
 if [ "$(sha256sum "$ilean" | cut -d' ' -f1)" = "$tampered" ]; then echo "EXPECT ok: B's .ilean holds the bytes the audit found"
 else fail "tampered: B's .ilean no longer holds the bytes the audit found"; fi
@@ -96,13 +102,13 @@ elif [ "$before" != "$after" ]; then
 else echo "EXPECT ok: the audit left every output part untouched"; fi
 
 audit 2 --json
-[ "$rc" = 1 ] || fail "tampered, --json: the audit exits $rc, not 1"
-if python3 -c 'import json, sys; a = json.load(open(sys.argv[1])); sys.exit(0 if (a["kept"], a["sampled"], a["differ"], a["unknown"]) == (2, 2, 1, 1) else 1)' \
-  <(tail -n 1 work/audit2.out); then echo "EXPECT ok: --json gives kept 2, sampled 2, differ 1, unknown 1"
-else fail "tampered, --json: not kept 2, sampled 2, differ 1, unknown 1"; fi
+[ "$rc" = 2 ] || fail "tampered, --json: the audit exits $rc, not 2"
+if python3 -c 'import json, sys; a = json.load(open(sys.argv[1])); sys.exit(0 if (a["verdict"], a["kept"], a["target"], a["recompiled"], a["differ"], a["stale"]) == ("UNKNOWN", 2, 2, 1, 0, 1) else 1)' \
+  <(tail -n 1 work/audit2.out); then echo "EXPECT ok: --json gives UNKNOWN, kept 2, target 2, recompiled 1, differ 0, stale 1"
+else fail "tampered, --json: not UNKNOWN, kept 2, target 2, recompiled 1, differ 0, stale 1"; fi
 
 if [ $fails -gt 0 ]; then
   echo "FAILURE: $fails checks failed"
   exit 1
 fi
-echo "the audit compares the outputs it finds and writes nothing of the workspace"
+echo "the audit compares with the keeps' entries, never with the files it finds, and writes nothing of the workspace"

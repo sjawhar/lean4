@@ -117,7 +117,7 @@ def importParts (arts : ImportArtifacts) : Array (String × FilePath) :=
     ("ir.sig", arts.irSig?), ("ir", arts.ir?)].filterMap fun (p, f?) => f?.map (p, ·)
 
 /-- The SHA-256 a record's output binding holds for `part`, as hex. -/
-def boundOutput? (c : Contrib) (part : String) : Option String :=
+public def boundOutput? (c : Contrib) (part : String) : Option String :=
   c.outputs.findSome? fun (p, d) => if p == part then some (hexOfBytes d) else none
 
 /-- A toolchain file's path under the toolchain root, `/`-separated, as the manifest names it. -/
@@ -370,13 +370,14 @@ def observe (files : DecideFiles) (roots : ReadRoots) (c : Candidate) : IO IoRes
     | .error e => return .changed chk.path s!"cannot be checked: {e}"
   return .holds
 
-/-- The record of a decision: DECISION.json's producer for every verdict `decide` gives. -/
+/-- The record of a decision: DECISION.json's producer for every verdict `decide` gives. A keep's names the compile
+binding it decided on (`compileBinding`), which `lake usage audit sample` recompiles from. -/
 public def recordOf (spec : CompileSpec) (identity? : Option Sha256) (v : Verdict) (candidates questions answerNs
     generation : Nat) : DecisionRecord :=
   let base : DecisionRecord := {
     module := spec.module, identity := identity?, verdict := some "keep", candidates, questions, answerNs, generation }
   match v with
-  | .keep name => {base with entry := some name}
+  | .keep name => {base with entry := some name, compile := compileBinding spec}
   | .compile r => {base with
       verdict := some "compile", rule := some r.rule
       question := (r.question?.map (·.render)) <|> (r.path?.map (s!"io {·}"))
@@ -387,7 +388,8 @@ The decision for one candidate compile (C5), in this order, each failure a `comp
 0. the compile's toolchain is admitted (`admission`, which only `Admission.ofStart` makes from the one admission of the
    build or of `lake decide`, `Lean.Toolchain.admitPinned`): else `toolchain-unverified`, naming the first file that
    differs, or the compile's toolchain when it is not the admitted root.
-1. `ctl/cutoff` disabled: `cutoff-disabled`.
+1. `ctl/cutoff` disabled: `cutoff-disabled`; one that names no store identity (C4: a keep is stamped with it):
+   `store-unreadable`.
 2. `precompile`: `ineligible`.
 3. every closure module's record binds the parts the compile loads, and is the one its producer recorded, against the
    admission's manifest (`checkClosure`): `binding`.
@@ -423,6 +425,8 @@ public def decide (admission : Except (FilePath × String) Admission) (spec : Co
   | .ok c =>
     unless c.enabled do
       return ← finish (.compile {rule := .cutoffDisabled, detail := c.reason.getD "the cutoff is off"})
+    if c.store.isNone then
+      return ← finish (.compile {rule := .storeUnreadable, detail := "ctl/cutoff names no store identity"})
   if spec.precompile then
     return ← finish (.compile {rule := .ineligible, detail := "the module is precompiled"})
   let failure ← IO.mkRef none

@@ -151,11 +151,11 @@ public structure BuildMetadata where
   -/
   fromArchive : Bool := false
   /--
-  For a module whose outputs the decision kept from the store (`Lake.Usage.decide`): the control generation of the build
-  that kept them (`usageKeep`). A build whose generation is another one takes the trace as stale, so the module goes to
-  the decision again. A compile writes none. It is kept out of `outputs?` too.
+  For a module whose outputs the decision kept from the store (`Lake.Usage.decide`): the store identity and control
+  generation of the build that kept them (`usageKeep`). A build under another store or at another generation takes the
+  trace as stale, so the module goes to the decision again. A compile writes none. It is kept out of `outputs?` too.
   -/
-  usageKeep? : Option Nat := none
+  usageKeep? : Option UsageKeep := none
   /--
   What makes the trace count as committed (`commit`, PC14 r10): `BuildMetadata.writeFile` sets it. A process accepts the
   trace only when it is a restore's, or its build's commit record covers its segment, or its build is the running one
@@ -182,7 +182,7 @@ public protected def BuildMetadata.toJson (self : BuildMetadata) : Json :=
     |>.insertSome "localHash" self.localHash?
     |>.insertSome "remote" self.remote?
     |>.insertSome "fromArchive" (if self.fromArchive then some true else none)
-    |>.insertSome "usageKeep" (self.usageKeep?.map fun g => Json.mkObj [("generation", toJson g)])
+    |>.insertSome "usageKeep" (self.usageKeep?.map usageKeepJson)
     |>.insertSome "commit" (self.commit?.map TraceCommit.toJson)
     |>.insertSome "fromRemoteCache" (if self.fromRemoteCache then some true else none)
 
@@ -213,7 +213,7 @@ public def BuildMetadata.fromJsonObject? (obj : JsonObject) : Except String Buil
   -- A keep's mark that does not parse makes the trace unreadable, so the module goes to the decision again
   let usageKeep? ← match obj.getJson? "usageKeep" with
     | none => pure none
-    | some j => some <$> j.getObjValAs? Nat "generation"
+    | some j => some <$> UsageKeep.fromJson? j
   let fromRemoteCache ← obj.getD "fromRemoteCache" false
   -- A commit that does not parse is none: the trace is then absent (`traceCommitted`)
   let commit? := (obj.getJson? "commit").bind TraceCommit.ofJson?
@@ -268,7 +268,7 @@ partial def serializeInputs (inputs : Array BuildTrace) : Array (String × Json)
 
 def BuildMetadata.ofBuildCore
   (depTrace : BuildTrace) (outputs : Json) (log : Log) (localHash? : Option Hash := none)
-  (remote? : Option RemoteExec.Record := none) (usageKeep? : Option Nat := none)
+  (remote? : Option RemoteExec.Record := none) (usageKeep? : Option UsageKeep := none)
 : BuildMetadata where
   inputs := serializeInputs depTrace.inputs
   depHash := depTrace.hash
@@ -282,7 +282,7 @@ def BuildMetadata.ofBuildCore
 /-- Construct trace file contents from a build's trace, outputs, and log. -/
 @[inline] public def BuildMetadata.ofBuild
    [ToJson α]  (depTrace : BuildTrace) (outputs : α) (log : Log) (localHash? : Option Hash := none)
-   (remote? : Option RemoteExec.Record := none) (usageKeep? : Option Nat := none)
+   (remote? : Option RemoteExec.Record := none) (usageKeep? : Option UsageKeep := none)
 := BuildMetadata.ofBuildCore depTrace (toJson outputs) log localHash? remote? usageKeep?
 
 /-- The state of the trace file data saved on the file system. -/
@@ -306,8 +306,9 @@ public def SavedTrace.fromArchive : SavedTrace → Bool
 | .ok data => data.fromArchive
 | _ => false
 
-/-- The control generation of the keep that wrote the saved trace (`BuildMetadata.usageKeep?`), if a keep wrote it. -/
-public def SavedTrace.usageKeep? : SavedTrace → Option Nat
+/-- The store and control generation of the keep that wrote the saved trace (`BuildMetadata.usageKeep?`), if a keep
+wrote it. -/
+public def SavedTrace.usageKeep? : SavedTrace → Option UsageKeep
 | .ok data => data.usageKeep?
 | _ => none
 
@@ -577,12 +578,13 @@ def BuildMetadata.replayCached (data : BuildMetadata) : JobM Unit := do
 /--
 Write a trace for fetched outputs and replay their build log. The trace is tagged `TraceCommit.restored`,
 since only a committed build publishes a cache mapping. It keeps the cache entry's service record, archive
-mark, and keep generation. A later build with a different generation runs the keep decision again.
-The mark `fromRemoteCache` records a checked shared-cache restore and belongs to the trace alone.
+mark, and, for a keep's entry, its store and control generation (`usageKeep?`): a later build under another store or
+generation runs the keep decision again. The mark `fromRemoteCache` records a checked shared-cache restore and belongs
+to the trace alone.
 -/
 public def writeFetchTrace
   (path : FilePath) (inputHash : Hash) (outputs : Json) (log : Log) (localHash? : Option Hash := none)
-  (remote? : Option RemoteExec.Record := none) (fromArchive := false) (usageKeep? : Option Nat := none)
+  (remote? : Option RemoteExec.Record := none) (fromArchive := false) (usageKeep? : Option UsageKeep := none)
   (fromRemoteCache := false)
 : JobM Unit := do
   let data := {BuildMetadata.ofFetch inputHash outputs log localHash? remote? fromArchive fromRemoteCache with usageKeep?}
@@ -592,7 +594,7 @@ public def writeFetchTrace
 /-- Write a trace file containing metadata about a build. -/
 @[inline] public def writeBuildTrace
   [ToJson α] (path : FilePath) (depTrace : BuildTrace) (outputs : α) (log : Log)
-  (localHash? : Option Hash := none) (remote? : Option RemoteExec.Record := none) (usageKeep? : Option Nat := none)
+  (localHash? : Option Hash := none) (remote? : Option RemoteExec.Record := none) (usageKeep? : Option UsageKeep := none)
 : IO Unit := BuildMetadata.writeFile path (.ofBuild depTrace outputs log localHash? remote? usageKeep?)
 
 /-- Indicator of whether a build's output(s) are up-to-date. -/
@@ -1738,8 +1740,9 @@ public structure CacheHit (α : Type) where
   remote? : Option RemoteExec.Record := none
   fromArchive : Bool := false
   fromRemoteCache : Bool := false
-  /-- For an entry a keep published, the keep's control generation (`CacheOutput.usageKeep?`), which this build's is. -/
-  usageKeep? : Option Nat := none
+  /-- For an entry a keep published, the keep's store and control generation (`CacheOutput.usageKeep?`), which this
+  build's are. -/
+  usageKeep? : Option UsageKeep := none
   commit : TraceCommit := .restored
   fromRemoteRestore : Bool := false
 
@@ -1768,10 +1771,10 @@ an entry it cannot accept without removing another process's local mapping.
     -- Must be `trace` to avoid breaking `--wfail` / `--iofail` builds
     logVerbose msg
   let resolve (out : CacheOutput) (fromRemoteCache : Bool) : JobM (Option (CacheHit α)) := do
-    -- A mapping a keep wrote under another control generation is stale (C4): the module goes to the decision
+    -- A mapping a keep wrote under another store or control generation is stale (C4): the module goes to the decision
     unless ← usageKeepCurrent out.usageKeep? do
-      logVerbose s!"input '{inputHash.toString.take 7}': the cached mapping is stale: a keep under control generation \
-        {out.usageKeep?.getD 0} wrote it"
+      logVerbose s!"input '{inputHash.toString.take 7}': the cached mapping is stale: a keep wrote it under \
+        {(out.usageKeep?.map fun k => s!"store {k.store} at control generation {k.generation}").getD "no control"}"
       return none
     try
       let localOut := if remoteRead || out.service?.isNone then out else

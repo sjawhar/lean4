@@ -576,7 +576,12 @@ and the first differing question with the recorded (`old`) and the computed (`ne
 trace flag, `null` with any other rule. `question` is the question as `Question.render` prints it; `old` and `new` the
 answers' texts as the reason prints them; `provider` the module that gives the new answer or the closure module a
 closure rule names. `candidates` counts the entries considered, `questions` the questions of the kept (or first
-failing) trace, `answerNs` the time spent answering, `generation` the control generation the decision read.
+failing) trace, `answerNs` the time spent answering, `generation` the control generation the decision read. `compile`,
+of a keep, is the compile binding it decided on (`compileBinding`): the SHA-256 of the compile identity, the
+toolchain's githash and what the compile was handed of each closure module (its origin, the parts it got and its
+contribution digest), which binds every input of the compile but where its files are, so that `lake usage audit
+sample` recompiles a keep only from the inputs that build decided on, wherever a later build or the audit finds their
+files; `null` for any other record.
 -/
 public structure DecisionRecord where
   record : RecordKind := .decision
@@ -594,10 +599,41 @@ public structure DecisionRecord where
   questions : Nat := 0
   answerNs : Nat := 0
   generation : Nat := 0
+  compile : Option Sha256 := none
+
+/-- The names of the parts an import's `ImportArtifacts.toArrays` hands, by position
+(`#[#[olean, oleanServer?, oleanPrivate?], #[irSig, ir?]]`). -/
+public def handedPartNames : Array (Array String) := #[#["olean", "olean.server", "olean.private"], #["ir.sig", "ir"]]
+
+/-- The part names of what `arts` hands (`handedPartNames`): its parts, by position, and `qcontrib` with a
+contribution record. -/
+public def handedParts (arts : ImportArtifacts) : Array String :=
+  let parts := arts.toArrays.zipIdx.foldl (init := #[]) fun acc (row, i) =>
+    acc ++ (row.zipIdx.map fun (_, j) => (handedPartNames[i]?.bind (·[j]?)).getD s!"part{i}.{j}")
+  if arts.contrib?.isSome then parts.push "qcontrib" else parts
+
+/--
+The compile binding of `c` (`DecisionRecord.compile`): the SHA-256 of canonical JSON of
+- its identity (`compileIdentity`: its source, options and package, imports, flags and environment as the identity
+  normalizes them, its plugins' and libraries' digests, the runtime, the compiler and the platform, `identityJson`);
+- the toolchain's githash, which the identity leaves out but a compile can print;
+- what it was handed of each closure module, by name (the load order follows from the header's imports, which the
+  identity binds, and from each module's imports, which its contribution record holds): its origin, the names of the
+  parts it got (`handedParts`) and its contribution digest (`contribDigests`).
+It holds no file path: a build that found the setup's files in Lake's artifact cache and an audit that finds them in
+the build directory bind the same compile. `none` when COMPILE.json cannot be made.
+-/
+public def compileBinding (c : CompileSpec) : Option Sha256 := do
+  discard <| c.toJson.toOption
+  let closure := c.setup.importArts.foldl (init := #[]) fun acc n a =>
+    acc.push <| Json.mkObj [("module", Lean.toJson n.toString), ("origin", Lean.toJson a.origin?),
+      ("parts", Lean.toJson (handedParts a)), ("contrib", optJson (c.contribDigests.find? n))]
+  return sha256Bytes (canonicalJson (Json.mkObj [("identity", Lean.toJson (compileIdentity c)),
+    ("githash", Lean.toJson c.toolchainGithash), ("closure", .arr closure)])).toUTF8
 
 def decisionKeys : Array String :=
-  #["answerNs", "candidates", "entry", "flag", "generation", "identity", "module", "new", "old", "provider", "question",
-    "questions", "record", "rule", "v", "verdict"]
+  #["answerNs", "candidates", "compile", "entry", "flag", "generation", "identity", "module", "new", "old", "provider",
+    "question", "questions", "record", "rule", "v", "verdict"]
 
 public def DecisionRecord.toJson (d : DecisionRecord) : Json :=
   Json.mkObj [
@@ -606,7 +642,7 @@ public def DecisionRecord.toJson (d : DecisionRecord) : Json :=
     ("flag", optJson (d.rule.bind (·.flag?) |>.map (·.label))), ("question", optJson d.question),
     ("old", optJson d.old), ("new", optJson d.new), ("provider", optJson d.provider), ("entry", optJson d.entry),
     ("candidates", Lean.toJson d.candidates), ("questions", Lean.toJson d.questions),
-    ("answerNs", Lean.toJson d.answerNs), ("generation", Lean.toJson d.generation)]
+    ("answerNs", Lean.toJson d.answerNs), ("generation", Lean.toJson d.generation), ("compile", optJson d.compile)]
 
 /--
 The one parser of DECISION.json (`lake usage replay`, `lake usage audit`, the production checker). Besides the version
@@ -652,6 +688,7 @@ public def DecisionRecord.fromJson? (j : Json) : Except String DecisionRecord :=
     questions := ← j.getObjValAs? Nat "questions"
     answerNs := ← j.getObjValAs? Nat "answerNs"
     generation := ← j.getObjValAs? Nat "generation"
+    compile := ← optField j "compile"
   }
 
 /-- The record as its one line. -/

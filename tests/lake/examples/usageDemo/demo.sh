@@ -8,7 +8,8 @@
 #   3  add `Demo.helper` to N: C compiles, `resolve Demo.helper: absent → Demo.N (def)`
 #   4  add a simp lemma to N that C's `simp` selects: C compiles on the simp set's `whole` question
 #   5  revert N to step 2: C is kept from its first entry
-#   6  `lake usage audit sample --n 3`: 0 differ
+#   6  `lake usage audit sample --decisions work/step2.dec --n 3`: the keeps of step 2's build (B and C), whose inputs
+#      step 5 restored: 0 differ
 #   7  planted: N's `.qcontrib` replaced with step 2's copy while N's `.olean` is step 3's, and N's trace naming the
 #      planted bytes as its record, so that N's own replay keeps them: C compiles with `binding`
 #   8  `rm -rf .lake/build && lake build`: every module is kept from the local store, and every restored part equals a
@@ -22,10 +23,16 @@ work=$here/work
 demo=$work/demo
 step=${1:?usage: ./demo.sh STEP, from 1 to 8 in order}
 
-# `lake build -v ARGS` in the demo: prints its decisions and C's messages, and fails as the build does.
+# `lake build -v ARGS` in the demo: prints its decisions and C's messages, and fails as the build does. Its decision
+# records are `work/stepN.dec` (`lake usage audit sample --decisions` reads them), and also go to the file the caller's
+# `LAKE_USAGE_DECISIONS` names, if any.
 build() {
   local rc=0
-  (cd "$demo" && "$LAKE" build -v "$@") > "$work/step$step.log" 2>&1 || rc=$?
+  rm -f "$work/step$step.dec"
+  (cd "$demo" && LAKE_USAGE_DECISIONS="$work/step$step.dec" "$LAKE" build -v "$@") > "$work/step$step.log" 2>&1 || rc=$?
+  if [ -n "${LAKE_USAGE_DECISIONS:-}" ] && [ -f "$work/step$step.dec" ]; then
+    cat "$work/step$step.dec" >> "$LAKE_USAGE_DECISIONS"
+  fi
   sed -nE 's/^(trace: )?((Kept|Compiling) .*)/\2/p' "$work/step$step.log"
   grep -E '^(info|warning|error): [^ ]*C\.lean:[0-9]+:[0-9]+: ' "$work/step$step.log" || true
   if [ $rc != 0 ]; then
@@ -77,7 +84,7 @@ case $step in
   3) (cd "$demo" && demo_n_helper); build; explain ;;
   4) (cd "$demo" && demo_n_simp); build; explain ;;
   5) (cd "$demo" && demo_n_unrelated); build; explain ;;
-  6) (cd "$demo" && "$LAKE" usage audit sample --n 3) ;;
+  6) (cd "$demo" && "$LAKE" usage audit sample --decisions "$work/step2.dec" --n 3) ;;
   7)
     (cd "$demo" && demo_n_helper && "$LAKE" build Demo.N > "$work/step7.N.log" 2>&1)
     plant_n_record

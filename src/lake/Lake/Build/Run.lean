@@ -23,6 +23,7 @@ import Lake.Build.RemoteExec
 import Lake.Build.Common
 import Lake.Build.ToolchainTrace
 import Lean.Util.ToolchainDigest
+import Lake.Build.Usage.Gc
 
 /-! # Build Runner
 
@@ -428,15 +429,18 @@ def mkDecisionSink? : BaseIO (Option DecisionSink) := do
     discard <| (IO.eprintln s!"LAKE_USAGE_DECISIONS: cannot open {path}: {e}").toBaseIO
     return none
 
-/-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, the control it
-holds now, the directory beside the store where the toolchain's verification goes when the toolchain's own directory is
-not writable, and the toolchain's admission now, with its pin (`Lean.Toolchain.admitPinned`; none for a toolchain
-without `compilerDigest`). -/
-def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
-  let store ← Lake.Usage.Store.local (usageStoreCache ws.lakeEnv ws.lakeCache) ws.root.dir
-  let control ← match ← store.control.toBaseIO with
-    | .ok c => pure c
-    | .error e => pure (.error (toString e))
+/-- The decision's per-build state (`BuildContext.usage`): the local store in the cache root every toolchain shares
+(`usageStoreCache`), read through to the shared store Lake's configuration names (`Lake.Usage.sharedStore?`; none under
+`offline`), which reads nothing until a decision or a kept module's trace needs it; the directory beside the store
+where the toolchain's verification goes when the toolchain's own directory is not writable; and the toolchain's
+admission now, with its pin (`Lean.Toolchain.admitPinned`; none for a toolchain without `compilerDigest`). The local
+store's daily collection runs first (`Lake.Usage.dailyLocalCollection`). -/
+def mkUsageContext (ws : Workspace) (offline : Bool) : BaseIO UsageContext := do
+  let (shared?, sharedError?) := match Lake.Usage.sharedStore? ws.lakeEnv ws.lakeConfig (offline := offline) with
+    | .ok shared? => (shared?, none)
+    | .error e => (none, some e)
+  let store ← Lake.Usage.Store.local (usageStoreCache ws.lakeEnv ws.lakeCache) ws.root.dir shared? sharedError?
+  Lake.Usage.dailyLocalCollection store.root
   let verifiedFallback := ws.lakeCache.dir / "usage" / "toolchain-verified"
   let lean := ws.lakeEnv.lean
   let start ← if lean.compilerDigest.isEmpty then pure none else
@@ -444,7 +448,7 @@ def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
     | .ok r => pure (some r)
     | .error e => pure (some (.error (lean.sysroot, toString e)))
   return {
-    store, control, start, toolchain := ← Std.Mutex.new none, verifiedFallback
+    store, start, toolchain := ← Std.Mutex.new none, verifiedFallback
     contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[], pending := ← Std.Mutex.new #[]
     storeUnwritable := ← Std.Mutex.new none, checkFailed := ← Std.Mutex.new none
     stopCheckpoints := ← IO.mkRef false, checkpointWarnings := ← Std.Mutex.new #[], runtimes := ← Std.Mutex.new {}
@@ -456,7 +460,7 @@ def mkBuildContext
   (cancelTk? : Option IO.CancelToken := none) (moduleTimes? : Option ModuleTimes := none)
 : BaseIO BuildContext := do
   -- The build's one admission (`UsageContext.start`): its manifest is the one the toolchain traces read
-  let usage ← mkUsageContext ws
+  let usage ← mkUsageContext ws cfg.offline
   let admitted? := usage.start.bind fun s => s.toOption.map (·.manifest)
   return {
     opaqueWs := ws
@@ -708,6 +712,9 @@ def finalizeBuild
     print! mctx.out s!"lake: retries: {stats.retried}\n"
   if logOk || (result.out matches .error _) then reportResult cfg mctx.out result
   writeStamps
+  if cfg.verbosity != .quiet then
+    if let some line ← bctx.usage.store.sharedSummary? (noStore := cfg.verbosity == .verbose) then
+      print! mctx.out s!"{line}\n"
   -- The stats of the cache entries the build saved, read at rest now that their tick has passed
   storePendingEntryStats
   if let some mt := bctx.moduleTimes? then
@@ -847,9 +854,9 @@ Runs `build` under `--no-build` (`BuildConfig.noBuild`) and gives its result, or
 module of it is not up to date, or when the build's last checkpoint retracted it: the build compiles nothing, restores
 nothing from Lake's artifact cache (`BuildConfig.noRestore`), sets no stamp, and removes no output that its check at
 rest finds changed
-(`Module.outputsAtRest`). Takes no build lock (the caller holds it, `Workspace.withBuildLock`) and ends its build as
-every build ends (`writeStamps`, `settleBuild`), so that the next one can begin, but finishes none (no push, no outputs
-file): `lake usage audit sample` runs one per sampled module.
+(`Module.outputsAtRest`). Takes no build lock and ends its build as every build ends (`writeStamps`, `settleBuild`), so
+that the next one can begin, but finishes none (no push, no outputs file). `lake usage audit sample` gathers its
+compiles so, without the lock: it never waits for a `lake build` of the same workspace, nor makes one wait.
 -/
 public def Workspace.tryNoBuild
   (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {})

@@ -89,6 +89,8 @@ public structure BuildConfig extends LogConfig where
   run starts no build action and runs no producer of a lost held output (`getNoBuild`). `BuildConfig.asReader` sets it.
   -/
   heldReader : Bool := false
+  /-- Whether the build reads the usage store's local backend only (`--offline`; `Lake.Usage.sharedStore?`). -/
+  offline : Bool := false
 
 /--
 Whether the build should show progress information.
@@ -235,8 +237,8 @@ public def measureRuntime (lean : FilePath) (env : Array (String × String)) : B
   if out.exitCode == 0 && d.length == 64 && d.all hex then return some d else return none
 
 /--
-What a build's decisions share (`Lake.Usage.decide`): the local store, which holds the build's memo; the control
-generation the build read (`Lake.Usage.Control`), or why it could not; the toolchain's admission when the build started,
+What a build's decisions share (`Lake.Usage.decide`): the store, which holds the build's memo and the control the build
+reads once, when it first needs it (`Lake.Usage.Store.control`); the toolchain's admission when the build started,
 with what it pinned (`start`), and the directory its verification falls back to when the toolchain's own is not
 writable; the toolchain facts (`UsageToolchain`, made on first use); the SHA-256 of each module's `.qcontrib` as the job
 that made or kept its outputs recorded it; and what the build publishes outside the workspace, which it writes once a
@@ -245,7 +247,6 @@ of its compiles, and the queue of its other publications (Lake cache mappings, r
 -/
 public structure UsageContext where
   store : Lake.Usage.Store
-  control : Except String Lake.Usage.Control
   /-- The toolchain's admission when the build started (`Lean.Toolchain.admitPinned`), with its pin, against which
   every later check of the build compares (`Lean.Toolchain.admitAgainst`); else the first file that differs, with why.
   `none` for a toolchain without `compilerDigest`, which has no admission. -/

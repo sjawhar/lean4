@@ -171,7 +171,7 @@ def runRow (r : Row) : IO (Option String) := IO.FS.withTempDir fun dir => do
   let (arts1, d1) ← writeRecords dir r.after
   let spec1 := specOf dir r arts1 d1
   admittedToolchain spec1.toolchainRoot
-  let store1 ← Store.ofDir (dir / "store") dir
+  let store1 ← Store.ofDir (dir / "store") dir (createsControl := true)
   let adm := Admission.ofStart (← Lean.Toolchain.admitPinned spec1.toolchainRoot (dir / "verified") IO.Process.output)
   let (v, _) ← decide adm spec1 store1
   let got := ruleOf v

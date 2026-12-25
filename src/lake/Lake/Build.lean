@@ -26,6 +26,7 @@ public import Lake.Build.Key
 public import Lake.Build.Library
 public import Lake.Build.Module
 public import Lake.Build.ModuleArtifacts
+public import Lake.Build.ModuleSetup
 public import Lake.Build.Package
 public import Lake.Build.RemoteCache
 public import Lake.Build.Run

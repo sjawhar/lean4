@@ -15,7 +15,6 @@ import Lake.Build.Target.Fetch
 import Lake.Build.Infos
 import Lake.Util.Proc
 import Lake.Util.BuildSlots
-import Lake.Config.UsagePlan
 
 /-! # Library Facet Builds
 Build function definitions for a library's builtin facets.
@@ -28,7 +27,37 @@ namespace Lake
 /-! ## Build Lean & Static Lib -/
 
 /--
-Collect the local modules of a library (`UsagePlan.localModules`).
+The modules of a library (`LeanLib.recCollectLocalModules`): from each root in order (`libraryModules`), depth-first,
+each module after the modules of the library (`inLib`) that it imports, each once. A root whose imports cannot be read
+(`imports` gives `none`) still counts; a module reached only through an import does not. `prefetch` is called on a
+module's unvisited imports in the library before any of them is walked, so that the build reads their sources side by
+side. The second component tells whether some imports could not be read.
+-/
+partial def localModules [Monad m] [BEq α] [Hashable α] (roots : Array α) (imports : α → m (Option (Array α)))
+    (prefetch : α → m Unit) (inLib : α → Bool) : m (Array α × Bool) := do
+  let mut st : Std.HashSet α × Array α × Bool := ({}, #[], false)
+  for root in roots do
+    st ← go root st false
+  return (st.2.1, st.2.2)
+where
+  go (root : α) (st : Std.HashSet α × Array α × Bool) (viaImport : Bool) : m (Std.HashSet α × Array α × Bool) := do
+    let (set, mods, hasErrors) := st
+    if set.contains root then
+      return st
+    let set := set.insert root
+    let some imps ← imports root
+      | return (set, if viaImport then mods else mods.push root, true)
+    for mod in imps do
+      if inLib mod && !set.contains mod then
+        prefetch mod
+    let mut st := (set, mods, hasErrors)
+    for mod in imps do
+      if inLib mod then
+        st ← go mod st true
+    return (st.1, st.2.1.push root, st.2.2)
+
+/--
+Collect the local modules of a library (`localModules`).
 That is, the modules from `getModuleArray` plus their local transitive imports.
 
 The walk reads the library's sources only after the library's extra dependencies (e.g., `needs`) have finished, as
@@ -53,7 +82,7 @@ def LeanLib.recCollectLocalModules
   for mod in roots do discard mod.imports.fetch
   -- Importers report failures reached through imports. Directly reached modules
   -- stay in the collection so their build jobs report those failures.
-  let (mods, hasErrors) ← UsagePlan.localModules roots
+  let (mods, hasErrors) ← localModules roots
     (fun mod => do (← mod.imports.fetch).waitUnlessCanceled?)
     (fun mod => discard mod.imports.fetch)
     (·.lib.name == self.name)
@@ -150,6 +179,18 @@ public def LeanLib.staticExportFacetConfig : LibraryFacetConfig staticExportFace
 /-! ## Build Shared Lib -/
 
 /--
+The libraries that a library's shared library depends on (`LeanLib.recBuildShared`): the libraries of its modules'
+transitive imports (`modTransImports`, one array per module, in the order of the library's modules), each once, in the
+order first reached, without the library itself (`selfLib`). Each is given as the first import reached in it. The
+build adds the library's `moreLinkLibs` and its package's external libraries after them.
+-/
+@[inline] def sharedLibDeps [BEq α] [Hashable α] (selfLib : Name) (modTransImports : Array (Array α))
+    (libOf : α → Name) : Array α :=
+  let imps := modTransImports.foldl (init := (OrdHashSet.empty : OrdHashSet α)) (·.appendArray ·)
+  (imps.foldl (init := (({} : NameSet).insert selfLib, #[])) fun (libs, out) imp =>
+    if libs.contains (libOf imp) then (libs, out) else (libs.insert (libOf imp), out.push imp)).2
+
+/--
 Build the library's shared library. In service mode, `buildNativeSharedLib` decides whether the build service links it
 (`LinkSharedLibrary`).
 -/
@@ -164,7 +205,7 @@ def LeanLib.recBuildShared (self : LeanLib) : FetchM (Job Dynlib) := do
     -- Fetch dependency dynlibs
     -- for situations that need them (see `Dynlib.deps`)
     let modImps ← mods.mapM fun mod => do return (← (← mod.transImports.fetch).await)
-    let jobs ← (UsagePlan.sharedLibDeps self.name modImps (·.lib.name)).mapM (·.lib.shared.fetch)
+    let jobs ← (sharedLibDeps self.name modImps (·.lib.name)).mapM (·.lib.shared.fetch)
     let jobs ← self.moreLinkLibs.foldlM
       (·.push <$> ·.fetchIn self.pkg) jobs
     let jobs ← self.pkg.externLibs.foldlM

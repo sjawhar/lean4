@@ -68,14 +68,6 @@ public structure LoadConfig where
   If {lean}`true` and a toolchain update occurs, Lake will need to be restarted.
   -/
   updateToolchain : Bool := true
-  /--
-  Whether to load without writing or fetching anything: a Lean configuration file is imported from its
-  {lit}`.olean` only where a normal load would import it, and is otherwise elaborated in memory, with the options a
-  normal load would use, and not saved; dependencies are not cloned, fetched or checked out, and one that is missing
-  or at a revision other than the manifest's is an error; a missing manifest is an error unless the root package
-  requires nothing. {lit}`lake usage-config` loads this way.
-  -/
-  readOnly : Bool := false
   /-- The package's scope (e.g., in Reservoir). -/
   scope : String := ""
   /-- The URL to this package's Git remote (if any). -/

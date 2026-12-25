@@ -9,12 +9,15 @@ DECISION.json's one wire form (task 1.18, C5). Each record a producer writes goe
   producer (`recordOf`) writes it, and a keep: the parser gives the same rule and record kind, and the line prints back
   byte for byte. `rule` never holds a flag; `uncacheable`'s is in `flag`;
 - the self-check's record (`SelfCheck.record?`): a `selfCheck` record with no verdict and rule `selfCheckMiss`, a
-  diagnostic that never meets the production bar (`DecisionRecord.meetsProductionBar`), while each decision does.
+  diagnostic that never meets the production bar (`DecisionRecord.meetsProductionBar`), while each decision does;
+- a keep's `compile`, the compile binding it was decided on (`compileBinding`: its identity and the closure's
+  contribution digests), which the parser reads back; a compile's record has none.
 
 The parser refuses `uncacheable:<flag>` in `rule`, `uncacheable` without a flag, a flag beside another rule, a rule
 outside C5's set, `selfCheckMiss` in a decision, a `selfCheck` record with a verdict or another rule, a keep with a
-rule, a compile without one, and an unknown record kind. `Rule.all` covers every constructor of `Rule` (the count
-comes from the environment, so a new rule fails here until the parser knows it).
+rule, a compile without one, an unknown record kind, a record without the key `compile`, and a `compile` that is not a
+SHA-256. `Rule.all` covers every constructor of `Rule` (the count comes from the environment, so a new rule fails here
+until the parser knows it).
 -/
 
 open Lean Lake Lake.Usage Lean.ModuleUsage
@@ -69,6 +72,46 @@ def main : IO UInt32 := do
   let keep := recordOf spec (some identity) (.keep entry) 2 17 1234 3
   roundTrip failures "a keep" keep
   check failures keep.meetsProductionBar "a keep meets the production bar"
+  -- a keep names the compile binding it was decided on (`compile`), and the parser reads it back; a compile names none
+  check failures (keep.compile.isSome && keep.compile == compileBinding spec)
+    "a keep's record names its compile binding (compile)"
+  match parse keep.line with
+  | .ok k => check failures (k.compile == keep.compile) "the parser reads a keep's compile"
+  | .error e => check failures false s!"a keep's line parses ({e})"
+  check failures (recordOf spec (some identity) (.compile {rule := .question}) 0 0 0 0).compile.isNone
+    "a compile's record names no COMPILE.json"
+  if let some c := keep.compile then
+    refused failures "a record without the key compile" (edit keep.line s!"\"compile\":\"{c.hex}\"," "")
+    refused failures "a compile that is not a SHA-256" (edit keep.line c.hex "not-a-digest")
+  -- the binding holds the githash, what each closure module handed, its contribution digest, and no file path
+  let b0 := compileBinding spec
+  check failures (compileBinding {spec with toolchainGithash := spec.toolchainGithash ++ "x"} != b0)
+    "a githash-only change gives another compile binding (the keep is stale, not a mismatch)"
+  -- the closure is listed by name: the load order follows from the header's imports, which the identity binds, so two
+  -- imports swapped in the header give another binding through the identity
+  if spec.imports.size ≥ 2 then
+    let swapped := #[spec.imports[1]!, spec.imports[0]!] ++ spec.imports.extract 2 spec.imports.size
+    check failures (compileBinding {spec with imports := swapped} != b0)
+      "two imports swapped in the header give another compile binding (through the identity)"
+  else check failures false s!"UNKNOWN: COMPILE.json's header has {spec.imports.size} imports, fewer than two"
+  match spec.setup.importArts.toList.find? (fun (_, a) => (a.toArrays[0]?.map (·.size != 0)).getD false) with
+  | some (n, a) =>
+    let fewer := {a with toArrays := a.toArrays.modify 0 (·.pop)}
+    let arts := spec.setup.importArts.insert n fewer
+    check failures (compileBinding {spec with setup := {spec.setup with importArts := arts}} != b0)
+      s!"{n} handed with one part fewer gives another compile binding"
+  | none => check failures false "UNKNOWN: COMPILE.json hands no import a part"
+  match spec.contribDigests.toList.head? with
+  | some (n, _) =>
+    let other := spec.contribDigests.insert n (sha256Bytes "another record".toUTF8)
+    check failures (compileBinding {spec with contribDigests := other} != b0)
+      s!"another contribution record of {n} gives another compile binding"
+  | none => check failures false "UNKNOWN: COMPILE.json has no contribution digest"
+  let away (f : System.FilePath) : System.FilePath := "/elsewhere" / (f.fileName.getD f.toString)
+  let moved := spec.setup.importArts.foldl (init := {}) fun m n a =>
+    m.insert n {a with toArrays := a.toArrays.map (·.map away), contrib? := a.contrib?.map away}
+  check failures (compileBinding {spec with setup := {spec.setup with importArts := moved}} == b0)
+    "the same compile with every import's file elsewhere (as in Lake's artifact cache) gives the same binding"
   for r in Rule.all.filter (·.isDecision) do
     let d := recordOf spec (some identity) (.compile {rule := r, detail := "why"}) 2 17 1234 3
     roundTrip failures s!"a compile with rule {r.label}" d

@@ -7,26 +7,41 @@ module
 prelude
 public import Lean.Util.ModuleUsage.Contrib
 public import Lake.Config.Cache
+public import Lake.Config.Env
+public import Lake.Config.LakeConfig
 public import Lake.Build.Usage.Contracts
+public import Lake.Build.Usage.Control
 public import Lean.Data.PersistentHashMap
 public import Lean.Data.PersistentHashSet
 public import Std.Sync.Mutex
+public import Std.Data.HashSet
 public import Lean.Util.ToolchainDigest
+import Lake.Build.Trace
 import Lake.Util.IO
+import Lake.Util.Proc
+import Lake.Util.Url
 import Lean.Environment
 import Std.Time.DateTime.Timestamp
 import Init.Data.SInt.Basic
 
 /-!
-# The store (C4), local backend
+# The store (C4)
 
-Layout `usage/v1/` under Lake's cache directory, the same as the shared backend's:
+Layout `usage/v1/`, the same in both backends: the local one under Lake's cache directory, and the shared one under
+the usage endpoint of a `Lake.CacheService` (`SharedStore`, `CacheService.remoteUsageRootUrl`):
 
 - `cas/<sha256>`: immutable blobs (outputs, records, entries). A reader checks the SHA-256 of what it read, so a blob
   that was cut or changed in place reads as unreadable, never as another blob.
 - `idx/<identity>`: a JSON array of at most `indexSize` entry names, newest first, written after every blob it names.
   Two writers at once can lose a candidate, never add a wrong one.
-- `ctl/cutoff`: the control (`Control`), read by every decision first. A missing file means enabled, generation 0.
+- `ctl/cutoff`: the control (`Control`), read by every decision first, with the store's identity (`store`). A local
+  store's is created on first use; a shared store without one, or one without an identity, keeps nothing.
+- `manifests/<commit>/<builder>.json`: what one build of a commit made (`Manifest`), on the shared backend.
+
+A `Store` reads through: an index from the local backend, then the shared one; a blob from the local `cas/`, else from
+the shared `cas/` into the local one once its SHA-256 holds; the control from the shared backend when there is one.
+It writes the local backend only: only `lake cache usage-record` and the auditor write the shared one, as identities
+the shared backend lets write, so a write of any other identity fails there and never falls back.
 
 A `Store` also holds what one build shares between its decisions (`Memo`), so that it is made once per build.
 -/
@@ -37,33 +52,6 @@ namespace Lake.Usage
 
 /-- How many entries an identity's index keeps, newest first: what one lookup checks at most. -/
 public def indexSize : Nat := 16
-
-/-- `ctl/cutoff` (C4). Disabling sets `enabled := false` and raises `generation`; enabling raises it again. -/
-public structure Control where
-  enabled : Bool := true
-  generation : Nat := 0
-  reason : Option String := none
-  commit : Option String := none
-  toolchain : Option String := none
-  changedAt : Option String := none
-
-def controlKeys : Array String := #["at", "commit", "enabled", "generation", "reason", "toolchain"]
-
-public def Control.toJson (c : Control) : Json :=
-  Json.mkObj [("enabled", Lean.toJson c.enabled), ("generation", Lean.toJson c.generation),
-    ("reason", optJson c.reason), ("commit", optJson c.commit), ("toolchain", optJson c.toolchain),
-    ("at", optJson c.changedAt)]
-
-public def Control.fromJson? (j : Json) : Except String Control := do
-  exactKeys "ctl/cutoff" j controlKeys
-  return {
-    enabled := ← j.getObjValAs? Bool "enabled"
-    generation := ← j.getObjValAs? Nat "generation"
-    reason := ← optField j "reason"
-    commit := ← optField j "commit"
-    toolchain := ← optField j "toolchain"
-    changedAt := ← optField j "at"
-  }
 
 /-- A file's SHA-256, kept while the file's stamp is the one it was hashed under. -/
 public structure FileDigest where
@@ -140,12 +128,26 @@ public structure Memo where
   /-- Held while a record view is added to the index (`Memo.indexItems`): the check that it is not indexed yet and its
   insertion are one step, so two jobs never both add one view, and no job answers from a view another job is adding. -/
   indexLock : Std.Mutex Unit
+  /-- The control as the build first read it (`Store.control`), behind a lock so that every job of the build reads one
+  generation, read when the first decision or trace check needs it, not at the build's start. -/
+  control : Std.Mutex (Option (Except String Control))
+  /-- The entries a lookup found in the shared index and not in the local one, by the hex of their names. -/
+  sharedOnly : IO.Ref (PersistentHashSet String)
+  /-- How many keeps were of such entries (`Store.noteKept`): the `N` of `Kept <N> from the shared store`. -/
+  keptShared : IO.Ref Nat
+  /-- How many reads of the shared backend (index reads and blob fetches) the build made, how many failed, and the first
+  failure's reason (`Store.noteSharedRead`). -/
+  sharedReads : IO.Ref (Nat × Nat × Option String)
+  /-- How many decisions of modules the build made with this store (`Lake.Module.decideModule`). -/
+  decisions : IO.Ref Nat
 
 public def Memo.new : BaseIO Memo := do
   return {
     files := ← IO.mkRef {}, contribs := ← IO.mkRef {}, index := ← IO.mkRef {}, indexed := ← IO.mkRef {}
     declarers := ← IO.mkRef {}, duplicated := ← IO.mkRef {}, toolchain := ← IO.mkRef none
-    toolchainModules := ← IO.mkRef {}, indexLock := ← Std.Mutex.new () }
+    toolchainModules := ← IO.mkRef {}, indexLock := ← Std.Mutex.new (), control := ← Std.Mutex.new none
+    sharedOnly := ← IO.mkRef {}, keptShared := ← IO.mkRef 0, sharedReads := ← IO.mkRef (0, 0, none)
+    decisions := ← IO.mkRef 0 }
 
 /-- The path of `mod`'s file with extension `ext` relative to a toolchain's `lib/lean`, `/`-separated. -/
 public def libRelPath (mod : Name) (ext : String) : FilePath :=
@@ -231,29 +233,360 @@ public def Memo.sha256File (m : Memo) (path : FilePath) : IO Sha256 := do
         m.files.modify (·.insert key {stamp, sha256})
   return sha256
 
-/-- A store: its root (`…/usage/v1`), the workspace root that its entries' file checks name files under (`ws:` paths,
-`Lake.ReadCheck`), and the build's memo. -/
+/-! ## The shared backend -/
+
+/--
+A shared backend (C4, D11): the usage store (`usage/v1`) under a `Lake.CacheService`'s usage endpoint
+(`CacheService.remoteUsageRootUrl`). Its requests carry the token of `LAKE_CACHE_TOKEN_CMD` when the service sends it
+(`CacheService.sendsCacheToken`).
+-/
+public structure SharedStore where
+  service : CacheService
+
+/-- The URL of the store's root, `…/usage/v1`. -/
+public def SharedStore.root (s : SharedStore) : String := s.service.remoteUsageRootUrl
+
+/-- Whether a `--store` argument names a shared store (an HTTP(S) URL) rather than a local directory. -/
+public def isStoreUrl (arg : String) : Bool :=
+  arg.startsWith "https://" || arg.startsWith "http://"
+
+/--
+The shared store whose root is `url`, ending with `/usage/v1` (`storeLayout`) as a local store's directory does; with
+`cacheToken`, its requests carry the token of `LAKE_CACHE_TOKEN_CMD` (or of the usage-store defaults' script), to that
+URL's host only.
+-/
+public def SharedStore.ofUrl (url : String) (cacheToken := true) : Except String SharedStore := do
+  let url := if url.endsWith "/" then (url.dropEnd 1).copy else url
+  let suffix := "/" ++ storeLayout
+  unless url.endsWith suffix do
+    throw s!"{url}: a shared store's URL is its root, which ends with `{suffix}`"
+  let endpoint := (url.dropEnd suffix.length).copy
+  if (urlOrigin? endpoint).isNone then
+    throw s!"{url}: a shared store's URL is an HTTP or HTTPS URL"
+  let service := (CacheService.downloadArtsService endpoint).withUsageEndpoint endpoint
+  return {service := if cacheToken then service.withCacheToken else service}
+
+/--
+The shared store of a build or a command: `url?` (`--store URL`) when given; else none under `offline`
+(`--offline`); else the usage store of the `s3` service that `LAKE_REMOTE_CACHE` names with the token of
+`LAKE_CACHE_TOKEN_CMD` (`Env.cacheTokenService?`), under its `usageEndpoint`; else none. A service without a
+`usageEndpoint` holds no usage store, whatever its artifact endpoint: identities that may write the artifacts, such as a
+pull request's, may not write the entries builds keep. An error if that service is not configured or is not an `s3`
+service.
+-/
+public def sharedStore? (env : Lake.Env) (cfg : LoadedLakeConfig) (url? : Option String := none) (offline := false) :
+    Except String (Option SharedStore) := do
+  if let some url := url? then return some (← SharedStore.ofUrl url)
+  if offline then return none
+  let some name := env.cacheTokenService? | return none
+  let some service := cfg.cacheServices.find? (.mkSimple name)
+    | throw s!"the shared store: remote cache service `{name}` (`LAKE_REMOTE_CACHE`) is not configured"
+  if service.isReservoir then
+    throw s!"the shared store: remote cache service `{name}` (`LAKE_REMOTE_CACHE`) must have kind `s3`"
+  if service.usageEndpoint?.isNone then return none
+  return some {service}
+
+/-- The messages of `log` at warning level or above, or `default` if it has none: why a transfer failed. -/
+def failureOf (log : Log) (default : String) : String :=
+  let msgs := log.entries.filter (·.level ≥ .warning) |>.map (·.message)
+  if msgs.isEmpty then default else "; ".intercalate msgs.toList
+
+/-- Runs `act`: its result, or why it failed. -/
+public def tryLog (act : LogIO α) : BaseIO (Except String α) := do
+  match ← act.run? {} with
+  | (some a, _) => return .ok a
+  | (none, log) => return .error (failureOf log "the request failed")
+
+/--
+GETs `url` into `dest` through a temporary file next to it, which `check` vets before it is renamed onto `dest`, so
+`dest` never holds bytes that `check` refused. `true` on HTTP 200, `false` on 404; any other answer, or a transfer
+that still fails after `curl`'s retries of a transient failure (`TransferLimits`), is an error. The body goes to the
+file as it arrives, never to memory.
+-/
+public def SharedStore.getFile (s : SharedStore) (url : String) (dest : FilePath) (check : FilePath → LogIO Unit) :
+    LogIO Bool := do
+  createParentDirs dest
+  let tmp ← uniqueTmpPath dest
+  try
+    let (code, out, _) ← withCacheTokenRequest url (s.service.sendsCacheToken url) (follow := false)
+      fun _ args => do
+        let args := args ++ #["-s", "-S", "-o", tmp.toString, "-w", "%{http_code}"] ++
+          ({} : TransferLimits).args (some remoteCacheMaxFileSize)
+        let out ← rawProc (quiet := true) {cmd := ← Internal.getCurl, args := args.push url}
+        return (out.stdout.trimAscii.toNat?.getD 0, out)
+    unless out.exitCode == 0 do
+      error s!"{url}: the read did not finish (curl exit code {out.exitCode}): {out.stderr.trimAscii.copy}"
+    if code == 404 then return false
+    unless code == 200 do error s!"{url}: HTTP {code}"
+    check tmp
+    IO.FS.rename tmp dest
+    return true
+  finally
+    discard <| (removeFileIfExists tmp).toBaseIO
+
+/--
+Fetches blob `h` from the shared `cas/` into `dest` (the local `cas/` file), only once its bytes have SHA-256 `h`, and
+returns them: `none` if the shared store has no such blob.
+-/
+def SharedStore.fetchBlob (s : SharedStore) (h : Sha256) (dest : FilePath) : IO (Except String (Option ByteArray)) := do
+  let check (file : FilePath) : LogIO Unit := do
+    unless (← Lake.sha256File file) == h do error s!"blob {h} does not have that SHA-256"
+  match ← tryLog (s.getFile (s.service.remoteUsageBlobUrl h) dest check) with
+  | .ok true => return .ok (some (← IO.FS.readBinFile dest))
+  | .ok false => return .ok none
+  | .error e => return .error e
+
+/-- The object at `path` under the store's root (`manifests/<commit>/<builder>.json`), or `none` if there is none. -/
+public def SharedStore.getObject? (s : SharedStore) (path : String) : IO (Except String (Option ByteArray)) := do
+  IO.FS.withTempFile fun _ tmp => do
+    match ← tryLog (s.getFile (s.service.remoteUsageUrl path) tmp fun _ => pure ()) with
+    | .ok true => return .ok (some (← IO.FS.readBinFile tmp))
+    | .ok false => return .ok none
+    | .error e => return .error e
+
+/-- A small object (`idx/…`, `ctl/cutoff`) with its generation (`x-goog-generation`): `none` if there is none. -/
+def SharedStore.getSmall? (s : SharedStore) (url : String) : LogIO (Option (String × String)) := do
+  let r ← s.service.getRemoteObject url
+  if r.code == 404 then return none
+  unless r.code == 200 do error s!"{url}: HTTP {r.code}"
+  let some generation := r.header? "x-goog-generation" | error s!"{url}: the answer names no generation"
+  return some (r.body, generation)
+
+/-- The shared index of `identity`, newest first, with the generation it was read at (`"0"`: there is no index). -/
+public def SharedStore.readIndex (s : SharedStore) (identity : Sha256) :
+    BaseIO (Except String (Array EntryName × String)) := tryLog do
+  let url := s.service.remoteUsageIndexUrl identity
+  let some (body, generation) ← s.getSmall? url | return (#[], "0")
+  match Json.parse body >>= fromJson? (α := Array Sha256) with
+  | .ok names => return (names, generation)
+  | .error e => error s!"{url}: {e}"
+
+/-- The shared control (`ctl/cutoff`) with the generation it was read at (`"0"`: there is none, so it is `{}`). -/
+public def SharedStore.readControl (s : SharedStore) : BaseIO (Except String (Control × String)) := tryLog do
+  let url := s.service.remoteUsageControlUrl
+  let some (body, generation) ← s.getSmall? url | return ({}, "0")
+  match Json.parse body >>= Control.fromJson? with
+  | .ok c => return (c, generation)
+  | .error e => error s!"{url}: {e}"
+
+/--
+Writes the shared control `c` only over the generation `generation` (`x-goog-if-generation-match`, `"0"`: there is
+none yet): `false` if another writer changed it since (HTTP 412). Any other refusal (403: an identity that may not
+write it) is an error.
+-/
+public def SharedStore.setControl (s : SharedStore) (c : Control) (generation : String) :
+    BaseIO (Except String Bool) := tryLog do
+  let url := s.service.remoteUsageControlUrl
+  let r ← s.service.putRemoteObjectIf url (canonicalJson c.toJson) generation
+  if r.code == 200 || r.code == 201 then return true
+  if r.code == 412 then return false
+  error s!"{url}: the write got HTTP {r.code}"
+
+/--
+Creates each object `url` from the file `path` of `uploads` that the shared store lacks (`x-goog-if-generation-match:
+0`); one already there is left as it is. An error, naming the answers, unless each upload succeeded or found its
+object: an identity that may not write gets HTTP 403 here.
+-/
+def SharedStore.putFiles (s : SharedStore) (uploads : Array (FilePath × String)) (noun : String) :
+    IO (Except String Unit) := do
+  let urls := uploads.foldl (init := (#[] : Array String)) fun us (_, url) => if us.contains url then us else us.push url
+  let ups := urls.filterMap fun url => (uploads.find? (·.2 == url)).map fun (path, _) =>
+    ({path, url, hash := pureHash url} : RemoteUpload)
+  let (r?, log) ← (s.service.putRemoteObjects ups "application/octet-stream" noun).captureLog
+  match r? with
+  | some r =>
+    if r.uploaded.size == ups.size then return .ok ()
+    return .error s!"{ups.size - r.uploaded.size} of {ups.size} writes to {s.root} failed: \
+      {failureOf log "no answer"}"
+  | none => return .error (failureOf log s!"the writes to {s.root} failed")
+
+/--
+Creates the object `path` under the store's root with `bytes` (`manifests/<commit>/<builder>.json`) unless one is
+there, and reads it back: `true` if it holds `bytes`, `false` if an object with other bytes was there first (another
+run's manifest of the same build), which is left as it is.
+-/
+public def SharedStore.putObject (s : SharedStore) (path : String) (bytes : ByteArray) : IO (Except String Bool) := do
+  let url := s.service.remoteUsageUrl path
+  IO.FS.withTempFile fun h tmp => do
+    h.write bytes
+    h.flush
+    if let .error e ← s.putFiles #[(tmp, url)] path then return .error e
+    match ← s.getObject? path with
+    | .ok (some got) => return .ok (sha256Bytes got == sha256Bytes bytes)
+    | .ok none => return .error s!"{url} is not there after its write"
+    | .error e => return .error e
+
+/-- How many times a write of an index is tried when other writers change the index meanwhile (HTTP 412). -/
+def indexWriteTries : Nat := 8
+
+/--
+Puts `name` first in the shared index of `identity`, keeping the `indexSize` newest: the index is read, and written
+only over the generation it was read at; when another writer changed it meanwhile (HTTP 412), it is read again and
+the write tried again, at most `indexWriteTries` times. A write lost to every try leaves `name`'s entry in the store
+unindexed, a lost candidate: never an index that names what was not written.
+-/
+def SharedStore.addToIndex (s : SharedStore) (identity : Sha256) (name : EntryName) : IO (Except String Unit) := do
+  let url := s.service.remoteUsageIndexUrl identity
+  for i in [0:indexWriteTries] do
+    let (old, generation) ← match ← s.readIndex identity with
+      | .ok r => pure r
+      | .error e => return .error e
+    if old[0]? == some name then return .ok ()
+    let names := #[name] ++ old.filter (· != name) |>.extract 0 indexSize
+    match ← tryLog (s.service.putRemoteObjectIf url (canonicalJson (toJson names)) generation) with
+    | .error e => return .error e
+    | .ok r =>
+      if r.code == 200 || r.code == 201 then return .ok ()
+      unless r.code == 412 do return .error s!"{url}: the write got HTTP {r.code}"
+      -- another writer changed the index: wait a little, longer each time, before reading it again
+      let jitter := (← IO.getRandomBytes 1).foldl (fun _ b => b.toNat) 0
+      IO.sleep (100 * (i + 1) + jitter).toUInt32
+  return .error s!"{url}: other writers changed the index {indexWriteTries} times while this write tried; \
+    entry {name} is in the store but not in the index"
+
+/-- The blobs an entry names: its records, then each output part it lists. -/
+public def Entry.blobNames (e : Entry) : Array Sha256 :=
+  #[e.trace, e.contrib] ++ #[e.reads, e.times, e.commands].filterMap id ++ e.outputs.filterMap (·.2)
+
+/-- The source of a rewrite of the object at `url` onto itself: its path after the origin, `<bucket>/<name>`. -/
+def objectSource (url : String) : String :=
+  match urlOrigin? url with
+  | some origin => (url.drop (origin.length + 1)).toString
+  | none => url
+
+/--
+Rewrites each blob of `names` that a collection marked as referenced by nothing (`marked`, the names below
+`gc/unreferenced/`) onto itself, a new generation, so that the collection's deletion, whose precondition is the
+generation it listed, keeps it: what a writer does to each blob it reuses before it writes the index or manifest that
+names it (`Lake.Usage.collect`). A blob a collection deleted already is an error naming it.
+-/
+public def SharedStore.refresh (s : SharedStore) (names : Array Sha256) (marked : Std.HashSet String) :
+    IO (Except String Unit) := do
+  for h in names do
+    unless marked.contains h.hex do continue
+    let url := s.service.remoteUsageBlobUrl h
+    match ← tryLog (s.service.rewriteRemoteObject url (objectSource url)) with
+    | .ok r =>
+      unless r.code == 200 do return .error s!"{url}: its refresh got HTTP {r.code}"
+    | .error e => return .error e
+  return .ok ()
+
+/--
+Records `entry` in the shared store (C4): first each blob it names that the shared `cas/` lacks, from the files of
+`blobs` (each SHA-256 with a file of those bytes), then the entry, then its name first in `idx/<identity>`
+(`addToIndex`); before the index, each of them and the entry that a collection marked (`marked`) is refreshed
+(`refresh`). Each step starts only once the one before succeeded, so the index never names an entry whose blobs are
+not all there. An identity the shared store does not let write gets an error (HTTP 403); nothing falls back. Returns
+the entry's name.
+-/
+public def SharedStore.record (s : SharedStore) (entry : Entry) (blobs : Array (Sha256 × FilePath))
+    (marked : Std.HashSet String := {}) : IO (Except String EntryName) := do
+  let mut uploads := #[]
+  for h in entry.blobNames do
+    let some (_, file) := blobs.find? (·.1 == h) | return .error s!"no file holds blob {h} of the entry"
+    uploads := uploads.push (file, s.service.remoteUsageBlobUrl h)
+  if let .error e ← s.putFiles uploads "usage blob" then return .error e
+  let name := entry.name
+  IO.FS.withTempFile fun h tmp => do
+    h.write entry.bytes
+    h.flush
+    if let .error e ← s.putFiles #[(tmp, s.service.remoteUsageBlobUrl name)] "usage entry" then return .error e
+    if let .error e ← s.refresh (entry.blobNames.push name) marked then return .error e
+    if let .error e ← s.addToIndex entry.identity name then return .error e
+    return .ok name
+
+/-! ## The store -/
+
+/--
+A store: its local root (`…/usage/v1`), the workspace root that its entries' file checks name files under (`ws:`
+paths, `Lake.ReadCheck`), the build's memo, and its shared backend, if any. `sharedError?` says why the shared backend
+that the configuration names could not be set up: every decision then compiles, with that reason. `createsControl`:
+the store is a workspace's own local store, whose `ctl/cutoff` Lake creates on first use (`Store.readControl`); a
+store a command is handed (`--store DIR`, a Buck action's) gets none that way, so without one it keeps nothing.
+-/
 public structure Store where
   root : FilePath
   workspace : FilePath
   memo : Memo
+  shared? : Option SharedStore := none
+  sharedError? : Option String := none
+  createsControl : Bool := false
 
-public def Store.ofDir (root workspace : FilePath) : BaseIO Store := return {root, workspace, memo := ← Memo.new}
+public def Store.ofDir (root workspace : FilePath) (shared? : Option SharedStore := none)
+    (sharedError? : Option String := none) (createsControl := false) : BaseIO Store :=
+  return {root, workspace, memo := ← Memo.new, shared?, sharedError?, createsControl}
 
 /-- The local backend in the cache root `cache` (`Lake.usageStoreCache`: the one every toolchain shares), for the
-workspace at `workspace`. -/
-public def Store.local (cache : Cache) (workspace : FilePath) : BaseIO Store :=
-  Store.ofDir (cache.dir / "usage" / "v1") workspace
+workspace at `workspace`, read through to `shared?`: the workspace's own store, whose control Lake creates on first
+use. -/
+public def Store.local (cache : Cache) (workspace : FilePath) (shared? : Option SharedStore := none)
+    (sharedError? : Option String := none) : BaseIO Store :=
+  Store.ofDir (cache.dir / "usage" / "v1") workspace shared? sharedError? (createsControl := true)
+
+/--
+What a command (`lake decide`, `lake cache usage-*`) selects its store with (`StoreSelection.withStore`): Lake's
+environment; Lake's configuration (`cfg?`) and the local store of the workspace in the current directory
+(`localRoot?`), which a command given `--store` does not read, since a Buck action runs in a project root whose
+configuration is not its own (but `cfg?` is Lake's own configuration when the token is the usage-store defaults', for
+`urlSendsToken`); and `--offline`.
+-/
+public structure StoreSelection where
+  env : Lake.Env
+  cfg? : Option LoadedLakeConfig
+  localRoot? : Option FilePath
+  offline : Bool
+
+/--
+Whether a store that `--store URL` names gets the token: always when a caller chose the token command
+(`LAKE_CACHE_TOKEN_CMD`), and when the token is the usage-store defaults' script (`Env.cacheTokenDefault`), which no
+caller chose, only when `url` has the origin of the default service's `usageEndpoint`, so that the defaults' token
+never goes to another host.
+-/
+public def StoreSelection.urlSendsToken (sel : StoreSelection) (url : String) : Bool :=
+  if !sel.env.cacheTokenDefault then true
+  else
+    let endpoint? := sel.cfg? >>= (·.cacheServices.find? (.mkSimple Lake.defaultRemoteCache)) >>= (·.usageEndpoint?)
+    match endpoint? >>= urlOrigin?, urlOrigin? url with
+    | some ours, some theirs => ours == theirs
+    | _, _ => false
+
+/--
+Runs `f` with the store a command's `--store` names (`arg?`), whose workspace is the current directory: a local store's
+`usage/v1` directory alone; or a shared store's URL (`isStoreUrl`, `SharedStore.ofUrl`), read through the local store
+`localRoot?`, else the one in Lake's cache (`Env.lakeCache?`), else one in a temporary directory that is gone when `f`
+returns. Without `--store`: that local store, read through to the shared store `sharedStore?` selects from `cfg?`. An
+error if the selection fails, or if no store is left but a temporary one with no shared store behind it.
+-/
+public def StoreSelection.withStore (sel : StoreSelection) (arg? : Option String) (f : Store → IO α) : IO α := do
+  let workspace ← IO.currentDir
+  if let some dir := arg?.filter (!isStoreUrl ·) then
+    return ← f (← Store.ofDir dir workspace)
+  let shared? ← match arg?, sel.cfg? with
+    | some url, _ => some <$> IO.ofExcept (SharedStore.ofUrl url (cacheToken := sel.urlSendsToken url))
+    | none, some cfg => IO.ofExcept (sharedStore? sel.env cfg none sel.offline)
+    | none, none => pure none
+  if let some root := sel.localRoot? <|> sel.env.lakeCache?.map (·.dir / "usage" / "v1") then
+    return ← f (← Store.ofDir root workspace shared? (createsControl := true))
+  if shared?.isSome then
+    return ← IO.FS.withTempDir fun dir => do f (← Store.ofDir (dir / "usage" / "v1") workspace shared?)
+  throw <| IO.userError
+    "no store: no workspace here, no Lake cache (`LAKE_CACHE_DIR`), no `LAKE_REMOTE_CACHE` and no `--store`"
 
 public def Store.casPath (s : Store) (h : Sha256) : FilePath := s.root / "cas" / h.hex
 public def Store.idxPath (s : Store) (identity : Sha256) : FilePath := s.root / "idx" / identity.hex
 public def Store.ctlPath (s : Store) : FilePath := s.root / "ctl" / "cutoff"
 
+/-- Counts a read of the shared backend whose outcome is `r` (`Memo.sharedReads`). -/
+def Store.noteSharedRead (s : Store) (r : Except String α) : BaseIO Unit :=
+  s.memo.sharedReads.modify fun (n, failed, first?) => match r with
+    | .ok _ => (n + 1, failed, first?)
+    | .error e => (n + 1, failed + 1, first? <|> some e)
+
 /--
 Writes `bytes` to a private temporary file before renaming it over `path`.
 Flush before the rename so a buffered write failure cannot publish an incomplete blob or index.
 -/
-def writeBinAtomic (path : FilePath) (bytes : ByteArray) : IO Unit := do
+public def writeBinAtomic (path : FilePath) (bytes : ByteArray) : IO Unit := do
   createParentDirs path
   let salt := (← IO.getRandomBytes 8).foldl (init := []) fun s b => s ++ (Nat.toDigits 16 (b.toNat + 256)).drop 1
   let tmp : FilePath := s!"{path}.tmp.{← IO.Process.getPID}.{String.ofList salt}"
@@ -263,22 +596,34 @@ def writeBinAtomic (path : FilePath) (bytes : ByteArray) : IO Unit := do
   finally
     discard <| (removeFileIfExists tmp).toBaseIO
 
-/-- The bytes of blob `h`, or why they cannot be read: missing, unreadable, or not of SHA-256 `h`. -/
+/--
+The bytes of blob `h`, or why they cannot be read: missing, unreadable, or not of SHA-256 `h`. A blob missing from
+the local `cas/` is fetched from the shared one into it (`SharedStore.fetchBlob`), which checks its SHA-256 first.
+-/
 public def Store.readBlob (s : Store) (h : Sha256) : IO (Except String ByteArray) := do
   let path := s.casPath h
   match ← (IO.FS.readBinFile path).toBaseIO with
-  | .error (.noFileOrDirectory ..) => return .error s!"blob {h} is missing"
+  | .error (.noFileOrDirectory ..) =>
+    let some sh := s.shared? | return .error s!"blob {h} is missing"
+    let fetched ← sh.fetchBlob h path
+    s.noteSharedRead fetched
+    match fetched with
+    | .ok (some bytes) => return .ok bytes
+    | .ok none => return .error s!"blob {h} is missing, here and in the shared store"
+    | .error e => return .error s!"blob {h}: the shared store: {e}"
   | .error e => return .error s!"blob {h}: {e}"
   | .ok bytes =>
     if sha256Bytes bytes == h then return .ok bytes
     else return .error s!"blob {h} does not have that SHA-256"
 
-/-- Puts `bytes` into `cas/`, unless a blob of their SHA-256 with those bytes is there; returns that SHA-256. A blob
-that is there with other bytes (damaged) is replaced: else every later keep of an entry that names it would fail to
-restore it (`store-unreadable`) and compile, and the compile's own put would leave it damaged. -/
+/--
+Puts `bytes` into `cas/` and returns their SHA-256. A blob of that SHA-256 already there is written again, a new file
+under its name: that refreshes it, so a collection that listed the old file and finds it gone or changed keeps it
+(`Lake.Usage.collect`).
+-/
 public def Store.putBytes (s : Store) (bytes : ByteArray) : IO Sha256 := do
   let h := sha256Bytes bytes
-  unless (← s.readBlob h) matches .ok _ do writeBinAtomic (s.casPath h) bytes
+  writeBinAtomic (s.casPath h) bytes
   return h
 
 /-- Puts a copy of the file at `path` into `cas/`; returns its SHA-256. -/
@@ -291,8 +636,8 @@ public def Store.restore (s : Store) (h : Sha256) (dest : FilePath) : IO Unit :=
   | .ok bytes => writeBinAtomic dest bytes
   | .error e => throw <| IO.userError e
 
-/-- The names of the entries the index of `identity` holds, newest first; none if it has no index. -/
-public def Store.lookup (s : Store) (identity : Sha256) : IO (Except String (Array EntryName)) := do
+/-- The names of the entries the local index of `identity` holds, newest first; none if it has no index. -/
+def Store.localLookup (s : Store) (identity : Sha256) : IO (Except String (Array EntryName)) := do
   match ← (IO.FS.readFile (s.idxPath identity)).toBaseIO with
   | .error (.noFileOrDirectory ..) => return .ok #[]
   | .error e => return .error s!"index of {identity}: {e}"
@@ -300,6 +645,39 @@ public def Store.lookup (s : Store) (identity : Sha256) : IO (Except String (Arr
     match Json.parse text >>= fromJson? (α := Array Sha256) with
     | .ok names => return .ok (names.extract 0 indexSize)
     | .error e => return .error s!"index of {identity}: {e}"
+
+/--
+The names of the entries of `identity`, newest first, at most `indexSize`: the local index's, then those of the
+shared index that the local one does not hold. A shared index that cannot be read adds none: an error when the local
+one gave none either, so that the decision compiles with the shared store's reason (`store-unreadable`).
+-/
+public def Store.lookup (s : Store) (identity : Sha256) : IO (Except String (Array EntryName)) := do
+  let localRes ← s.localLookup identity
+  let some sh := s.shared? | return localRes
+  let shared ← sh.readIndex identity
+  s.noteSharedRead shared
+  let localNames := match localRes with | .ok names => names | .error _ => #[]
+  match shared with
+  | .ok (names, _) =>
+    let only := names.filter (!localNames.contains ·)
+    s.memo.sharedOnly.modify fun set => only.foldl (fun set n => set.insert n.hex) set
+    match localRes with
+    | .ok _ => return .ok ((localNames ++ only).extract 0 indexSize)
+    | .error e => if only.isEmpty then return .error e else return .ok (only.extract 0 indexSize)
+  | .error e =>
+    if localNames.isEmpty then
+      return .error (match localRes with
+        | .ok _ => s!"index of {identity}: the shared store: {e}"
+        | .error le => s!"{le}; the shared store: {e}")
+    return .ok localNames
+
+/--
+Counts a keep of entry `name` toward `Kept <N> from the shared store` (`Memo.keptShared`) when a lookup of this build
+found it in the shared index only.
+-/
+public def Store.noteKept (s : Store) (name : EntryName) : BaseIO Unit := do
+  if (← s.memo.sharedOnly.get).contains name.hex then
+    s.memo.keptShared.modify (· + 1)
 
 /-- Why an entry cannot be read: its blob is missing or damaged, it does not parse, or it is of another version. -/
 public inductive EntryError where
@@ -320,26 +698,113 @@ public def Store.readEntry (s : Store) (name : EntryName) : IO (Except EntryErro
     | .error e => return .error (.unreadable s!"entry {name}: {e}")
 
 /--
-Records an entry whose blobs (outputs and records) are in `cas/` already: puts the entry, then puts its name first in
-its identity's index, keeping the `indexSize` newest. Returns the entry's name.
+Records an entry whose blobs (outputs and records) are in the local `cas/` already: puts the entry, then puts its name
+first in its identity's local index, keeping the `indexSize` newest. Returns the entry's name.
 -/
 public def Store.write (s : Store) (entry : Entry) : IO EntryName := do
   let name ← s.putBytes entry.bytes
-  let old ← match ← s.lookup entry.identity with
+  let old ← match ← s.localLookup entry.identity with
     | .ok names => pure names
     | .error _ => pure #[]
   let names := #[name] ++ old.filter (· != name) |>.extract 0 indexSize
   writeBinAtomic (s.idxPath entry.identity) (canonicalJson (toJson names)).toUTF8
   return name
 
-/-- The control, or why it cannot be read. -/
-public def Store.control (s : Store) : IO (Except String Control) := do
-  match ← (IO.FS.readFile s.ctlPath).toBaseIO with
-  | .error (.noFileOrDirectory ..) => return .ok {}
-  | .error e => return .error s!"ctl/cutoff: {e}"
-  | .ok text => return Json.parse text >>= Control.fromJson?
+/--
+Creates the local `ctl/cutoff` with `c` only if there is none, as the shared backend creates with
+`x-goog-if-generation-match: 0`: `false`, writing nothing, when one is there. The bytes go to a file of their own first,
+which is then linked to `ctl/cutoff` (`link` fails if the name exists, as `O_CREAT|O_EXCL` does), so a reader never
+sees a half-written control; where the file system cannot link, the file is created with `O_CREAT|O_EXCL`. The only
+way a store identity is made (C4): every later write keeps the one it reads (`Lake.Usage.updateControl`).
+-/
+public def Store.createLocalControl (s : Store) (c : Control) : IO Bool := do
+  createParentDirs s.ctlPath
+  let bytes := (canonicalJson c.toJson).toUTF8
+  let salt := (← IO.getRandomBytes 8).foldl (init := "") fun acc b => acc ++ toString b.toNat ++ "-"
+  let tmp : FilePath := s!"{s.ctlPath}.new.{← IO.Process.getPID}.{salt}"
+  try
+    IO.FS.writeBinFile tmp bytes
+    match ← (IO.FS.hardLink tmp s.ctlPath).toBaseIO with
+    | .ok () => return true
+    | .error (.alreadyExists ..) => return false
+    | .error _ =>
+      match ← (IO.FS.Handle.mk s.ctlPath .writeNew).toBaseIO with
+      | .ok h =>
+        h.write bytes
+        h.flush
+        return true
+      | .error (.alreadyExists ..) => return false
+      | .error e => throw e
+  finally
+    discard <| (removeFileIfExists tmp).toBaseIO
 
-public def Store.setControl (s : Store) (c : Control) : IO Unit :=
-  writeBinAtomic s.ctlPath (canonicalJson c.toJson).toUTF8
+/--
+The control as the store reads it now: the shared backend's when the store has one, else the local file. A
+workspace's own local store with none (`createsControl`) gets one on this first use, enabled at generation 0 with a
+fresh identity (`createLocalControl`); a writer that created one first wins, and its identity is the one read. Any
+other store with none reads as `{}`, which names no store identity, so it keeps nothing.
+-/
+def Store.readControl (s : Store) : IO (Except String Control) := do
+  if let some e := s.sharedError? then return .error e
+  if let some sh := s.shared? then
+    return (← sh.readControl).map (·.1) |>.mapError (s!"ctl/cutoff: the shared store: {·}")
+  let read : IO (Option String) := do
+    match ← (IO.FS.readFile s.ctlPath).toBaseIO with
+    | .error (.noFileOrDirectory ..) => return none
+    | .error e => throw e
+    | .ok text => return some text
+  let text? ← match ← (do
+      if let some text ← read then return some text
+      unless s.createsControl do return some (canonicalJson ({} : Control).toJson)
+      let c : Control := {store := some (← freshStoreId)}
+      if ← s.createLocalControl c then return some (canonicalJson c.toJson)
+      read).toBaseIO with
+    | .ok t => pure t
+    | .error e => return .error s!"ctl/cutoff: {e}"
+  let some text := text? | return .error "ctl/cutoff: it was created and is gone"
+  return Json.parse text >>= Control.fromJson?
+
+/--
+The control, or why it cannot be read (`readControl`): read once per store, when a decision or a check of a kept
+module's trace first asks for it (`Memo.control`), so that the whole build has one generation, and a build that asks
+nothing reads nothing.
+-/
+public def Store.control (s : Store) : IO (Except String Control) :=
+  s.memo.control.atomically do
+    if let some c ← get then return c
+    let c ← s.readControl
+    set (some c)
+    return c
+
+/-- The object at `path` under the store's root (`manifests/<commit>/<builder>.json`): the shared backend's when the
+store has one, else the local file's; `none` if there is none. -/
+public def Store.readObject? (s : Store) (path : String) : IO (Except String (Option ByteArray)) := do
+  if let some sh := s.shared? then return ← sh.getObject? path
+  match ← (IO.FS.readBinFile (s.root / path)).toBaseIO with
+  | .ok bytes => return .ok (some bytes)
+  | .error (.noFileOrDirectory ..) => return .ok none
+  | .error e => return .error s!"{s.root / path}: {e}"
+
+/--
+The line a build whose store has a shared backend prints at its end, once a decision read that backend: `Kept <N> from
+the shared store`, N the keeps of entries that only the shared index named (`noteKept`), with what it could not read
+there: `UNKNOWN` when it read nothing of the shared backend, so that a 0 from a store it never read is not taken for a 0
+from one it read. `none` when no decision read it. A build with no shared backend that made a decision gives
+`Kept 0 from the shared store (no shared store)` when `noStore` (a `-v` build), so that a check of a host without the
+store reads an explicit zero; else `none`.
+-/
+public def Store.sharedSummary? (s : Store) (noStore : Bool) : BaseIO (Option String) := do
+  if s.shared?.isNone && s.sharedError?.isNone then
+    if noStore && (← s.memo.decisions.get) > 0 then return some "Kept 0 from the shared store (no shared store)"
+    return none
+  let line := s!"Kept {← s.memo.keptShared.get} from the shared store"
+  if let some (.error e) ← s.memo.control.atomically get then return some s!"{line} (UNKNOWN: {e})"
+  if s.shared?.isNone then return none
+  let (reads, failed, first?) ← s.memo.sharedReads.get
+  if reads == 0 then return none
+  let why := first?.getD ""
+  if failed == reads then return some s!"{line} (UNKNOWN: each of its {reads} reads failed: {why})"
+  if failed > 0 then return some s!"{line} ({failed} of its {reads} reads failed: {why})"
+  return some line
 
 end Lake.Usage

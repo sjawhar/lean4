@@ -67,16 +67,25 @@ def cmd_has_v1(path):
 
 
 def cmd_ctl(store, enabled, generation, at):
-    """Writes the store's `ctl/cutoff` (C4) as canonical JSON."""
+    """Writes the store's `ctl/cutoff` (C4) as canonical JSON, keeping the store identity (`store`) of the one there,
+    which the build created: a control without one keeps nothing."""
     if enabled not in ("true", "false"):
         unknown(f"enabled must be true or false, not {enabled}")
     d = os.path.join(store, "ctl")
     os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "cutoff")
+    try:
+        with open(path, encoding="utf-8") as f:
+            store_id = json.load(f).get("store")
+    except FileNotFoundError:
+        unknown(f"{path} does not exist: a build creates it, with the store identity a plant keeps")
     body = {"at": at, "commit": None, "enabled": enabled == "true", "generation": int(generation),
             "reason": "usageFaults plant", "toolchain": None}
-    with open(os.path.join(d, "cutoff"), "w", encoding="utf-8") as f:
+    if store_id is not None:
+        body["store"] = store_id
+    with open(path, "w", encoding="utf-8") as f:
         f.write(json.dumps(body, sort_keys=True, separators=(",", ":")))
-    print(f"ctl/cutoff: enabled={enabled} generation={generation}")
+    print(f"ctl/cutoff: enabled={enabled} generation={generation} store={store_id}")
 
 
 def blobs(store):

@@ -121,7 +121,8 @@ parts_stat() {
 }
 before6=$(parts_stat)
 step 6
-audit=$(cd "$demo/work/demo" && LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false "$LAKE" usage audit sample --n 3 --json) || \
+audit=$(cd "$demo/work/demo" && LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false "$LAKE" usage audit sample \
+  --decisions "$demo/work/step2.dec" --n 3 --json) || \
   fail "step 6: audit --json exits non-zero: $audit"
 echo "audit: $audit"
 if ! printf '%s' "$audit" | python3 -c 'import json, sys; a = json.load(sys.stdin); sys.exit(0 if a["sampled"] > 0 and a["differ"] == 0 else 1)'; then

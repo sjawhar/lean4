@@ -91,6 +91,16 @@ public def remoteCacheScope (stamp packageScope : String) : String :=
   s!"v2/{stamp}/{System.Platform.target}/{packageScope}"
 
 /--
+What a keep of the usage decision stamps on the outputs it restored (C4, `usageKeep`): the identity of the store whose
+control (`ctl/cutoff`) it read, that control's `store`, and its generation. A generation means something only inside
+one store's control lineage, so outputs that carry a keep are reused only under that store at that generation.
+-/
+public structure UsageKeep where
+  store : String
+  generation : Nat
+  deriving BEq, Inhabited, Repr
+
+/--
 The outputs of a target for one input, as a remote mapping (`RemoteCacheMapping`) and an entry of
 the write-back queue (`RemotePushEntry`) both record them.
 -/
@@ -106,21 +116,30 @@ public structure RemoteOutputs where
   /-- The log of the build that produced the outputs. -/
   log : Log
   /--
-  For outputs that the usage decision kept from its store (`Lake.Usage.decide`), not compiled: the control generation of
-  the build that kept them (C4, `usageKeep`). A build whose control generation is another one treats them as stale and
-  sends the module to the decision (`usageKeepCurrent`).
+  For outputs that the usage decision kept from its store (`Lake.Usage.decide`), not compiled: the store identity and
+  control generation of the build that kept them (C4, `usageKeep`). A build under another store, or at another
+  generation, treats them as stale and sends the module to the decision (`usageKeepCurrent`).
   -/
-  usageKeep? : Option Nat := none
+  usageKeep? : Option UsageKeep := none
 
-/-- The JSON of a keep's generation as a mapping and a queue line record it (`RemoteOutputs.usageKeep?`). -/
-public def usageKeepJson (g : Nat) : Json := Json.mkObj [("generation", toJson g)]
+/-- The JSON of a keep as a mapping, a queue line and a trace record it (`RemoteOutputs.usageKeep?`). -/
+public def usageKeepJson (k : UsageKeep) : Json :=
+  Json.mkObj [("store", toJson k.store), ("generation", toJson k.generation)]
 
-/-- A keep's generation from a mapping or a queue line (`json`, its whole object); one that does not parse makes the whole
-record unreadable. -/
-public def usageKeepOfJson? (json : Json) : Except String (Option Nat) :=
+/-- The keep `j` (`usageKeepJson`). A keep without `store`, as written before stores had an identity, gets the empty
+store, which no control names, so it is stale. -/
+public def UsageKeep.fromJson? (j : Json) : Except String UsageKeep := do
+  let store ← match j.getObjVal? "store" with
+    | .ok s => s.getStr?
+    | .error _ => pure ""
+  return {store, generation := ← j.getObjValAs? Nat "generation"}
+
+/-- A keep from a mapping or a queue line (`json`, its whole object); one that does not parse makes the whole record
+unreadable. -/
+public def usageKeepOfJson? (json : Json) : Except String (Option UsageKeep) :=
   match json.getObjVal? "usageKeep" with
   | .error _ => .ok none
-  | .ok j => some <$> j.getObjValAs? Nat "generation"
+  | .ok j => some <$> UsageKeep.fromJson? j
 
 /-- An input-to-output mapping of the shared remote cache. -/
 public structure RemoteCacheMapping extends RemoteOutputs where

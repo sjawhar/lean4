@@ -64,7 +64,8 @@ def mkWorld (dir : FilePath) (edit : Contrib → Contrib := id) (imports : Array
   let c := edit {module := `A, isModule := false, isPrelude := true, imports := #[], outputs := #[("olean", sha256 olean)]}
   let bytes := (c.withViews #[.plain]).encode
   IO.FS.writeBinFile (dir / "A.qcontrib") bytes
-  return {dir, spec := specOf dir (sha256Bytes bytes) imports, store := ← Store.ofDir (dir / "store") dir}
+  let store ← Store.ofDir (dir / "store") dir (createsControl := true)
+  return {dir, spec := specOf dir (sha256Bytes bytes) imports, store}
 
 /-- The trace of `w`'s compile, with no question; its compile loaded nothing through the search path (`searchFree`). -/
 def World.trace (w : World) : Trace := {
@@ -168,7 +169,8 @@ def expectRule (failures : IO.Ref (Array String)) (what rule : String) (setup : 
     let (files, covered) ← w.corpus
     for f in covered do
       if ← f.pathExists then IO.FS.removeFile f
-    let (v', _) ← decide adm w.spec (← Store.ofDir w.store.root w.store.workspace) (files := files) (plant := plant)
+    let (v', _) ← decide adm w.spec (← Store.ofDir w.store.root w.store.workspace (createsControl := true))
+      (files := files) (plant := plant)
     check failures (sameVerdict v v') s!"{what}: through a corpus, {ruleOf v}, got {ruleOf v'}"
 
 def main : IO UInt32 := do
@@ -196,13 +198,22 @@ def main : IO UInt32 := do
   expectRule failures "the cutoff disabled" "cutoff-disabled" fun dir => do
     let w ← mkWorld dir
     discard <| w.addEntry w.trace
-    w.store.setControl {enabled := false, generation := 1, reason := some "audit"}
+    IO.FS.createDirAll (w.store.ctlPath.parent.get!)
+    let off : Control :=
+      {enabled := false, generation := 1, reason := some "audit", store := some "0123456789abcdef0123456789abcdef"}
+    IO.FS.writeFile w.store.ctlPath (canonicalJson off.toJson)
     return w
   expectRule failures "an unreadable control" "store-unreadable" fun dir => do
     let w ← mkWorld dir
     discard <| w.addEntry w.trace
     IO.FS.createDirAll (w.store.ctlPath.parent.get!)
     IO.FS.writeFile w.store.ctlPath "{"
+    return w
+  expectRule failures "a control that names no store identity" "store-unreadable" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace
+    IO.FS.createDirAll (w.store.ctlPath.parent.get!)
+    IO.FS.writeFile w.store.ctlPath (canonicalJson ({} : Control).toJson)
     return w
   expectRule failures "a precompiled module" "ineligible" fun dir => do
     let w ← mkWorld dir

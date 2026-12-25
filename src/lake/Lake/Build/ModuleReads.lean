@@ -261,6 +261,12 @@ public structure ReadInputs where
   and so is a read of a variable the fixed environment left unset.
   -/
   keyedEnv : Std.HashSet String := {}
+  /--
+  The variables the compile's environment does not fix, whatever `keyedEnv` says: on the build service `PATH`, which the
+  request sets only where `LAKE_LEAN_ENV` names it, so the action sees the worker's own or none. A read of one, set or
+  unset, gives no key.
+  -/
+  unfixedEnv : Std.HashSet String := {}
   imports : Std.HashMap String (Option (String × String × String)) := {}
   /-- The hash Lake holds for each import artifact of `imports` whose identity it knows. -/
   importHashes : Std.HashMap String Hash := {}
@@ -326,38 +332,84 @@ public def ReadCheck.file (roots : ReadRoots) (c : ReadCheck) : FilePath :=
   else FilePath.mk c.path
 
 /--
-Whether `c` holds now: `none`, else what differs, for the decision's reason (`exists now`, `is absent`, `is another
-kind`, `has other bytes`, `cannot be read`, `has other entries`, or an expectation this Lake does not know).
+The object at one path as `ReadCheck.checkRead` read it, once: a file with its bytes (`none`: not read, or it could
+not be read), a directory with its entries' names, sorted (`none`: not listed, or it could not be listed), another
+kind of object, or none.
 -/
-public def ReadCheck.check (roots : ReadRoots) (c : ReadCheck) : IO (Option String) := do
-  let file := c.file roots
-  let parts := c.expect.splitOn ":"
-  let readAll : IO (Option ByteArray) := return (← (IO.FS.readBinFile file).toBaseIO).toOption
-  match parts with
-  | ["absent"] => return if ← file.pathExists then some "exists now" else none
+public inductive ReadObject where
+  | absent
+  | file (bytes? : Option ByteArray)
+  | dir (names? : Option (Array String))
+  | other (kind : String)
+
+/-- Reads the object at `file` once, following links: its bytes when `bytes`, its listing when `listing`. -/
+def ReadObject.read (file : FilePath) (bytes listing : Bool) : BaseIO ReadObject := do
+  match ← file.metadata.toBaseIO with
+  | .error _ => return .absent
+  | .ok m => match m.type with
+    | .file =>
+      if !bytes then return .file none
+      return .file (← (IO.FS.readBinFile file).toBaseIO).toOption
+    | .dir =>
+      if !listing then return .dir none
+      return .dir ((← file.readDir.toBaseIO).toOption.map fun es =>
+        es.map (·.fileName) |>.qsort (fun a b => compare a b == .lt))
+    | t => return .other (kindName t)
+
+/-- Whether the expectation `expect` holds of the object `o`: `none`, else what differs. -/
+def ReadObject.differs (o : ReadObject) (expect : String) : Option String :=
+  match expect.splitOn ":" with
+  | ["absent"] => if o matches .absent then none else some "exists now"
   | ["kind", k] =>
-    match ← file.metadata.toBaseIO with
-    | .ok m => return if kindName m.type == k then none else some "is another kind"
-    | .error _ => return some "is absent"
+    let kind? : Option String := match o with
+      | .absent => none
+      | .file _ => some "file"
+      | .dir _ => some "dir"
+      | .other k => some k
+    match kind? with
+    | none => some "is absent"
+    | some k' => if k' == k then none else some "is another kind"
   | [how, count, fnv] =>
     if how == "bytes" || how == "prefix" then
-      let some n := count.toNat? | return some s!"has an unknown expectation {c.expect}"
-      let some bytes ← readAll | return some "cannot be read"
-      if how == "bytes" && bytes.size != n then return some "has other bytes"
-      if bytes.size < n || fnvHex bytes n != fnv then return some "has other bytes"
-      return none
-    else return some s!"has an unknown expectation {c.expect}"
+      match count.toNat?, o with
+      | none, _ => some s!"has an unknown expectation {expect}"
+      | some n, .file (some bytes) =>
+        if how == "bytes" && bytes.size != n then some "has other bytes"
+        else if bytes.size < n || fnvHex bytes n != fnv then some "has other bytes"
+        else none
+      | some _, _ => some "cannot be read"
+    else some s!"has an unknown expectation {expect}"
   | ["sha256", hex] =>
-    match ← (Lean.Toolchain.fileSha256 file).toBaseIO with
-    | .ok b => return if Lean.Toolchain.hex b == hex then none else some "has other bytes"
-    | .error _ => return some "cannot be read"
+    match o with
+    | .file (some bytes) =>
+      if Lean.Toolchain.hex (Lean.Toolchain.bytesSha256 bytes) == hex then none else some "has other bytes"
+    | _ => some "cannot be read"
   | ["names", names] =>
-    match ← file.readDir.toBaseIO with
-    | .ok es =>
-      let now := "/".intercalate (es.map (·.fileName) |>.qsort (fun a b => compare a b == .lt)).toList
-      return if now == names then none else some "has other entries"
-    | .error _ => return some "cannot be read"
-  | _ => return some s!"has an unknown expectation {c.expect}"
+    match o with
+    | .dir (some es) => if "/".intercalate es.toList == names then none else some "has other entries"
+    | _ => some "cannot be read"
+  | _ => some s!"has an unknown expectation {expect}"
+
+/--
+Reads the object that the checks `cs` name (all of one path, under `roots`) once, and checks each of them against what
+it read: the object, which is what a caller may copy as checked (with `bytes`, a file's bytes are read whatever the
+checks need), or the first check that does not hold, with what differs (`exists now`, `is absent`, `is another kind`,
+`has other bytes`, `cannot be read`, `has other entries`, or an expectation this Lake does not know).
+-/
+public def ReadCheck.checkRead (roots : ReadRoots) (cs : Array ReadCheck) (bytes := false) :
+    BaseIO (Except (ReadCheck × String) ReadObject) := do
+  let some c0 := cs[0]? | return .ok .absent
+  let needs (tags : List String) := cs.any fun c => tags.any (c.expect.startsWith ·)
+  let o ← ReadObject.read (c0.file roots) (bytes || needs ["bytes:", "prefix:", "sha256:"]) (needs ["names:"])
+  for c in cs do
+    if let some what := o.differs c.expect then return .error (c, what)
+  return .ok o
+
+/-- Whether `c` holds now: `none`, else what differs, for the decision's reason (`ReadCheck.checkRead`). -/
+public def ReadCheck.check (roots : ReadRoots) (c : ReadCheck) : IO (Option String) := do
+  return match ← ReadCheck.checkRead roots #[c] with
+    | .ok _ => none
+    | .error (_, what) => some what
 
 /-- The format version of a set of checks as an entry stores it (`ReadCheck.toJsonSet`); a reader refuses another. -/
 public def readChecksVersion : Nat := 1
@@ -409,7 +461,8 @@ the one its key holds, if any (an import artifact other than the object Lake too
 than the one at its name after the compile), which leaves the compile with no key; and the keyed files whose bytes it
 read (the files of `ReadInputs.raw`), each with the digest of the bytes its reads handed back (the entry's `read`,
 empty for a `dlopen` or an `exec`), which the caller checks against the file's bytes after the compile and their hash
-before it (`ReadVerdict.check`).
+before it (`ReadVerdict.check`; on the build service, by their names in the input root, which
+`ModuleReads.ofServiceRecordWith` takes to the local files of the request).
 -/
 public structure ReadVerdict where
   reads : ModuleReads
@@ -711,9 +764,11 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
     -- The process's environment and working directory (`lean_io_record_name`), which name no path: a variable is
     -- keyed where the key holds its value or the fixed environment left it unset; the working directory and the whole
     -- environment name the tree's own paths (the working directory, `LEAN_PATH`), so they never are, and neither is
-    -- `LD_LIBRARY_PATH`, whose toolchain entry the compile's identity leaves out, whatever names it
+    -- `LD_LIBRARY_PATH`, whose toolchain entry the compile's identity leaves out, whatever names it, nor a variable the
+    -- compile's environment does not fix (`ReadInputs.unfixedEnv`), set or unset
     if op == "getenv" then
-      unless spelling != "LD_LIBRARY_PATH" && (state == "unset" || inp.keyedEnv.contains spelling) do
+      unless spelling != "LD_LIBRARY_PATH" && !inp.unfixedEnv.contains spelling &&
+          (state == "unset" || inp.keyedEnv.contains spelling) do
         if first?.isNone then first? := some (spelling, op)
       continue
     if op == "cwd" || op == "environ" then
@@ -798,7 +853,9 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
             -- handles that read different bytes): the key determines no bytes they saw
             pure false
           else if inp.raw.contains p then do
-            -- The object it reached is the one at that name now, whose bytes are compared after the compile
+            -- Locally, the object it reached is the one at that name now, whose bytes are compared after the compile; on
+            -- the build service, the bytes it read (the digest of `read`, none for a read through no handle), which the
+            -- caller compares with the file the request handed by path (`ModuleReads.ofServiceRecordWith`)
             if inp.identity then
               unless (← identityOf p) == id do changed? := changed? <|> some p
               rehash := rehash.push (p, read)
@@ -807,9 +864,14 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
               checks := checks.push c
               pure true
             -- On the build service the input root holds the bytes of the action's input digests, and its paths name no
-            -- file here that a check could read: a handed name is keyed as it is, such as a library the compile loaded
-            -- (a `dlopen`, which reads no bytes through a handle)
-            | none => pure !inp.identity
+            -- file here that a check could read: a handed name read through no handle (a `dlopen`, `mmap` or `exec`) is
+            -- keyed as it is
+            if !inp.identity && read.isEmpty then pure true
+            else match ← bytesCheck p op state dev ino read with
+              | some c =>
+                checks := checks.push c
+                pure true
+              | none => pure !inp.identity
           else if let some hashed := inp.imports.get? p then
             if phases.contains 'c' then pure false
             else do
@@ -969,12 +1031,26 @@ def relativeToRoot (root : Option String) (p : String) : Option String :=
     else if p.startsWith (r ++ "/") then some (p.drop (r.length + 1)).toString else none
 
 /--
+The verdict on the record of a compile on the build service (`ModuleReads.ofServiceRecordWith`): its record, and what it
+observed of the files its request handed by path whose bytes Lake holds (its `byPath`), at their local paths: each
+observation that reached such a file's bytes (`observed`: the operation and the digest of the bytes its reads handed
+back, the record's `read`, empty for a read through no handle), and the checks of what it observed of them (`checks`,
+as `ReadVerdict.checks`), which a later decision makes again.
+-/
+public structure ServiceReads where
+  reads : ModuleReads
+  observed : Array (FilePath × String × String) := #[]
+  checks : Array ReadCheck := #[]
+
+/--
 The verdict on the record of a compile on the build service at `file` (`ModuleReads.classify`), whose names are
 relative to the action's input root, the record's `cwd`: `handed`, the files Lake handed the action (the source, the
 setup, the `needs` files), less those of `notRaw`; `imports`, the import artifacts it handed, `outputs`, the action's
 declared outputs, and `sysroot`, the toolchain directory the request names. A handed name is keyed by the action's
 input digests, without the identity a local compile checks; anything else the compile observed, under the input root
-or not, leaves it with no key, as locally. A missing or unreadable file, or one without a `cwd`, is an unknown record.
+or not, leaves it with no key, as locally, and so does a read of a variable of `unfixedEnv`. A missing or unreadable
+file, or one without a `cwd`, is an unknown record. `byPath` names the handed files whose bytes the caller compares with
+the record's (`ServiceReads`), each by its name in the input root with its local file.
 
 `classify` looks a handed name up only for an entry of the record, and a request hands every artifact of the closure:
 only the names that an entry spells below the input root, and those not in normal form, are made into paths. With
@@ -982,11 +1058,12 @@ only the names that an entry spells below the input root, and those not in norma
 reading them. The check of the writer (`LAKE_READS_CHECK`) takes every name too, and fails if the two verdicts differ
 or a name of a `plain` request is not in normal form.
 -/
-public def ModuleReads.ofServiceRecord (file : FilePath) (handed imports outputs : Array String) (sysroot : String)
-    (keyedEnv : Std.HashSet String) (notRaw : Array String := #[]) (plain := false) :
-    IO ModuleReads := do
-  let some j ← readRecordJson? file | return .unknown
-  let .ok (cwd : String) := j.getObjValAs? String "cwd" | return .unknown
+public def ModuleReads.ofServiceRecordWith (file : FilePath) (handed imports outputs : Array String) (sysroot : String)
+    (keyedEnv : Std.HashSet String) (notRaw : Array String := #[]) (plain := false)
+    (unfixedEnv : Std.HashSet String := {}) (byPath : Array (String × FilePath) := #[]) :
+    IO ServiceReads := do
+  let some j ← readRecordJson? file | return {reads := .unknown}
+  let .ok (cwd : String) := j.getObjValAs? String "cwd" | return {reads := .unknown}
   let root := normalizePath (FilePath.mk cwd)
   -- Each name under the input root, normalized; a name in normal form (a request's names are) is appended to the root
   -- without being split
@@ -1028,16 +1105,37 @@ public def ModuleReads.ofServiceRecord (file : FilePath) (handed imports outputs
       outputDirs := outs.foldl (init := {}) fun s o => if some (parentOf o) == root then s else s.insert (parentOf o)
       ranFrom := #[sysroot, sysroot / "lib" / "lean"].filterMap normalizePath
       identity := false
-      keyedEnv }
-  unless check do return (← ModuleReads.classify j (inputs named?)).reads
-  let inp := inputs none
-  let v ← ModuleReads.classify j inp
-  -- The check also compares the verdict on the names the entries spell with the one on every name
-  let r ← ModuleReads.classify j (inputs named?)
-  unless r.reads == v.reads && r.changed? == v.changed? && r.rehash == v.rehash do
-    throw <| IO.userError s!"read record check: {file}: the verdict on the names its entries spell differs from the \
-      verdict on every handed name"
-  checkRecordFilter "service" j inp v
-  return v.reads
+      keyedEnv, unfixedEnv }
+  let v ← if !check then ModuleReads.classify j (inputs named?) else do
+    let inp := inputs none
+    let v ← ModuleReads.classify j inp
+    -- The check also compares the verdict on the names the entries spell with the one on every name
+    let r ← ModuleReads.classify j (inputs named?)
+    unless r.reads == v.reads && r.changed? == v.changed? && r.rehash == v.rehash do
+      throw <| IO.userError s!"read record check: {file}: the verdict on the names its entries spell differs from the \
+        verdict on every handed name"
+    checkRecordFilter "service" j inp v
+    pure v
+  -- The local file of each name of `byPath`, by its path in the input root
+  let localOf : Std.HashMap String FilePath := byPath.foldl (init := {}) fun m (rel, f) =>
+    match (inRoot #[rel])[0]? with
+    | some p => m.insert p f
+    | none => m
+  -- The operation of each observation of such a file, by its path and the digest it read
+  let ops : Std.HashMap (String × String) String :=
+    ((j.getObjValAs? (Array (Array String)) "reads").toOption.getD #[]).foldl (init := {}) fun m e =>
+      match e[0]?.bind (fun sp => normalizePath (FilePath.mk sp)), e[1]?, e[7]? with
+      | some p, some op, some read => if localOf.contains p then m.insert (p, read) op else m
+      | _, _, _ => m
+  return {
+    reads := v.reads
+    observed := v.rehash.filterMap fun (p, read) => localOf[p]?.map (·, ops.getD (p, read) "open", read)
+    checks := v.checks.filterMap fun c => localOf[c.path]?.map fun f => {c with path := f.toString} }
+
+/-- The record of `ModuleReads.ofServiceRecordWith`, for a caller that compares no handed file's bytes. -/
+public def ModuleReads.ofServiceRecord (file : FilePath) (handed imports outputs : Array String) (sysroot : String)
+    (keyedEnv : Std.HashSet String) (notRaw : Array String := #[]) (plain := false)
+    (unfixedEnv : Std.HashSet String := {}) : IO ModuleReads :=
+  return (← ModuleReads.ofServiceRecordWith file handed imports outputs sysroot keyedEnv notRaw plain unfixedEnv).reads
 
 end Lake
