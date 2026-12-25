@@ -475,14 +475,17 @@ public def auditCleanCli (sel : StoreSelection) (args : CliArgs) (commit? : Opti
   return code
 where
   /-- Writes the audit's record `ctl/audits/<run>` in the target store `target`, whose control was `c0` when the audit
-  started; prints why it writes none when one of its conditions fails. Gives the exit code (4 when a record of the run
-  is there already). -/
+  started; prints why it writes none when one of its conditions fails. An audit whose mismatches wait for confirmation
+  is not finished, so it writes none: the same run, called again with `--confirm-manifest`, writes the one record. Gives
+  the exit code (4 when a record of the run is there already). -/
   writeAuditRecord (target : Store) (c0 : Control) (run : String) (attempt : Nat) (commit staging : String)
       (sel : StoreSelection) (manifests : Array (String × Manifest × ByteArray)) (counts : CleanCounts) (code : UInt32) :
       IO UInt32 := do
     let noRecord (why : String) : IO UInt32 := do
       IO.println s!"usage audit: no record: {why}"
       return code
+    unless counts.confirm.isEmpty do
+      return ← noRecord s!"{counts.confirm.size} mismatch(es) wait for confirmation; run again with --confirm-manifest"
     if c0.enabled then return ← noRecord s!"the target's cutoff is enabled; a record answers a disable"
     let some (builder, m, bytes) := manifests[0]? | return ← noRecord "no manifest"
     if manifests.size != 1 then return ← noRecord "a record names one audited manifest; give one --manifest"

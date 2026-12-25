@@ -199,10 +199,18 @@ audit_run r3 r3 --clean-manifest "$work/clean-nob.json"
 [ "$(act field "$T/ctl/audits/r3" verdict)" = unknown ] && [ "$(act field "$T/ctl/audits/r3" notComparable)" = 1 ] &&
   ok "r3: a kept module the clean build lacks: verdict unknown" || fail "r3: record: $(cat "$T/ctl/audits/r3" 2> /dev/null)"
 cp "$work/cut-b.json" "$S/manifests/$commit/planted.json"
+# The audit workflow calls a run twice when a mismatch needs confirming: the first call (exit 3) is not finished and
+# writes no record, which would otherwise pass by its counts; the second, with the two fresh compiles, writes the one.
+run r4a "$work" usage audit clean --commit "$commit" --manifest planted --audit-run r4 --target "$T" --staging "$S" \
+  --clean-manifest "$work/clean.json"
+[ $rc = 3 ] && has r4a "no record: 1 mismatch(es) wait for confirmation" && [ ! -e "$T/ctl/audits/r4" ] &&
+  ok "r4a: an audit that waits for confirmation writes no record" ||
+  fail "r4a: exit $rc: $(cat "$work/r4a.out"); $(cat "$T/ctl/audits/r4" 2> /dev/null)"
 run r4 "$work" usage audit clean --commit "$commit" --manifest planted --audit-run r4 --target "$T" --staging "$S" \
   --clean-manifest "$work/clean.json" --confirm-manifest "$work/clean.json" --confirm-manifest "$work/clean.json"
 [ $rc = 1 ] && [ "$(act field "$T/ctl/audits/r4" verdict)" = fail ] && [ "$(act field "$T/ctl/audits/r4" differ)" = 1 ] &&
-  ok "r4: a confirmed mismatch: verdict fail" || fail "r4: exit $rc: $(cat "$work/r4.out"); $(cat "$T/ctl/audits/r4" 2> /dev/null)"
+  ok "r4: the same run, confirmed: one record, verdict fail" ||
+  fail "r4: exit $rc: $(cat "$work/r4.out"); $(cat "$T/ctl/audits/r4" 2> /dev/null)"
 # No record when the target's cutoff is on, or the staging store has no ctl/staging.
 T2=$work/target2/usage/v1
 run t2 "$work" usage control init --store "$T2"
