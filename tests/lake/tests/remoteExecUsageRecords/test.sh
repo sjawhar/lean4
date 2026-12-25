@@ -39,19 +39,48 @@ check_pair cold true true store
   assert_no_records "$tree/$OUT/Bad"
 )
 
-# The fake materializes the real bytes but reports a wrong digest, so neither arm may certify B: B gets no usage store
-# entry, while A, whose digests are right, gets one.
-for ext in olean qtrace; do (
-  label="mismatch-$ext"
+# The fake materializes the real bytes but reports a wrong digest. Lake's arrival check cannot tell wrong bytes from a
+# wrong digest: it fetches the output again, which still differs, so T.B fails and leaves neither that output nor B's
+# trace, and B gets no usage store entry, while A, whose digests are right, gets one. The `olean-cache` arm writes the
+# artifact cache, so each rejected olean goes into its quarantine; in `olean-noquarantine` a file holds the quarantine's
+# path, so Lake removes each rejected olean instead. The `qtrace` arm reports a wrong digest of B's question trace.
+for arm in olean olean-cache olean-noquarantine qtrace; do (
+  ext=${arm%%-*}
+  label="mismatch-$arm"
   tree="$W/$label"
   export LAKE_CACHE_DIR="$W/$label-cache" FAKE_CAS="$W/$label-cas"
+  case "$arm" in
+    olean-*) export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true ;;
+    *) export LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false ;;
+  esac
+  if [ "$arm" = olean-noquarantine ]; then
+    mkdir -p "$LAKE_CACHE_DIR"
+    : > "$LAKE_CACHE_DIR/quarantine"
+  fi
   make_records "$tree"
-  FAKE_WRONG_OUTPUT_DIGEST="T.B:$ext" remote_build "$label" "$tree" T.B:elabArts
-  test_cmd_eq $'executed T.A\nexecuted T.B' remote_results "$label"
-  for f in A.qtrace A.qcontrib B.qtrace B.qcontrib B.olean; do test_exp -s "$tree/$OUT/$f"; done
-  test_cmd "$PYTHON" "$RECORD_CHECK" wrong-digest "$W/$label.jsonl" T.B "$ext" "$tree/$OUT/B.$ext"
+  status=0
+  FAKE_WRONG_OUTPUT_DIGEST="T.B:$ext" remote_build "$label" "$tree" T.B:elabArts || status=$?
+  test_exp "$status" = 1
+  test_cmd_eq $'error T.B\nexecuted T.A' remote_results "$label"
+  test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$label.jsonl" \
+    --expect 'T.B:kind=lean,result=error,code=materialize,exitCode=0' --unique
+  match_text "T.B: integrity error: these build outputs do not have the build service's bytes, and they still differ after Lake fetched them again" "$W/$label.out"
+  [ "$arm" = olean-noquarantine ] || match_pat "/T/B\\.$ext .*, failing the job\$" "$W/$label.out"
+  for f in A.qtrace A.qcontrib; do test_exp -s "$tree/$OUT/$f"; done
+  test_exp ! -e "$tree/$OUT/B.$ext"
+  test_exp ! -e "$tree/$OUT/B.trace"
   usage_has_entry "$(usage_store)" T.A
   usage_no_entry "$(usage_store)" T.B
+  case "$arm" in
+    olean-cache)
+      test_cmd_eq "$(dep_hash "$tree/$OUT/A.trace").json" ls "$LAKE_CACHE_DIR/outputs/cutoff"
+      test_cmd_eq $'B.olean.0\nB.olean.1' ls "$LAKE_CACHE_DIR/quarantine" ;;
+    olean-noquarantine)
+      # The quarantine's error spans two lines, so the warning ends on the second.
+      match_pat "/T/B\\.olean .*but it has other bytes\\); could not move it into quarantine " "$W/$label.out"
+      match_pat "^  file: .*/quarantine\\); removed it, failing the job\$" "$W/$label.out"
+      test_exp -f "$LAKE_CACHE_DIR/quarantine" ;;
+  esac
 ); done
 
 # A service run that answers OOM changes nothing of A: its outputs, its question records and its trace stay as the
