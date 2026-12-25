@@ -3,7 +3,8 @@
 hex of `usageTraceCodec.lean.out.expected`.
 
 It is written from the layout that the module docstrings of `src/Lean/Util/ModuleUsage/Trace.lean` and `Contrib.lean`
-state, from `Enc`'s primitives (`Basic.lean`) and from the tags of `Question.lean`, never from the Lean decoder. It
+and the docstring of `Contrib.viewBytes` (the bytes each view's `moduleDigest` covers) state, from `Enc`'s primitives
+(`Basic.lean`) and from the tags of `Question.lean`, never from the Lean decoder or encoder. It
 checks each rule of the layout: canonical varints, the question table's count and SHA-256, each view's `moduleDigest`,
 each table's order (with `Name.quickLt` computed from Lean's name hash), and each key's shape as C1 allows it. Then it
 checks each field against the values that `usageTraceCodec.lean` builds. It exits with 0 only when both records agree
@@ -432,9 +433,9 @@ def row_digests(sec, vals):
 
 
 def view_bytes(rows, v):
-    """The bytes a view's `moduleDigest` covers (`Contrib.viewBytes`): the view's tag, then each section's rows of that
-    view (a count, then each row without its view tag), names as `Enc.name`. The docstring of `viewBytes` does not
-    state the leading tag or the counts; they are taken from its code."""
+    """The bytes a view's `moduleDigest` covers, as the docstring of `Contrib.viewBytes` states them: the view's tag,
+    then for each section in order the count of that view's rows and each row without its view tag, names written
+    whole (`Enc.name`), words as a count and `Enc.u64` each, digests as `Enc.digest`."""
     out = bytes([v])
     for sec in SECTIONS:
         mine = [(k, w, vals) for (vv, k, w, vals) in rows[sec] if vv == v]

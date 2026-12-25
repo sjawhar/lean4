@@ -13,6 +13,7 @@ import Lake.Util.Sha256
 import Lean.Util.ModuleUsage.Trace
 import Lean.Util.ModuleUsage.Contrib
 import Lake.Util.IO
+import Lake.Util.Proc
 
 /-!
 # The decision's commands
@@ -81,7 +82,8 @@ public def decideCli (args : CliArgs) (defaultStore : Option FilePath) : IO Unit
     let entry ← IO.ofExcept (Json.parse (← IO.FS.readFile f) >>= Entry.fromJson?)
     names := names.push (← store.putBytes entry.bytes)
   let entries? := if args.entries.isEmpty then none else some names
-  let start ← match ← (Lean.Toolchain.admitPinned spec.toolchainRoot (root / ".." / "toolchain-verified")).toBaseIO with
+  let verified := root / ".." / "toolchain-verified"
+  let start ← match ← (Lean.Toolchain.admitPinned spec.toolchainRoot verified outputProc).toBaseIO with
     | .ok r => pure r
     | .error e => pure (.error (spec.toolchainRoot, toString e))
   let admission := Admission.ofStart start
@@ -108,31 +110,54 @@ public def dumpCli (file : String) : IO Unit := do
   lines.forM IO.println
 
 /--
-`lake usage audit sample --n N [--seed S] [--json]`: compiles `N` kept modules of the workspace again in a scratch
-directory under the workspace's build directory and compares every output part (`auditSample`). Prints
-`audit: <M>: same` or `audit: <M>: differs: <parts>` per module and `audit: sampled <K> of <M> kept modules; <D>
-differ`, or with `json` one object `{"seed","kept","sampled","differ"}`. Exits 0 when none differs, 1 when one does, and
-2, printing `audit: UNKNOWN: no kept module to sample`, when the workspace has no kept module: a sample of nothing
-passes nothing.
+`lake usage audit sample --n N [--seed S] [--json]`: compiles `N` kept modules of the workspace again, each in a scratch
+directory under the workspace's build directory (`Module.recompileInto`), and compares every output part with the one
+the audit found before any of its builds ran (`keptParts`, `differingParts`). It writes nothing of the workspace: it
+holds the build lock, and each module's setup is built under `--no-build` (`Workspace.tryNoBuild`), so a module whose
+setup would need a module built again is not compared. Prints `audit: <M>: same`, `audit: <M>: differs: <parts>` or
+`audit: <M>: UNKNOWN: <why>` per module and `audit: sampled <K> of <M> kept modules; <D> differ` (followed by `; <U> not
+compared` when one was not), or with `json` one object `{"seed","kept","sampled","differ","unknown"}`. Exits 1 when one
+differs, else 2 when one was not compared or, printing `audit: UNKNOWN: no kept module to sample`, when the workspace has
+no kept module (a sample of nothing passes nothing), else 0.
 -/
 public def auditSampleCli (ws : Workspace) (cfg : BuildConfig) (args : CliArgs) (json : Bool) : IO UInt32 := do
   let n ← required "lake usage audit sample" "--n" args.n?
   let seed ← match args.seed? with
     | some s => pure s
     | none => pure <| (← IO.getRandomBytes 4).foldl (fun acc b => acc * 256 + b.toNat) (0 : Nat)
-  let dir ← uniqueTmpPath ((← IO.currentDir) / ws.root.buildDir / "audit")
-  let result ← try ws.runBuild (auditSample n seed dir) cfg finally removeDirAllIfExists dir
+  let result ← ws.withBuildLock do
+    let some (kept, sample) ← ws.tryNoBuild (auditSelection n seed) cfg
+      | throw <| IO.userError "lake usage audit sample: could not list the workspace's modules"
+    -- What the audit compares, read before any of its builds runs
+    let found ← sample.mapM keptParts
+    let dir ← uniqueTmpPath ((← IO.currentDir) / ws.root.buildDir / "audit")
+    try
+      let mut sampled : Array AuditOutcome := #[]
+      for (mod, parts) in sample.zip found do
+        match ← ws.tryNoBuild (mod.recompileInto (dir / mod.name.toString)) cfg with
+        | some fresh => sampled := sampled.push {module := mod.name, differs := ← differingParts fresh parts}
+        | none => sampled := sampled.push {module := mod.name, unknown? := some "its setup needs a build, which the \
+            audit does not run (an import whose outputs are not the ones its trace records, or that is not built; the \
+            log above names it)"}
+      return ({seed, kept, sampled} : AuditResult)
+    finally
+      removeDirAllIfExists dir
   let differ := (result.sampled.filter (!·.differs.isEmpty)).size
+  let unknown := (result.sampled.filter (·.unknown?.isSome)).size
   if json then
     IO.println (Json.mkObj [("seed", toJson result.seed), ("kept", toJson result.kept),
-      ("sampled", toJson result.sampled.size), ("differ", toJson differ)]).compress
+      ("sampled", toJson result.sampled.size), ("differ", toJson differ), ("unknown", toJson unknown)]).compress
   else if result.kept == 0 then
     IO.println "audit: UNKNOWN: no kept module to sample"
   else
     for o in result.sampled do
-      IO.println <| if o.differs.isEmpty then s!"audit: {o.module}: same"
-        else s!"audit: {o.module}: differs: {", ".intercalate o.differs.toList}"
-    IO.println s!"audit: sampled {result.sampled.size} of {result.kept} kept modules; {differ} differ"
-  return if result.kept == 0 then 2 else if differ > 0 then 1 else 0
+      IO.println <| match o.unknown? with
+        | some why => s!"audit: {o.module}: UNKNOWN: {why}"
+        | none =>
+          if o.differs.isEmpty then s!"audit: {o.module}: same"
+          else s!"audit: {o.module}: differs: {", ".intercalate o.differs.toList}"
+    let notCompared := if unknown > 0 then s!"; {unknown} not compared" else ""
+    IO.println s!"audit: sampled {result.sampled.size} of {result.kept} kept modules; {differ} differ{notCompared}"
+  return if differ > 0 then 1 else if result.kept == 0 || unknown > 0 then 2 else 0
 
 end Lake.Usage

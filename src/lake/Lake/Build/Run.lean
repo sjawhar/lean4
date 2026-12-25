@@ -441,7 +441,7 @@ def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
   let verifiedFallback := ws.lakeCache.dir / "usage" / "toolchain-verified"
   let lean := ws.lakeEnv.lean
   let start ← if lean.compilerDigest.isEmpty then pure none else
-    match ← (Lean.Toolchain.admitPinned lean.sysroot verifiedFallback).toBaseIO with
+    match ← (Lean.Toolchain.admitPinned lean.sysroot verifiedFallback outputProc).toBaseIO with
     | .ok r => pure (some r)
     | .error e => pure (some (.error (lean.sysroot, toString e)))
   return {
@@ -835,6 +835,28 @@ public def Workspace.checkNoBuild
   writeStamps
   let retracted? ← settleBuild bctx mctx.logger
   return result.isOk && retracted?.isNone -- `isOk` means no failures, and thus no `--no-build` failures
+
+/--
+Runs `build` under `--no-build` (`BuildConfig.noBuild`) and gives its result, or `none` when a job failed, as when a
+module of it is not up to date, or when the build's last checkpoint retracted it: the build compiles nothing, restores
+nothing from Lake's artifact cache (`BuildConfig.noRestore`), sets no stamp, and removes no output that its check at
+rest finds changed
+(`Module.outputsAtRest`). Takes no build lock (the caller holds it, `Workspace.withBuildLock`) and ends its build as
+every build ends (`writeStamps`, `settleBuild`), so that the next one can begin, but finishes none (no push, no outputs
+file): `lake usage audit sample` runs one per sampled module.
+-/
+public def Workspace.tryNoBuild
+  (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {})
+: IO (Option α) := do
+  let jobs ← mkJobQueue
+  let cfg := {cfg with noBuild := true, noRestore := true}
+  let mctx ← mkMonitorContext cfg jobs
+  let bctx ← mkBuildContext ws cfg jobs
+  let job ← startBuild bctx build
+  let result ← monitorBuild mctx job
+  writeStamps
+  let retracted? ← settleBuild bctx mctx.logger
+  return if retracted?.isSome then none else result.out.toOption
 
 /-- Run a build function in the Workspace's context and await the result. -/
 public def Workspace.runBuild

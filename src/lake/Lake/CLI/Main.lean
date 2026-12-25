@@ -1234,7 +1234,7 @@ protected def usageSetupFile : CliM PUnit := do
   let bindings ← takeArg "setup bindings"
   let out ← takeArg "output file"
   noArgsRem do
-  writeUsageSetupFile loadConfig.lakeEnv.leanGithash plan bindings out
+  writeUsageSetupFile loadConfig.lakeEnv.leanGithash loadConfig.lakeEnv.lean.sysroot plan bindings out
 
 protected def explain : CliM PUnit := do
   processOptions lakeOption

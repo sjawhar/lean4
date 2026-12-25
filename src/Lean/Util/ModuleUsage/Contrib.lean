@@ -155,9 +155,17 @@ def Contrib.sectionNames (c : Contrib) : Array Name :=
   let ns := c.inits.foldl (fun acc (_, n, f, _) => acc.push n |>.push f) ns
   c.byCommand.foldl (fun acc d => d.rows.foldl (fun acc r => acc ++ r.names) acc) ns
 
-/-- The bytes `moduleDigest` covers for view `v`: that view's rows of every section, in the sections' order, names as
-`Enc.name`. Not `byCommand`, whose command indices move with every command added before them in any view, and which no
-importer reads (R4): an exported view's digest must not move with a private declaration's command. -/
+/-- The bytes `moduleDigest` covers for view `v`, in `Enc`'s encoding: `v`'s tag (`Enc.u8`); then, for each section in
+the order of `Contrib`'s fields from `consts` to `header`, the count of `v`'s rows in it (`Enc.uvar`) and each of those
+rows in the section's order, without its view tag, names written whole (`Enc.name`, not as ids of the name table) and
+digests as `Enc.digest` (the high, then the low 64 bits, each `Enc.u64`): `consts` (name, kinds byte (`Enc.u8`), the
+`semantic`, `exact`, `value` and `sig` digests), `namespaces` (name, visibility tag (`Enc.u8`)), `entries` (extension,
+declaration, digest), `scopedEntries` (extension, namespace, digest), `modEntries` (extension, digest), `index`
+(extension, its words (`Enc.uvar` count, each `Enc.u64`), digest), `instances` (class, digest), `code` (name, digest),
+`spec` (its words, as `index`'s, digest), `whole` (extension, digest), `tables` (digest), `inits` (declaration,
+initializer, their two digests, `meta` as `Enc.bool`), `header` (digest). Not `byCommand`, whose command indices move
+with every command added before them in any view, and which no importer reads (R4): an exported view's digest must not
+move with a private declaration's command. -/
 def Contrib.viewBytes (c : Contrib) (v : View) : ByteArray :=
   let rows {α : Type} (xs : Array α) (view : α → View) : Array α := xs.filter (view · == v)
   (({} : Enc).u8 v.tag

@@ -89,6 +89,19 @@ step 5
 kept 5 Demo.C
 expect 5 Demo.C entry "$c1"
 same_reason 5
+# A build with nothing changed right after step 5's keeps compiles nothing: each kept module's outputs, its question
+# trace included, are the ones its trace records, so the build replays them and no module compiles again
+noop=$here/work/step5.noop
+rc=0
+(cd "$demo/work/demo" && LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false LAKE_USAGE_DECISIONS="$noop.dec" "$LAKE" build -v) \
+  > "$noop.out" 2>&1 || rc=$?
+if [ $rc != 0 ]; then fail "step 5: the no-op build after the keeps exits $rc"; cat "$noop.out"
+elif grep -qE '(Built|Compiling) Demo\.|does not hold the bytes its trace records' "$noop.out"; then
+  fail "step 5: the no-op build after the keeps compiles:"
+  grep -E '(Built|Compiling) Demo\.|does not hold the bytes' "$noop.out"
+elif ! grep -qE 'Replayed Demo\.N( |$)' "$noop.out"; then
+  fail "step 5: UNKNOWN: the no-op build after the keeps did not replay Demo.N:"; cat "$noop.out"
+else echo "EXPECT ok: step 5: a no-op build after the keeps replays them and compiles nothing"; fi
 
 # Every output part under the build directory, by inode, modification time (ns) and size: an audit must leave the
 # outputs it audits untouched (it compiles into a scratch directory)

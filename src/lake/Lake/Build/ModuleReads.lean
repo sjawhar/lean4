@@ -188,6 +188,16 @@ public def normalizePath (path : FilePath) : Option String := Id.run do
   let body := "/".intercalate out.toList
   return some (if s.startsWith "/" then "/" ++ body else body)
 
+/--
+`path` (absolute) as the compile spelled it, for a check a later decision makes again (`ReadCheck`): `.` and empty
+components dropped, and every `..` kept, so that the check resolves it through the file system as the compile did.
+After a link, or once a directory the spelling passes through is gone, the lexical name (`normalizePath`) is another
+file than the one the compile's spelling reaches.
+-/
+public def spelledPath (path : String) : String :=
+  let body := "/".intercalate ((path.splitOn "/").filter fun c => c != "" && c != ".")
+  if path.startsWith "/" then "/" ++ body else body
+
 /-- Whether `path` is `dir` or under it (both normalized). -/
 def isUnder (dir path : String) : Bool :=
   path == dir || path.startsWith (if dir.endsWith "/" then dir else dir ++ "/")
@@ -509,9 +519,10 @@ def bytesCheck (p op state dev ino read : String) : IO (Option ReadCheck) := do
 
 /--
 The check of a place the dynamic loader looked at in its search for a library a load pulled in (`dlsearch`,
-`Lean.ModuleUsage.loadedObjects`), at the normalized path `p`: nothing there (`absent`), the entries of a `glibc-hwcaps`
-directory (`names:`, from a state `list:`), the kind of an object that is no file, or the bytes of the file the loader
-took (or passed over in the directory it took one from); `none` for a search the record could not bind (`unbound`).
+`Lean.ModuleUsage.loadedObjects`), at `p` (the place as the loader spelled it, `spelledPath`): nothing there
+(`absent`), the entries of a `glibc-hwcaps` directory (`names:`, from a state `list:`), the kind of an object that is
+no file, or the bytes of the file the loader took (or passed over in the directory it took one from); `none` for a
+search the record could not bind (`unbound`).
 -/
 def searchCheck (p state dev read : String) : Option ReadCheck :=
   if dev.isEmpty then
@@ -545,10 +556,11 @@ toolchain's manifest lists (`listed`, by its real path, `Lean.ReadRecord.filterE
 by the import loader; `some (some c)`, keyed with the check `c`, where the observation tells what the compile saw: that
 a lookup found nothing, the kind an existence check found, the bytes an open or a digest read, or the bytes of a file it
 mapped, ran or loaded (`bytesCheck`); `none`, no key, for anything else, among them every observation of a toolchain
-path on the build service but the import loader's own loads and failed lookups.
+path on the build service but the import loader's own loads and failed lookups. The verdict takes the lexical name
+`p`; a check names `cp`, the file as the compile spelled it (`spelledPath`).
 -/
 def toolchainVerdict (identity : Bool) (listed : Std.HashSet String) (dirs : IO.Ref (Std.HashMap String (Option String)))
-    (p op phases state dev ino created read : String) : IO (Option (Option ReadCheck)) := do
+    (p cp op phases state dev ino created read : String) : IO (Option (Option ReadCheck)) := do
   if created == "1" then return none
   let keyedOp := Lean.ReadRecord.toolchainKeyedOps.contains op
   if phases == "h" && keyedOp && dev != "" then
@@ -556,14 +568,14 @@ def toolchainVerdict (identity : Bool) (listed : Std.HashSet String) (dirs : IO.
     if let some real ← Lean.ReadRecord.realPathVia dirs p then
       if listed.contains real then return some none
   if dev == "" then
-    return if keyedOp || op == "digest" then some (some {path := p, op, expect := "absent"}) else none
+    return if keyedOp || op == "digest" then some (some {path := cp, op, expect := "absent"}) else none
   unless identity do return none
   if read == "varied" then return none
   match op with
-  | "exists" => return some (some {path := p, op, expect := s!"kind:{stateKind state}"})
+  | "exists" => return some (some {path := cp, op, expect := s!"kind:{stateKind state}"})
   | "open" | "digest" =>
-    return some (some {path := p, op, expect := if read.isEmpty then s!"kind:{stateKind state}" else readExpect state read})
-  | "mmap" | "exec" | "dlopen" => return (← bytesCheck p op state dev ino read).map some
+    return some (some {path := cp, op, expect := if read.isEmpty then s!"kind:{stateKind state}" else readExpect state read})
+  | "mmap" | "exec" | "dlopen" => return (← bytesCheck cp op state dev ino read).map some
   | _ => return none
 
 /--
@@ -592,7 +604,10 @@ observation is, in this order:
   it if its bytes are the ones it hashed (`ReadVerdict.restat`); a raw file's, only if it reached the object at that
   name after the compile, whose bytes the caller compares (`ReadVerdict.check`), and with a check of its bytes. On the
   build service (no `identity`), a handed name is keyed as it is: the input root holds the bytes of the action's input
-  digests. A spelling is compared lexically (`normalizePath`): a handed file is keyed only by its own name. A `readdir`
+  digests. A spelling is compared lexically (`normalizePath`): a handed file is keyed only by its own name; locally,
+  every check (of a raw file, an absent one, a listing, a toolchain file, a place the loader's search looked at) names
+  the file as the compile spelled it (`spelledPath`), whose `..` the file system resolves again when the check is
+  made. A `readdir`
   of exactly an `input_dir` the library needs is keyed if it returned the names of every entry that the key holds
   (`ReadInputs.listings`), and a failed one if the key holds that the directory did not exist, each with a check of
   the listing; any other listing is not keyed, among them one whose state is `varied` (two listings of the directory
@@ -730,6 +745,9 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
       else
         continue
     if dev == "" && inScratchDir then continue
+    -- A check names the file as the compile spelled it (`spelledPath`), so that the decision that makes it again reaches
+    -- what the compile reached; the observation is matched by its lexical name and, locally, by its identity
+    let cp? := if inp.identity && spelling.startsWith "/" then some (spelledPath spelling) else none
     -- A place the loader's search for a library a load pulled in looked at, or the file the loader opened a new object
     -- at: keyed locally with a check of what it saw there, where the path names it; on the build service the paths are
     -- the service's, and only a handed name where the loader found a file is keyed, as its `dlopen` is: the input root
@@ -738,17 +756,18 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
     -- one of those Lake's trace route makes (`ModuleReads.checks`)
     if op == "dlsearch" then
       if !inp.identity && dev != "" && read != "varied" && p?.any inp.raw.contains then continue
-      match p?.bind fun p => if inp.identity then searchCheck p state dev read else none with
+      match p?.bind fun p => if inp.identity then searchCheck (cp?.getD p) state dev read else none with
       | some c =>
         checks := checks.push c
-        unless inp.raw.contains c.path do unhashed := unhashed.push c
+        unless p?.any inp.raw.contains do unhashed := unhashed.push c
       | none => if first?.isNone then first? := some (spelling, op)
       continue
     -- Keyed
     let keyed ← match p?, op with
       | some p, _ =>
+        let cp := cp?.getD p
         if underRoot p then
-          match ← toolchainVerdict inp.identity listed dirs p op phases state dev ino created read with
+          match ← toolchainVerdict inp.identity listed dirs p cp op phases state dev ino created read with
           | some c? =>
             if let some c := c? then
               checks := checks.push c
@@ -761,17 +780,17 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
         | "exists" =>
           if dev == "" then
             if inp.absent.contains p then
-              checks := checks.push {path := p, op, expect := "absent"}
+              checks := checks.push {path := cp, op, expect := "absent"}
               pure true
             else pure false
           else if inp.raw.contains p then
-            checks := checks.push {path := p, op, expect := s!"kind:{stateKind state}"}
+            checks := checks.push {path := cp, op, expect := s!"kind:{stateKind state}"}
             pure true
           else pure (inp.imports.contains p)
         | "open" | "mmap" | "digest" | "dlopen" | "exec" =>
           if dev == "" then
             if inp.absent.contains p then
-              checks := checks.push {path := p, op, expect := "absent"}
+              checks := checks.push {path := cp, op, expect := "absent"}
               pure true
             else pure false
           else if read == "varied" then
@@ -783,7 +802,7 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
             if inp.identity then
               unless (← identityOf p) == id do changed? := changed? <|> some p
               rehash := rehash.push (p, read)
-            match ← bytesCheck p op state dev ino read with
+            match ← bytesCheck cp op state dev ino read with
             | some c =>
               checks := checks.push c
               pure true
@@ -808,7 +827,7 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
           -- An object the loader mapped after startup with all its bytes (`Lean.ModuleUsage.loadedObjects`), such as
           -- a library a plugin pulled in: the check of those bytes, locally, where the path names the file it mapped
           else if op == "dlopen" && !read.isEmpty && inp.identity then
-            match ← bytesCheck p op state dev ino read with
+            match ← bytesCheck cp op state dev ino read with
             | some c =>
               checks := checks.push c
               unhashed := unhashed.push c
@@ -820,12 +839,12 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
           | some (some names) =>
             if dev != "" && state.startsWith "list:" &&
                 (((state.drop 5).toString.splitOn "/").filter (!·.isEmpty) |>.toArray) == names then
-              checks := checks.push {path := p, op, expect := s!"names:{"/".intercalate names.toList}"}
+              checks := checks.push {path := cp, op, expect := s!"names:{"/".intercalate names.toList}"}
               pure true
             else pure false
           | some none =>
             if dev == "" then
-              checks := checks.push {path := p, op, expect := "absent"}
+              checks := checks.push {path := cp, op, expect := "absent"}
               pure true
             else pure false
           | none => pure false

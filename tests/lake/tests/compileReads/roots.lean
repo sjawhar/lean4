@@ -209,4 +209,41 @@ def verdictOf (dir : FilePath) (sysroot : String) (es : Array (Array String)) (r
   IO.FS.createDirAll d1
   IO.FS.writeFile (System.FilePath.mk d1 / "libdep.so") "planted"
   check (← empty.trace? roots).isSome "a library put where the search found nothing: a trace no build has"
+  -- A check names the place as the compile spelled it (`spelledPath`): a `..` after a link leads under the link's
+  -- target, so the check reaches what the compile reached, where the lexical name is another file. The loader's search:
+  -- `sub` is a link to `x/y`, so `sub/../libdep.so` is `x/libdep.so`, where the search found nothing
+  let base := (← IO.FS.realPath dir).toString
+  IO.FS.createDirAll (dir / "s" / "x" / "y")
+  ln (dir / "s" / "x" / "y") (dir / "s" / "sub")
+  let spelledSearch := s!"{base}/s/sub/../libdep.so"
+  let v ← verdictOf dir real #[#[spelledSearch, "dlsearch", "c", "absent", "", "", "0", ""]] ranFrom
+  check (v.reads.known && v.checks == #[{path := spelledSearch, op := "dlsearch", expect := "absent"}])
+    s!"a search's place spelled through a link: its check names the spelling, got {repr v.checks}"
+  let searchRec : ModuleReads := {checks := v.checks}
+  IO.FS.writeFile (dir / "s" / "libdep.so") "lexical"
+  check (← searchRec.trace? roots).isNone "a library at the lexical name only: the search's place is still empty"
+  IO.FS.writeFile (dir / "s" / "x" / "libdep.so") "planted"
+  check (← searchRec.trace? roots).isSome "a library put where the spelled search looked: a trace no build has"
+  -- A toolchain file read by compile-time code through a link of the toolchain: `lib/lean/sub` is a link to
+  -- `elsewhere/deep`, so `lib/lean/sub/../f.txt` is `elsewhere/f.txt`; `lib/lean/f.txt`, the lexical name, holds other
+  -- bytes
+  let tc2 := dir / "tc2"
+  IO.FS.createDirAll (tc2 / "bin")
+  IO.FS.createDirAll (tc2 / "lib" / "lean")
+  IO.FS.createDirAll (tc2 / "elsewhere" / "deep")
+  ln (tc2 / "elsewhere" / "deep") (tc2 / "lib" / "lean" / "sub")
+  IO.FS.writeFile (tc2 / "elsewhere" / "f.txt") "hello"
+  IO.FS.writeFile (tc2 / "lib" / "lean" / "f.txt") "other"
+  let tc2r := (← IO.FS.realPath tc2).toString
+  let ranFrom2 := #[tc2r, (← IO.FS.realPath (tc2 / "lib" / "lean")).toString]
+  let spelledTc := s!"{tc2r}/lib/lean/sub/../f.txt"
+  let v ← verdictOf dir tc2r #[#[spelledTc, "open", "c", "file:5:1.000000000:1.000000000", "1", "5", "0", s!"5:{fnv}"]]
+    ranFrom2
+  check (v.reads.known && v.checks == #[{path := spelledTc, op := "open", expect := s!"bytes:5:{fnv}"}])
+    s!"a toolchain file read through a link of the toolchain: its check names the spelling, got {repr v.checks}"
+  let tcRec : ModuleReads := {checks := v.checks}
+  let roots2 : ReadRoots := {workspace := dir, toolchain := ⟨tc2r⟩}
+  check (← tcRec.trace? roots2).isNone "the file the spelling reaches holds the bytes read: no trace"
+  IO.FS.writeFile (tc2 / "elsewhere" / "f.txt") "jello"
+  check (← tcRec.trace? roots2).isSome "the file the spelling reaches changed: a trace no build has"
   if (← failures.get) == 0 then IO.println "ok"

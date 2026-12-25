@@ -1457,9 +1457,14 @@ open Lean
 EOF
 }
 rd_ref_alias_s1() { rd_ref_a 'IO.mkRef 0'; }
+# B reads references that A's entries hold, which no digest can see into: its trace answers the entries of `f` and
+# `g` with the unvouched marker (R7), so no decision keeps B against them and B compiles in state 1
 rd_ref_alias_c_check() {
+  local q
   rd_compiled && rd_message 'alias: 1' 0 && rd_message 'alias: 0' &&
-    qtrace_dump .lake/build/lib/lean/T/B.qtrace | grep -qE '^flag io(:|$)'
+    q=$(qtrace_dump .lake/build/lib/lean/T/B.qtrace) &&
+    printf '%s\n' "$q" | grep -qE '^question [0-9]+: entry refEntries f \[loaded\] = f{32}( |$)' &&
+    printf '%s\n' "$q" | grep -qE '^question [0-9]+: entry refEntries g \[loaded\] = f{32}( |$)'
 }
 rd_ref_unread_s0() {
   rd_package; rd_ref_attr; rd_ref_a 'pure first'

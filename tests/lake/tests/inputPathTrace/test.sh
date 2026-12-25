@@ -97,17 +97,19 @@ dep_case() {
   test_out 'P.txt: hellx' build
 }
 
-# Another spelling of the same file (`./res/P.txt` for `res/P.txt`) builds again once: the target returns another path,
-# which a dependent may use as it is (`values_case`). A move of the whole workspace keeps the trace.
+# Another spelling of the same file (`./res/P.txt` for `res/P.txt`): the target returns another path, which a dependent
+# may use as it is (`values_case`). `B` reads the file by its own spelling (`../res/P.txt`), which still names the same
+# bytes, so the decision keeps it, with the output a fresh build gives. A move of the whole workspace keeps the trace.
 spelling_case() {
   mkdir -p work/spelling
   cd work/spelling
   pkg $'[[input_file]]\nname = "res"\npath = "res/P.txt"'
   printf 'def b : String := include_str "../res/P.txt"\n#eval IO.println s!"resource: {b}"\n' > T/B.lean
   test_out 'resource: hello' build
-  echo "# TEST: input_file, the path spelled ./res/P.txt builds again once"
+  echo "# TEST: input_file, the path spelled ./res/P.txt: B, which reads it by its own spelling, is kept"
   sed_i 's|^path = "res/P.txt"$|path = "./res/P.txt"|' lakefile.toml
-  test_out 'Built T.B' build
+  test_out 'Kept T.B' build -v
+  match_text 'resource: hello' produced.out
   test_out 'Replayed T.B' build -v
   echo "# TEST: the whole workspace moved (control: kept)"
   cd ..

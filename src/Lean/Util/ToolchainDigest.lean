@@ -184,8 +184,11 @@ hold. So the files are the toolchain the identity's `compilerDigest` names, what
 each file had while it was read, and the manifest's own stamp with the SHA-256 of the manifest's bytes it read (once,
 its stamp unchanged across the read), which `admit` requires of the bytes it hands on. The first file that differs, is
 missing or changed while it was read is the error. Only a full verification runs it; `admit` compares stamps alone.
+`runLean` runs the toolchain's `lean --usage-slices`: the caller's own way to start a process (Lake starts every process
+through `Lake.spawnProc`, which serializes its spawns and decides which of them inherit the workspace build lock).
 -/
-def verifiedLines (root : FilePath) : IO (Except (FilePath × String) (Array String)) := do
+def verifiedLines (root : FilePath) (runLean : IO.Process.SpawnArgs → IO IO.Process.Output) :
+    IO (Except (FilePath × String) (Array String)) := do
   let some manifestStamp ← stampOf (root / manifestFile) | return .error (root / manifestFile, "missing")
   let bytes ← match ← (IO.FS.readBinFile (root / manifestFile)).toBaseIO with
     | .ok b => pure b
@@ -230,7 +233,7 @@ def verifiedLines (root : FilePath) : IO (Except (FilePath × String) (Array Str
     | .ok s => pure s
     | .error e => return .error (slicesFile, s!"it cannot be read: {e}")
   let leanExe := root / "bin" / (if System.Platform.isWindows then "lean.exe" else "lean")
-  match ← (IO.Process.output { cmd := leanExe.toString, args := #["--usage-slices"] }).toBaseIO with
+  match ← (runLean { cmd := leanExe.toString, args := #["--usage-slices"] }).toBaseIO with
   | .error e => return .error (leanExe, s!"`--usage-slices` did not run: {e}")
   | .ok o =>
     unless o.exitCode == 0 && o.stdout == held do
@@ -247,9 +250,11 @@ def writeVerified (lines : Array String) (out : FilePath) : IO Unit := do
     discard <| (IO.FS.removeFile tmp).toBaseIO
     throw e
 
-/-- Verifies the toolchain at `root` (`verifiedLines`) and writes the `.verified` file `out`. -/
-def verify (root : FilePath) (out : FilePath := root / verifiedFile) : IO (Except (FilePath × String) Unit) := do
-  let lines ← match ← verifiedLines root with
+/-- Verifies the toolchain at `root` (`verifiedLines`, which runs `lean` with `runLean`) and writes the `.verified`
+file `out`. -/
+def verify (root : FilePath) (runLean : IO.Process.SpawnArgs → IO IO.Process.Output)
+    (out : FilePath := root / verifiedFile) : IO (Except (FilePath × String) Unit) := do
+  let lines ← match ← verifiedLines root runLean with
     | .ok lines => pure lines
     | .error e => return .error e
   match ← (writeVerified lines out).toBaseIO with
@@ -337,9 +342,11 @@ manifest whose stamps no longer hold is not verified again: a toolchain edited i
 manifest keeps its inode) stays unverified until `lean --verify-toolchain` runs, as an install does. Returns what it
 admitted (`Pin`): the manifest's `compilerDigest`, the text of the `.verified` file it compared against, read before the
 comparison, and the manifest `admitText` read once and checked. It is a build's one admission (PC14 r11): every
-decision takes the manifest from it, and every later check compares with it (`admitAgainst`).
+decision takes the manifest from it, and every later check compares with it (`admitAgainst`). A verification runs the
+toolchain's `lean` with `runLean` (`verifiedLines`).
 -/
-def admitPinned (root fallback : FilePath) : IO (Except (FilePath × String) Pin) := do
+def admitPinned (root fallback : FilePath) (runLean : IO.Process.SpawnArgs → IO IO.Process.Output) :
+    IO (Except (FilePath × String) Pin) := do
   let own := root / verifiedFile
   let real := (← (IO.FS.realPath root).toBaseIO).toOption.getD root
   let alt := fallback / s!"{hash real.toString}.verified"
@@ -363,7 +370,7 @@ def admitPinned (root fallback : FilePath) : IO (Except (FilePath × String) Pin
     unless (text.splitOn "\n").head? == some verifiedHeader do continue
     unless (← verifiedOfThisCopy root file) do continue
     return (← pinned file)
-  let lines ← match ← verifiedLines root with
+  let lines ← match ← verifiedLines root runLean with
     | .ok lines => pure lines
     | .error e => return .error e
   let written ← match ← (writeVerified lines own).toBaseIO with
