@@ -26,7 +26,7 @@ Lean/EnvExtension.lean
   noteUsageDecl [loaded]
   noteUsageDecl [loaded]
   noteUsageDecl [loaded]
-  noteUsageDecl [loaded]
+  noteUsageDeclProviders [loaded]
 Lean/Environment.lean
   noteModuleIdx [closure]
   noteModuleOrder [closure]

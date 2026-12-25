@@ -392,8 +392,9 @@ def allowed : List (Name × String) := [
     module's own state (addImportedFn, EnvExtension.lean:272), EnvExtension.lean:316-329"),
   (`Lean.MapDeclarationExtension.contains, "records noteUsageDecl for an imported declaration; otherwise reads the \
     module's own state (addImportedFn, EnvExtension.lean:272), EnvExtension.lean:332-343"),
-  (`Lean.KeyedEntriesExtension.findEntries, "records noteUsageDecl for the extension and the key, the entry question \
-    over the closure, before it reads every module's entries and the module's own, EnvExtension.lean:403-414"),
+  (`Lean.KeyedEntriesExtension.findEntries, "records noteUsageDeclProviders for the extension and the key, the entry \
+    question with field providers over the closure, before it reads every module's entries and the module's own, \
+    EnvExtension.lean:403-415"),
   (`Lean.Compiler.LCNF.getDeclCore?, "calls the private precise core getDigestedDeclCore? only for a table of \
     declDigestedCompilerTables, and findExtEntry?, which records the module arrays and the state, for any other, \
     PhaseExt.lean:190-195; it is not inlined"),

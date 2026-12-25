@@ -192,12 +192,14 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo)
   | 17 => acc.ask { kind := .modulesUnder, names := #[r.a], field := .anyRuntimeIR } by_
   | 23 => acc.ask { kind := .modules, field := .importAll } by_
   | 24 =>
-    -- every holder's rows must be in the records: a declaration-keyed extension's (a digested table's entries are
-    -- folded into its declarations' digests instead, which cover only the declaring module's)
+    -- every holder's rows must be in the records: a declaration-keyed extension's or a keyed-entries extension's (a
+    -- digested table's entries are folded into its declarations' digests instead, which cover only the declaring
+    -- module's)
     match exts.find? r.a with
     | none => { acc with io := acc.io.push s!"unknown extension:{r.a}" }
     | some x =>
-      if x.ext.usagePolicy.declKeyed && x.ext.entryKey?.isSome && !digestedOwnTables.contains r.a then
+      if (x.ext.usagePolicy.declKeyed || x.ext.usagePolicy.keyedEntries) && x.ext.entryKey?.isSome &&
+          !digestedOwnTables.contains r.a then
         each acc fun s => { kind := .entry, names := #[r.a, r.b], selector := s, field := .providers }
       else { acc with io := acc.io.push s!"undigested extension:{r.a}" }
   | 28 => treeKeyedQuestions indexed r.a wholeOf acc

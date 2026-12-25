@@ -397,14 +397,15 @@ def add {α : Type} (ext : KeyedEntriesExtension α) (env : Environment) (a : α
 
 /-- The entries stored under `key`, each with the module that added it: every closure module's, in import order and,
 within a module, in add order (the array the import built for it), then the module's own, in add order (named
-`env.mainModule`). Records the `entry` question of the extension and `key` (C1 row 4), whose answer is those items over
-the closure: a module with no entry under `key` adds nothing, and no entry at all answers `absent`. -/
+`env.mainModule`). Records the `entry` question of the extension and `key` with field `providers` (C1 row 4,
+`noteUsageDeclProviders`), whose answer is those items over the closure: a module with no entry under `key` adds
+nothing, and no entry at all answers `absent`; a key need not name a declaration. -/
 @[noinline]
 def findEntries {α : Type} (ext : KeyedEntriesExtension α) (env : Environment) (key : Name) : Array (Name × α) :=
   if ext.ext.refused then EnvExtension.refuseDescriptor ext.ext.name #[] else
   -- usage precision: exact
   -- usage selector: loaded
-  noteUsageDecl ext.ext.name key <| Id.run do
+  noteUsageDeclProviders ext.ext.name key <| Id.run do
     let mut out := #[]
     for i in env.header.moduleIdxsRaw do
       for (k, a) in ext.ext.getModuleEntriesRaw env i do

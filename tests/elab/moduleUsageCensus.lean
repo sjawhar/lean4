@@ -1386,7 +1386,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.PersistentEnvExtension.getModuleEntries, `Lean.PersistentEnvExtension.getModuleIREntries,
     `Lean.PersistentEnvExtension.getModuleEntriesRaw, `Lean.PersistentEnvExtension.getModuleIREntriesRaw,
     `Lean.PersistentEnvExtensionState.importedEntries, `Lean.EnvironmentHeader.moduleData,
-    `Lean.EnvironmentHeader.importsOf, `Lean.EnvironmentHeader.constNamesOf, `Lean.KeyedEntriesExtension.findEntries,
+    `Lean.EnvironmentHeader.importsOf, `Lean.EnvironmentHeader.constNamesOf,
     `Lean.Kernel.Environment.allImportedConsts, `Lean.ModuleData.entries, `Lean.ModuleUsage.Strict.isStrictModule,
     `Lean.TagDeclarationExtension.isTagged, `Lean.MapDeclarationExtension.find?,
     `Lean.PersistentEnvExtension.getLocalState,
@@ -1444,6 +1444,11 @@ def siteGroups : List (SiteClass × String × List Name) := [
       miss too, before it reads indirectModUseIdxs: its `entry` question, field `providers`, answers with every closure \
       module that gives the declaration a non-local attribute, from those modules' `entries` rows", [
     `Lean.indirectExtraModUses]),
+  (.recordsK4, "records the lookup of the key's entries in every closure module (noteUsageDeclProviders) before it \
+      reads every module's array and the module's own: its `entry` question, field `providers`, answers with every \
+      closure module that holds entries under the key, from those modules' `entries` rows (a keyed-entries \
+      extension's stored keys)", [
+    `Lean.KeyedEntriesExtension.findEntries]),
   (.recordsK3, "public all-import traversal records foundAll", [
     `Lean.Meta.LazyDiscrTree.loadImportedModule,
     `Lean.Meta.LazyDiscrTree.createImportedEnvironmentSeq, `Lean.Meta.LazyDiscrTree.createImportedDiscrTree,
