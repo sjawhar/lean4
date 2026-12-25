@@ -155,11 +155,21 @@ public structure CompileSpec where
   fresh module's compile, Buck's bound `importArts`. A workspace module missing here fails the binding check.
   -/
   contribDigests : NameMap Sha256 := {}
+  /--
+  The SHA-256 of the static program that starts a service compile (S4's launcher); `none` for a local compile. Only a
+  service compile has the key, in COMPILE.json and in the identity (`identityJson`), so that the identity of a compile
+  without one is what it was before the field existed.
+  -/
+  launcher? : Option Sha256 := none
 
 def compileKeys : Array String :=
   #["components", "compilerDigest", "contrib_digests", "core_contrib_digest", "dynlibs", "env", "imports", "is_module",
     "lean_flags", "lean_path", "module", "platform", "plugins", "precompile", "prelude", "release", "runtimeDigest",
     "setup", "source", "source_name", "source_path", "toolchain_digest", "toolchain_githash", "toolchain_root", "v"]
+
+/-- `fields`, and `launcher` with `launcher?` when there is one: absent leaves the object as it was before the key. -/
+def withLauncher (launcher? : Option Sha256) (fields : List (String × Json)) : Json :=
+  Json.mkObj <| fields ++ (launcher?.map (fun h => [("launcher", Lean.toJson h)])).getD []
 
 /-- The keys of COMPILE.json's `setup` (`ModuleSetup`'s `ToJson`): each must be there, but `package` and `imports`,
 which it leaves out when they are `none`. -/
@@ -214,7 +224,7 @@ def envOfJson (j : Json) : Except String (Array (String × String)) := do
 public def CompileSpec.toJson (c : CompileSpec) : Except String Json := do
   let components ← nameComponents c.module
   let digests := Json.mkObj <| c.contribDigests.foldl (init := []) fun acc n d => (n.toString, Lean.toJson d) :: acc
-  return Json.mkObj [
+  return withLauncher c.launcher? [
     ("v", Lean.toJson compileVersion),
     ("module", Lean.toJson c.module.toString), ("components", Lean.toJson components),
     ("source_path", Lean.toJson c.sourcePath), ("source_name", Lean.toJson c.sourceName),
@@ -231,7 +241,11 @@ public def CompileSpec.toJson (c : CompileSpec) : Except String Json := do
 
 public def CompileSpec.fromJson? (j : Json) : Except String CompileSpec := do
   checkVersion "COMPILE.json" j compileVersion
-  exactKeys "COMPILE.json" j compileKeys
+  -- `launcher` is a service compile's alone: a COMPILE.json without it is a local compile's
+  let launcher? : Option Sha256 ← match j.getObjVal? "launcher" with
+    | .ok v => some <$> Lean.fromJson? v
+    | .error _ => pure none
+  exactKeys "COMPILE.json" j (if launcher?.isSome then compileKeys.push "launcher" else compileKeys)
   checkSetupKeys (← j.getObjVal? "setup")
   let components ← j.getObjValAs? (Array String) "components"
   if components.isEmpty then throw "COMPILE.json: empty module name"
@@ -244,7 +258,7 @@ public def CompileSpec.fromJson? (j : Json) : Except String CompileSpec := do
     if n.isAnonymous then throw s!"COMPILE.json: contrib_digests: bad module name {k.quote}"
     return m.insert n (← Lean.fromJson? v)
   return {
-    module, contribDigests
+    module, contribDigests, launcher?
     sourcePath := ← j.getObjValAs? FilePath "source_path"
     sourceName := ← j.getObjValAs? String "source_name"
     source := ← j.getObjValAs? SourceDigest "source"
@@ -352,7 +366,7 @@ entry may cross githashes; a compile-time read of the githash records `toolchain
 prefixes the native symbols of the module's C output.
 -/
 public def identityJson (c : CompileSpec) : Json :=
-  Json.mkObj [
+  withLauncher c.launcher? [
     ("v", Lean.toJson compileVersion),
     ("module", componentsJson c.module),
     ("source", Lean.toJson c.source),
