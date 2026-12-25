@@ -1064,7 +1064,6 @@ private:
     // closure stub: runs the declaration the closure was made from, with no lookup, so it records `code` itself
     object * stub_m(object ** args) {
         decl d(args[2]);
-        note_code(decl_fun_id(d));
         size_t old_size = m_arg_stack.size();
         for (size_t i = 0; i < decl_params(d).size(); i++) {
             m_arg_stack.push_back(args[3 + i]);
