@@ -42,14 +42,18 @@ chmod +x "$W/timed-lake"
 # A `materialize` answer of a service that did not answer (no `missing`: no blob is lost)
 printf '{"code": "UNAVAILABLE", "message": "fake: the build service did not answer"}\n' > "$W/materialize-outage.json"
 
+# A's compile writes 1 on this machine and 2 on the service: LAKE_TEST_PROMOTION_SIDE is keyed (LAKE_LEAN_ENV), so its
+# value (`local`) is in the key, and the fake runs every action with `service` in its place (FAKE_ACTION_ENV)
+export LAKE_LEAN_ENV=LAKE_TEST_PROMOTION_SIDE LAKE_TEST_PROMOTION_SIDE=local
+export FAKE_ACTION_ENV=LAKE_TEST_PROMOTION_SIDE=service
 make_env_tree() {
   make_pkg "$1"
   cat > "$1/T/A.lean" <<'LEAN'
 import Lean
-/-! Its compile writes 1 when FAKE_DOWN_FILE is in the environment (here), and 2 on the service. -/
+/-! Its compile writes 1 on this machine and 2 on the service. -/
 elab "envValue" : term => do
-  let down ← IO.getEnv "FAKE_DOWN_FILE"
-  return Lean.mkNatLit (if down.isSome then 1 else 2)
+  let side ← IO.getEnv "LAKE_TEST_PROMOTION_SIDE"
+  return Lean.mkNatLit (if side != some "service" then 1 else 2)
 def a : Nat := envValue
 LEAN
   printf 'import T.A\n/-! An importer. -/\ndef b : Nat := a + 1\n' > "$1/T/B.lean"

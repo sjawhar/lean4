@@ -24,21 +24,28 @@ fi
 # them. Every case runs with the usage decision on (Lake's default); `RESTORE_CASES` selects cases by number
 # (`restore_selected`).
 
-# Module A of the make_promotion fixture (remoteExecUsagePromoted): its value is 1 when the client's environment has
-# FAKE_DOWN_FILE and 2 otherwise, so its compile on the service writes other bytes than one on this machine. B holds
-# only with the value 1.
+# Module A of the promotion fixture (remoteExec/promotion.sh): its value is 1 when it compiles on this machine and 2 on
+# the service, by LAKE_TEST_PROMOTION_SIDE, which LAKE_LEAN_ENV names, so its value (`local`) is in the key; the fake
+# runs every action with `service` in its place (FAKE_ACTION_ENV). Case 7 sets those three (`env_side`). B holds only
+# with the value 1.
 make_env_dependent() {
   make_pkg "$1"
   cat > "$1/T/A.lean" <<'LEAN'
 import Lean
 /-! A dependency with intentionally different local and service outputs. -/
 elab "promotionValue" : term => do
-  let localBuild ← IO.getEnv "FAKE_DOWN_FILE"
-  return Lean.mkNatLit (if localBuild.isSome then 1 else 2)
+  let localBuild := (← IO.getEnv "LAKE_TEST_PROMOTION_SIDE") != some "service"
+  return Lean.mkNatLit (if localBuild then 1 else 2)
 def a : Nat := promotionValue
 LEAN
   printf 'import T.A\n/-! It holds only for the value of `a` that a build on this machine gives. -/\nexample : a = 1 := rfl\n' \
     > "$1/T/B.lean"
+}
+
+# env_side: the settings under which make_env_dependent's A has other bytes on the service than on this machine
+env_side() {
+  export LAKE_LEAN_ENV=LAKE_TEST_PROMOTION_SIDE LAKE_TEST_PROMOTION_SIDE=local
+  export FAKE_ACTION_ENV=LAKE_TEST_PROMOTION_SIDE=service
 }
 
 # make_own_chain TREE PACKAGE: make_chain's tree with a package of its own, so a scope of its own in the shared cache
@@ -247,12 +254,13 @@ assert t.get("fromArchive") is True and not t.get("remote") and not t.get("fromR
   restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
 }
 
-# (7) A whose compile reads the client's environment: the plain route pushes A with the value 1. The restore and the
-# plain route build B with the cache's A, and the service gets no request for A; the base Lake compiles A on the
-# service, with the value 2, and B fails.
-case_7() {
+# (7) A whose compile on this machine gives other bytes than on the service (`env_side`): the plain route pushes A with
+# the value 1. The restore and the plain route build B with the cache's A, and the service gets no request for A; the
+# base Lake compiles A on the service, with the value 2, and B fails. (A subshell keeps the settings in this case.)
+case_7() (
+  env_side
   make_env_dependent "$W/env-push-$s"
-  FAKE_DOWN_FILE="$W/no-outage" push_build "env-push-$s" "$W/env-push-$s" T.A
+  push_build "env-push-$s" "$W/env-push-$s" T.A
   test_exp -f "$(mapping_of "$W/env-push-$s" T.A)"
   make_env_dependent "$W/env-$s"
   restore_build "env-$s" "env-$s" "$W/env-$s" T.B
@@ -270,7 +278,7 @@ case_7() {
     test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/env-base-$s.jsonl" \
       --expect 'T.A:kind=lean,result=executed,exitCode=0' --expect 'T.B:kind=lean,result=executed,exitCode=1'
   fi
-}
+)
 
 # (10) A tree whose modules a restore marked keeps the marks' effect in service mode with LAKE_REMOTE_CACHE unset: a
 # build of the same inputs replays each marked module with no request for it, and after B changes, B's request takes
