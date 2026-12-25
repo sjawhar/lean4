@@ -119,6 +119,34 @@ test_out "Reused Ignored" -v build +Ignored
 echo "def foo := ()" > Ignored.lean
 test_out "Built Ignored" -v build +Ignored
 
+# A mapping that a Lake before the build commit (PC14 r11) wrote is of an older namespace, which Lake never reads: the
+# mapping of Ignored's input rewritten as that Lake writes it (format version `2026-02-25`; then the data alone, the
+# format before versions), and Ignored's outputs and trace removed, the build restores nothing (it compiles Ignored, or
+# the decision keeps it from the store) and names no mapping. The control (the mutant whose `CacheOutput.fromJson?`
+# reads any version) restores Ignored from that mapping.
+ign_dep=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["depHash"])' \
+  .lake/build/lib/lean/Ignored.trace)
+ign_map=$(find "$CACHE_DIR/outputs" -name "$ign_dep.json")
+test_exp -n "$ign_map"
+test_cmd cp "$ign_map" .lake/ign-map.json
+for form in version data; do
+  python3 - "$ign_map" "$form" <<'EOF'
+import json, sys
+path, form = sys.argv[1:3]
+m = json.load(open(path))
+json.dump({**m, "schemaVersion": "2026-02-25"} if form == "version" else m["data"], open(path, "w"))
+EOF
+  test_cmd rm -f .lake/build/lib/lean/Ignored.*
+  test_out_pat 'Built Ignored|Kept Ignored' -v build +Ignored
+  no_match_pat 'Reused Ignored|restored artifact from cache|invalid mapping' produced.out
+  test_cmd cp .lake/ign-map.json "$ign_map"
+done
+# An outputs file with the header a Lake before the build commit wrote: `lake cache add` refuses it, naming it
+printf '"2026-03-17"\n["%s",%s]\n' "$ign_dep" \
+  "$(python3 -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))["data"]))' .lake/ign-map.json)" \
+  > .lake/old-outputs.jsonl
+test_err "which a Lake before the build commit (PC14 r11) wrote" cache add .lake/old-outputs.jsonl
+
 # Test that repeated switching between different versions
 # of a file works correctly with `restoreAllArtifacts = true`
 test_run resolve-deps -R -KrestoreAll=true

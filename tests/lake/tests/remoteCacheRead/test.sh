@@ -131,6 +131,21 @@ case_read_through() {
   test_cmd_eq 0 count ' -> ' "$SERVER_LOG"
 }
 
+case_read_old_namespace() {
+  # A remote mapping under the namespace `v1`, which a Lake before the build commit (PC14 r11) wrote, is never read:
+  # with the store holding the package's mappings and artifacts only under `v1`, a fresh cache compiles every target,
+  # and every mapping request names `v2`. The control (the mutant whose `remoteCacheScope` keeps `v1`) restores them.
+  rm -rf "$STORE_DIR/a0/v1" "$STORE_DIR/a0/v2"
+  seed_remote --scope "$(remote_scope_ns v1)"
+  test_exp -d "$STORE_DIR/a0/v1"
+  fresh
+  : > "$SERVER_LOG"
+  LAKE_REMOTE_CACHE=ok test_out 'Built Test' build Test native
+  test_exp "$(count_path /in/ "$SERVER_LOG")" -gt 0
+  test_cmd_eq 0 count_path /v1/ "$SERVER_LOG"
+  rm -rf "$STORE_DIR/a0/v1"
+}
+
 case_read_404() {
   # A missing remote mapping is a normal cache miss: each target compiles after
   # exactly one mapping request, without an artifact request, and the miss is
@@ -468,7 +483,7 @@ PY
   done
 }
 
-run_cases case_read_through case_read_404 case_read_invalid_mapping case_read_bad_artifact \
+run_cases case_read_through case_read_old_namespace case_read_404 case_read_invalid_mapping case_read_bad_artifact \
   case_read_bad_descriptor case_read_transport case_read_status case_read_artifact_status \
   case_read_status_persistence case_read_silent case_read_shared_runs case_read_compile_slots \
   case_read_slot_wait_time case_read_fast_refusals case_service_cached_mapping
