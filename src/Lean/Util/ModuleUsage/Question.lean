@@ -362,7 +362,7 @@ def declarers (rows : Array (Name × UInt8 × Digest)) : Digest :=
     else match rows.find? (fun (_, k, _) => hasKernel k) with
       | none => if d == unvouchedDigest then d else tagged "declarers.noKernel" (·.digest d)
       | some (_, _, kd) =>
-        if anyUnvouched #[kd, d] then unvouchedDigest else tagged "declarers.pair" (·.digest kd |>.digest d)
+        if anyUnvouched #[kd, d] then unvouchedDigest else kd
 
 /-- Rows 1 and 2's answer through selector `s` (`declarers`; through `ir`, `first`, row 10's rule). -/
 def declarersAt (s : Selector) (rows : Array (Name × UInt8 × Digest)) : Digest :=
