@@ -16,7 +16,7 @@ import Lean.Linter.PersistentLintLog
 import Lean.Util.ProfilerServer
 import Lean.Util.CollectAxioms
 import all Lean.Util.ModuleUsage  -- for the usage writer's private steps (`ownNodes`, `localDigestsOf`)
-import all Lean.Util.ModuleUsage.Writer  -- for `commandInfoOf`, private: it is the command table's only builder
+import all Lean.Util.ModuleUsage.Writer  -- for `commandInfosOf`, private: it is the command table's only builder
 import all Lean.Util.ModuleUsage.ContribWriter  -- for `Contrib.ofEnvironment`, private: it reads the module's raw state
 import Lean.Util.UsedByChecks
 import Lean.Util.RuntimeDigest
@@ -625,7 +625,7 @@ def runFrontend
         let searchLoads := (headerLoads?.getD #[]).qsort Name.quickLt |>.eraseReps
         let searchFree := setup?.any (·.importArtsComplete) && incrLoadFileName?.isNone &&
           headerLoads?.any (·.isEmpty)
-        ModuleUsage.writeTrace env snapshot (cmdRecords.map ModuleUsage.commandInfoOf) {
+        ModuleUsage.writeTrace env snapshot (ModuleUsage.commandInfosOf cmdRecords) {
           identity, githash := Lean.githash, runtimeDigest? := ← ModuleUsage.runtimeDigest?, runtimeSweepOk
           incrLoaded := incrLoadFileName?.isSome
           serverImports := Elab.inServer.get headerOpts, recorderHeapFailure := heapFailure, sealedReaders
