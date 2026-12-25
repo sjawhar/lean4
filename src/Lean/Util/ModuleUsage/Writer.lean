@@ -345,7 +345,8 @@ private def Closure.initRowsIn (c : Closure) (i : Nat) (v : View) : Array (Name 
     if v == .ir && c.loaded i != .ir then regularInitAttr.ext.getModuleIREntriesRaw c.env (c.idx i)
     else regularInitAttr.ext.getModuleEntriesRaw c.env (c.idx i)
   if entries.isEmpty then #[] else
-  initRows entries (irDeclDigest? (c.irDeclsIn i v)) (isMarkedMeta c.env)
+  initRows entries (if v == .ir then irDeclDigest? (c.irDeclsIn i v) else c.s.findAt? (c.idx i))
+    (isMarkedMeta c.env)
 
 /-- C1 row 10: the IR declaration named `n` in the first of its declarers, in import order, whose view through `s`
 holds one (`irDeclDigest?`, as the contribution writer's `code` rows digest it). A `_boxed` declaration is looked up

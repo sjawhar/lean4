@@ -193,7 +193,8 @@ private def viewRows (env : Environment) (d : ViewData) (namespaces : Array Name
     whole := d.reads.extMods.map fun (x, h) => (v, x, h)
     tables := (tablesItem? d.record).toArray.map (v, ·)
     code := codeRows v d.decls
-    inits := (initRows d.inits (irDeclDigest? d.decls) (isMarkedMeta env)).map fun (n, f, dn, df, m) =>
+    inits := (initRows d.inits ((d.own.foldl (fun m (n, x) => m.insert n x) (∅ : Std.HashMap Name Digest))[·]?)
+      (isMarkedMeta env)).map fun (n, f, dn, df, m) =>
       (v, n, f, dn, df, m)
     header := #[(v, d.reads.headerDigest)] }
 
