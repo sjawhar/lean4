@@ -220,6 +220,7 @@ private def questionsWith (env : Environment) (exts : NameMap ExtInfo) (r : Attr
   | 10 => each acc fun s => { kind := .allConsts, selector := s }
   | 11 => each acc fun s => { kind := .allResolved, selector := s }
   | 12 => ask acc { kind := .module, names := #[r.a] }
+  | 43 => ask acc { kind := .module, names := #[r.a], field := .isModule }
   | 13 => ask acc { kind := .modules }
   | 14 => ask acc { kind := .moduleIdx, names := #[r.a] }
   | 15 =>
@@ -817,9 +818,9 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
       some (as.push a, if cs.contains c then cs else cs.push c)
   let questions := (byQuestion.toArray.qsort (Question.cmp ·.1 ·.1 == .lt)).map (·.1)
   let moduleData := env.header.moduleDataSealed.get
-  let entries : Array ClosureEntry := env.header.modulesRaw.map fun m => {
+  let entries : Array ClosureEntry := env.header.modulesRaw.mapIdx fun i m => {
     module := m.module, importAll := m.importAll, isExported := m.isExported, isMeta := m.isMeta
-    irPhases := m.irPhases, hasData := m.hasData, hasIR := m.hasIR }
+    irPhases := m.irPhases, hasData := m.hasData, hasIR := m.hasIR, isModule := moduleData[i]?.any (·.isModule) }
   let isModule := env.header.modulesRaw.mapIdx fun i _ => moduleData[i]?.any (·.isModule)
   -- the toolchain modules' loaded views, each read once and only when a question reaches it
   let extOf (e : Name) := (exts.find? e).map (·.ext)

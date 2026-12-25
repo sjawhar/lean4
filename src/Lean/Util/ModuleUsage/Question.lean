@@ -56,34 +56,38 @@ def QKind.keyNames : QKind → Nat
   | .spec | .allConsts | .allResolved | .tables | .inits | .closureLoads | .modules | .toolchainInfo => 0
 
 /-- What a `const` question asks of a constant (`semantic`, `exact`, `value`, `sig`), a `modulesUnder` question of
-the closure modules under its prefix (`anyRuntimeIR`, `list`), or a `modules` question of the closure (`none`: every
-module; `importAll`: the modules whose effective import has `importAll`); every other kind asks `none`. `decl` is the
-field of an `extra` question about one declaration of its module, which no question asks yet: only a precision class
-names it (`PrecisionClass.coarsePending`). -/
+the closure modules under its prefix (`anyRuntimeIR`, `list`), a `modules` question of the closure (`none`: every
+module; `importAll`: the modules whose effective import has `importAll`), or a `module` question of a module (`none`:
+its whole effective import; `isModule`: its header kind); every other kind asks `none`. `decl` is the field of an
+`extra` question about one declaration of its module, which no question asks yet: only a precision class names it
+(`PrecisionClass.coarsePending`). -/
 inductive Field where
-  | none | semantic | exact | value | sig | anyRuntimeIR | list | importAll | decl
+  | none | semantic | exact | value | sig | anyRuntimeIR | list | importAll | decl | isModule
   deriving BEq, Hashable, Inhabited, Repr
 
 def Field.tag : Field → UInt8
   | .none => 0 | .semantic => 1 | .exact => 2 | .value => 3 | .sig => 4 | .anyRuntimeIR => 5 | .list => 6
-  | .importAll => 7 | .decl => 8
+  | .importAll => 7 | .decl => 8 | .isModule => 11
 
 /-- The field of tag `t`, or nothing for a tag no field has. (`Option.none` in full: inside `Field`'s namespace a bare
 `none` is `Field.none`, which the `Option` coercion turns into `some .none`, so an unknown tag would decode as field
 `none`, failing open.) -/
 def Field.ofTag? : UInt8 → Option Field
   | 0 => some .none | 1 => some .semantic | 2 => some .exact | 3 => some .value | 4 => some .sig
-  | 5 => some .anyRuntimeIR | 6 => some .list | 7 => some .importAll | 8 => some .decl | _ => Option.none
+  | 5 => some .anyRuntimeIR | 6 => some .list | 7 => some .importAll | 8 => some .decl | 11 => some .isModule
+  | _ => Option.none
 
 def Field.label : Field → String
   | .none => "" | .semantic => "semantic" | .exact => "exact" | .value => "value" | .sig => "sig"
   | .anyRuntimeIR => "anyRuntimeIR" | .list => "list" | .importAll => "importAll" | .decl => "decl"
+  | .isModule => "isModule"
 
 /-- The fields a question of kind `k` may ask. -/
 def QKind.fields : QKind → Array Field
   | .const => #[.semantic, .exact, .value, .sig]
   | .modulesUnder => #[.anyRuntimeIR, .list]
   | .modules => #[.none, .importAll]
+  | .module => #[.none, .isModule]
   | _ => #[.none]
 
 /-- One body of data a closure module contributes through (R6): a non-module file's only view (`plain`), a `module`
@@ -256,6 +260,9 @@ structure ClosureEntry where
   irPhases : IRPhases
   hasData : Bool
   hasIR : Bool
+  /-- Whether the module is a `module` file (its header kind), which a `module` root's import requires of a direct
+  import; not part of the whole effective import (`closureEntry`), so its own question (field `isModule`) asks it. -/
+  isModule : Bool := false
   deriving BEq, Inhabited, Repr
 
 def irPhasesTag : IRPhases → UInt8
@@ -310,6 +317,9 @@ def toolchainInfo (githash : String) : Digest := tagged "toolchainInfo" (·.str 
 def closureEntry (e : ClosureEntry) : Digest :=
   tagged "module" fun x => x.name e.module |>.bool e.importAll |>.bool e.isExported |>.bool e.isMeta
     |>.u8 (irPhasesTag e.irPhases) |>.bool e.hasData |>.bool e.hasIR
+
+/-- A closure module's header kind (C1 row 19's field `isModule`). -/
+def headerKind (isModule : Bool) : Digest := tagged "module.isModule" (·.bool isModule)
 
 /-- Whether any of `ds` is the unvouched marker: a digest of a value that holds a reference (`objDigest` gives none), so
 it cannot see a change of what the reference holds. An answer computed from one is unvouched too, and an unvouched
@@ -434,6 +444,8 @@ itself answers; `none` for the others (`closureLoads` from the modules' constant
 `Answer.closureLoads`, `Answer.toolchainInfo`). -/
 def Question.closureAnswer (q : Question) (closure : Array ClosureEntry) : Option Digest :=
   match q.kind, q.field with
+  | .module, .isModule =>
+    some <| (closure.find? (·.module == q.names[0]!)).elim .absent fun e => Answer.headerKind e.isModule
   | .module, _ => some <| (closure.find? (·.module == q.names[0]!)).elim .absent Answer.closureEntry
   | .modules, .importAll =>
     some <| Answer.ordered <| closure.filterMap fun e =>
@@ -466,6 +478,8 @@ def Question.answerLabel? (q : Question) (d : Digest) : Option String :=
   else if q.kind == .ns && d == Answer.visibility .public then some "public"
   else if q.kind == .ns && d == Answer.visibility .private then some "private"
   else if q.kind == .modulesUnder && q.field == .anyRuntimeIR && d == Answer.ofBool true then some "true"
+  else if q.kind == .module && q.field == .isModule && d == Answer.headerKind true then some "module"
+  else if q.kind == .module && q.field == .isModule && d == Answer.headerKind false then some "plain"
   else none
 
 /-- The largest record a reader decodes: 256 MiB. -/

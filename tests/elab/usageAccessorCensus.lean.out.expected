@@ -59,6 +59,7 @@ Lean/Environment.lean
   noteUsageState [loaded] wholeRead
   noteUsageState [loaded] wholeRead
   noteUsageStateIR [ir] wholeRead
+  noteModuleHeaderKind [closure] exact
   noteUsageState [loaded] wholeRead
 Lean/ExtraModUses.lean
   noteResolved [provider] exact

@@ -1420,7 +1420,9 @@ enum attributed_kind : uint8_t {
     read_own_table_private = 25, read_own_table_provider, read_axioms_provider,
     // a module's IR array (`Lean.noteUsageModuleIR`) and an extension's state through its IR arrays
     // (`Lean.noteUsageStateIR`), which the writer asks through the `ir` selector alone
-    read_module_ir = 30, read_state_ir = 31
+    read_module_ir = 30, read_state_ir = 31,
+    // an import's header kind (`Lean.noteModuleHeaderKind`, C1 row 19's field `isModule`)
+    read_module_header_kind = 43
 };
 
 void note_attributed(uint8_t kind, object * a, object * b) {
@@ -1988,14 +1990,25 @@ static resolved_set * g_module_idxs = new resolved_set();
 static read_pairs * g_module_orders = new read_pairs();
 // The prefixes whose `modulesUnder` question (C1 row 24) with field `anyRuntimeIR` a compile asked.
 static resolved_set * g_modules_under_ir = new resolved_set();
+// The direct imports whose header kind (C1 row 19's field `isModule`) a compile read.
+static resolved_set * g_module_header_kinds = new resolved_set();
 MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_module_members_cmd);
 MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_module_idxs_cmd);
 MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_module_orders_cmd);
 MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_modules_under_ir_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_module_header_kinds_cmd);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_module_member(b_obj_arg mod, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
         note_single(read_module_member, get_seen_module_members_cmd().get(), *g_module_members, mod);
+        compile_heap_keep(mod);
+        compile_heap_keep(x);
+    }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_module_header_kind(b_obj_arg mod, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        note_single(read_module_header_kind, get_seen_module_header_kinds_cmd().get(), *g_module_header_kinds, mod);
         compile_heap_keep(mod);
         compile_heap_keep(x);
     }
