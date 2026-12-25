@@ -133,8 +133,8 @@ public def acquireInputLock? (scope : String) (inputHash : Hash) : JobM (Option 
 /-- Serialize downloads of a service digest across checkouts sharing this cache. -/
 public def Cache.withServiceOutputLock (cache : Cache) (digest : String) (act : JobM α) : JobM α := do
   let file := cache.dir / "locks" / "service-outputs" / digest
-  let (handle, _) ← lockInputFile file
-  let lock : InputLock := {handle}
+  let (handle, _, sizeAtLock) ← lockInputFile file
+  let lock : InputLock := {handle, file, sizeAtLock}
   try
     act
   finally

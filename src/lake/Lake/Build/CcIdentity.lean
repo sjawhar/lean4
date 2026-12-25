@@ -241,16 +241,17 @@ def runCompiler
     | some d => #[("TMPDIR", some d.toString), ("TMP", some d.toString), ("TEMP", some d.toString)]
     | none => #[]
   let spawnArgs ← nativeSpawnArgs {cmd := cc.toString, args, cwd := probeDir?} more
-  withBuildSlot (do
+  withBuildSlot ((do
     if timeLimited then
       let spawnArgs ← if Platform.isWindows || cc.components.length > 1 then pure spawnArgs else do
         -- The shell would otherwise look up the driver on the child's PATH instead of Lake's.
         let some driver ← findProgram? cc
           | throw <| IO.userError s!"cannot tell which file the driver '{cc}' runs"
-        let driver ← if driver.isAbsolute then pure driver else return (← IO.Process.getCurrentDir) / driver
+        let driver ← if driver.isAbsolute then pure driver else pure ((← IO.Process.getCurrentDir) / driver)
         pure {spawnArgs with cmd := driver.toString}
       return ← outputWithin spawnArgs ccLookupTimeLimitMs
-    if (← lendingWorkers.get) then outputLending spawnArgs else outputProc spawnArgs) |>.toBaseIO
+    if (← lendingWorkers.get) then outputLending spawnArgs else outputProc spawnArgs) : IO IO.Process.Output)
+    |>.toBaseIO
 
 /-- Runs the compiler `cc` with `args` (see `runCompiler`) and returns its standard output. -/
 def captureCompiler

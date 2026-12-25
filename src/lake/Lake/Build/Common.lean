@@ -218,7 +218,7 @@ public def BuildMetadata.fromJsonObject? (obj : JsonObject) : Except String Buil
   -- A commit that does not parse is none: the trace is then absent (`traceCommitted`)
   let commit? := (obj.getJson? "commit").bind TraceCommit.ofJson?
   return {depHash, inputs, outputs?, log, synthetic, localHash?, remote?, fromArchive, usageKeep?, commit?,
-    fromRemoteCache}
+          fromRemoteCache}
 
 public protected def BuildMetadata.fromJson? (json : Json) : Except String BuildMetadata := do
   match json with
