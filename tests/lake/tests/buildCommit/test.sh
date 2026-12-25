@@ -11,22 +11,22 @@
 #   archive  A copy of the killed tree. A2's trace is made to count (a restore's commit, as a mapping's restore writes
 #            it) and its `.olean` removed, so that the build directory's archive is the only way back: the build does not
 #            unpack it (its sidecar names the killed build, which has no record) and compiles A2.
-#   sidecar  A committed tree built with `-o`, so that A1 has an archive and a sidecar. Each case removes A1's `.olean`
-#            and expects no unpack of A1: (a) the archive replaced by one of the same files with another log (other
-#            bytes, the same input hash), with a `.hash` that matches it, and A1's sidecar kept: A1 compiles and the
-#            archive is gone; (b) the archive removed and the sidecar kept, while the Lake cache holds the archive of the
-#            sidecar's digest: A1 compiles or is kept, and its trace is not the sidecar's commit; (c) the sidecar removed
-#            and the archive kept: A1 compiles and the archive is gone. The checking builds of `archive` and
-#            `sidecar` run without the artifact cache (`LAKE_ARTIFACT_CACHE=false`), which would otherwise restore the
-#            outputs from it by the trace, so that the build directory's archive is the only way back.
+#   sidecar  A committed tree built with `-o`, so that A1 has an archive and a sidecar. (a) The archive replaced by one
+#            of the same files with another log (other bytes, the same input hash), with a `.hash` that matches it, and
+#            A1's sidecar kept, A1's `.olean` removed: A1 compiles (no unpack) and the archive is gone. (b) The archive
+#            removed and the sidecar kept, A1's outputs in place, while the Lake cache holds the archive of the
+#            sidecar's digest: A1 replays and `-o` packs its archive again (no archive is taken by the sidecar). (c) The
+#            sidecar removed and the archive kept, A1's `.olean` removed: A1 compiles and the archive is gone. The
+#            checking builds of `archive`, (a) and (c) run without the artifact cache (`LAKE_ARTIFACT_CACHE=false`),
+#            which would otherwise restore the outputs from it by the trace, so that the build directory's archive is the
+#            only way back.
 #   caches   A tree built with Lake cache C1; C2 is a copy of C1 without its `builds/` directory; a fresh tree built with
 #            C2 compiles no module, and its next build compiles none and leaves every trace as the restore wrote it.
 # Mutants (each a commit run with EXPECT=fail): a trace counts whatever its tag (kill); the build id is the workspace's,
 # read from the newest trace, or read from `LAKE_BUILD_ID` (kill); a restore is tagged as the build's own (kill: A1 is
 # restored again); `unpackLocalLtar` reads no sidecar (archive, sidecar c); the reader checks the input hash only
-# (sidecar a); `Module.checkExists` takes a sidecar for the archive and the unpack reads the Lake cache's archive of its
-# digest (sidecar b); a `restored` trace does not
-# count (caches).
+# (sidecar a); `verifiedLocalLtar?` takes the Lake cache's archive of the sidecar's digest when the build directory has
+# none (sidecar b); a `restored` trace does not count (caches).
 source ../common.sh
 ./clean.sh
 mkdir work
@@ -138,16 +138,16 @@ lake_hash $IR/A1.ltar > $IR/A1.ltar.hash
 rm $LIB/A1.olean
 LAKE_ARTIFACT_CACHE=false test_out "Built Bc.A1" build Bc.A1
 test_exp ! -e $IR/A1.ltar
-# (b) the sidecar alone, while the Lake cache holds the archive of its digest
+# (b) the sidecar alone, with A1's outputs in place, while the Lake cache holds the archive of the sidecar's digest: the
+# build replays A1, the reader of the build directory's archive (`verifiedLocalLtar?`) finds none, and `-o` packs A1's
+# archive again (leantar runs on A1's trace, and the build directory gets an archive); a reader that took the cache's
+# archive of the sidecar's digest would pack nothing
 test_run build -o "$TEST/w3b.jsonl" Bc.B
 test_exp -f "$LAKE_CACHE_DIR/artifacts/$(field $IR/A1.ltar.commit digest).ltar"
-packed=$(field $IR/A1.ltar.commit commit build)
-test_exp -n "$packed"
-rm $IR/A1.ltar $IR/A1.ltar.hash $LIB/A1.olean
-# With neither archive nor outputs, A1 is out of date: the decision may keep it from the store, or it compiles; an
-# unpack of the cache's archive of the sidecar's digest would leave A1 a trace with the sidecar's commit
-LAKE_ARTIFACT_CACHE=false test_out_pat 'Built Bc\.A1|Kept Bc\.A1' build Bc.A1
-test_exp "$(field $LIB/A1.trace commit build)" != "$packed"
+rm $IR/A1.ltar $IR/A1.ltar.hash
+test_out_pat 'leantar.*A1\.trace' build -v -o "$TEST/w3b2.jsonl" Bc.B
+no_match_text "Built Bc.A1" produced.out
+test_exp -f $IR/A1.ltar
 # (c) the archive alone
 test_run build -o "$TEST/w3c.jsonl" Bc.B
 test_exp -f $IR/A1.ltar
