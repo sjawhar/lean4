@@ -390,6 +390,11 @@ private structure Closure where
   /-- Per closure module, the toolchain's record of it if it is a toolchain module whose record `traceOf` read: only
   when the compile asked `allConsts`, whose answer it gives. -/
   records : Array (Option Contrib) := #[]
+  /-- The rows of each asked `scope` question (extension, namespace, selector tag), in closure order
+  (`Closure.scopeRowsOf`). -/
+  scopeRows : Std.HashMap (Name × Name × UInt8) (Array (Name × Digest)) := {}
+  /-- The rows of each asked `inst` question (class, selector tag), in closure order (`Closure.instRowsOf`). -/
+  instRows : Std.HashMap (Name × UInt8) (Array (Name × Digest)) := {}
 
 private def Closure.name (c : Closure) (i : Nat) : Name := c.env.header.moduleNamesRaw[i]!
 
@@ -612,6 +617,67 @@ private def Closure.fold (c : Closure) (s : Selector) (item : Nat → View → O
     if let some d := item i v then rows := rows.push (c.name i, d)
   return Answer.ordered rows
 
+/-- The distinct selectors of the questions of kind `k` in `qs`. -/
+private def selectorsAsked (qs : Array Question) (k : QKind) : Array Selector :=
+  qs.foldl (init := #[]) fun acc q => if q.kind == k && !acc.contains q.selector then acc.push q.selector else acc
+
+/-- The rows of every `scope` question of `qs`, keyed by (extension, namespace, selector tag): per question, the item of
+each closure module in the view its selector chooses, in closure order, as `Closure.fold` gives them (a toolchain
+module's loaded view's rows, an import's `extScopes`; none through `ir`). One pass over the closure per selector, each
+module's rows of the asked extensions once, so that an answer costs a lookup, not a pass over the closure. -/
+private def Closure.scopeRowsOf (c : Closure) (qs : Array Question) :
+    Std.HashMap (Name × Name × UInt8) (Array (Name × Digest)) := Id.run do
+  let asked : Std.HashSet (Name × Name × UInt8) := qs.foldl (init := {}) fun s q =>
+    if q.kind == .scope then s.insert (q.names[0]?.getD .anonymous, q.names[1]!, q.selector.tag) else s
+  let mut out : Std.HashMap (Name × Name × UInt8) (Array (Name × Digest)) := {}
+  if asked.isEmpty then return out
+  let exts := sortDedup (qs.filterMap fun q => if q.kind == .scope then some (q.names[0]?.getD .anonymous) else none)
+    Name.quickLt
+  for s in selectorsAsked qs .scope do
+    for i in [0:c.entries.size] do
+      let some v := c.view? s i | continue
+      if v == .ir then continue
+      if let some o := c.own[i]! then
+        unless v == c.loaded i do continue
+        let scopes := o.get.scopes.get
+        for e in exts do
+          for (ns, d) in (scopes.find? e).getD #[] do
+            if asked.contains (e, ns, s.tag) then
+              out := out.alter (e, ns, s.tag) fun r? => some ((r?.getD #[]).push (c.name i, d))
+      else
+        let some ds := c.reads? i | continue
+        for (e, ns, d) in ds.extScopes do
+          if asked.contains (e, ns, s.tag) then
+            out := out.alter (e, ns, s.tag) fun r? => some ((r?.getD #[]).push (c.name i, d))
+  return out
+
+/-- The rows of every `inst` question of `qs`, keyed by (class, selector tag), in closure order, as `Closure.fold` gives
+them (a toolchain module's loaded view's instance rows, an import's first `extInsts` row of the class; none through
+`ir`), in one pass over the closure per selector. -/
+private def Closure.instRowsOf (c : Closure) (qs : Array Question) :
+    Std.HashMap (Name × UInt8) (Array (Name × Digest)) := Id.run do
+  let asked : Std.HashSet (Name × UInt8) := qs.foldl (init := {}) fun s q =>
+    if q.kind == .inst then s.insert (q.names[0]?.getD .anonymous, q.selector.tag) else s
+  let mut out : Std.HashMap (Name × UInt8) (Array (Name × Digest)) := {}
+  if asked.isEmpty then return out
+  for s in selectorsAsked qs .inst do
+    for i in [0:c.entries.size] do
+      let some v := c.view? s i | continue
+      if v == .ir then continue
+      if let some o := c.own[i]! then
+        unless v == c.loaded i do continue
+        for (cls, d) in o.get.insts.get do
+          if asked.contains (cls, s.tag) then
+            out := out.alter (cls, s.tag) fun r? => some ((r?.getD #[]).push (c.name i, d))
+      else
+        let some ds := c.reads? i | continue
+        let mut seen : NameSet := {}
+        for (cls, d) in ds.extInsts do
+          if asked.contains (cls, s.tag) && !seen.contains cls then
+            seen := seen.insert cls
+            out := out.alter (cls, s.tag) fun r? => some ((r?.getD #[]).push (c.name i, d))
+  return out
+
 /-- Module `i`'s `[init]` rows in view `v`, as the contribution writer writes them (`initRows`). -/
 private def Closure.initRowsIn (c : Closure) (i : Nat) (v : View) : Array (Name × Name × Digest × Digest × Bool) :=
   if c.own[i]!.isSome then ((c.ownIn? i v).map (·.initRowsOwn)).getD #[] else
@@ -668,25 +734,8 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
     let some v := c.view? s i | return (.absent, #[])
     return ((c.modEntriesIn n i v).elim .absent fun d => Answer.first #[(c.name i, d)], #[])
   | .whole => (c.fold s fun i v => c.modEntriesIn n i v, #[])
-  | .scope =>
-    let key := q.names[1]!
-    (c.fold s fun i v => if v == .ir then none else
-      if let some o := c.own[i]! then do
-        guard (v == c.loaded i)
-        let rows ← o.get.scopes.get.find? n
-        (rows.binSearch (key, default) nameDigestLt).map (·.2)
-      else do
-        let ds ← c.reads? i
-        let k := (n, key, (default : Digest))
-        (ds.extScopes.binSearch k twoNameDigestLt).map (·.2.2), #[])
-  | .inst =>
-    (c.fold s fun i v => if v == .ir then none else
-      if let some o := c.own[i]! then do
-        guard (v == c.loaded i)
-        (o.get.insts.get.binSearch (n, default) nameDigestLt).map (·.2)
-      else do
-        let ds ← c.reads? i
-        (ds.extInsts.find? (·.1 == n)).map (·.2), #[])
+  | .scope => (Answer.ordered (c.scopeRows.getD (n, q.names[1]!, s.tag) #[]), #[])
+  | .inst => (Answer.ordered (c.instRows.getD (n, s.tag) #[]), #[])
   | .header =>
     let some i := c.env.header.moduleName2Idx[n]? | return (.absent, #[])
     let some v := c.view? s i | return (.absent, #[])
@@ -1062,6 +1111,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     Question.cmp asked.questions[i]! asked.questions[j]! == .lt
   let questions := order.map (asked.questions[·]!)
   let idOf : Array Nat := order.zipIdx.foldl (init := Array.replicate order.size 0) fun ids (j, k) => ids.set! j k
+  let c := { c with scopeRows := c.scopeRowsOf questions, instRows := c.instRowsOf questions }
   let specs : Array (Nat × Array (Digest × Name)) :=
     if questions.any (·.kind == .spec) then
       (Array.range c.entries.size).filterMap fun i =>
