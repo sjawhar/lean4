@@ -351,9 +351,10 @@ public def compileIdentity (c : CompileSpec) : Sha256 :=
 /-- The name of an entry: the SHA-256 of its canonical bytes. -/
 public abbrev EntryName := Sha256
 
-/-- The parts of a module's outputs an entry lists (C4), in `outputs`; a part that was not made is `null`. -/
+/-- The parts of a module's outputs an entry lists (C4), in `outputs`; a part that was not made is `null`. `ir.qcontrib`
+is the IR record (C2) of a module that postpones code generation, which its code-generation job writes. -/
 public def outputParts : Array String :=
-  #["olean", "olean.server", "olean.private", "ilean", "ir.sig", "ir", "c", "bc", "log"]
+  #["olean", "olean.server", "olean.private", "ilean", "ir.sig", "ir", "c", "bc", "ir.qcontrib", "log"]
 
 /-- ENTRY.json (C4): one earlier compile's result. Every digest names a blob of the store's `cas/`. -/
 public structure Entry where

@@ -1295,7 +1295,6 @@ public def Module.clearIROutputArtifacts (mod : Module) : IO PUnit := do
     removeOutputFile mod.irFile
     removeOutputFile mod.cFile
     removeOutputFile mod.irContribFile
-    removeFileIfExists mod.irContribShaFile
   catch e =>
     error s!"failed to remove IR output artifacts: {e}"
 
@@ -2811,6 +2810,7 @@ def Module.outputPartFile? (mod : Module) : String → Option FilePath
   | "ir" => some mod.irFile
   | "c" => some mod.cFile
   | "bc" => some mod.bcFile
+  | "ir.qcontrib" => some mod.irContribFile
   | _ => none
 
 /--
@@ -4781,15 +4781,27 @@ public def Module.ileanFacetConfig : ModuleFacetConfig ileanFacet :=
       addTrace art.trace
       return art.path
 
+/-- What a postponed module's code-generation job records in its own trace (`irTraceFile`) besides its inputs: its IR
+record's descr and SHA-256 (`irqc`, `irqcs`), the producer digest a compile handed the module's IR checks (C3). -/
+structure IRRecordOutput where
+  record? : Option (ArtifactDescr × Sha256) := none
+
+instance : ToOutputJson IRRecordOutput := ⟨fun o => match o.record? with
+  | some (d, sha) => Json.mkObj [("irqc", toJson d), ("irqcs", toJson sha.hex)]
+  | none => Json.null⟩
+
+/-- The SHA-256 of the IR record that the module's code-generation job's trace records (`IRRecordOutput`). -/
+def Module.recordedIRContrib? (mod : Module) : JobM (Option Sha256) := do
+  let .ok data ← readTraceFile mod.irTraceFile | return none
+  return data.outputs? >>= (·.getObjValAs? String "irqcs" |>.toOption) >>= Sha256.ofHex?
+
 /--
-Notes the SHA-256 of the module's IR record as its code-generation job wrote it (`irContribShaFile`), for the compiles
-handed the module's IR (`UsageContext.irContribs`). A module without one gets none, so its importers' setups name its
-compile's record, which binds no IR part, and a compile handed its IR refuses `binding`.
+Notes the SHA-256 of the module's IR record that its code-generation job's trace records, for the compiles handed the
+module's IR (`UsageContext.irContribs`). A module without one gets none, so its importers' setups name its compile's
+record, which binds no IR part, and a compile handed its IR refuses `binding`.
 -/
 def Module.noteIRContrib (mod : Module) : JobM Unit := do
-  let sha? ← if ← mod.irContribShaFile.pathExists then
-      pure (Sha256.ofHex? (← IO.FS.readFile mod.irContribShaFile).trim)
-    else pure none
+  let sha? ← mod.recordedIRContrib?
   ((← getBuildContext).usage.irContribs.atomically
     (modify fun m => match sha? with | some s => m.insert mod.name s | none => m.erase mod.name) : BaseIO Unit)
 
@@ -4815,20 +4827,28 @@ def Module.recBuildIRArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) :=
       return elabArts
     let depTrace := BuildTrace.nil s!"{mod.name} (leanir)"
       |>.mix (← importAllTrace elabArts) |>.mix presetup.irSigTrace
-    -- A module whose compile wrote a record gets its IR record (C2) from `leanir`; one built without it builds again
+    -- A module whose compile wrote a record gets its IR record (C2) from `leanir`, whose SHA-256 the job's trace records;
+    -- a trace or a tree without it builds again
     let records ← mod.qcontribFile.pathExists
-    if records && !(← mod.irContribShaFile.pathExists) then removeFileIfExists mod.irFile
-    let upToDate ← buildUnlessUpToDate? (oldTrace := presetup.srcMTime) mod.irFile depTrace mod.irTraceFile do
-      createParentDirs mod.irSetupFile
-      -- `leanir` imports at the `.exported` level whatever the options (`LeanIR`)
-      let irSetup ← mkModuleSetup mod presetup .leanir (atServer := false)
-      UsagePlan.writeSetupFile irSetup mod.irSetupFile
-      mod.clearIROutputArtifacts
-      let args := if records then
-          #[s!"--core-qcontrib={mod.qcontribFile}", s!"--ir-qcontrib={mod.irContribFile}"]
-        else #[]
-      compileLeanIR mod.irSetupFile mod.irFile mod.cFile (← getLeanPath) (← getLeanir) args
-      if records then IO.FS.writeFile mod.irContribShaFile (← sha256File mod.irContribFile).hex
+    if records && ((← mod.recordedIRContrib?).isNone || !(← mod.irContribFile.pathExists)) then
+      removeFileIfExists mod.irFile
+    let savedTrace ← readTraceFile mod.irTraceFile
+    let upToDate ← savedTrace.replayIfUpToDate mod.irFile depTrace presetup.srcMTime
+    unless upToDate do
+      discard <| buildAction depTrace mod.irTraceFile do
+        createParentDirs mod.irSetupFile
+        -- `leanir` imports at the `.exported` level whatever the options (`LeanIR`)
+        let irSetup ← mkModuleSetup mod presetup .leanir (atServer := false)
+        UsagePlan.writeSetupFile irSetup mod.irSetupFile
+        mod.clearIROutputArtifacts
+        let args := if records then
+            #[s!"--core-qcontrib={mod.qcontribFile}", s!"--ir-qcontrib={mod.irContribFile}"]
+          else #[]
+        compileLeanIR mod.irSetupFile mod.irFile mod.cFile (← getLeanPath) (← getLeanir) args
+        if records then
+          let descr := artifactWithExt (← computeFileHash mod.irContribFile) "ir.qcontrib"
+          return ({record? := some (descr, ← sha256File mod.irContribFile)} : IRRecordOutput)
+        return {}
     mod.noteIRContrib
     let arts ← mod.computeIRArtifacts elabArts upToDate
     let arts ← adjustMTime arts mod.irTraceFile
