@@ -74,20 +74,42 @@ compiled Test.B no-entry
 cp lakefile.toml.bak lakefile.toml
 test_run build Test.B
 # an importer's decision takes an import's records only as the job that made the import's outputs recorded them: A's
-# records from before A's rebuild, put back next to the new A.olean, still record the old `a`, so B, which uses `a`,
-# compiles instead of being kept against them
+# records from before A's rebuild, put back next to the new A.olean, still record the old `a`. A's own job finds at rest
+# that its `.qcontrib` is not the one its trace records, removes it and compiles A again, so B is decided against A's
+# new records, where `a` changed: B compiles, whatever the rule
 for r in qtrace qcontrib; do cp .lake/build/lib/lean/Test/A.$r old-A.$r; done
 printf 'def a := 7\ntheorem ta : a = 7 := rfl\ndef unrelated := 3\n' > Test/A.lean
 test_run build Test.A
 for r in qtrace qcontrib; do cp old-A.$r A.tmp; mv -f A.tmp .lake/build/lib/lean/Test/A.$r; done
 newdec
 lake_out build -v Test.B
+match_text "A.qcontrib' does not hold the bytes its trace records" produced.out
 match_text "Built Test.B" produced.out
+compiled Test.B
+# the same put-back where no job of A sees it: A's compile is held after Lake hashed its staged outputs and before it
+# publishes them (`LAKE_TEST_HOLD_PUBLISH`), the old record replaces the staged one, so A publishes it under the SHA-256
+# of the new one; B's decision catches the record that is not the one A's job recorded (`binding`, provider A)
+printf 'def a := 7\ntheorem ta : a = 7 := rfl\ndef unrelated := 13\n' > Test/A.lean
+hold=$(mktemp -d "$PWD/hold.XXXXXX")
+: > "$hold/Test.A.hold"
+newdec
+(LAKE_TEST_HOLD_PUBLISH="$hold" "$LAKE" build -v Test.B > produced.out 2>&1) &
+held=$!
+for _ in $(seq 600); do [ -e "$hold/Test.A.staged" ] && break; sleep 0.1; done
+test -e "$hold/Test.A.staged"
+stage=$(dirname "$(cat "$hold/Test.A.staged")")
+test -e "$stage/A.qcontrib"
+cp old-A.qcontrib "$stage/A.qcontrib.tmp"
+mv -f "$stage/A.qcontrib.tmp" "$stage/A.qcontrib"
+: > "$hold/Test.A.go"
+wait $held
+cat produced.out
 compiled Test.B binding
 test_exp "$(usage_decision "$DEC" Test.B provider)" = Test.A
 # an import with no contribution record: once A has its own records again (it compiles for an unrelated edit, and B
-# with it, whose compile above got no entry), B is kept across an unrelated edit to A; with A's `.qcontrib` removed, B
-# compiles (`binding`)
+# with it, whose compile above got no entry), B is kept across an unrelated edit to A; with A's `.qcontrib` removed,
+# A's own job finds the output missing and compiles A again, so B is decided against A's new record, which gives the
+# answers B's entry recorded: B is kept, and no decision reads a missing record
 printf 'def a := 7\ntheorem ta : a = 7 := rfl\ndef unrelated := 4\n' > Test/A.lean
 test_run build Test.B
 printf 'def a := 7\ntheorem ta : a = 7 := rfl\ndef unrelated := 5\n' > Test/A.lean
@@ -99,8 +121,9 @@ test_run build Test.A
 rm .lake/build/lib/lean/Test/A.qcontrib
 newdec
 lake_out build -v Test.B
-match_text "Built Test.B" produced.out
-compiled Test.B binding
+match_text "Built Test.A" produced.out
+test -s .lake/build/lib/lean/Test/A.qcontrib
+kept Test.B
 # an .olean rewritten behind Lake's back (e.g. by another toolchain, which keeps the old records) is not replayed:
 # B compiles, or is kept from the store, whose entry's outputs replace the rewritten bytes
 printf 'def a := 7\ntheorem ta : a = 7 := rfl\ndef unrelated := 7\n' > Test/A.lean
