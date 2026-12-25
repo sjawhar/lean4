@@ -82,7 +82,7 @@ def main : IO UInt32 := do
   let q : Question := {kind := .resolve, names := #[`Demo.helper]}
   let miss : SelfCheck := {
     module := `Demo.C, checked := 17
-    misses := #[(q, Answer.ofDigest Digest.absent, {digest := ⟨1, 2⟩, text := "N (def)", provider? := some `N})] }
+    misses := #[(q, Answer.ofDigest Digest.absent, {digest := ⟨1, 2⟩, textThunk := Thunk.pure "N (def)", provider? := some `N})] }
   match miss.record? spec with
   | none => check failures false "a self-check miss gives a record"
   | some s =>
