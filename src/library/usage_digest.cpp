@@ -1417,7 +1417,10 @@ enum attributed_kind : uint8_t {
     read_module_order, read_toolchain_info, read_modules_under_ir, read_found_public, read_found_private,
     read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules,
     // S3's kinds (25-27 are other slices'): a read by key of an indexed extension, a `modulesUnder` list
-    read_tree_keyed = 28, read_modules_under_list = 29
+    read_tree_keyed = 28, read_modules_under_list = 29,
+    // a module's IR array (`Lean.noteUsageModuleIR`) and an extension's state through its IR arrays
+    // (`Lean.noteUsageStateIR`), which the writer asks through the `ir` selector alone
+    read_module_ir = 30, read_state_ir = 31
 };
 
 void note_attributed(uint8_t kind, object * a, object * b) {
@@ -1592,9 +1595,13 @@ static read_pairs * g_scopes = new read_pairs();
 MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_decls_cmd);
 MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_modules_cmd);
 MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_scopes_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_modules_ir_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_states_ir_cmd);
 read_pairs & get_seen_decls() { return get_seen_decls_cmd().get(); }
 read_pairs & get_seen_modules() { return get_seen_modules_cmd().get(); }
 read_pairs & get_seen_scopes() { return get_seen_scopes_cmd().get(); }
+read_pairs & get_seen_modules_ir() { return get_seen_modules_ir_cmd().get(); }
+resolved_set & get_seen_states_ir() { return get_seen_states_ir_cmd().get(); }
 
 void note_all(resolved_set & all, b_obj_arg n) {
     lock_guard<mutex> lock(g_reads_mutex);
@@ -1824,6 +1831,21 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_decl(b_obj_arg ext, b_obj_arg n, 
 extern "C" LEAN_EXPORT obj_res lean_usage_note_module(b_obj_arg ext, b_obj_arg mod, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
         note_pair(read_module, get_seen_modules(), *g_modules, ext, mod);
+        compile_heap_keep(x);
+    }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_module_ir(b_obj_arg ext, b_obj_arg mod, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        note_pair(read_module_ir, get_seen_modules_ir(), *g_modules, ext, mod);
+        compile_heap_keep(x);
+    }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_state_ir(b_obj_arg ext, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        note_single(read_state_ir, get_seen_states_ir(), *g_states, ext);
+        compile_heap_keep(ext);
         compile_heap_keep(x);
     }
     return x;

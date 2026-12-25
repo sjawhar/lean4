@@ -16,8 +16,9 @@ read code makes of an import): those whose type or value mentions `SealedData` (
 natives (`@[extern]` or `@[implemented_by]`) whose type mentions a sealed type (`SealedData`, `ImportedConsts`,
 `ModuleData`, `EnvironmentHeader`), the private definitions that extract a field holding raw extension states from a
 structure that holds them (`Lean.ModuleUsage.holdsRawStates`: `Kernel.Environment`, `Environment`, `AsyncConst`,
-`ConstPromiseVal`; printed below), in any form, which a cast or `EnvExtension.getStateImpl` turns into any extension's
-imported entries (LINUX-2693, dispatch://LINUX-2693/comment/0cf3b95a-ac7b-4bb8-a778-02cc960ab1e3): a raw projection
+`ConstPromiseVal`, and `EnvironmentHeader` with its private module-list fields; printed below), in any form, which a
+cast or `EnvExtension.getStateImpl` turns into any extension's imported entries (LINUX-2693,
+dispatch://LINUX-2693/comment/0cf3b95a-ac7b-4bb8-a778-02cc960ab1e3): a raw projection
 (`Expr.proj`) of such a field, the fields' projection functions included, or the use of an eliminator, no-confusion
 principle or matcher of such a structure (`takesApart`). Those forms themselves are sealed by their form: Lean's usage
 record names each one a compile names (`Lean.ModuleUsage.takesApartConst`, `projectsRawState`). With the unrecorded
@@ -279,9 +280,19 @@ def allowed : List (Name × String) := [
   -- recording readers
   (`plantedClaimsRecord, "records noteModuleList (check 8's planted false claim: it records nothing)"),
   (`Lean.EnvironmentHeader.moduleData, "records noteUsageHeaders and noteFoundAll, Environment.lean:369-375"),
+  (`Lean.EnvironmentHeader.modules, "records noteModuleList, Environment.lean:299-302"),
+  (`Lean.EnvironmentHeader.moduleNames, "records noteModuleList, Environment.lean:305-308"),
+  (`Lean.EnvironmentHeader.moduleIdxs, "records noteModuleList, Environment.lean:311-314"),
+  (`Lean.EnvironmentHeader.importAllModules, "records noteImportAllModules, Environment.lean:321-324"),
+  (`Lean.EnvironmentHeader.importOf, "records noteModuleMember of the module it reads, Environment.lean:328-331"),
   (`Lean.EnvironmentHeader.importsOf, "records noteUsageHeaders for the one module it reads, Environment.lean:334-337"),
   (`Lean.EnvironmentHeader.constNamesOf, "records noteUsageHeaders for the one module it reads, \
     Environment.lean:342-345"),
+  (`Lean.EnvironmentHeader.anyRuntimeIRUnder, "records noteModulesUnderAnyRuntimeIR of its prefix, \
+    Environment.lean:336-340"),
+  (`Lean.Environment.getModuleIdx?, "records noteModuleMember of the module it looks up, Environment.lean:1722-1725"),
+  (`Lean.allIndirectModUseIdxs, "records getState of indirectModUseExt and hands its positions out as handles, which \
+    record a moduleIdx question when read (ModuleIdx.toNat), ExtraModUses.lean:63-66"),
   (`Lean.ModuleData.entries, "records noteModuleEntries, Environment.lean:219-220"),
   (`Lean.Environment.allImportedConsts, "records noteFoundAll, Environment.lean:477-479"),
   (`Lean.Environment.const2ModIdx, "records noteAllResolved, Environment.lean:1286-1290"),
@@ -352,8 +363,6 @@ def allowed : List (Name × String) := [
   (`Lean.ImportedConsts.modifyAt, "replaces a subview, returning a view, ConstTrie.lean:748"),
   (`Lean.ImportedConsts.forceExpanded, "forces lazy nodes, returning a view, ConstTrie.lean:767"),
   -- eliminators: they hand on the field's `SealedData` value, still sealed (`SealedData.get` stays private)
-  (`Lean.EnvironmentHeader.casesOn, "eliminator of EnvironmentHeader (Environment.lean:237): moduleDataSealed stays sealed"),
-  (`Lean.EnvironmentHeader.recOn, "eliminator of EnvironmentHeader (Environment.lean:237): moduleDataSealed stays sealed"),
   (`Lean.ImportedConsts.casesOn, "eliminator of ImportedConsts (ConstTrie.lean:354): root stays sealed"),
   (`Lean.ImportedConsts.recOn, "eliminator of ImportedConsts (ConstTrie.lean:354): root stays sealed"),
   -- recording readers (public callers of the raw accessors)
@@ -364,7 +373,7 @@ def allowed : List (Name × String) := [
   (`Lean.PersistentEnvExtension.exportedEntriesForOutput, "records recordStateRead, Environment.lean:3048-3051"),
   (`Lean.PersistentEnvExtension.getModuleEntries, "records noteUsageModule while usage reads are on, \
     Environment.lean:2643-2648"),
-  (`Lean.PersistentEnvExtension.getModuleIREntries, "records noteUsageModule while usage reads are on, \
+  (`Lean.PersistentEnvExtension.getModuleIREntries, "records noteUsageModuleIR while usage reads are on, \
     Environment.lean:2653-2658"),
   (`Lean.PersistentEnvExtension.findModuleEntries, "records noteUsageDecl or noteUsageModule while usage reads are \
     on, Environment.lean:2671-2689"),
@@ -701,6 +710,24 @@ def unrecordedSeeds : List (Name × Name × String) := [
     "an imported module's IR entries, Environment.lean:2624-2628"),
   (`Lean.Environment, `Lean.Environment.getImportedKernelDuplicatesRaw,
     "the imported kernel constants several modules declare, Environment.lean:2415-2418"),
+  (`Lean.Environment, `Lean.EnvironmentHeader.modulesRaw,
+    "the closure's modules with their effective imports, with no noteModuleList (a private field: `modules` and \
+    `importOf` record), Environment.lean:261"),
+  (`Lean.Environment, `Lean.EnvironmentHeader.moduleNamesRaw,
+    "the closure's module names, with no noteModuleList (a private field: `moduleNames` records), Environment.lean:263"),
+  (`Lean.Environment, `Lean.EnvironmentHeader.moduleName2Idx,
+    "each closure module's position, with no noteModuleMember (a private field: `getModuleIdx?` records), \
+    Environment.lean:265"),
+  (`Lean.Environment, `Lean.EnvironmentHeader.importAllModulesRaw,
+    "the closure's `import all` modules, with no noteImportAllModules (a private field: `importAllModules` \
+    records), Environment.lean:275"),
+  (`Lean.Environment, `Lean.EnvironmentHeader.moduleIdxAt!,
+    "the handle at a position of the closure, with no record, Environment.lean:284"),
+  (`Lean.Environment, `Lean.EnvironmentHeader.moduleIdxsRaw,
+    "the handles of the closure's modules, with no noteModuleList: a compile can run it by evalConst of its private \
+    name, Environment.lean:288"),
+  (`Lean.Environment, `Lean.EnvironmentHeader.moduleIdxRaw?,
+    "the handle of a module if the closure has it, with no noteModuleMember, Environment.lean:292"),
   (`Lean.Environment, `Lean.PersistentEnvExtension.exportedEntriesRaw,
     "a persistent extension's exported entries with no record, Environment.lean:3031-3036"),
   (`Lean.ScopedEnvExtension, `Lean.ScopedEnvExtension.getStateRaw,
@@ -1066,8 +1093,9 @@ def refusalChecks : List Name := [`Lean.EnvExtension.refused, `Lean.PersistentEn
 
 /-- What a function that takes a descriptor may do only once it refused a copy of it (check 7): record a read, read or
 write the state through a raw primitive, or run one of the descriptor's functions. -/
-def guardedOps : List Name := [`Lean.noteUsageState, `Lean.noteUsageStateNative, `Lean.noteUsageDecl,
-  `Lean.noteUsageDeclNative, `Lean.noteUsageModule, `Lean.noteUsageModuleNative, `Lean.noteUsageScope,
+def guardedOps : List Name := [`Lean.noteUsageState, `Lean.noteUsageStateNative, `Lean.noteUsageStateIR,
+  `Lean.noteUsageStateIRNative, `Lean.noteUsageDecl, `Lean.noteUsageDeclNative, `Lean.noteUsageModule,
+  `Lean.noteUsageModuleNative, `Lean.noteUsageModuleIR, `Lean.noteUsageModuleIRNative, `Lean.noteUsageScope,
   `Lean.noteUsageScopeNative, `Lean.PersistentEnvExtension.recordStateRead, `Lean.EnvExtension.getStateRaw,
   `Lean.EnvExtension.getStateRawUnsafe, `Lean.EnvExtension.modifyStateRaw, `Lean.EnvExtension.getStateImpl,
   `Lean.PersistentEnvExtension.getStateRaw, `Lean.PersistentEnvExtension.modifyStateRaw,
@@ -1589,6 +1617,13 @@ run_cmd do
   let seeds := dedup (o.get "SEED")
   IO.println s!"unrecorded seeds found: \
     {(unrecordedSeeds.filter fun (m, u, _) => !seeds.contains s!"{m} {u}").map (fun (m, u, _) => s!"{m} {u}") |>.isEmpty}"
+  -- every private field of the header (the closure's modules, their names and positions, its `import all` subset and
+  -- the sealed module data) is shipped as a reader: code that names one, by `open private` or `evalConst`, reads the
+  -- closure with no record
+  let hdrFields := (getStructureFieldsFlattened env ``Lean.EnvironmentHeader (includeSubobjectFields := false))
+    |>.filterMap fun f => (getProjFnForField? env ``Lean.EnvironmentHeader f).filter isPrivateName
+  IO.println s!"private fields of EnvironmentHeader: {hdrFields.size}; missing from Lean.sealedDataReaders: \
+    {(hdrFields.filter fun p => !shipped.contains s!"Lean.Environment {(privateToUserName? p).getD p}").toList}"
   IO.println s!"planted transitive helper plantedRawNat in S: \
     {s.toList.any (fun n => privateToUserName? n == some `plantedRawNat)}"
   -- check 5: private state of the sealed modules is a reader or explained

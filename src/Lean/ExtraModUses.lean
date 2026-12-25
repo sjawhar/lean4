@@ -60,6 +60,7 @@ effect. -/
 
 /-- For each declaration, the imported modules that gave it a non-local attribute (`recordIndirectModUse`), for
 `lake shake`. Read through the recording `getState`. -/
+@[noinline]
 public def allIndirectModUseIdxs (env : Environment) : Std.HashMap Name (Array ModuleIdx) :=
   (indirectModUseExt.getState env).positions.fold (init := {}) fun m n is =>
     m.insert n (is.map env.header.moduleIdxAt!)

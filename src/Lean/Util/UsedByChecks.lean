@@ -270,6 +270,15 @@ def noteUsageModuleNative {α : Type u} (ext mod : @& Name) (x : α) : α := x
 def noteUsageModule {α : Type u} (ext mod : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageModuleNative ext mod x
 
+@[never_extract, extern "lean_usage_note_module_ir"]
+def noteUsageModuleIRNative {α : Type u} (ext mod : @& Name) (x : α) : α := x
+
+/-- `noteUsageModule` for a read of the module's IR array (`getModuleIREntries`): a read kind of its own, so that the
+trace asks it through the `ir` selector, and a read of the module's loaded array only through `loaded`. -/
+@[inline, never_extract]
+def noteUsageModuleIR {α : Type u} (ext mod : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageModuleIRNative ext mod x
+
 @[never_extract, extern "lean_usage_note_headers"]
 def noteUsageHeadersNative {α : Type u} (modules : @& Array Name) (x : α) : α := x
 
@@ -287,6 +296,16 @@ def noteUsageStateNative {α : Type u} (extIdx : @& Nat) (ext : @& Name) (kind :
 @[inline, never_extract]
 def noteUsageState {α : Type u} (extIdx : @& Nat) (ext : @& Name) (kind : UInt8) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageStateNative extIdx ext kind x
+
+@[never_extract, extern "lean_usage_note_state_ir"]
+def noteUsageStateIRNative {α : Type u} (ext : @& Name) (x : α) : α := x
+
+/-- Records a read of an extension's imported state through every module's IR array, as the import's run of the
+initializers does beside its read of the loaded arrays (`noteUsageState`): the trace asks it through the `ir` selector
+alone. -/
+@[inline, never_extract]
+def noteUsageStateIR {α : Type u} (ext : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageStateIRNative ext x
 
 @[never_extract, extern "lean_usage_registered_descriptor"]
 def usageRegisteredDescriptorNative {α : Type u} (extIdx : @& Nat) (kind : UInt8) (d : @& α) : Bool := true
@@ -645,7 +664,8 @@ that command. `kind` names the recorder (`src/library/usage_digest.cpp`, `attrib
 19 `noteFoundIn` through the private base's view and `noteFoundPrivate`, 20 `noteFoundProvider`, 21 `noteResolvedIn`
 (and the lookup of 18) through the public base's view, 22 `noteResolvedIn` (and the lookup of 19) through the private
 base's view, 23 `noteImportAllModules`, 28 `noteTreeKeyed` (the indexed extension), 29 `noteModulesUnderList` (the
-prefix). An absent key is `Name.anonymous`. -/
+prefix), 30 `noteUsageModuleIR` (extension, module), 31 `noteUsageStateIR` (extension). An absent key is
+`Name.anonymous`. -/
 structure AttributedRead where
   cmd : UInt64
   kind : UInt8

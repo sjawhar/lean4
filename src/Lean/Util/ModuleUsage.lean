@@ -382,7 +382,8 @@ def providesDigestOf (provides : Array Name × Array Name) (indirect : Array Nam
 
 /-- The current module's `ownProvides`, and a `module` file's `exportedProvides`, once `setLocalDigests` stored them,
 each exported as the two arrays: the exported provides at the exported and server levels, the private ones at the
-private level, as `ext`. -/
+private level, followed there by the exported ones again for an importer that loads that part (as `extE`): its public
+scope reads the module's exported view. -/
 private builtin_initialize providesExt :
     PersistentEnvExtension (Array Name) (Array Name)
       (Option ((Array Name × Array Name) × Option (Array Name × Array Name))) ←
@@ -393,7 +394,7 @@ private builtin_initialize providesExt :
     exportEntriesFnEx := fun _ s =>
       let arrays (p : Array Name × Array Name) := #[p.1, p.2]
       let e := (s.bind (·.2)).elim #[] arrays
-      { exported := e, server := e, «private» := s.elim #[] (arrays ·.1) }
+      { exported := e, server := e, «private» := s.elim #[] fun (p, e?) => arrays p ++ e?.elim #[] arrays }
     asyncMode := .mainOnly
   }
 
@@ -407,6 +408,13 @@ them unrecorded, for the usage writer. -/
 private def importedOwnProvides (env : Environment) (i : ModuleIdx) : Array Name × Array Name :=
   let es := providesExt.getModuleEntriesRaw env i
   (es[0]?.getD #[], es[1]?.getD #[])
+
+/-- Imported module `i`'s `exportedProvides`, which its private part carries after its `ownProvides`: `none` when the
+part it was loaded from carries none (a non-module file, or a part loaded at the exported level). Private, as
+`importedOwnProvides`. -/
+private def importedExportedProvides? (env : Environment) (i : ModuleIdx) : Option (Array Name × Array Name) :=
+  let es := providesExt.getModuleEntriesRaw env i
+  if h : 3 < es.size then some (es[2], es[3]) else none
 
 /-- The current module's own constants, from the kernel environment, each with its `refs`. -/
 def ownConsts (env : Environment) : Array (Name × ConstantInfo × Array Name) :=
@@ -789,6 +797,16 @@ private def collectExports (env : Environment) : IO (Array ExtExport) := do
     out := out.push { ext, entries := ext.exportedEntriesForOutput env }
   return out
 
+private unsafe def originalKindOfUnsafe (e : EnvExtensionEntry) : ConstantKind :=
+  (unsafeCast e : Name × ConstantKind).2
+
+/-- The kind an entry of the original-constant-kind table (`privateConstKindsExt`, which maps a declaration to the
+kind it was declared as) records. -/
+@[implemented_by originalKindOfUnsafe]
+private opaque originalKindOf (e : EnvExtensionEntry) : ConstantKind
+
+private def originalKindsExtName : Name := mkPrivateNameCore `Lean.OriginalConstKind `Lean.privateConstKindsExt
+
 /-- The read digests of the current module's exports at `level`, exactly as importers that load that level read them
 (`exports`); `nodes` are its digest nodes at that level (`ownNodes`, `exportedNodes`), `consts` its kernel constants
 at that level (a theorem gives an exact row) and `header` its ordered header at that level. Hashing forces
@@ -816,9 +834,17 @@ private def ownReadDigestsAt (env : Environment) (exports : Array ExtExport) (le
     let entries := x.entries.get level
     if let some key := ownKey? then
       let (indices, groups) := keyedGroups entries key
+      -- An original-kind entry that records the kind its constant has at this level is no part of what a reader of
+      -- the name sees there: `getOriginalConstKind?` gives that kind without it, and the constant's digest covers it.
+      let levelKinds : Std.HashMap Name ConstantKind := if ext.name == originalKindsExtName then
+          consts.foldl (fun m (n, ci) => m.insert n (.ofConstantInfo ci)) {}
+        else {}
       for (n, i) in indices do
+        let group := groups[i]!
+        if ext.name == originalKindsExtName && group.all fun e => levelKinds[n]? == some (originalKindOf e) then
+          continue
         ownEntries := ownEntries.alter (ownerOf nodes.contains n) fun es? =>
-          some ((es?.getD #[]).push (ext.name, n, keyedEntriesValue groups[i]!))
+          some ((es?.getD #[]).push (ext.name, n, keyedEntriesValue group))
     unless policy.moduleEntries do continue
     unless entries.isEmpty do
       modRows := modRows.push (ext.name, values.size)
@@ -1150,13 +1176,21 @@ private def rawStateField (env : Environment) (numParams : Nat) (field? : Option
       rawStateField env numParams field? b (k + 1)
   | _, _ => false
 
+/-- The private fields of `EnvironmentHeader` that hold the closure: its modules, their names and positions and its
+`import all` subset. Read raw, they give the closure with no record (their readers `EnvironmentHeader.modules` and the
+others record), so they are sealed as raw extension states are, in every form. -/
+def sealedHeaderFields : List Name := [`modulesRaw, `moduleNamesRaw, `moduleName2Idx, `importAllModulesRaw]
+
 /-- Whether the inductive `s` holds raw extension states: a field of its single constructor does (`holdsStates`; with
 `field? := some i`, field `i` does). The toolchain's are `Kernel.Environment`, `Environment`, `AsyncConst` and
-`Environment.ConstPromiseVal` (the census prints them). -/
+`Environment.ConstPromiseVal` (the census prints them), and `EnvironmentHeader`, whose raw fields are
+`sealedHeaderFields`. -/
 def holdsRawStates (env : Environment) (s : Name) (field? : Option Nat := none) : Bool := Id.run do
   let some (.inductInfo i) := env.find? s | return false
   let [c] := i.ctors | return false
   let some ci := env.find? c | return false
+  if s == ``EnvironmentHeader then
+    return field?.all fun k => (getStructureFields env s)[k]?.any sealedHeaderFields.contains
   return rawStateField env i.numParams field? ci.type 0
 
 /-- The suffixes of the eliminators and no-confusion principles a structure's declaration generates. -/
