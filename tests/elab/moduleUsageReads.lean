@@ -318,8 +318,11 @@ def noCoarse (r : Rec) : IO Unit := do
   let eoiStates := [`Lean.Elab.Command.commandElabAttribute, `Lean.Elab.macroAttribute,
     `Lean.Elab.deprecatedSyntaxExt, `Lean.Linter.linterSetsExt, `Lean.Linter.MissingDocs.missingDocsExt,
     `Lean.regularInitAttr]
+  -- This process also loaded Lake's shared library (`moduleUsageReads.lean.init.sh`), whose extensions the compiles,
+  -- plain `lean` processes, never register: they are left out.
   let importStates := (← persistentEnvExtensionsRef.get).filterMap fun e =>
-    if e.usagePolicy.pureImport != some true && e.usagePolicy.moduleEntries then some e.name else none
+    if e.usagePolicy.pureImport != some true && e.usagePolicy.moduleEntries && !(`Lake).isPrefixOf e.name then
+      some e.name else none
   require (!importStates.isEmpty) "no extension is recorded at import"
   for (q, _) in trivial.trace.questions do
     if q.kind == .whole then
