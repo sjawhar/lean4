@@ -421,6 +421,12 @@ def runFrontend
   if recording && heapFailure != 0 then
     IO.eprintln s!"lean: {if heapUsable then "usage recording in the compile's arenas (test fallback)" else "usage recording off for this compile"}: recorder heap not reserved: {heapFailure}"
   if recording && heapUsable then
+    -- Usage recording is process-wide and never switched off (the read sets, and the interpreter's native-symbol cache,
+    -- which records each declaration once per process): a second recorded compile in this process would miss the
+    -- reads the first one already recorded, so it is refused.
+    if ← usageRecordingEnabled then
+      throw <| IO.userError s!"lean: {mainModuleName}: a second recorded compile in one process: usage recording \
+        records one compile per process"
     enableUsageRecording
     ModuleUsage.prepareReadRecording
   let inputCtx := Parser.mkInputContext input fileName
