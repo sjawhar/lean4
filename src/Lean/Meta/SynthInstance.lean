@@ -309,7 +309,7 @@ def _root_.Lean.Meta.getGlobalInstancesByKey (type : Expr) : MetaM (Array Instan
     -- usage precision: exact
     -- usage selector: loaded
     let env := if let some c := keyClass? then noteUsageInstance c env else env
-    let tree := if readRecordOffTest 4 then 0 else usageTreeId (usageTreeTag instanceExtension.ext.name) 0
+    let tree : UInt64 := 0
     let index := (instanceExtension.getStateRaw (genRecorded := true) env).discrTree
     return noteInstancesReturned tree 0 (← index.getUnifyIn type tree)
 
