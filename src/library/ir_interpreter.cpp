@@ -1010,7 +1010,6 @@ private:
     }
 
     value call(name const & fn, array_ref<arg> const & args) {
-        note_code(fn);
         size_t old_size = m_arg_stack.size();
         value r;
         const symbol_cache_entry& e = lookup_symbol(fn);
