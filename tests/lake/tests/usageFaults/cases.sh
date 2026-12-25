@@ -17,7 +17,7 @@
 s5a_keep_cases="jr_simp_other"
 s5e_keep_cases="ic_export_twin"
 s5g_keep_cases="lk_derived_twin"
-s5i_keep_cases="ic_macro_twin"
+s5i_keep_cases="ic_macro_twin cl_parser"
 
 uf_w() {
   local f=$1
@@ -906,8 +906,9 @@ hk_to_module_module_check() { uf_expect T.N compile no-entry; }
 # A parser's closed terms (S5Lead's `xd_unused`, found by S5k's probe, pair by S1AttrJoin; LINUX-2693): A defines a
 # term parser `aUsedP` whose descriptor holds the token `tokStr ()` gives. Importing A builds its parsers, which runs
 # `aUsedP`'s compiled code and its closed terms in the interpreter, so B and C ask about them. An edit of `aOther`, which
-# nothing uses or references, must keep B and C: the closed-term decls the compiler saves for later declarations must
-# not depend on how many unique names the earlier commands used.
+# nothing uses or references, leaves every record row of the later declarations byte-identical: the closed-term decls the
+# compiler saves for them must not depend on how many unique names the earlier commands used. C, which runs none of A's
+# code, keeps; B, which runs A's parser code, asks S1's coarse `extra T.A` question and compiles on it (s5i-keep).
 cl_a() {
   uf_w T/A.lean 'namespace T' '@[noinline] def aRef (n : Nat) : Nat := n + 1' 'def aUsed (n : Nat) : Nat := aRef n' \
     "def aOther : Nat := ${1:-1}" 'def tokStr (_ : Unit) : String := "aused!"' \
@@ -934,7 +935,7 @@ cl_parser_check() {
   if [ -z "$before" ]; then uf_fail "UNKNOWN: no row of tokStr or aUsedP in A's record at state 0"
   elif [ "$before" = "$after" ]; then echo "EXPECT ok: A's rows of tokStr and aUsedP are the same in both states"
   else uf_fail "EXPECT A's rows of tokStr and aUsedP are the same in both states: $(diff <(echo "$before") <(echo "$after"))"; fi
-  uf_expect T.B keep; uf_expect T.C keep
+  uf_expect T.B compile question '^extra T\.A$'; uf_expect T.C keep
 }
 # Twin: the parser's precedence changes, which its compiled descriptor holds, so B compiles on a question about it.
 cl_parser_twin_s0() { cl_files; }
