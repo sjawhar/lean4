@@ -264,12 +264,12 @@ def rows : Array Row := #[
     after := #[plainRec `Fix.M1 (consts := #[pc `Fix.f._redArg 7 (kinds := 2), pc `Fix.y 3]),
       plainRec `Fix.M2 (consts := #[pc `Fix.f._redArg 8 (kinds := 2)])]
     asked := every ++ #[constQ `Fix.f._redArg .privateConst .exact, resolveQ `Fix.f._redArg], expect := "keep" },
-  { name := "compile_seal_breach", root := `Fix.N, imports := #[pubI `Fix.K, pubI M]
+  { name := "keep_import_all_sealed_names_nothing", root := `Fix.N, imports := #[pubI `Fix.K, pubI M]
     before := #[leanEnv, modRec `Fix.K #[allI `Lean.Environment] (pub `Fix.k 80),
       plainRec M (consts := #[pc `Fix.x 1, pc `Fix.y 2])]
     after := #[leanEnv, modRec `Fix.K #[allI `Lean.Environment] (pub `Fix.k 80),
       plainRec M (consts := #[pc `Fix.x 1, pc `Fix.y 3])]
-    asked := every ++ #[constQ `Fix.x, constQ `Fix.k], expect := "seal-breach" },
+    asked := every ++ #[constQ `Fix.x, constQ `Fix.k], expect := "keep" },
   { name := "keep_import_all_unsealed", root := `Fix.N, imports := #[pubI `Fix.K, pubI M]
     before := #[modRec `Lean.Data.Json, modRec `Fix.K #[allI `Lean.Data.Json] (pub `Fix.k 80),
       plainRec M (consts := #[pc `Fix.x 1, pc `Fix.y 2])]
@@ -324,7 +324,7 @@ def rows : Array Row := #[
       modRec M (consts := pub `Fix.x 140 |>.push (prv (priv M `Fix.pt) 141))]
     after := #[modRec `Lean, leanEnv, modRec `Fix.W #[pubI `Lean, allI `Lean.Environment] (pub `Fix.w 142),
       modRec M (consts := pub `Fix.x 140 |>.push (prv (priv M `Fix.pt) 143))]
-    asked := every ++ #[constQ `Fix.x, constQ `Fix.w], expect := "seal-breach" },
+    asked := every ++ #[constQ `Fix.x, constQ `Fix.w], expect := "keep" },
   { name := "modfile_import_all_unsealed", root := `Fix.N, rootIsModule := true
     imports := #[allI `Init.Data.String.Defs, allI M]
     before := #[modRec `Init.Data.String.Defs, modRec M (consts := pub `Fix.x 140 |>.push (prv (priv M `Fix.pt) 141))]
@@ -385,7 +385,7 @@ def rows : Array Row := #[
     after := #[modRec `Lean, leanEnv, modRec `Fix.W #[pubI `Lean, allI `Lean.Environment] (pub `Fix.w 199),
       modRec `Fix.N #[allI `Fix.W] (pub `Fix.n 200), modRec `Fix.K (consts := pub `Fix.k 201 ++ pub `Fix.k2 202),
       modRec `Fix.P #[pubI `Fix.N, pubI `Fix.K] (pub `Fix.p 203)]
-    asked := every ++ bothQ `Fix.p, expect := "seal-breach" }]
+    asked := every ++ bothQ `Fix.p, expect := "keep" }]
 
 def main : IO UInt32 := do
   let mut failed := 0

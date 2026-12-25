@@ -1394,8 +1394,13 @@ ib_edit_twin_check() { uf_keep_bc; }
 # The seal. `seal_read`: B imports `K`, whose own compile ran the reader `ModuleData.entriesRaw` past the seal, by a name
 # built at run time: after J joins, B compiles with `sealed-closure`. Twin: `K` reads through the recording reader.
 # `seal_breach`: B imports the `module` file `IA`, which `import all`s the sealed internal `Lean.Environment` and reads
-# nothing past the seal (a read past it is `seal_read`'s `sealed-closure`, which the decision checks first):
-# `seal-breach`. Twin: `IB` imports it without `all`.
+# nothing past the seal: an `import all` alone refuses nothing, so B keeps. Twin: `IB` imports it without `all`.
+# `seal_breach_named`: IA names the sealed reader `ModuleData.entriesRaw` through that `import all`: B compiles with
+# `sealed-closure`, IA's record naming it. `seal_simp`: IS opens `Lean.Meta.Tactic.Simp.SimpTheorems` with
+# `import all` for its private `preprocess`, as Batteries' simp linter does: B keeps; `seal_simp_mint` names the
+# sealed `mintMark` instead: `sealed-closure`. The clock: K runs `IO.monoNanosNowUnobserved` (`clock_only`): in this
+# compile, which is not strict, B keeps; K runs `IO.withoutBoundaryObservation` (`clock_unsafe`), or the clock beside a
+# sealed reader (`clock_mixed`): `sealed-closure`.
 seal_k() {
   printf 'import Lean\nopen Lean Elab Command Meta\n%s\n' "$1" > T/K.lean
 }
@@ -1419,7 +1424,7 @@ seal_breach_s0() {
   jr_b $'import T.IA\ndef b0 : Nat := x0'; jr_c
 }
 seal_breach_s1() { jr_join 'def jPlain : Nat := 1'; }
-seal_breach_check() { uf_expect T.B compile seal-breach; uf_expect_field T.B provider T.IA; }
+seal_breach_check() { uf_keep_bc; }
 seal_breach_twin_s0() {
   jr_package; jr_a; jr_x ''
   uf_w T/IB.lean 'module' 'public import Lean' 'import Lean.Environment' 'public def ib : Nat := 1'
@@ -1427,6 +1432,43 @@ seal_breach_twin_s0() {
 }
 seal_breach_twin_s1() { seal_breach_s1; }
 seal_breach_twin_check() { uf_keep_bc; }
+seal_breach_named_s0() {
+  jr_package; jr_a; jr_x ''
+  uf_w T/IA.lean 'module' 'public import Lean' 'import all Lean.Environment' 'open Lean' \
+    'public def ia (md : ModuleData) : Nat := md.entriesRaw.size'
+  jr_b $'import T.IA\ndef b0 : Nat := x0'; jr_c
+}
+seal_breach_named_s1() { seal_breach_s1; }
+seal_breach_named_check() { uf_expect T.B compile sealed-closure; uf_expect_field T.B provider T.IA; }
+seal_is() { uf_w T/IS.lean 'module' 'public import Lean' 'import all Lean.Meta.Tactic.Simp.SimpTheorems' 'open Lean Meta' "$1"; }
+seal_simp_s0() {
+  jr_package; jr_a; jr_x ''
+  seal_is 'public def isPre (e ty : Expr) : MetaM Nat := return (← preprocess e ty (inv := false) (isGlobal := true)).length'
+  jr_b $'import T.IS\ndef b0 : Nat := x0'; jr_c
+}
+seal_simp_s1() { seal_breach_s1; }
+seal_simp_check() { uf_keep_bc; }
+seal_simp_mint_s0() { jr_package; jr_a; jr_x ''; seal_is 'def mm := @mintMark'; jr_b $'import T.IS\ndef b0 : Nat := x0'; jr_c; }
+seal_simp_mint_s1() { seal_breach_s1; }
+seal_simp_mint_check() { uf_expect T.B compile sealed-closure; uf_expect_field T.B provider T.IS; }
+clock_k='run_cmd do
+  let t ← IO.monoNanosNowUnobserved
+  logInfo m!"{decide (t + 1 > 0)}"'
+clock_only_s0() { jr_package; jr_a; jr_x ''; seal_k "$clock_k"; jr_b $'import T.K\ndef b0 : Nat := x0'; jr_c; }
+clock_only_s1() { seal_breach_s1; }
+clock_only_check() { uf_keep_bc; }
+clock_unsafe_s0() {
+  jr_package; jr_a; jr_x ''
+  seal_k $'run_cmd do\n  let t ← (IO.withoutBoundaryObservation (pure 1 : IO Nat) : IO Nat)\n  logInfo m!"{t}"'
+  jr_b $'import T.K\ndef b0 : Nat := x0'; jr_c
+}
+clock_unsafe_s1() { seal_breach_s1; }
+clock_unsafe_check() { uf_expect T.B compile sealed-closure; uf_expect_field T.B provider T.K; }
+clock_mixed_s0() {
+  jr_package; jr_a; jr_x ''; seal_k "$clock_k"$'\n'"$seal_read_k"; jr_b $'import T.K\ndef b0 : Nat := x0'; jr_c
+}
+clock_mixed_s1() { seal_breach_s1; }
+clock_mixed_check() { uf_expect T.B compile sealed-closure; uf_expect_field T.B provider T.K; }
 
 # A private helper of the header's module list run by name (`evalConst` of `EnvironmentHeader.moduleIdxsRaw`, which
 # records nothing): `seal_evalraw`'s B prints the closure's size, so after an unrelated module joins, a clean B prints
@@ -1930,7 +1972,8 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   fk_impure fk_impure_twin fk_replay fk_replay_twin fk_ns_vis fk_ns_vis_twin
   dp_deleted dp_deleted_twin sh_swap sh_swap_twin uj_empty uj_csimp
   ib_contrib ib_none ib_edit ib_edit_twin
-  seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
+  seal_read seal_read_twin seal_breach seal_breach_twin seal_breach_named seal_simp seal_simp_mint clock_only
+  clock_unsafe clock_mixed st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
   ia_attr_join ia_attr_join_twin ek_map_nondecl ek_map_nondecl_twin io_unrelated io_unrelated_twin seal_evalraw
   seal_evalraw_twin seal_casesraw seal_regions hk_to_plain hk_to_plain_twin hk_to_module_plain hk_to_module_module

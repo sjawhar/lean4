@@ -239,7 +239,7 @@ def main : IO UInt32 := do
     let w ← mkWorld dir (fun c => {c with provenance := .reconstructed, complete := false})
     discard <| w.addEntry w.trace
     return w
-  expectRule failures "`import all` of a sealed internal" "seal-breach" fun dir => do
+  expectRule failures "`import all` of a sealed internal, its record naming nothing sealed" "keep" fun dir => do
     let w ← mkWorld dir (fun c => {c with sealedInternals := true}) (imports := #[{module := `A, importAll := true}])
     discard <| w.addEntry w.trace
     return w

@@ -755,7 +755,7 @@ md_t45b_kind_to_module_s0() {
 md_t45b_kind_to_module_s1() { printf 'module\nprelude\n' > T/M.lean; }
 md_t45b_kind_to_module_c_check() { md_decision N; md_built N; }
 
-## T46, T47: `import all` and the seal (rule `seal-breach`)
+## T46, T47: `import all` and the seal (an `import all` alone refuses nothing)
 
 # T46: N `import all`s `Init.Data.String.Defs` (a toolchain module, as Batteries does for proofs), which holds no sealed
 # data, and T.M, whose unread theorem changes: N is kept, as in T7's control.
@@ -766,23 +766,23 @@ md_t46_string_defs_s0() {
 }
 md_t46_string_defs_s1() { md_t46_m 'Eq.refl 1'; }
 md_t46_string_defs_c_check() { md_decision N; md_kept N; }
-# T47: N `import all`s T.W, which `import all`s Lean.Environment; N's own header does not name a sealed module, but the
-# `import all` chain gives N W's and Lean.Environment's private names. The same unread edit to T.M compiles N, with the
-# seal's rule. T47b: N imports such a W only publicly (part 2 of the seal: a module of N's closure `import all`s a
-# module with sealed internals): N compiles with it too.
+# T47: N `import all`s T.W, which `import all`s Lean.Environment; N's own header does not name a sealed module, and the
+# `import all` chain gives N W's and Lean.Environment's private names, of which N and W name none: the same unread edit
+# to T.M keeps N (each record names what it read past the seal, and theirs name nothing). T47b: N imports such a W only
+# publicly: N is kept too.
 md_t47_w() { printf 'module\npublic import Lean\nimport all Lean.Environment\npublic def w : Nat := 0\n' > T/W.lean; }
 md_t47_chain_s0() {
   md_package T.N; md_t46_m rfl; md_t47_w
   printf 'module\nimport all T.W\nimport all T.M\npublic def nx : Nat := x + w\n' > T/N.lean
 }
 md_t47_chain_s1() { md_t46_m 'Eq.refl 1'; }
-md_t47_chain_c_check() { md_decision N; md_built N && usage_compiled "$(md_dec 1)" T.N seal-breach; }
+md_t47_chain_c_check() { md_decision N; md_kept N; }
 md_t47b_public_s0() {
   md_package T.N; md_t46_m rfl; md_t47_w
   printf 'module\npublic import T.W\nimport all T.M\npublic def nx : Nat := x + w\n' > T/N.lean
 }
 md_t47b_public_s1() { md_t46_m 'Eq.refl 1'; }
-md_t47b_public_c_check() { md_decision N; md_built N && usage_compiled "$(md_dec 1)" T.N seal-breach; }
+md_t47b_public_c_check() { md_decision N; md_kept N; }
 
 ## T48, T48b: a private name of an `import all` module that resolution finds or misses (`Environment.moduleDeclares`)
 
