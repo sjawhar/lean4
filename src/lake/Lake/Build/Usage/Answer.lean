@@ -100,12 +100,33 @@ initializers run. -/
 def initsKey (loaded irView : View) (initRuntime : Bool) : String :=
   s!"inits:{loaded.tag}:{irView.tag}:{initRuntime}"
 
-/-- The index's name for the item `cm` gives to `q`, or `none` when `cm` gives `q` nothing. -/
-def ClosureModule.keyFor (cm : ClosureModule) (inServer : Bool) (q : Question) : Option String :=
-  if q.kind == .inits && q.selector == .ir then
-    some (initsKey cm.loadedView cm.irView (cm.initRuntime inServer))
-  else
-    (cm.viewFor q.selector).map (itemsKey · cm.isExported)
+/-- One closure module's names in the index, made once per closure (`ModuleKeys.of`), where an answer's holders and
+the closure's indexing made them for every question and every contributor: its record's SHA-256 as hex, the items key
+of each view for its import (`itemsKey`), and its `inits` item's key (`initsKey`). -/
+public structure ModuleKeys where
+  hex : String
+  plain : String
+  exported : String
+  priv : String
+  ir : String
+  inits : String
+  deriving Inhabited
+
+def ModuleKeys.of (cm : ClosureModule) (inServer : Bool) : ModuleKeys where
+  hex := cm.loaded.sha256.hex
+  plain := itemsKey .plain cm.isExported
+  exported := itemsKey .exported cm.isExported
+  priv := itemsKey .private cm.isExported
+  ir := itemsKey .ir cm.isExported
+  inits := initsKey cm.loadedView cm.irView (cm.initRuntime inServer)
+
+/-- The items key of view `v` (`itemsKey v` for the module's import). -/
+def ModuleKeys.view (k : ModuleKeys) : View → String
+  | .plain => k.plain | .exported => k.exported | .private => k.priv | .ir => k.ir
+
+/-- The index's name for the item the module of `k`, `cm`, gives to `q`, or `none` when it gives `q` nothing. -/
+def ModuleKeys.keyFor (k : ModuleKeys) (cm : ClosureModule) (q : Question) : Option String :=
+  if q.kind == .inits && q.selector == .ir then some k.inits else (cm.viewFor q.selector).map k.view
 
 /-- The question whose holders are a name's declarers, through each one's loaded view: their exact digests are what
 `closureLoads` compares. -/
@@ -121,9 +142,8 @@ before the index existed. The check that the view is not indexed yet and its ins
 two jobs that index one view at once both added it (each contributor twice, so an ordered answer and a declarer count
 changed with the jobs' timing), and a job that skipped a view another job was adding answered from a part of it.
 -/
-def Memo.indexItems (m : Memo) (cm : ClosureModule) (key : String) (items : Unit → Array (Question × Digest))
+def Memo.indexItems (m : Memo) (cm : ClosureModule) (contrib key : String) (items : Unit → Array (Question × Digest))
     (countDeclarers : Bool) : BaseIO Unit := do
-  let contrib := cm.loaded.sha256.hex
   let slot := s!"{contrib}:{key}"
   -- A view that is indexed stays indexed, so a hit without the lock is final
   if (← m.indexed.get).contains slot then return
@@ -148,15 +168,15 @@ Adds each closure module's record to the build's index, at every view a selector
 view, its public view when its import is exported, its IR view, and its `inits` item), and counts each name's
 declarers in loaded views, so that `closureLoads` looks only at names that two record views declare.
 -/
-def Memo.indexClosure (m : Memo) (c : Closure) : BaseIO Unit := do
-  for cm in c.modules do
+def Memo.indexClosure (m : Memo) (c : Closure) (keys : Array ModuleKeys) : BaseIO Unit := do
+  for cm in c.modules, k in keys do
     let contrib := cm.loaded.contrib
-    m.indexItems cm (itemsKey cm.loadedView cm.isExported) (fun _ => contrib.items cm.loadedView cm.isExported) true
+    m.indexItems cm k.hex (k.view cm.loadedView) (fun _ => contrib.items cm.loadedView cm.isExported) true
     if let some v := cm.viewFor .publicConst then
-      m.indexItems cm (itemsKey v cm.isExported) (fun _ => contrib.items v cm.isExported) false
-    m.indexItems cm (itemsKey cm.irView cm.isExported) (fun _ => contrib.items cm.irView cm.isExported) false
+      m.indexItems cm k.hex (k.view v) (fun _ => contrib.items v cm.isExported) false
+    m.indexItems cm k.hex (k.view cm.irView) (fun _ => contrib.items cm.irView cm.isExported) false
     let initRuntime := cm.initRuntime c.inServer
-    m.indexItems cm (initsKey cm.loadedView cm.irView initRuntime) (fun _ =>
+    m.indexItems cm k.hex k.inits (fun _ =>
       (contrib.initsItem? cm.loadedView cm.irView initRuntime).toArray.map fun d =>
         (({kind := .inits} : Question).itemKey, d)) false
 
@@ -179,12 +199,15 @@ public structure Answerer where
   answers : IO.Ref (Std.HashMap Question Answer)
   /-- The closure's `Closure.outside?`, which every answer mixes. -/
   outside? : Option Digest
+  /-- Each closure module's names in the index, in the closure's order. -/
+  keys : Array ModuleKeys
 
 /-- The answerer of closure `c`, whose toolchain's manifest lists the exact SHA-256 `exact?` of each file. -/
 public def Answerer.ofClosure (c : Closure) (githash : String) (memo : Memo) (exact? : String → Option String) :
     BaseIO Answerer := do
-  memo.indexClosure c
-  return {closure := c, githash, memo, answers := ← IO.mkRef {}, outside? := c.outside? exact?}
+  let keys := c.modules.map (ModuleKeys.of · c.inServer)
+  memo.indexClosure c keys
+  return {closure := c, githash, memo, answers := ← IO.mkRef {}, outside? := c.outside? exact?, keys}
 
 /-- The holders of an item under `q` in this closure, each through the view `q`'s selector chooses, in import order. -/
 def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Digest)) := do
@@ -192,7 +215,8 @@ def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Dige
   let held := cs.filterMap fun c => do
     let i ← a.closure.position[c.module]?
     let cm ← a.closure.modules[i]?
-    guard (cm.loaded.sha256.hex == c.contrib && cm.keyFor a.closure.inServer q == some c.view)
+    let k ← a.keys[i]?
+    guard (k.hex == c.contrib && k.keyFor cm q == some c.view)
     return (i, c.module, c.digest)
   let held := if held.size ≥ 2 then held.qsort (fun x y => x.1 < y.1) else held
   return held.map fun (_, m, d) => (m, d)
