@@ -169,10 +169,9 @@ s5a_libsimp_check() { uf_expect T.B compile question '^whole Lean\.Meta\.simpExt
 ## contribution record `binding`, each naming the unknown item). `s5a_fc_qtrace`: B's stored trace gets a question of kind
 ## tag 99 (the blob, the entry naming it and the identity's index rewritten under their new SHA-256s, so only the tag is
 ## unknown), then J joins: B compiles with `store-unreadable`, naming the tag. Twin: no plant: kept. `s5a_fc_qcontrib`:
-## A is built alone in state
-## 0 and its `A.qcontrib` gets a section of tag 40 at its end, as the record A's compile wrote; every importer is built
-## on it, and once J joins every importer compiles with `binding`, naming the section. Twin: the same plant in a module
-## outside B's closure: kept.
+## A is built alone in state 0 and its `A.qcontrib` gets a section of tag 40 at its end, as the record A's compile
+## wrote; every importer is built on it, and once J joins every importer compiles with `binding`, naming the section.
+## Twin: the same plant in a module outside B's closure: kept.
 s5a_fc_qtrace_s0() { jr_files "$jr_b_plain"; }
 s5a_fc_qtrace_s1() {
   local out
