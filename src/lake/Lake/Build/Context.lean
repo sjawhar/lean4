@@ -16,6 +16,7 @@ public import Lake.Build.RemoteStats
 public import Lake.Build.StampStore
 public import Lake.Build.Usage.Store
 public import Lean.Util.ToolchainDigest
+import Lake.Util.Proc
 
 open System
 namespace Lake
@@ -206,12 +207,13 @@ public structure RuntimePin where
   digest? : Option String
 
 /--
-`lean --runtime-digest` run with `env` and nothing inherited: the runtime digest (hex), `none` when it cannot be
-measured: `lean` refuses to measure a runtime with a mapping that matches no file at its path (a deleted file or a
-`memfd`, src/runtime/runtime_digest.cpp `open_matched` and `lean_runtime_digest_startup`) and exits with an error.
+`lean --runtime-digest` run with `env` and nothing inherited, through `Lake.outputProc` (`Lake.spawnProc`, as every
+process Lake starts): the runtime digest (hex), `none` when it cannot be measured: `lean` refuses to measure a runtime
+with a mapping that matches no file at its path (a deleted file or a `memfd`, src/runtime/runtime_digest.cpp
+`open_matched` and `lean_runtime_digest_startup`) and exits with an error.
 -/
 public def measureRuntime (lean : FilePath) (env : Array (String × String)) : BaseIO (Option String) := do
-  let out? ← (IO.Process.output {
+  let out? ← (outputProc {
     cmd := lean.toString, args := #["--runtime-digest"], env := env.map (fun (n, v) => (n, some v))
     inheritEnv := false}).toBaseIO
   let .ok out := out? | return none

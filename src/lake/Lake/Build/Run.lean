@@ -441,7 +441,7 @@ def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
   let verifiedFallback := ws.lakeCache.dir / "usage" / "toolchain-verified"
   let lean := ws.lakeEnv.lean
   let start ← if lean.compilerDigest.isEmpty then pure none else
-    match ← (Lean.Toolchain.admitPinned lean.sysroot verifiedFallback).toBaseIO with
+    match ← (Lean.Toolchain.admitPinned lean.sysroot verifiedFallback outputProc).toBaseIO with
     | .ok r => pure (some r)
     | .error e => pure (some (.error (lean.sysroot, toString e)))
   return {
