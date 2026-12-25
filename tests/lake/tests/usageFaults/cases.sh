@@ -877,14 +877,15 @@ vw_ir_only_twin_check() {
 }
 
 # A module's form and its importers' rows, in library `Fix`. `ud_flat_changed`: `Fix.M`, a plain `prelude` file, turns
-# into a `module` file, and `Fix.N` uses nothing of it: N is kept. Twin: N uses M's `MyT`, which the `module` form makes
-# private, so a clean N fails. `ud_rows_changed`: `Fix.L` gains `public import Fix.M`, and `Fix.P` uses only `Fix.k`:
-# P is kept. Twin: P takes M's `m` where it resolves (it does once L exports M) and `Fix.k` otherwise.
+# into a `module` file, and `Fix.N` uses nothing of it. The form change adds M's IR part to what N loads (its
+# EffectiveImport's `hasIR` turns true), so N compiles on `module Fix.M`. Twin: N uses M's `MyT`, which the `module` form
+# makes private, so a clean N fails. `ud_rows_changed`: `Fix.L` gains `public import Fix.M`, and `Fix.P` uses only
+# `Fix.k`: P is kept. Twin: P takes M's `m` where it resolves (it does once L exports M) and `Fix.k` otherwise.
 ud_lib() { uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["Fix"]' '[[lean_lib]]' 'name = "Fix"' 'globs = ["Fix.+"]'; }
 ud_flat_m() { uf_w Fix/M.lean "$@" 'prelude' 'inductive MyT where' '  | a'; }
 ud_flat_changed_s0() { ud_lib; ud_flat_m; uf_w Fix/N.lean 'import Fix.M' 'def Fix.n : Nat := 0'; }
 ud_flat_changed_s1() { ud_flat_m module; }
-ud_flat_changed_check() { uf_expect Fix.N keep; }
+ud_flat_changed_check() { uf_expect Fix.N compile question '^module Fix\.M$'; }
 ud_flat_changed_used_s0() { ud_lib; ud_flat_m; uf_w Fix/N.lean 'import Fix.M' 'def Fix.n : MyT := MyT.a'; }
 ud_flat_changed_used_s1() { ud_flat_m module; }
 ud_flat_changed_used_check() { uf_expect Fix.N compile; }
@@ -1102,7 +1103,7 @@ ib_irsig_s0() { ib_m_files; }
 ib_irsig_s1() {
   ib_handed T.X T.B
   uf_save lib/lean/T/A.ir.sig
-  uf_w T/A.lean 'module' 'public def aa : Nat := 1' 'public def aFn (n : Nat) : Nat := n + 1'
+  uf_w T/A.lean 'module' 'public def aa : Nat := 1' 'public meta def aMeta (n : Nat) : Nat := n + 1'
   uf_lake 1a T.A || uf_fail "the build of T.A alone fails"
   uf_plant_saved lib/lean/T/A.ir.sig rs
 }
