@@ -112,7 +112,8 @@ EOF
   echo "# lake -d k build P.X, killed during the unpack"
   rc=0
   LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$FARM" LEANTAR_KILL_BEFORE="$PWD/k/$X_OLEAN" \
-    LAKE_ARTIFACT_CACHE=false "$LAKE" -d k build P.X || rc=$?
+    LAKE_ARTIFACT_CACHE=false "$LAKE" -v -d k build P.X 2>&1 | sed 's/^/PROBE-cas: /' || rc=$?
+  exit 1
   # Lake was killed (128 + SIGKILL) at the injection point, after a successful real extraction
   test_exp "$rc" = 137
   test_exp -f "$KILLED"

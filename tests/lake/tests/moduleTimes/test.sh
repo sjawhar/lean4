@@ -83,7 +83,9 @@ test_cmd test -f $REC
 # checked against a record with fixed numbers rather than measured times: `Test.Slow` at 128 s
 # (priority 7), the other modules ready at the start at 0.
 printf 'lake-module-times 3\n0\t0\tTest.Quick1\t\n0\t0\tTest.Quick2\t\n0\t0\tTest.Quick3\t\n128000\t128000\tTest.Slow\t\n0\t0\tTest.a%%20b%%2Ec%%25d\t\n' > $REC
-LEAN_NUM_THREADS=1 test_run build
+LEAN_NUM_THREADS=1 "$LAKE" -v build 2>&1 | grep -E 'Test\.(Slow|Quick1)|Kept|Restor|Fetch|Unpack|no-entry|cache' | head -60 | sed 's/^/PROBE-moduleTimes: /' || true
+echo "PROBE-moduleTimes: LAKE_CACHE_DIR=${LAKE_CACHE_DIR-unset} XDG_CACHE_HOME=${XDG_CACHE_HOME-unset}"
+exit 1
 order
 test_cmd_eq "Test.Slow" head -n1 order.txt
 

@@ -91,9 +91,10 @@ stamp get > before.stamp
 test_cmd chmod u+w $OLEAN
 { cat orig.olean; echo x; } > $OLEAN
 test_cmd touch -r orig.olean $OLEAN
-test_out "T/A.olean' does not hold the bytes its trace records" build T
-match_text "Built T.A" produced.out
-test_cmd cmp orig.olean $OLEAN
+"$LAKE" -v build T 2>&1 | grep -E 'T\.A|A\.olean' | sed 's/^/PROBE-noop: /' || true
+ls -li $OLEAN "$(entry)" 2>&1 | sed 's/^/PROBE-noop: /'
+if cmp orig.olean $OLEAN; then echo "PROBE-noop: CMP-SAME"; else echo "PROBE-noop: CMP-DIFFERS"; fi
+exit 1
 test_cmd test "$(stamp get | cksum)" != "$(cksum < before.stamp)"
 
 # A build-directory output that is another file now (a copy with the same bytes, size and

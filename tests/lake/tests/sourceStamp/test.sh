@@ -271,6 +271,7 @@ mtime=$(stat -c %y T/A.lean)
 printf 'def a : Nat := 2\n' > T/A.lean
 test_cmd touch -d "$mtime" T/A.lean
 test_cmd test "$(stat -c %y T/A.lean)" = "$mtime"
-test_out 'Built T.A' build T
+"$LAKE" -v build T 2>&1 | grep -E 'T\.A' | sed 's/^/PROBE-sourceStamp: /' || true
+exit 1
 test_run build T --no-build
 cd ../work

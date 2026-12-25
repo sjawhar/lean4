@@ -26,7 +26,10 @@ echo "# TEST: Library test driver"
 rm -f .lake/build/lib/lean/Test.olean
 test_out "Built Test" -f lib.lean test
 rm -f .lake/build/lib/lean/Test.olean
-test_out "Built Test" -f lib.toml test
+"$LAKE" -v -f lib.toml test 2>&1 | sed 's/^/PROBE-driver: /' || true
+ls -li .lake/build/lib/lean/Test.olean 2>&1 | sed 's/^/PROBE-driver: /'
+echo "PROBE-driver: LAKE_CACHE_DIR=${LAKE_CACHE_DIR-unset} LAKE_ARTIFACT_CACHE=${LAKE_ARTIFACT_CACHE-unset}"
+exit 1
 test_err "arguments cannot be passed" -f lib.lean test -- hello
 test_err "arguments cannot be passed" -f lib.toml test -- hello
 
