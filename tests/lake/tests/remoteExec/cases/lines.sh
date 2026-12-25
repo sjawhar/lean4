@@ -181,13 +181,16 @@ row_L5b() (
 )
 
 # archive_seed NAME: a service build of the fresh tree NAME-seed with `-o`, whose mappings `lake cache add` installs in
-# the tree's Lake cache, which then holds each module only as an archive (L5b's seed)
+# the tree's Lake cache, which then holds each module only as an archive (L5b's seed). The rows that read it check
+# Lake's own routing of archived outputs, so the decision is off for its usage store (`ctl/cutoff`, C4): with it on,
+# the seed's store entries would keep every module before any route
 archive_seed() {
   enter "$1-seed"; log_to "$1-seed"
   LAKE_ARTIFACT_CACHE=true test_run build Rx -o "$LW/$1-outputs.jsonl"
   test_run cache add "$LW/$1-outputs.jsonl"
   find "$LAKE_CACHE_DIR/artifacts" -type f ! -name '*.ltar' -delete
   test_exp "$(find "$LAKE_CACHE_DIR/artifacts" -type f -name '*.ltar' | wc -l)" -gt 0
+  usage_cutoff_off
 }
 
 # archive_traces NAME MARK: each module's trace in this tree is the one that a direct unpack (`leantar -x -j -`) of its
