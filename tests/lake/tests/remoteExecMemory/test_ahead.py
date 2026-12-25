@@ -7,7 +7,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def run(target, t):
-    return json.dumps({"method": "run", "params": {"target": target}, "t": t})
+    return json.dumps({"answer": "run", "target": target, "result": {"exitCode": 0}, "t": t})
 
 
 def row(target, start_ms, wall_ms, kind="lean"):
@@ -33,6 +33,8 @@ class Peak(unittest.TestCase):
     def test_other_requests_rows_and_repeats_do_not_count(self):
         fake = [json.dumps({"method": "hello", "t": 99.0}), run("Mx.M0", 100.0),
                 json.dumps({"method": "materialize", "params": {"target": "Mx.M0"}, "t": 100.1}),
+                json.dumps({"method": "run", "params": {"target": "Mx.M1"}, "t": 99.0}),
+                json.dumps({"answer": "run", "target": "Mx.M2", "result": {"exitCode": 1}, "t": 100.0}),
                 run("Mx.M0", 105.0), run("Mx.M1", 100.2)]
         log = [row("Mx.M0", 100_000, 50), row("Mx.M1", 100_000, 900), row("Mx.M1:c.o", 100_000, 9000, kind="c")]
         self.assertEqual(ahead.answers(fake), {"Mx.M0": 100_000.0, "Mx.M1": 100_200.0})

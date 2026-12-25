@@ -5,7 +5,8 @@ source ../remoteExec/usage-cutoff.sh
 source ../remoteExec/usage-keep.sh
 REMOTE_FIXTURES="$HERE/../remoteExec"
 LAZY_CHECK="$REMOTE_FIXTURES/lazy_check.py"
-export PYTHONDONTWRITEBYTECODE=1
+SERVE_COMPILER="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean"
+export PYTHONDONTWRITEBYTECODE=1 LAKE_USAGE_CUTOFF=0
 unset LAKE_REMOTE_EXEC_LAZY
 
 chain=(T.A T.B T.C)
@@ -38,14 +39,19 @@ lake_at() (
   cd "$tree" || exit 1
   export FAKE_LOG="$W/$label.requests" LAKE_REMOTE_EXEC_LOG="$W/$label.jsonl"
   echo '$' lake "$@" "($label)"
-  "$LAKE" "$@" > "$W/$label.stdout" 2> "$W/$label.stderr" || status=$?
+  if [ "${1:-}" = serve ] && [ -n "${SERVE_MARK:-}" ]; then
+    serve_marked "$label" "$PWD" "${@:2}" || status=$?
+  else
+    "$LAKE" "$@" > "$W/$label.stdout" 2> "$W/$label.stderr" || status=$?
+  fi
   cat "$W/$label.stdout" "$W/$label.stderr"
   return "$status"
 )
 
-service_at() {
+service_at() (
+  lake_test_reclient "$W" || return
   LAKE_REMOTE_EXEC=grpc://fake:1 lake_at "$@"
-}
+)
 
 status_is() {
   local expected=$1 status=0
@@ -61,13 +67,13 @@ status_is() {
 lazy_check() { "$PYTHON" "$LAZY_CHECK" "$@"; }
 requests() { lazy_check requests "$W/$1.requests" "${@:2}"; }
 module_runs() { lazy_check runs "$W/$1.requests" LeanModule "${@:2}"; }
-materialized() { lazy_check materialized "$W/$1.requests"; }
+materialized() { lazy_check materialized "$W/$1.requests" "${@:2}"; }
 remote_digest() { lazy_check digest "$1" "$2" "$3"; }
 held_only() { lazy_check held "$@"; }
 files_match() { lazy_check files "$@"; }
 
 assert_held() {
-  test_cmd_eq '' materialized "$1"
+  test_cmd_eq '' materialized "$@"
   for mod in "${@:3}"; do held_only "$2" "$mod"; done
 }
 
@@ -77,13 +83,19 @@ match_command() {
   test_cmd diff -u "$W/$1.stdout.norm" "$W/$3.stdout.norm"
 }
 
-# Put the tested Lake beside Lean so it uses the toolchain's libraries.
+# Keep the verification stamp inside the overlay, even for a different Lake.
 with_toolchain() {
-  local dir=$W/${1:-toolchain} sysroot=$LAKE_REMOTE_EXEC_SYSROOT path
-  mkdir -p "$dir/bin"
-  for path in "$sysroot"/*; do [ "${path##*/}" = bin ] || ln -s "$path" "$dir/"; done
-  for path in "$sysroot"/bin/*; do [ "${path##*/}" = lake ] || ln -s "$path" "$dir/bin/"; done
-  path=$(command -v "$LAKE")
-  ln "$path" "$dir/bin/lake" 2>/dev/null || cp "$path" "$dir/bin/lake"
+  local dir=$W/${1:-toolchain}
+  source "$REMOTE_FIXTURES/toolchain.sh"
+  toolchain "$dir"
   export LAKE="$dir/bin/lake"
 }
+
+serve_marked() (
+  local label=$1 dir=$2
+  shift 2
+  cd "$dir" || return
+  "$PYTHON" "$LAKE_TESTS_DIR/remoteExec/serve_observed.py" \
+    --compiler "$SERVE_COMPILER" --marker "${SERVE_MARK:-$W/$label.started}" \
+    -- "$LAKE" serve "$@" > "$W/$label.stdout" 2> "$W/$label.stderr"
+)

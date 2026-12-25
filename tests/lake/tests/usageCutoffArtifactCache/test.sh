@@ -213,6 +213,7 @@ kill_row() {  # kill_row WHERE
   two_trees "$name" "$1"
   rm -f "$gate.ready" "$gate.go"
   if [ "$1" = service ]; then
+    lake_test_reclient "$W"
     env=(LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_LOG="$W/$name-x2.requests" LAKE_REMOTE_EXEC_LOG="$W/$name-x2.jsonl")
   fi
   env "${env[@]}" LD_PRELOAD="$W/stall-publish.so" PUBLISH_GATE="$gate" PUBLISH_GATE_NAME=A.reads.json \

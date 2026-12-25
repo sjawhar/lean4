@@ -10,9 +10,9 @@
                                                      writes a native artifact
   restore_check.py by-path LOG TARGET TREE REF MODULE
                                                      the one `run` of TARGET takes each file of MODULE that it
-                                                     takes at all by path, the file of MODULE in TREE, with the
-                                                     bytes of that file in REF; it takes MODULE's `.olean` (for a
-                                                     native action, MODULE's `.c`)
+                                                     takes at all as a physical input, with the bytes and staged
+                                                     executable mode of that file in REF; requires MODULE's `.olean`
+                                                     (for a native action, MODULE's `.c`)
   restore_check.py outputs TREE MODULE...            each compile output of each MODULE in TREE with its SHA-256
   restore_check.py messages OUT                      the severity and text of each Lean message in a build's
                                                      output, without its position
@@ -37,10 +37,9 @@
                                                      build directory, its permission bits and its SHA-256
   restore_check.py native-by-path LOG TARGET TREE REF REL...
                                                      the one `run` of TARGET takes each native artifact that it
-                                                     takes at all by path: a file of TREE's build directory, with
-                                                     the name, bytes and permission bits of the file at the same
-                                                     path in REF's; it takes each REL (a path in the build
-                                                     directory)
+                                                     takes at all as a physical input, with its worker name and the
+                                                     bytes and staged executable mode of the file in REF; requires
+                                                     each REL (a path in the build directory)
   restore_check.py native-by-digest LOG TARGET TREE REL...
                                                      the one `run` of TARGET takes each REL by the digest of the
                                                      file of TREE, the service's output that the tree holds
@@ -128,24 +127,60 @@ def no_native(log):
             assert not written, f'materialized {written}'
 
 
+def package_name(tree, ref):
+    import tomllib
+
+    def name(root):
+        with (Path(root) / 'lakefile.toml').open('rb') as config:
+            return tomllib.load(config)['name']
+
+    package = name(tree)
+    assert package == name(ref), (tree, ref, package)
+    return package
+
+
+def check_staged(staging, item, expected, *, dlopen=False):
+    wire = f'w/{item["rel"]}'
+    root = Path(staging['root'])
+    assert root.is_absolute() and Path(item['path']) == root / wire, (wire, item, root)
+    receipt = staging['inputs'].get(wire)
+    assert receipt is not None, f'{wire}: no physical input receipt'
+    assert receipt['digest'] == file_digest(expected), f'{wire}: staged bytes differ from {expected}'
+    # Reclient normalizes the owner's executable bit, and dlopen inputs are staged without it.
+    expected_mode = 0o755 if not dlopen and mode(expected) & 0o100 else 0o644
+    assert receipt['mode'] == expected_mode, \
+        f'{wire}: staged mode {oct(receipt["mode"])}, expected {oct(expected_mode)}'
+
+
 def by_path(log, target, tree, ref, module):
-    runs = [r['params'] for r in requests(log) if r['method'] == 'run' and r['params'].get('target') == target]
-    assert len(runs) == 1, f'{target}: {len(runs)} run requests'
-    suffixes = {f'/{module_path(module)}.{ext}': ext for ext in OUTPUTS}
-    taken = {}
-    for item in runs[0]['inputs']:
+    run = one_run(log, target)
+    staged = 'staging' in run
+    module_name = module_path(module)
+    suffixes = {f'/{module_name}.{ext}': ext for ext in OUTPUTS}
+    local_files, expected_files = module_files(tree, module), module_files(ref, module)
+    taken = set()
+    if staged:
+        package = package_name(tree, ref)
+    for item in run['params']['inputs']:
         ext = next((e for s, e in suffixes.items() if item['rel'].endswith(s)), None)
         if ext is None:
             continue
         assert 'digest' not in item and 'path' in item, f'{target}: {item["rel"]} is not by path: {item}'
-        local = module_files(tree, module)[ext]
-        assert Path(item['path']).resolve() == local.resolve(), f'{target}: {item["path"]} is not {local}'
-        expected = module_files(ref, module)[ext]
-        assert sha256(item['path']) == sha256(expected), f'{target}: {item["path"]} has other bytes than {expected}'
-        taken[ext] = item['path']
+        assert ext not in taken, f'{target}: more than one input for {module}.{ext}'
+        expected = expected_files[ext]
+        if not staged:
+            local = local_files[ext]
+            assert Path(item['path']).resolve() == local.resolve(), f'{target}: {item["path"]} is not {local}'
+            assert sha256(item['path']) == sha256(expected), f'{target}: {item["path"]} has other bytes than {expected}'
+        else:
+            directory = OUTPUTS[ext].split('/')[0]
+            alias = f'{directory}/{package}/{module_name}.{ext}'
+            assert item['rel'] == alias, f'{target}: {item["rel"]} is not the worker alias {alias}'
+            check_staged(run['staging'], item, expected)
+        taken.add(ext)
     required = 'c' if ':' in target else 'olean'
     assert required in taken, f'{target}: takes no {module}.{required} ({sorted(taken)})'
-    for ext, path in sorted(taken.items()):
+    for ext in sorted(taken):
         print(f'{target} takes {module}.{ext} by path')
 
 
@@ -257,7 +292,7 @@ def natives(tree):
 
 
 def one_run(log, target):
-    runs = [r['params'] for r in requests(log) if r['method'] == 'run' and r['params'].get('target') == target]
+    runs = [r for r in requests(log) if r['method'] == 'run' and r['params'].get('target') == target]
     assert len(runs) == 1, f'{target}: {len(runs)} run requests'
     return runs[0]
 
@@ -266,21 +301,60 @@ def native_inputs(run):
     return [item for item in run['inputs'] if item['rel'].endswith(NATIVE_SUFFIXES)]
 
 
+def native_aliases(ref, package):
+    aliases = {}
+    for rel in native_files(ref):
+        prefix, _, rest = rel.partition('/')
+        if prefix == 'ir':
+            alias = f'ir/{package}/{rest}'
+        else:
+            group = 'module' if rel.startswith('lib/lean/') else 'library'
+            alias = f'native/{package}/{group}/{Path(rel).name}'
+        assert alias not in aliases, f'{ref}: {aliases.get(alias)} and {rel} both name {alias}'
+        aliases[alias] = rel
+    return aliases
+
+
 def native_by_path(log, target, tree, ref, rels):
-    build = (Path(tree) / BUILD).resolve()
+    run = one_run(log, target)
+    staged = 'staging' in run
+    lean_module = staged and ':' not in target and run['params']['argv'][1:2] == ['tools/lean_messages.py']
+    build, reference = (Path(tree) / BUILD).resolve(), Path(ref) / BUILD
+    if staged:
+        aliases = native_aliases(ref, package_name(tree, ref))
     taken = set()
-    for item in native_inputs(one_run(log, target)):
-        assert 'digest' not in item and 'path' in item, f'{target}: {item["rel"]} is not by path: {item}'
-        path = Path(item['path']).resolve()
-        assert path.is_relative_to(build), f'{target}: {path} is not in {build}'
-        rel = str(path.relative_to(build))
-        expected = Path(ref) / BUILD / rel
-        # A library's initializer comes from its file name, which the action sees in the input's `rel`
-        assert Path(item['rel']).name == path.name, f'{target}: takes {path} as {item["rel"]}'
-        assert expected.is_file(), f'{target}: {rel} is not at that path in {ref}'
-        assert sha256(path) == sha256(expected), f'{target}: {path} has other bytes than {expected}'
-        assert mode(path) == mode(expected), \
-            f'{target}: {path} has the mode {oct(mode(path))}, {expected} {oct(mode(expected))}'
+    for item in native_inputs(run['params']):
+        alias = item['rel']
+        assert 'digest' not in item and 'path' in item, f'{target}: {alias} is not by path: {item}'
+        if not staged:
+            path = Path(item['path']).resolve()
+            assert path.is_relative_to(build), f'{target}: {path} is not in {build}'
+            rel = str(path.relative_to(build))
+            expected = reference / rel
+            # The library's initializer depends on its filename in the action.
+            assert Path(alias).name == path.name, f'{target}: takes {path} as {alias}'
+            assert expected.is_file(), f'{rel}: not in {ref}'
+            assert sha256(path) == sha256(expected), f'{target}: {path} has other bytes than {expected}'
+            assert mode(path) == mode(expected), \
+                f'{target}: {path} has the mode {oct(mode(path))}, {expected} has {oct(mode(expected))}'
+        else:
+            assert alias in aliases, f'{target}: {alias} names no native artifact in {ref}'
+            rel = aliases[alias]
+            dlopen = lean_module and alias.endswith('.so')
+            expected = reference / rel
+            check_staged(run['staging'], item, expected, dlopen=dlopen)
+            if dlopen:
+                staging = run['staging']
+                wire = f'w/{alias}'
+                planted = dict(staging['inputs'][wire], mode=0o755)
+                try:
+                    check_staged(dict(staging, inputs={**staging['inputs'], wire: planted}),
+                                 item, expected, dlopen=True)
+                except AssertionError as error:
+                    assert 'staged mode' in str(error), error
+                else:
+                    raise AssertionError(f'{wire}: accepted a planted executable loader input')
+        assert rel not in taken, f'{target}: more than one input for {rel}'
         taken.add(rel)
     missing = set(rels) - taken
     assert not missing, f'{target}: takes no {sorted(missing)} by path ({sorted(taken)})'
@@ -289,7 +363,7 @@ def native_by_path(log, target, tree, ref, rels):
 
 
 def native_by_digest(log, target, tree, rels):
-    by_name = {Path(item['rel']).name: item for item in native_inputs(one_run(log, target))}
+    by_name = {Path(item['rel']).name: item for item in native_inputs(one_run(log, target)['params'])}
     for rel in rels:
         local = Path(tree) / BUILD / rel
         item = by_name.get(local.name)

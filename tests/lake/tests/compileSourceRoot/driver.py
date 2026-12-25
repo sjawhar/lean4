@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(tempfile.mkdtemp(prefix="work-", dir=Path.cwd()))
@@ -58,9 +59,9 @@ def workspace(path):
 def build(path, way, label):
     env = dict(ENV)
     if way == "service":
+        fixture = Path(__file__).resolve().parents[1] / "remoteExec/fake_reclient.py"
+        env.update(json.loads(subprocess.check_output([sys.executable, str(fixture), str(ROOT)], text=True)))
         env.update(LAKE_REMOTE_EXEC="grpc://fake:1",
-                   LAKE_REMOTE_EXEC_CLIENT=str(Path("../remoteExec/fake_lean_remote.py").resolve()),
-                   LAKE_REMOTE_EXEC_TOOLCHAIN="sha256:" + "0" * 63 + "1",
                    LAKE_REMOTE_EXEC_SYSROOT=subprocess.check_output(["lean", "--print-prefix"], text=True).strip(),
                    FAKE_CAS=str(ROOT / label / "cas"), FAKE_LOG=str(ROOT / label / "fake.log"),
                    LAKE_CACHE_DIR=str(ROOT / label / "cache"))

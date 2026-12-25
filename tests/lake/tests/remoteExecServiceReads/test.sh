@@ -6,13 +6,11 @@
 # an observation is keyed only if its spelling, normalized lexically against the record's `cwd` (the action's input
 # root), is a file Lake handed the action, whose bytes the action's input digests hold; what the compile allocates in
 # its output directories is scratch; anything else leaves the module with no key, so the next build in service mode
-# sends its request again (the service's action digest decides). The fake stages `lean-remote.json` as the client does,
-# so the input root also holds files Lake did not hand. Each module of library `T` is one case. `CASES` names the
+# sends its request again. Each module of library T is one case, with its
+# own classification of what the compiler observed. CASES selects groups:
 # groups of rows to run (all by default):
-# main: one tree, whose library `needs` `data/keyed.txt`, which Lake hands every compile of `T`. The first build
-# compiles them all; then `data/input.txt` changes, which no key holds, and the second build runs. Rows:
-#   undeclared  T.D reads `data/input.txt`, which only its `lean-remote.json` declaration stages: no key, so the second
-#               build sends T.D again and prints `two` (NO GAP); a kept T.D replays `one` (GAP)
+#   undeclared  T.D's formerly out-of-band dependency is now a typed need.
+#               Its changed bytes produce a new Action and a known read record.
 #   metadata    T.Mt calls `System.FilePath.metadata` on the handed `data/keyed.txt`: no key (NO KEY), else KEPT
 #   listing     T.L lists `data`: no key (NO KEY), else KEPT
 #   lookup      T.F probes `data/absent.txt`, which is not there: no key (NO KEY), else KEPT
@@ -43,6 +41,7 @@
 source ../common.sh
 ./clean.sh
 source ../remoteExec/usage-cutoff.sh
+source ../remoteExec/typed-needs.sh
 # Lake's cache records what it publishes, which the no-key rows check
 export LAKE_ARTIFACT_CACHE=true
 : "${CASES=main r4 renamed hook}"
@@ -71,21 +70,28 @@ if want main; then
   tree="$W/svc"
   make_pkg "$tree" svc
   cat >> "$tree/lakefile.toml" <<'TOML'
+roots = ["T.Mt", "T.L", "T.F", "T.R", "T.S", "T.Tm", "T.Rp", "T.Cr", "T.In", "T.Ii"]
 needs = ["keyed"]
 
 [[input_file]]
 name = "keyed"
 path = "data/keyed.txt"
 text = false
+
+[[input_file]]
+name = "declaredInput"
+path = "data/input.txt"
+
+[[lean_lib]]
+name = "FileReader"
+roots = ["T.D"]
+needs = ["declaredInput"]
 TOML
   mkdir -p "$tree/data"
   printf 'one\n' > "$tree/data/input.txt"
   printf 'keyed\n' > "$tree/data/keyed.txt"
-  cat > "$tree/lean-remote.json" <<'JSON'
-{"moduleInputs": {"T.D": {"files": ["data/input.txt"]}}}
-JSON
   cat > "$tree/T/D.lean" <<'LEAN'
-/-! Reads `data/input.txt`, which only its `lean-remote.json` declaration puts in the action's input root. -/
+/-! Reads the bytes of a typed input handed to this action. -/
 #eval show IO Unit from do
   IO.println s!"SVC-VALUE: {(← IO.FS.readFile "data/input.txt").trimAscii.copy}"
 def svcD : Nat := 1
@@ -152,6 +158,11 @@ LEAN
 
   targets=(T.D T.Mt T.L T.F T.R T.S T.Tm T.Rp T.Cr T.In)
   remote_build b1 "$tree" "${targets[@]}"
+  match_text 'SVC-VALUE: one' "$W/b1.out"
+  first_key=$(typed_action b1 "$tree" T.D data/input.txt -src/data/input.txt)
+  test_cmd typed_reads "$tree/$OUT/D.reads.json" known
+  usage_has_entry "$(usage_store)" T.R
+  test_cmd_fails no_key_published_nothing "$tree" R
   printf 'two\n' > "$tree/data/input.txt"
   rc=0
   remote_build b2 "$tree" "${targets[@]}" || rc=$?
@@ -160,14 +171,12 @@ LEAN
   echo "second build sent: $sent"
   was_sent() { case " $sent " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
-  if ! was_sent T.D && grep -q 'SVC-VALUE: one' "$W/b2.out"; then
-    results+=("undeclared: GAP (T.D kept, replaying the value of the first state)")
-  elif ! was_sent T.D || ! grep -q 'SVC-VALUE: two' "$W/b2.out"; then
-    results+=("undeclared: INVALID (sent: $(was_sent T.D && echo yes || echo no))")
-  # the undeclared read: no stale value, and the no-key checks
-  elif grep -q "T.D: its compile observed '[^']*data/input.txt" "$W/b2.out" && no_key_published_nothing "$tree" D; then
-    results+=("undeclared: NO GAP")
-  else results+=("undeclared: KEYED OR PUBLISHED"); fi
+  match_text 'SVC-VALUE: two' "$W/b2.out"
+  next_key=$(typed_action b2 "$tree" T.D data/input.txt -src/data/input.txt)
+  test_exp "$first_key" != "$next_key"
+  test_cmd typed_reads "$tree/$OUT/D.reads.json" known
+  usage_has_entry "$(usage_store)" T.D
+  results+=("undeclared: NO GAP")
   # nokey_row NAME MOD PATH-PART: a no-key row's result (see the header)
   nokey_row() {
     local name=$1 mod=$2 part=$3 m=${2#T.}
@@ -298,11 +307,11 @@ if want hook; then
   if "$PYTHON" - "$W/hold0.requests.actions" "$W/hold1.requests.actions" "$W" <<'PY'
 import json, sys
 def action(path):
-    lines = [json.loads(l) for l in open(path) if l.strip()]
-    assert len(lines) == 1, f"{path}: {len(lines)} actions"
+    lines = [a for a in map(json.loads, open(path)) if "./T/H.lean" in a["argv"]]
+    assert len(lines) == 1, f"{path}: {len(lines)} module actions"
     return lines[0]
 a0, a1 = action(sys.argv[1]), action(sys.argv[2])
-assert set(a0["env"]) <= {"LEAN_PATH", "LD_LIBRARY_PATH"}, f"env without the hook: {a0['env']}"
+assert "LEAN_PATH" in a0["env"] and set(a0["env"]) <= {"LEAN_PATH", "LD_LIBRARY_PATH"}, a0["env"]
 assert not any(sys.argv[3] in v for v in a0["env"].values()), f"env names the trees' directory: {a0['env']}"
 assert a1["env"].pop("LEAN_TEST_HOLD_AFTER", None) is not None, "the hook did not reach the request"
 assert json.dumps(a0, sort_keys=True) == json.dumps(a1, sort_keys=True), "the hook changed more than its variable"

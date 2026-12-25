@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lake.Config.Artifact
+public import Lake.Util.Sha256
 import Lake.Util.JsonObject
 
 open Lean (Json ToJson FromJson)
@@ -44,6 +45,8 @@ public structure ModuleOutputDescrs where
   that trace has `searchFree` (`Lake.Usage.searchFreeRefusal?`). None in an entry that stores no trace.
   -/
   qtraceSha256? : Option String := none
+  /-- The usage entry whose outputs this keep selected without local blobs. -/
+  heldEntry? : Option Sha256 := none
 
 public def ModuleOutputDescrs.oleanParts (self : ModuleOutputDescrs) : Array ArtifactDescr := Id.run do
   let mut descrs := #[self.olean]
@@ -53,7 +56,6 @@ public def ModuleOutputDescrs.oleanParts (self : ModuleOutputDescrs) : Array Art
     descrs := descrs.push hash
   return descrs
 
-/-- A descriptor selected by the output's extension. -/
 public def ModuleOutputDescrs.find? (self : ModuleOutputDescrs) : String → Option ArtifactDescr
   | "olean" => some self.olean
   | "olean.server" => self.oleanServer?
@@ -91,6 +93,8 @@ public protected def ModuleOutputDescrs.toJson (self : ModuleOutputDescrs) : Jso
     obj := obj.insert "qcs" contrib
   if let some qtrace := self.qtraceSha256? then
     obj := obj.insert "qts" qtrace
+  if let some entry := self.heldEntry? then
+    obj := obj.insert "he" entry
   return obj
 
 public instance : ToJson ModuleOutputDescrs := ⟨ModuleOutputDescrs.toJson⟩
@@ -115,6 +119,7 @@ public protected def ModuleOutputDescrs.fromJson? (val : Json) : Except String M
     qcontrib? := ← obj.get? "qc"
     contribSha256? := ← obj.get? "qcs"
     qtraceSha256? := ← obj.get? "qts"
+    heldEntry? := ← obj.get? "he"
   }
 
 public instance : FromJson ModuleOutputDescrs := ⟨ModuleOutputDescrs.fromJson?⟩
@@ -136,6 +141,9 @@ public structure ModuleOutputArtifacts where
   and writes no trace, cache mapping, archive or `-o` entry.
   -/
   untraced : Bool := false
+  /-- The selected output record remains bound to these artifacts if another build replaces the trace. -/
+  remote? : Option RemoteExec.Record := none
+  fromRemoteCache : Bool := false
   /-- The module's read record (`ModuleOutputDescrs.reads?`). -/
   reads? : Option Artifact := none
   /-- The module's contribution record (`ModuleOutputDescrs.qcontrib?`). -/
@@ -144,8 +152,7 @@ public structure ModuleOutputArtifacts where
   contribSha256? : Option String := none
   /-- The SHA-256 of the module's question trace (`ModuleOutputDescrs.qtraceSha256?`). -/
   qtraceSha256? : Option String := none
-  /-- The service record selected together with these outputs, not a later read of their trace. -/
-  remote? : Option RemoteExec.Record := none
+  heldEntry? : Option Sha256 := none
 
 /-- Content hashes of the artifacts. -/
 public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleOutputDescrs where
@@ -163,8 +170,8 @@ public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleO
   qcontrib? := arts.qcontrib?.map (·.descr)
   contribSha256? := arts.contribSha256?
   qtraceSha256? := arts.qtraceSha256?
+  heldEntry? := arts.heldEntry?
 
-/-- An artifact selected by the output's extension. -/
 public def ModuleOutputArtifacts.find? (self : ModuleOutputArtifacts) : String → Option Artifact
   | "olean" => some self.olean
   | "olean.server" => self.oleanServer?

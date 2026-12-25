@@ -26,8 +26,7 @@ Two environment variables give the other forms of the cases (the sibling tests `
   MODULE_FIXTURES=1   every Lean file of a case is a `module` file (`usageCutoffCompiled/modulize.py`), so the decision
                       judges module files
   CUTOFF_VIA=service  every build of the shared tree in the cutoff way compiles through Lake's service mode against the
-                      local fake service of the remoteExec tests (`remoteExec/fake_lean_remote.py`), with no local
-                      fallback, as LINUX-2390's U1 runs its cases; the fresh builds stay local. The default cases are
+                      reclient tool fixture, with no local fallback. The fresh builds stay local. The default cases are
                       then those whose input the service hands the compile: weak-cutoff and ownership-cutoff (the
                       service hands a compile no variable of Lake's environment, and its source under a path of its
                       own). A case whose state-0 build did not compile `T.N` through the service is INVALID.
@@ -53,7 +52,7 @@ LAKE = shlex.split(os.environ.get("LAKE", "lake"))
 MODULES = os.environ.get("MODULE_FIXTURES") == "1"
 VIA = os.environ.get("CUTOFF_VIA") or "local"
 ENV = os.environ.copy()
-for k in ["LAKE_USAGE_DECISIONS", "LAKE_REMOTE_EXEC", "LAKE_REMOTE_EXEC_CLIENT", "LAKE_REMOTE_EXEC_FALLBACK",
+for k in ["LAKE_USAGE_DECISIONS", "LAKE_REMOTE_EXEC", "LAKE_REMOTE_EXEC_FALLBACK",
           "LAKE_REMOTE_EXEC_LOG", "LAKE_REMOTE_CACHE", "LAKE_LEAN_ENV", "LAKEKEEP_SELECT", "MODULE_FIXTURES",
           "CUTOFF_VIA", "CASES"]:
     ENV.pop(k, None)
@@ -61,11 +60,10 @@ ENV.update(LAKE_CACHE_DIR="", LAKE_ARTIFACT_CACHE="false", LAKE_RESTORE_ARTIFACT
 OUT = Path(".lake/build/lib/lean/T")
 RESULTS = []
 if VIA == "service":
-    SERVICE = dict(
-        LAKE_REMOTE_EXEC="grpc://fake:1", LAKE_REMOTE_EXEC_CLIENT=str(HERE.parent / "remoteExec/fake_lean_remote.py"),
-        LAKE_REMOTE_EXEC_TOOLCHAIN="sha256:" + "0" * 63 + "1", LAKE_REMOTE_EXEC_FALLBACK="fail",
-        LAKE_REMOTE_EXEC_SYSROOT=subprocess.run(["lean", "--print-prefix"], stdout=subprocess.PIPE, text=True,
-                                                check=True).stdout.strip())
+    SERVICE = json.loads(subprocess.check_output(
+        [sys.executable, str(HERE.parent / "remoteExec/fake_reclient.py"), str(ROOT)], text=True))
+    SERVICE.update(LAKE_REMOTE_EXEC="grpc://fake:1",
+                   LAKE_REMOTE_EXEC_SYSROOT=subprocess.check_output(["lean", "--print-prefix"], text=True).strip())
 if MODULES:
     # loaded from the checked-in tree, which gets no `__pycache__`
     sys.dont_write_bytecode = True
