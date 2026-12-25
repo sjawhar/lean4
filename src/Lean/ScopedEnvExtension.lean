@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.Attributes
 import all Lean.Environment  -- for the raw state reader and writer of the scope-stack operations below
+import Lean.Util.UsageSlices
 
 public section
 
@@ -432,5 +433,37 @@ def registerSimpleScopedEnvExtensionWithPolicy (descr : SimpleScopedEnvExtension
 /-- `registerSimpleScopedEnvExtensionWithPolicy` with the default read policy, with upstream's signature. -/
 def registerSimpleScopedEnvExtension (descr : SimpleScopedEnvExtension.Descr α σ) : IO (SimpleScopedEnvExtension α σ) :=
   registerSimpleScopedEnvExtensionWithPolicy descr
+
+builtin_initialize ModuleUsage.registerUsageSlice `S5c
+
+/-- Mints this module's toolchain mark (`toolchainMark`), once, while the toolchain initializes. Named, so that the
+sealed-data census and `Lean.sealedDataReaders` list it by a stable name. -/
+private def mintMark : IO (Option ToolchainMark) := mintToolchainMark
+
+/-- This module's toolchain mark (`ToolchainMark`), minted while the toolchain initializes: the scoped entry-array helper
+below builds every function the import runs, so it passes it, and a workspace's extension registered through it is
+pure at import. -/
+@[builtin_init mintMark] private opaque toolchainMark : Option ToolchainMark
+
+/--
+Registers a scoped extension whose state is its entries in order: the imported global entries in import order, then
+each the module adds and each of an activated scope, appended. The helper builds the push and the import itself, so
+they are the toolchain's code, as `registerEntryArrayExtension`'s are: a registration through it is pure at import in a
+workspace too (it passes this module's mark, `ToolchainMark`), so the import records nothing, and the state's readers
+record what they read. A registration that passes its own `addEntry` or `ofOLeanEntry`, even this same push, gets the
+strict policy, so that its import records its entries. Not inlined and not specialized: its body names this module's
+toolchain mark (`toolchainMark`), which a copy in other code would name too.
+-/
+@[noinline, nospecialize]
+def registerScopedEntryArrayExtension {α : Type} (name : Name := by exact decl_name%) :
+    IO (ScopedEnvExtension α α (Array α)) :=
+  registerScopedEnvExtensionWithPolicy (mark? := toolchainMark)
+      (usagePolicy := { «scoped» := true, pureImport := some true }) {
+    name         := name
+    mkInitial    := pure #[]
+    ofOLeanEntry := fun _ a => pure a
+    toOLeanEntry := id
+    addEntry     := Array.push
+  }
 
 end Lean

@@ -1115,22 +1115,35 @@ def digestedStateImports : List Name := [
   `Lean.exportedAxiomsExt]
 
 /-- Extensions whose import callback (`addImportedFn`, or a scoped extension's `ofOLeanEntry`) is not declared pure
-(`ImportReadPolicy.pureImport` is not `some true`): it runs imported code, adds attributes, or logs, so an import records
-a read of the extension's imported entries when the callback runs. Every other extension is pure at import. -/
-def impureImports : List Name := [
-  `Lean.Compiler.LCNF.passManagerExt, `Lean.Compiler.LCNF.Simp.ConstantFold.folderExt,
-  `Lean.Elab.Command.commandElabAttribute, `Lean.Elab.Command.inductiveElabAttr, `Lean.Elab.macroAttribute,
-  `Lean.Elab.Do.doElemElabAttribute, `Lean.Elab.Do.controlInfoElemAttribute,
-  `Lean.Elab.Term.Quotation.precheckAttribute, `Lean.Elab.Tactic.tacticElabAttribute,
-  `Lean.Elab.Tactic.Try.tryTacticElabAttribute, `Lean.Elab.Tactic.Grind.grindTacElabAttribute,
-  `Lean.Elab.Tactic.Grind.symDSimprocElabAttribute, `Lean.Elab.Tactic.Grind.symSimprocElabAttribute,
-  `Lean.Elab.Tactic.Grind.symDischargerElabAttribute, `Lean.Elab.Term.termElabAttribute,
-  `Lean.PrettyPrinter.formatterAttribute, `Lean.PrettyPrinter.parenthesizerAttribute,
-  `Lean.PrettyPrinter.categoryParenthesizerAttribute, `Lean.PrettyPrinter.Delaborator.delabAttribute,
-  `Lean.PrettyPrinter.Delaborator.appUnexpanderAttribute, `Lean.Elab.Tactic.VCGen.frameProcExt, `cbvSimprocExt,
-  `Lean.Meta.Simp.simprocExtension, `Lean.Meta.Simp.simprocSEvalExtension, `Lean.Parser.parserExtension,
-  `Lean.attributeExtension, `Lean.Linter.MissingDocs.missingDocsExt, `Lean.Linter.unusedVariablesIgnoreFnsExt,
-  `Lean.CodeAction.holeCodeActionExt, `Lean.CodeAction.cmdCodeActionExt]
+(`ImportReadPolicy.pureImport` is not `some true`), with why: each runs code an import cannot vouch for, so an import
+records a read of the extension's imported entries when the callback runs. Every other extension is pure at import:
+its callback builds only its own state, as the toolchain's helpers do. -/
+def impureImportGroups : List (String × List Name) := [
+  ("runs each imported pass installer (`runImportedDecls`, LCNF/Passes.lean); a whole cross-module table",
+    [`Lean.Compiler.LCNF.passManagerExt]),
+  ("evaluates each folder declaration (`getFolderCore`), which throws on a malformed entry; a whole cross-module table",
+    [`Lean.Compiler.LCNF.Simp.ConstantFold.folderExt]),
+  ("evaluates each entry's parser or handler at the import (Parser/Extension.lean, KeyedDeclsAttribute.lean)", [
+    `Lean.Parser.parserExtension,
+    `Lean.Elab.Command.commandElabAttribute, `Lean.Elab.Command.inductiveElabAttr, `Lean.Elab.macroAttribute,
+    `Lean.Elab.Do.doElemElabAttribute, `Lean.Elab.Do.controlInfoElemAttribute,
+    `Lean.Elab.Term.Quotation.precheckAttribute, `Lean.Elab.Tactic.tacticElabAttribute,
+    `Lean.Elab.Tactic.Try.tryTacticElabAttribute, `Lean.Elab.Tactic.Grind.grindTacElabAttribute,
+    `Lean.Elab.Tactic.Grind.symDSimprocElabAttribute, `Lean.Elab.Tactic.Grind.symSimprocElabAttribute,
+    `Lean.Elab.Tactic.Grind.symDischargerElabAttribute, `Lean.Elab.Term.termElabAttribute,
+    `Lean.PrettyPrinter.formatterAttribute, `Lean.PrettyPrinter.parenthesizerAttribute,
+    `Lean.PrettyPrinter.categoryParenthesizerAttribute, `Lean.PrettyPrinter.Delaborator.delabAttribute,
+    `Lean.PrettyPrinter.Delaborator.appUnexpanderAttribute]),
+  ("evaluates each simproc (`toSimprocEntry`), which throws on a missing, mistyped or failing declaration",
+    [`Lean.Meta.Simp.simprocExtension, `Lean.Meta.Simp.simprocSEvalExtension]),
+  ("evaluates each cbv simproc (`toCbvSimprocEntry`)", [`cbvSimprocExt]),
+  ("evaluates each frame procedure (`getFrameProcFromDecl`)", [`Lean.Elab.Tactic.VCGen.frameProcExt]),
+  ("evaluates each missing-docs handler (`mkHandler`)", [`Lean.Linter.MissingDocs.missingDocsExt]),
+  ("evaluates each ignore function (`mkIgnoreFn`)", [`Lean.Linter.unusedVariablesIgnoreFnsExt]),
+  ("evaluates each code action (`evalConstCheck`)",
+    [`Lean.CodeAction.holeCodeActionExt, `Lean.CodeAction.cmdCodeActionExt])]
+
+def impureImports : List Name := impureImportGroups.flatMap (·.2)
 
 /-- Extensions with a `replay?` function that is not declared pure (`ImportReadPolicy.pureReplay`): the specialization
 cache's filters on the imported cache, and the constant folders' table is a whole cross-module table, which the
@@ -1164,6 +1177,13 @@ def checkExtensions : CoreM Unit := do
     seen := seen.insert n
     if why.isEmpty then errors := errors.push s!"extension row has no reason: {n}"
     unless registered.contains n do errors := errors.push s!"unregistered all-import extension row: {n}"
+  let mut impure : NameSet := {}
+  for (why, ns) in impureImportGroups do
+    if why.isEmpty then errors := errors.push s!"impure-import group has no reason: {ns}"
+    for n in ns do
+      if impure.contains n then errors := errors.push s!"duplicate impure-import row: {n}"
+      impure := impure.insert n
+      unless registered.contains n do errors := errors.push s!"impure-import row names no registered extension: {n}"
   for e in exts do
     unless seen.contains (userName e.name) do
       errors := errors.push s!"unclassified persistent extension: {e.name}"

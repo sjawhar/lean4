@@ -120,6 +120,11 @@ initialize recordedScopeExt : SimpleScopedEnvExtension Nat Nat ←
     initial := 0
     addEntry := (· + ·)
   }
+-- A scoped extension and one of the module's own state registered through the toolchain's helpers, which build every
+-- function the import runs: pure at import for a workspace's registration too.
+initialize arrayScopeExt : ScopedEnvExtension Nat Nat (Array Nat) ← registerScopedEntryArrayExtension `arrayScopeExt
+initialize localExt : PersistentEnvExtension Nat Nat (Array Nat) ←
+  registerLocalStateExtension Array.push id #[] `localExt
 structure Scalars where
   text : String
   byte : UInt8
@@ -237,6 +242,11 @@ run_cmd do
   modifyEnv fun env => callbackExt.addEntry env 13
   modifyEnv fun env => sumExt.addEntry env 13
   modifyEnv fun env => sumScopeExt.addEntry env 13
+  modifyEnv fun env => arrayScopeExt.addEntry env 13
+  -- an entry added, then taken out of the state: the module exports its final state, without it
+  modifyEnv fun env => localExt.addEntry env 13
+  modifyEnv fun env => localExt.addEntry env 14
+  modifyEnv fun env => localExt.modifyState env (·.filter (· != 14))
   let p ← makePayload
   let independent ← makePayload
   unless payloadDigests p == payloadDigests independent do
@@ -262,13 +272,12 @@ run_cmd do
   modifyEnv fun env => payloadMapExt.insert env `f2 p
 "##
 
-/-- Compiles `moduleName` from `source` in `dir` with its question trace and contribution record; gives the trace and
-the module's direct imports (its header's `import` lines). -/
-def compile (dir : System.FilePath) (moduleName source : String) : IO Rec := do
+/-- Runs `lean` on `moduleName`, from `source` in `dir`, with its question trace and contribution record. -/
+def runLean (dir : System.FilePath) (moduleName source : String) : IO IO.Process.Output := do
   IO.FS.writeFile (dir / s!"{moduleName}.lean") source
   let inherited := (← IO.getEnv "LEAN_PATH").getD ""
   let path := System.SearchPath.toString ([dir] ++ System.SearchPath.parse inherited)
-  let out ← IO.Process.output {
+  IO.Process.output {
     cmd := "lean"
     args := #[s!"--root={dir}", "-o", s!"{moduleName}.olean", s!"--qtrace={moduleName}.qtrace",
       s!"--qcontrib={moduleName}.qcontrib", s!"--qtrace-identity={String.mk (List.replicate 64 '0')}",
@@ -276,6 +285,11 @@ def compile (dir : System.FilePath) (moduleName source : String) : IO Rec := do
     cwd := dir
     env := #[("LEAN_PATH", some path)]
   }
+
+/-- Compiles `moduleName` from `source` in `dir` with its question trace and contribution record; gives the trace and
+the module's direct imports (its header's `import` lines). -/
+def compile (dir : System.FilePath) (moduleName source : String) : IO Rec := do
+  let out ← runLean dir moduleName source
   require (out.exitCode == 0) s!"lean {moduleName} failed ({out.exitCode}):\n{out.stdout}\n{out.stderr}"
   let trace ← IO.ofExcept <| Trace.decode? (← IO.FS.readBinFile (dir / s!"{moduleName}.qtrace"))
   let imports := (source.splitOn "\n").filterMap fun l =>
@@ -494,10 +508,50 @@ run_cmd do
   -- No command reads callbackExt in B. Its automatic exporter still consumes imported sigma.
   let automatic ← compile dir "B" "import A\n"
   require (automatic.asks .whole #[`callbackExt]) "K6 automatic export callback input: no whole question"
-  -- The import records every extension of the fixture: each is a workspace registration with a callback of its own,
-  -- so it gets the strict policy (`ToolchainMark`), the simple helpers' pure default included.
+  -- The import records every extension of the fixture whose callback is the workspace's own: each gets the strict
+  -- policy (`ToolchainMark`), the simple helpers' pure default included. The two registered through the toolchain's
+  -- helpers, whose imports run only the helper's code, record nothing at the import.
   for ext in [`recordedSimpleExt, `recordedScopeExt, `sumExt, `sumScopeExt] do
     require (automatic.asks .whole #[ext]) s!"the import does not record {ext}, a workspace registration"
+  for ext in [`arrayScopeExt, `localExt] do
+    require (!automatic.asks .whole #[ext]) s!"the import records {ext}, which a toolchain helper registered"
+  -- A read of the own-state extension's state records nothing (it holds no imported entry); a read of the scoped entry
+  -- array's state records its imported entries. A's own-state export is its final state: the entry it took out of its
+  -- state after adding it is not among its module entries.
+  let stateReads ← compile dir "BState" <| importer
+    "#eval show CoreM Unit from do\n  let env ← getEnv\n  logInfo m!\"{(localExt.getState env).size} {(arrayScopeExt.getState env).size}\"\n  let some a := env.getModuleIdx? `A | throwError \"missing A module\"\n  unless localExt.getModuleEntries env a == #[13] do\n    throwError m!\"A exports {localExt.getModuleEntries env a}, not its final state #[13]\"\n"
+  require (!stateReads.asks .whole #[`localExt]) "a read of localExt's state, which holds no imported entry, records it"
+  require (stateReads.asks .whole #[`arrayScopeExt]) "a read of arrayScopeExt's state records no whole question"
+  -- The attribute extension's import builds no attribute: an importer of a syntax category's attribute (the
+  -- toolchain's `parserAttr` builder) that applies no attribute asks nothing of the extension; one that applies an
+  -- attribute reads its state. An imported entry whose builder is unknown builds no attribute and stops no import:
+  -- `@[simp]` still applies, and a lookup that misses names the entry's builder error.
+  let _ ← compile dir "Cat" "import Lean\ndeclare_syntax_cat zzcat\n"
+  let catPlain ← compile dir "CatPlain" "import Cat\ndef catPlain : Nat := 1\n"
+  require (!catPlain.asks .whole #[`Lean.attributeExtension])
+    "an importer that applies no attribute reads the attribute extension"
+  let catAttr ← compile dir "CatAttr" "import Cat\n@[simp] theorem catAttr : (1 : Nat) = 1 := rfl\n"
+  require (catAttr.asks .whole #[`Lean.attributeExtension])
+    "an importer that applies an attribute records no read of the attribute extension"
+  let _ ← compile dir "Forge" r##"import Lean
+open Lean
+run_cmd modifyEnv fun env => attributeExtension.addEntry env
+  ({ builderId := `zzNoBuilder, ref := `zzForged, args := [] },
+   { ref := `zzForged, name := `zzForged, descr := "forged", add := fun _ _ _ => pure () })
+"##
+  let _ ← compile dir "ForgePlain" "import Forge\ndef forgePlain : Nat := 1\n"
+  let forgeAttr ← runLean dir "ForgeAttr" r##"import Forge
+open Lean
+@[simp] theorem forgeAttr : (1 : Nat) = 1 := rfl
+#eval show CoreM Unit from do
+  match getAttributeImpl (← getEnv) `zzForged with
+  | .ok _ => throwError "the forged attribute was built"
+  | .error e => logInfo m!"miss: {e}"
+"##
+  require (forgeAttr.exitCode == 0 &&
+      (forgeAttr.stdout ++ forgeAttr.stderr).contains "Unknown attribute implementation builder `zzNoBuilder`")
+    s!"a forged imported attribute entry stops the import, or a miss does not name its builder error:\n\
+      {forgeAttr.stdout}\n{forgeAttr.stderr}"
   let _ ← compile dir "C" r##"import B
 open Lean
 run_cmd do

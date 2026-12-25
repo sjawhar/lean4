@@ -18,19 +18,10 @@ public structure OrderedTagAttribute where
 
 public def registerOrderedTagAttribute (name : Name) (descr : String)
     (validate : Name → AttrM Unit := fun _ => pure ()) (ref : Name := by exact decl_name%) : IO OrderedTagAttribute := do
-  -- Its only callers are Lake's own attributes, registered by its `builtin_initialize` while the process initializes,
-  -- which keeps the relaxed flags (`ToolchainMark`); loaded as a plugin, as Lake is into a `lean` compile, they do not
-  -- (LINUX-2693)
-  let ext ← registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true })
-      (entryKey? := some id) {
-    name            := ref
-    mkInitial       := pure {}
-    addImportedFn   := fun _ _ => pure {}
-    addEntryFn      := fun s n => s.push n
-    exportEntriesFn := fun es => es
-    statsFn         := fun s => "tag attribute" ++ Format.line ++ "number of local entries: " ++ format s.size
-  }
+  -- Lake registers these while it loads as a plugin into a `lean` compile, where its own registration would get the
+  -- strict policy (`ToolchainMark`); the toolchain's own-state helper builds the import callback, which ignores the
+  -- imported entries, so the import records nothing.
+  let ext ← registerLocalStateExtension (name := ref) (fun s n => s.push n) id #[]
   let attrImpl : AttributeImpl := {
     ref   := ref
     name  := name

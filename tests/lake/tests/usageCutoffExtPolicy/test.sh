@@ -94,14 +94,27 @@
 #                             calls the helper (machcsl-riscv's MachCSLMeta): the helper's mark is its own, not its
 #                             caller's
 #   entryarrayprecompown COMPILE  control: entryarrayown with K precompiled the same way
+#   sarray           KEPT     K registers a scoped extension through the toolchain helper `registerScopedEntryArrayExtension`
+#                             (push and append, the toolchain's code); M adds a global entry, and the edit another; N reads
+#                             nothing of the extension: the registration keeps its precision
+#   sarrayown        COMPILE  control: machcsl-riscv's form of the same extension (Linux/UnitTest/CalleeLink.lean), its own
+#                             `mkInitial`, `ofOLeanEntry` and push passed to `registerScopedEnvExtension`: strict, N compiles
+#   sarrayused       NO GAP   control: sarray's registration; N prints the size of the state
+#   sarrayprecomp    KEPT     sarray with K in its own precompiled library
+#   lstate           KEPT     K registers an extension of the module's own state through `registerLocalStateExtension`
+#                             (the import ignores the imported entries); M adds an entry, and the edit another; N reads
+#                             nothing of the extension
+#   lstateown        COMPILE  control: machcsl-riscv's form (Linux/UnitTest/CallSpecAttr.lean), its own import callback
+#                             that ignores the entries passed to `registerPersistentEnvExtension`: strict, N compiles
+#   lstateused       NO GAP   control: lstate's registration; N prints the number of M's entries
 : "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey postsnapfind keyall keyallstop keyallctl indirecthelper indirecthelperstop forgecopy entryarray entryarrayown entryarrayused
-  entryarrayprecomp entryarrayprecompown}"
+  entryarrayprecomp entryarrayprecompown sarray sarrayown sarrayused sarrayprecomp lstate lstateown lstateused}"
 here=$(cd "$(dirname "$0")" && pwd)
 
 required() {
   case "$1" in
-    mapdecl*|simpunused|postsnap*|entryarray|entryarrayprecomp) echo KEPT ;;
-    keyall|keyallstop|entryarrayown|entryarrayprecompown) echo COMPILE ;;
+    mapdecl*|simpunused|postsnap*|entryarray|entryarrayprecomp|sarray|sarrayprecomp|lstate) echo KEPT ;;
+    keyall|keyallstop|entryarrayown|entryarrayprecompown|sarrayown|lstateown) echo COMPILE ;;
     scopedflag) echo 'VALUE value=true;' ;;
     *) echo "NO GAP" ;;
   esac
@@ -649,10 +662,81 @@ EOF
   printf 'import %s.K\nimport T.M\nopen Lean\n#eval show CoreM Unit from do\n  %s\n' "$k" "$read" > "$1/T/N.lean"
 }
 
+# --- the scoped push-and-append helper and the own-state helper
+mk_sarray() {
+  local reg='registerScopedEntryArrayExtension `T.kExt' k=T
+  if [ "$2" = sarrayown ]; then
+    reg='registerScopedEnvExtension
+    { name := `T.kExt
+      mkInitial := pure #[]
+      ofOLeanEntry := fun _ e => pure e
+      toOLeanEntry := id
+      addEntry := fun s e => s.push e }'
+  fi
+  if [ "$2" = sarrayprecomp ]; then
+    k=TK
+    mkdir -p "$1/TK"
+    printf '\n[[lean_lib]]\nname = "TK"\nprecompileModules = true\n' >> "$1/lakefile.toml"
+    printf 'import TK.K\n' > "$1/TK.lean"
+  fi
+  cat > "$1/$k/K.lean" <<EOF
+import Lean
+open Lean Elab Command
+
+namespace T
+
+initialize kExt : ScopedEnvExtension Name Name (Array Name) ←
+  $reg
+
+end T
+
+elab "k_add " n:ident : command =>
+  modifyEnv fun env => T.kExt.addEntry env n.getId
+EOF
+  printf 'import %s.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' "$k" > "$1/T/M.lean"
+  local read='IO.println "value=none;"'
+  [ "$2" = sarrayused ] && read='IO.println s!"value={(T.kExt.getState (← getEnv)).size};"'
+  printf 'import %s.K\nimport T.M\nopen Lean\n#eval show CoreM Unit from do\n  %s\n' "$k" "$read" > "$1/T/N.lean"
+}
+
+mk_lstate() {
+  local reg='registerLocalStateExtension (name := `T.kExt) Array.push id #[]'
+  if [ "$2" = lstateown ]; then
+    reg='registerPersistentEnvExtension
+    { name := `T.kExt
+      mkInitial := pure #[]
+      addImportedFn := fun _ => pure #[]
+      addEntryFn := fun s n => s.push n
+      exportEntriesFn := id }'
+  fi
+  cat > "$1/T/K.lean" <<EOF
+import Lean
+open Lean Elab Command
+
+namespace T
+
+initialize kExt : PersistentEnvExtension Name Name (Array Name) ←
+  $reg
+
+end T
+
+elab "k_add " n:ident : command =>
+  modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
+EOF
+  printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean"
+  local read='IO.println "value=none;"'
+  if [ "$2" = lstateused ]; then
+    read='let env ← getEnv
+  let some i := env.getModuleIdx? `T.M | throwError "no T.M"
+  IO.println s!"value={(T.kExt.getModuleEntries env i).size};"'
+  fi
+  printf 'import T.K\nimport T.M\nopen Lean\n#eval show CoreM Unit from do\n  %s\n' "$read" > "$1/T/N.lean"
+}
+
 # A precompiled case's fresh build must have built K's native library
 precondition() {
   case "$1" in
-    entryarrayprecomp*) find "${2%.out}/.lake/build" \( -name '*.so' -o -name '*.dylib' -o -name '*.dll' \) | grep -q . ;;
+    entryarrayprecomp*|sarrayprecomp) find "${2%.out}/.lake/build" \( -name '*.so' -o -name '*.dylib' -o -name '*.dll' \) | grep -q . ;;
     *) return 0 ;;
   esac
 }
@@ -672,6 +756,8 @@ mk() {
     keyall*) mk_keyall "$1" "$2" ;;
     indirecthelper*) mk_indirect "$1" "$2" ;;
     entryarray*) mk_entryarray "$1" "$2" ;;
+    sarray*) mk_sarray "$1" "$2" ;;
+    lstate*) mk_lstate "$1" "$2" ;;
   esac
 }
 
@@ -691,7 +777,7 @@ edit() {
     keyall*) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
     indirecthelper) printf 'attribute [simp] T.foo\n' >> "$1/T/A.lean" ;;
     indirecthelperstop) printf 'import T.M\ntheorem T.a : True := trivial\n' > "$1/T/A.lean" ;;
-    entryarray*) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
+    entryarray*|sarray*|lstate*) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
   esac
 }
 

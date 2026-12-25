@@ -279,6 +279,8 @@ def allowed : List (Name × String) := [
     EnvExtension.lean:144-145"),
   (`Lean.ScopedEnvExtension.addLocalEntry, "adds the entry through the extension's own addEntry and hands no caller \
     the state, ScopedEnvExtension.lean:291-294"),
+  (`Lean.updateEnvAttributesImpl, "replaces the builtin layer of the attribute extension's state with attributeMapRef \
+    and hands no caller the state, Attributes.lean:595-601"),
   (`Lean.ScopedEnvExtension.pushScope, "copies the scope stack's top through modifyScopes and hands no caller the \
     state, ScopedEnvExtension.lean:232-236"),
   (`Lean.ScopedEnvExtension.setDelimitsLocal, "moves where later local entries go through modifyScopes and hands no \
@@ -472,9 +474,11 @@ def allowed : List (Name × String) := [
   (`Lean.registerParametricAttributeExt, markedHelper "Attributes.lean:287"),
   (`Lean.registerEnumAttributes, markedHelper "Attributes.lean:379"),
   (`Lean.registerEntryArrayExtension, markedHelper "EnvExtension.lean:106"),
-  (`Lean.mkTagDeclarationExtension, markedHelper "EnvExtension.lean:190"),
-  (`Lean.mkTagDeclarationExtensionExportingPrivate, markedHelper "EnvExtension.lean:201"),
-  (`Lean.mkMapDeclarationExtension, markedHelper "EnvExtension.lean:247"),
+  (`Lean.registerLocalStateExtension, markedHelper "EnvExtension.lean:129"),
+  (`Lean.mkTagDeclarationExtension, markedHelper "EnvExtension.lean:218"),
+  (`Lean.mkTagDeclarationExtensionExportingPrivate, markedHelper "EnvExtension.lean:229"),
+  (`Lean.mkMapDeclarationExtension, markedHelper "EnvExtension.lean:280"),
+  (`Lean.registerScopedEntryArrayExtension, markedHelper "ScopedEnvExtension.lean:458"),
   (`Lean.Compiler.LCNF.mkDeclExt, markedHelper "LCNF/PhaseExt.lean:99"),
   (`Lean.Compiler.LCNF.mkSigDeclExt, markedHelper "LCNF/PhaseExt.lean:147"),
   (`Lean.mkLabelExt, markedHelper "LabelAttribute.lean:56"),

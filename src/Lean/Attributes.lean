@@ -477,16 +477,26 @@ def mkAttributeImplOfEntry (e : AttributeExtensionOLeanEntry) : IO AttributeImpl
   | none         => throw (IO.userError s!"Unknown attribute implementation builder `{e.builderId}`")
   | some builder => IO.ofExcept <| builder e.ref e.args
 
+/--
+The attribute extension's state: the attributes of the imported entries (`imported`), the builtin ones (`builtins`:
+`attributeMapRef` as the import finds it, and again once the imported modules' initializers have registered more,
+`updateEnvAttributes`) and this module's own (`map`). A lookup reads this module's, then the imported, then the
+builtin ones, so each overrides the next as when they were one map.
+-/
 structure AttributeExtensionState where
   newEntries : List AttributeExtensionOLeanEntry := []
-  map        : Std.HashMap Name AttributeImpl
+  /-- The imported entries' attributes by name, and the errors of the entries that build none, built by their builders
+  the first time a reader asks for an attribute: the import runs no builder, so it throws on no entry and runs no
+  builder's code (`ImportReadPolicy.pureImport`), and every reader records its read of the state first. -/
+  imported   : Thunk (Std.HashMap Name AttributeImpl × Array String) := .pure ({}, #[])
+  builtins   : Std.HashMap Name AttributeImpl := {}
+  map        : Std.HashMap Name AttributeImpl := {}
   deriving Inhabited
 
 abbrev AttributeExtension := PersistentEnvExtension AttributeExtensionOLeanEntry (AttributeExtensionOLeanEntry × AttributeImpl) AttributeExtensionState
 
 private def AttributeExtension.mkInitial : IO AttributeExtensionState := do
-  let map ← attributeMapRef.get
-  pure { map := map }
+  return { builtins := ← attributeMapRef.get }
 
 unsafe def mkAttributeImplOfConstantUnsafe (env : Environment) (opts : Options) (declName : Name) : Except String AttributeImpl :=
   match env.find? declName with
@@ -499,24 +509,29 @@ unsafe def mkAttributeImplOfConstantUnsafe (env : Environment) (opts : Options) 
 @[implemented_by mkAttributeImplOfConstantUnsafe]
 opaque mkAttributeImplOfConstant (env : Environment) (opts : Options) (declName : Name) : Except String AttributeImpl
 
-private def AttributeExtension.addImported (es : Array (Array AttributeExtensionOLeanEntry)) : ImportM AttributeExtensionState := do
-  let map ← attributeMapRef.get
-  let map ← es.foldlM
-    (fun map entries =>
-      entries.foldlM
-        (fun (map : Std.HashMap Name AttributeImpl) entry => do
-          let attrImpl ← mkAttributeImplOfEntry entry
-          return map.insert attrImpl.name attrImpl)
-        map)
-    map
-  pure { map := map }
+/-- The imported entries' attributes, built in import order by the builders of `table` (an entry replaces an earlier
+attribute of the same name), and the error of each entry that builds none: its builder is unknown or refuses it. -/
+private def AttributeExtension.buildImported (table : AttributeImplBuilderTable)
+    (es : Array (Array AttributeExtensionOLeanEntry)) : Std.HashMap Name AttributeImpl × Array String :=
+  es.foldl (init := ({}, #[])) fun acc entries => entries.foldl (init := acc) fun (map, errors) e =>
+    match table[e.builderId]? with
+    | none => (map, errors.push s!"Unknown attribute implementation builder `{e.builderId}`")
+    | some builder =>
+      match builder e.ref e.args with
+      | .ok attrImpl => (map.insert attrImpl.name attrImpl, errors)
+      | .error error => (map, errors.push error)
+
+private def AttributeExtension.addImported (es : Array (Array AttributeExtensionOLeanEntry)) :
+    ImportM AttributeExtensionState := do
+  let table ← attributeImplBuilderTableRef.get
+  return { builtins := ← attributeMapRef.get, imported := .mk fun _ => AttributeExtension.buildImported table es }
 
 private def addAttrEntry (s : AttributeExtensionState) (e : AttributeExtensionOLeanEntry × AttributeImpl) : AttributeExtensionState :=
   { s with map := s.map.insert e.2.name e.2, newEntries := e.1 :: s.newEntries }
 
 builtin_initialize attributeExtension : AttributeExtension ←
   -- The exporter reads newEntries, not the imported attribute map.
-  registerPersistentEnvExtensionWithPolicy (exportStateImports := false) {
+  registerPersistentEnvExtensionWithPolicy (exportStateImports := false) (usagePolicy := { pureImport := some true }) {
     mkInitial       := AttributeExtension.mkInitial
     addImportedFn   := AttributeExtension.addImported
     addEntryFn      := addAttrEntry
@@ -538,18 +553,28 @@ def getBuiltinAttributeImpl (attrName : Name) : IO AttributeImpl := do
   | some attr => pure attr
   | none      => throw (IO.userError s!"Unknown attribute `{attrName}`")
 
+/-- The attribute named `attrName` in `s`: this module's, else an imported one, else a builtin one. -/
+private def AttributeExtensionState.find? (s : AttributeExtensionState) (attrName : Name) : Option AttributeImpl :=
+  s.map[attrName]? <|> s.imported.get.1[attrName]? <|> s.builtins[attrName]?
+
 def isAttribute (env : Environment) (attrName : Name) : Bool :=
-  (attributeExtension.getState env).map.contains attrName
+  ((attributeExtension.getState env).find? attrName).isSome
 
 def getAttributeNames (env : Environment) : List Name :=
-  let m := (attributeExtension.getState env).map
+  let s := attributeExtension.getState env
+  let m := s.imported.get.1.fold (init := s.builtins) fun m n a => m.insert n a
+  let m := s.map.fold (init := m) fun m n a => m.insert n a
   m.fold (fun r n _ => n::r) []
 
+/-- The attribute named `attrName`. A miss names the first imported entry that built no attribute, if any. -/
 def getAttributeImpl (env : Environment) (attrName : Name) : Except String AttributeImpl :=
-  let m := (attributeExtension.getState env).map
-  match m[attrName]? with
+  let s := attributeExtension.getState env
+  match s.find? attrName with
   | some attr => pure attr
-  | none      => throw s!"Unknown attribute `{attrName}`"
+  | none =>
+    match s.imported.get.2[0]? with
+    | some error => throw s!"Unknown attribute `{attrName}`; an imported attribute could not be built: {error}"
+    | none       => throw s!"Unknown attribute `{attrName}`"
 
 def registerAttributeOfBuilder (env : Environment) (builderId ref : Name) (args : List DataValue) : IO Environment := do
   let entry := {builderId, ref, args}
@@ -567,17 +592,13 @@ def Attribute.erase (declName : Name) (attrName : Name) : AttrM Unit := do
   let attr ← ofExcept <| getAttributeImpl (← getEnv) attrName
   attr.erase declName
 
-/-- `updateEnvAttributes` implementation -/
-@[export lean_update_env_attributes]
+/-- `updateEnvAttributes` implementation: the builtin attributes that the imported modules' initializers registered
+join the builtin layer (`AttributeExtensionState.builtins`). It hands no caller the state, so it records no read of it.
+Not inlined: its body names a private state primitive. -/
+@[export lean_update_env_attributes, noinline]
 def updateEnvAttributesImpl (env : Environment) : IO Environment := do
-  let map ← attributeMapRef.get
-  let s := attributeExtension.getState env
-  let s := map.fold (init := s) fun s attrName attrImpl =>
-    if s.map.contains attrName then
-      s
-    else
-      { s with map := s.map.insert attrName attrImpl }
-  return attributeExtension.setState env s
+  let builtins ← attributeMapRef.get
+  return PersistentEnvExtension.modifyStateRaw attributeExtension env fun s => { s with builtins }
 
 /-- `getNumBuiltinAttributes` implementation -/
 @[export lean_get_num_attributes] def getNumBuiltinAttributesImpl : IO Nat :=

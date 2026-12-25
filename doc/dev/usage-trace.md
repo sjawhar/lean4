@@ -65,9 +65,13 @@ Rules for every kind:
   compares imported parts only, because the module's own source is in its identity; the local parts and the
   `.qcontrib` section `byCommand` are recorded for reusing single commands, which needs both parts.
 - R5, import time: an extension whose import callback is declared pure (`ImportReadPolicy.pureImport`) records nothing
-  at import; any other records a `whole` question for that extension when the callback runs. A registration made
-  outside the toolchain's own initialization has no `ToolchainMark`, gets `ImportReadPolicy.strict`, and so its
-  callback is not pure.
+  at import; any other records a `whole` question for that extension when the callback runs. Workspace-owned import
+  callbacks remain strict: a registration made outside the toolchain's own initialization gets
+  `ImportReadPolicy.strict` unless a toolchain helper built the whole callback and passed its module's `ToolchainMark`.
+  Library registrations avoid import-time whole reads only through those helpers (`registerEntryArrayExtension`,
+  `registerLocalStateExtension`, `registerScopedEntryArrayExtension`, the tag, map, parametric, enum, label, simp and
+  grind helpers); `tests/elab/sealedDataCensus.lean` lists every helper that passes a mark, and
+  `tests/elab/moduleUsageCensus.lean` lists each toolchain extension whose callback stays impure, with why.
 - R6, views: each contributor's view is chosen first, for the whole answer, by the accessor the read went through (its
   selector), never by the question's kind or the exporting scope alone. Its rows under the key are then looked up in
   that view's complete row set only: a key the chosen view lacks contributes nothing (R2), or is absent (R1) for a

@@ -114,6 +114,31 @@ def registerEntryArrayExtension {α : Type} (name : Name := by exact decl_name%)
     addImportedFn := Array.flatten
   }
 
+/--
+Registers an extension whose state holds only the module's own data: the import ignores the imported entries and gives
+`initial`, `addEntryFn` folds each entry the module adds into the state, and the module exports its final state
+(`exportEntriesFn`), so a later change of the state (`PersistentEnvExtension.modifyState`) changes what it exports. The
+import callback is the helper's own (it returns `initial` and reads nothing), so a registration through it is pure at
+import in a workspace too (it passes this module's mark, `ToolchainMark`), and its state holds no imported entry, so a
+read of the state records none (`stateImports := false`); the imported entries stay readable through the module
+arrays, whose readers record them. `addEntryFn` and `exportEntriesFn` are the registrant's, but they run only when the
+module adds an entry or writes its data, never at the import. Not inlined and not specialized: its body names this
+module's toolchain mark (`toolchainMark`), which a copy in other code would name too.
+-/
+@[noinline, nospecialize]
+def registerLocalStateExtension {α σ : Type} [Inhabited σ] (addEntryFn : σ → α → σ)
+    (exportEntriesFn : σ → Array α) (initial : σ) (name : Name := by exact decl_name%)
+    (asyncMode : EnvExtension.AsyncMode := .mainOnly) : IO (PersistentEnvExtension α α σ) :=
+  registerPersistentEnvExtensionWithPolicy (mark? := toolchainMark)
+      (usagePolicy := { stateImports := false, pureImport := some true }) {
+    name            := name
+    asyncMode       := asyncMode
+    mkInitial       := pure initial
+    addImportedFn   := fun _ => pure initial
+    addEntryFn      := addEntryFn
+    exportEntriesFn := exportEntriesFn
+  }
+
 namespace SimplePersistentEnvExtension
 
 instance {α σ : Type} [Inhabited σ] : Inhabited (SimplePersistentEnvExtension α σ) :=
