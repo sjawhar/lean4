@@ -528,9 +528,12 @@ row_D15() (
 
 # D16: an import's file whose output its service record lacks goes by path, in the same action: with the `olean`
 # output taken out of the record in Rx.A's trace, Rx.B, built again from the same source, takes Rx.A's `.olean` by
-# path, and its action has the key that it had with the digest, so the fake answers from its action cache
+# path, and its action has the key that it had with the digest, so the fake answers from its action cache. The row
+# checks the request, so the decision is off for the tree's store (`ctl/cutoff`, C4): with it on, Rx.B is kept from its
+# first compile's entry and sends no request
 row_D16() (
   enter D16; logs D16-first
+  usage_cutoff_off
   test_run build Rx.B
   test_cmd_eq digest sent Rx.B Rx/A.olean
   "$PYTHON" -c 'import json, sys
