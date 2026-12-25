@@ -2349,6 +2349,24 @@ def getGen (ext : EnvExtension σ) (env : Environment) : Nat :=
 
 end EnvExtension
 
+/-- The module whose initializers `runInitAttrs` is running, while it runs them (LINUX-2693): the registrar of an
+extension registered meanwhile (`extensionRegistrar?`). -/
+private builtin_initialize initializingModuleRef : IO.Ref (Option Name) ← IO.mkRef none
+
+/-- Each extension's registrar, by the extension's name (`extensionRegistrar?`). -/
+private builtin_initialize extensionRegistrarsRef : IO.Ref (NameMap Name) ← IO.mkRef {}
+
+/-- Runs `x`, module `mod`'s initializers: an extension registered meanwhile is `mod`'s (`extensionRegistrar?`). -/
+def withInitializingModule {α : Type} (mod : Name) (x : IO α) : IO α := do
+  let prev ← initializingModuleRef.swap (some mod)
+  try x finally initializingModuleRef.set prev
+
+/-- The registrar of the extension named `extName`: the module whose initializers registered it
+(`withInitializingModule`), or `Name.anonymous` when the toolchain registered it while the process initialized; `none`
+for an extension registered at any other time, or not at all. Strict mode keys its `whole` check on it. -/
+def extensionRegistrar? (extName : Name) : BaseIO (Option Name) :=
+  return (← extensionRegistrarsRef.get).find? extName
+
 /-- Environment extensions can only be registered during initialization.
    Reasons:
    1- Our implementation assumes the number of extensions does not change after an environment object is created.
@@ -2382,6 +2400,8 @@ def registerEnvExtension {σ : Type} (mkInitial : IO σ)
   -- safety: `EnvExtensionState` is opaque, so we can upcast to it
   EnvExtension.envExtensionsRef.modify fun exts => exts.push (unsafe unsafeCast ext)
   unless Internal.isStage0 () do EnvExtension.registerUsageDescriptorNative idx 0 ext
+  if let some mod ← initializingModuleRef.get then extensionRegistrarsRef.modify (·.insert name mod)
+  else if (← IO.initializing) then extensionRegistrarsRef.modify (·.insert name .anonymous)
   pure ext
 
 private def mkInitialExtensionStates : IO (Array EnvExtensionState) := EnvExtension.mkInitialExtStates

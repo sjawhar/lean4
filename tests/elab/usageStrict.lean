@@ -111,6 +111,20 @@ the option. -/
 def weakSrc : String := "#eval show IO Unit from do discard <| IO.monoMsNow
 "
 
+/-- The `unsafe` kind (plan task 3.3, astra's conditions): a private unsafe helper, a local `implemented_by` target, a
+global cell made with `unsafeBaseIO` (S3Accept's GlobalCell) each fail at their own command; `usage.strictAllow
+"unsafe"` covers only its command, so the same construct in the next command fails again. -/
+def unsafeSrc : String := "import Lean
+open Lean
+private unsafe def peekImpl (n : Nat) : Nat := unsafeCast n
+unsafe def castImpl (n : Nat) : Nat := unsafeCast n
+@[implemented_by castImpl] opaque castOk (n : Nat) : Nat
+unsafe def gRefImpl : IO.Ref Nat := unsafeBaseIO (IO.mkRef 0)
+set_option usage.strictAllow \"unsafe\" in
+unsafe def allowedImpl (n : Nat) : Nat := unsafeCast n
+unsafe def againImpl (n : Nat) : Nat := unsafeCast n
+"
+
 /-- `lean` on `mod` in the package root `pkg`, where Lake runs it, with the options `opts`: the exit code and every
 error line, with `pkg` written as `<pkg>`. -/
 def compile (pkg : System.FilePath) (mod : String) (opts : Array String) : IO (UInt32 × Array String) := do
@@ -138,7 +152,7 @@ def strict : Array String := #["-Dusage.strict=true"]
   IO.FS.writeFile (pkg / "tool.sh") "#!/bin/sh\nexit 0\n"
   IO.setAccessRights (pkg / "tool.sh") { user := { read := true, write := true, execution := true } }
   for (mod, src) in [("Lib", libSrc), ("StrictLib", strictLibSrc), ("Inits", initSrc), ("Main", mainSrc),
-      ("FileOnly", fileOnlySrc), ("Weak", weakSrc)] do
+      ("FileOnly", fileOnlySrc), ("Weak", weakSrc), ("Unsafe", unsafeSrc)] do
     IO.FS.writeFile (pkg / s!"{mod}.lean") src
   report pkg "Lib"
   report pkg "StrictLib" strict
@@ -148,3 +162,5 @@ def strict : Array String := #["-Dusage.strict=true"]
   report pkg "Main"
   report pkg "FileOnly"
   report pkg "Weak" #["-Dweak.usage.strict=true"]
+  report pkg "Unsafe" strict
+  report pkg "Unsafe"

@@ -13,8 +13,9 @@ Released under Apache 2.0 license as described in the file LICENSE.
 /* Strict mode's record of the reads the commands of a compile made of values no question records (`usage.strict`,
 `Lean.ModuleUsage.Strict`): the runtime reports each read to the observer this file installs
 (`lean_io_set_boundary_observer`, src/runtime/io.cpp), which keeps, per command (`Lean.usageCommand`) and kind, the
-least detail reported, so that what the check reports does not depend on the order threads ran in. A read outside the
-module's commands (its header, its outputs) is not kept. */
+least detail reported, so that what the check reports does not depend on the order threads ran in. A read of the
+compile's own work outside its commands (command 1: its header, its outputs) is not kept; a read no command is charged
+with (command 0) is kept, and the check charges it to the module's first command (fail closed). */
 namespace lean {
 extern "C" uint64_t lean_usage_command();
 extern "C" void lean_io_set_boundary_observer(void (*f)(char const * kind, char const * detail));
@@ -26,7 +27,7 @@ std::map<std::pair<uint64_t, std::string>, std::string> * g_strict_reads =
 
 void observe(char const * kind, char const * detail) {
     uint64_t cmd = lean_usage_command();
-    if (cmd < 2) return;
+    if (cmd == 1) return;
     lock_guard<mutex> lock(g_strict_mutex);
     auto r = g_strict_reads->emplace(std::make_pair(cmd, std::string(kind)), std::string(detail));
     if (!r.second && r.first->second.compare(detail) > 0) r.first->second = detail;

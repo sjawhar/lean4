@@ -18,7 +18,7 @@ cat > Strict.lean <<'EOF'
 import Lean
 initialize cache : IO.Ref Nat ← IO.mkRef 0
 EOF
-test_err "error: ./Strict.lean:2:0: usage.strict: this command declares cache, an initialize whose value holds a mutable cell (ioRef)" build
+test_err "error: ./Strict.lean:2:0: usage.strict: this command declares cache, an initialize whose value holds a mutable cell or whose action makes one (ioRef)" build
 
 cat > Strict.lean <<'EOF'
 import Lean

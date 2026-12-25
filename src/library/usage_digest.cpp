@@ -2042,6 +2042,21 @@ extern "C" LEAN_EXPORT obj_res lean_usage_set_command(uint64_t cmd) {
     g_usage_command = cmd;
     return box(0);
 }
+extern "C" void lean_set_task_command_hooks(uint64_t (*capture)(), uint64_t (*swap)(uint64_t));
+namespace {
+/* A task takes on the command its spawner's reads were attributed to (`Task.spawn`, `IO.asTask`, `BaseIO.asTask`,
+`map`, `bind`: src/runtime/object.cpp), as `Lean.withUsageCommand` does for Lean's own tasks, so a read a command's
+task makes is that command's (LINUX-2693, S3Accept's TaskClock, TaskEnv, TaskConsts). */
+uint64_t task_command_capture() { return g_usage_command; }
+uint64_t task_command_swap(uint64_t cmd) {
+    uint64_t prev = g_usage_command;
+    if (prev != cmd) { charge_command(); g_usage_command = cmd; }
+    return prev;
+}
+struct task_command_hooks {
+    task_command_hooks() { lean_set_task_command_hooks(task_command_capture, task_command_swap); }
+} g_task_command_hooks;
+}
 /* `Lean.usageCommandTimes`: per command with any charge, `(command, thread CPU nanoseconds, heartbeats)`, in order of
 command, after charging the calling thread's current command. */
 extern "C" LEAN_EXPORT obj_res lean_usage_command_times() {

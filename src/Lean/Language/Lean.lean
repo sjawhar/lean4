@@ -647,14 +647,14 @@ where
         | .ok setup => pure setup
         | .error snap => return snap
 
-      let startTime := (← IO.monoNanosNow).toFloat / 1000000000
+      let startTime := (← IO.monoNanosNowUnobserved).toFloat / 1000000000
       let mut opts := setup.opts
       -- allows `headerEnv` to be leaked, which would live until the end of the process anyway
       let (headerEnv, msgLog) ← withUsageCommand 1 <| Elab.processHeaderCore (leakEnv := true)
         stx.startPos setup.imports setup.isModule setup.opts .empty ctx.toInputContext
         setup.trustLevel setup.plugins setup.mainModuleName setup.package? setup.importArts
         (headerStx? := stx) (origHeaderStx? := origStx)
-      let stopTime := (← IO.monoNanosNow).toFloat / 1000000000
+      let stopTime := (← IO.monoNanosNowUnobserved).toFloat / 1000000000
       let diagnostics := (← Snapshot.Diagnostics.ofMessageLog msgLog)
       if msgLog.hasErrors then
         return { diagnostics, result? := none, metaSnap := default }

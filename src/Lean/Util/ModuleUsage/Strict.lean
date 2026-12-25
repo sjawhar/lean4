@@ -89,8 +89,9 @@ private def describe (kind detail : String) : String :=
   | "file" => s!"accesses the file {detail}"
   | "process" => s!"runs the program {detail}"
   | "includeStr" => s!"includes the file {detail}, which is outside the package"
-  | "ioRef" => s!"declares {detail}, an initialize whose value holds a mutable cell"
+  | "ioRef" => s!"declares {detail}, an initialize whose value holds a mutable cell or whose action makes one"
   | "envExtension" => s!"declares {detail}, an initialize that registers a non-persistent environment extension"
+  | "unsafe" => s!"declares {detail}, which a strict module may not use"
   | "allConsts" => "reads every imported constant"
   | "modules" => "reads the list of every imported module"
   | "whole" => s!"reads the whole state of the extension {detail}, which a strict module registers"
@@ -127,8 +128,10 @@ private def keepLeast (found : Std.HashMap (UInt64 × String) String) (cmd : UIn
 /--
 The strict-mode errors of a compile, each at the command that made the read (see the module doc). A source whose
 `usage.strict` differs from the compile's gets one error, at the first command that runs with the other value, or at
-the module's start. Run it under the compile's own attribution (`usageCommand` 1): its reads of the tags of strict
-modules' extensions (`strictExtensionsExt`) are then questions of the compile's trace.
+the module's start. A forbidden read no command is charged with (`usageCommand` 0: a thread that took on no command)
+is an error at the module's first command, never skipped; the compile's own work outside its commands (1: its header,
+its outputs) is not judged. Run it under the compile's own attribution (`usageCommand` 1): its reads of the strict
+markers of extensions' registrars (`strictModulesExt`) are then questions of the compile's trace.
 -/
 def check (inp : Input) : IO MessageLog := do
   let strict := enabled inp.opts
@@ -141,18 +144,32 @@ def check (inp : Input) : IO MessageLog := do
   unless strict do return {}
   if let some why := inp.unrecorded? then
     return MessageLog.empty.add (inp.error 0 s!"this compile records no reads ({why}), so strict mode cannot judge it")
+  -- an unattributed read is charged to the first command (fail closed); with no command, to the module's start
+  let first? : Option UInt64 := inp.records[0]?.map fun r => r.idx.toUInt64 + 2
+  let charge (cmd : UInt64) : Option UInt64 :=
+    if cmd == 0 then some (first?.getD 0) else if cmd == 1 then none else some cmd
   let mut found : Std.HashMap (UInt64 × String) String := {}
   for r in ← attributedReads do
-    if r.cmd < 2 then continue
-    let judged? : Option (String × String) := match r.kind with
-      | 10 => some ("allConsts", "")
-      | 13 => some ("modules", "")
-      | 6 => if strictExtensionsExt.isTagged inp.env r.a then some ("whole", r.a.toString) else none
-      | _ => none
-    if let some (kind, detail) := judged? then found := keepLeast found r.cmd kind detail
+    let some cmd := charge r.cmd | continue
+    let judged? : Option (String × String) ← match r.kind with
+      | 10 => pure (some ("allConsts", ""))
+      | 13 => pure (some ("modules", ""))
+      -- keyed on the extension's registrar, not its name (S3Accept's WrapWhole): the toolchain's is allowed, a strict
+      -- module's forbidden, and one no registration recorded forbidden too (fail closed)
+      | 6 => do
+        match ← extensionRegistrar? r.a with
+        | some .anonymous => pure none
+        | some m => pure (if isStrictModule inp.env m then some ("whole", r.a.toString) else none)
+        | none => pure (some ("whole", s!"{r.a}, whose registrar is unknown"))
+      | _ => pure none
+    if let some (kind, detail) := judged? then found := keepLeast found cmd kind detail
   for (cmd, kind, detail) in ← observations do
-    found := keepLeast found cmd kind detail
+    if let some cmd := charge cmd then found := keepLeast found cmd kind detail
   let mut log : MessageLog := {}
+  if first?.isNone then
+    for kind in kinds do
+      if let some detail := found[((0 : UInt64), kind)]? then
+        log := log.add (inp.error 0 s!"this module {describe kind detail} outside its commands ({kind})")
   for r in inp.records do
     let cmd := r.idx.toUInt64 + 2
     let allow := allowed (commandOptions r)

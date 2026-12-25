@@ -810,6 +810,10 @@ def stateExplained : List (Name × Name × String) := [
     at initialization, Environment.lean:2009"),
   (`Lean.Environment, `Lean.importReadMetadataRef, "each registered extension's read policy, set at registration: no \
     module's data, Environment.lean:1954-1959"),
+  (`Lean.Environment, `Lean.initializingModuleRef, "the module whose initializers run, while they run (a name the \
+    loader sets, `withInitializingModule`): no module's data, Environment.lean:2352-2354"),
+  (`Lean.Environment, `Lean.extensionRegistrarsRef, "each extension's registrar, set at registration (a module's \
+    name or the toolchain): no module's data, read only by `extensionRegistrar?`, Environment.lean:2356-2357"),
   (`Lean.ExtraModUses, `Lean.extraModUsesByChecksRef, "the extra module uses this process recorded \
     (ExtraModUses.lean:118-121): the compile's own records, which the usage writer writes"),
   (`Lean.Environment, `Lean.RealizationContext.realizeMapRef, "the realizations this process computed: empty when \
