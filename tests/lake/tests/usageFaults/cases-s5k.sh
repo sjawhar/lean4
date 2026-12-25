@@ -4,7 +4,7 @@
 # reference edges), every other cause the module's whole `moduleDigest`. `T.A` declares the used declaration `aUsed`,
 # the declaration it references `aRef`, and `aOther`, which nothing uses; `T.B` uses `aUsed`; `T.C` imports `T.B`.
 s5k_cases="xd_unused xd_used xd_ref xd_attr xd_attr_join xd_machinery xd_compiler xs_uses xs_stmt xs_attr xs_prio
-  xs_move"
+  xs_move xs_observe xs_axioms xs_kind_def xs_kind_thm"
 
 # `A`, with `aRef`'s body `$1` (default `n + 1`), `aUsed`'s body `$2` (default `aRef n`) and `aOther`'s `$3` (default
 # `1`). `aRef` is not inlined, so `aUsed`'s compiled code calls it (a code edge as well as a term edge).
@@ -151,3 +151,40 @@ xs_prio_check() { uf_expect T.Usimpdefault compile; uf_expect T.Usimpall compile
 xs_move_s0() { xs_files; }
 xs_move_s1() { uf_w T/A2.lean 'namespace T' "$xs_def" "$(xs_thm)" 'end T'; uf_w T/A.lean 'import T.A2'; }
 xs_move_check() { local m; for m in $xs_simp; do uf_expect "T.$m" compile; done; }
+
+# astra's controls of the theorem arm. A proof observer beside a plain simp use: `T.Uobserve` prints tA's proof
+# (`run_cmd`, a by-name read of the whole constant), `T.Uprint` its axioms; `T.Usimparg` only simps with it.
+xs_obs_files() {
+  xs_files
+  uf_w T/Uobserve.lean 'import T.A' 'import Lean' 'open Lean in' 'run_cmd do' \
+    '  let some (.thmInfo t) := (← getEnv).find? `T.tA | throwError "tA is no theorem"' \
+    '  logInfo m!"{t.value}"'
+  uf_w T/Uprint.lean 'import T.A' '#print axioms T.tA'
+  local imports=() m
+  for m in $xs_mods Uobserve Uprint; do imports+=("import T.$m"); done
+  uf_w T.lean "${imports[@]}"
+}
+
+# (d) The proof edit: the observer compiles (its message shows the proof), its simp twin keeps.
+xs_observe_s0() { xs_obs_files; }
+xs_observe_s1() { xs_a '@[simp]' n 'by show n + n = 2 * n; omega'; }
+xs_observe_check() { uf_expect T.Uobserve compile; uf_expect T.Usimparg keep; }
+
+# (c) The proof edit changes tA's axioms (`sorry` adds `sorryAx`): the axiom printer compiles, and so does every use
+# whose own theorem takes its axioms from tA (`Uterm`'s `u`, through `entry Lean.exportedAxiomsExt T.tA`).
+xs_axioms_s0() { xs_obs_files; }
+xs_axioms_s1() { xs_a '@[simp]' n 'sorry'; }
+xs_axioms_check() { uf_expect T.Uprint compile; uf_expect T.Uterm compile; uf_expect T.Usimparg compile; }
+
+# (a) tA changes from a theorem to a definition of the same type, and back: each simp use compiles on its statement.
+xs_def_a() {
+  uf_w T/A.lean 'namespace T' "$xs_def" '@[simp] def tA (n : Nat) : double n = 2 * n := by unfold double; omega' 'end T'
+}
+# grind cannot use a definition of a proposition as a rule (no equation theorems), so here `Ugrind` names tA only.
+xs_kind_files() { xs_files; xs_use Ugrind 'theorem u (n : Nat) : double n = 2 * n := tA n'; }
+xs_kind_def_s0() { xs_kind_files; }
+xs_kind_def_s1() { xs_def_a; }
+xs_kind_def_check() { local m; for m in $xs_simp; do uf_expect "T.$m" compile; done; }
+xs_kind_thm_s0() { xs_kind_files; xs_def_a; }
+xs_kind_thm_s1() { xs_a; }
+xs_kind_thm_check() { local m; for m in $xs_simp; do uf_expect "T.$m" compile; done; }
