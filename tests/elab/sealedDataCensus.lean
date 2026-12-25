@@ -410,20 +410,20 @@ def allowed : List (Name × String) := [
     keys its lookup under, before it reads, SynthInstance.lean:236-253"),
   (`Lean.Meta.getGlobalInstancesByKey, "records noteTreeKeyed and noteUsageInstance of the class, and of the alias the \
     instance index keys its lookup under, before it reads, and hands on only the entries its recorded query returns \
-    (LINUX-4034), SynthInstance.lean:296-312"),
+    (LINUX-4034), SynthInstance.lean:298-314"),
   (`Lean.Meta.isInstanceCore, "records noteFound, Instances.lean:374-377"),
   -- the running simp set (LINUX-4034's seal): its recorded readers
   (`Lean.Meta.Simp.Context.simpTheorems, "records noteTreeWhole of each set's extension tag, a whole read, \
     Simp/Types.lean:212-216"),
   (`Lean.Meta.Simp.Context.isErased, "records the name it asks about (SimpTheoremsArray.isErased), \
-    Simp/Types.lean:221-223"),
+    Simp/Types.lean:220-221"),
   (`Lean.Meta.Simp.Context.isLetDeclToUnfold, "records the name it asks about \
-    (SimpTheoremsArray.isLetDeclToUnfold), Simp/Types.lean:240-242"),
+    (SimpTheoremsArray.isLetDeclToUnfold), Simp/Types.lean:238-239"),
   (`Lean.Meta.Simp.Context.isDeclToUnfold, "records the name it asks about (SimpTheoremsArray.isDeclToUnfold), \
-    Simp/Types.lean:302-304"),
+    Simp/Types.lean:299-300"),
   (`Lean.Meta.Simp.getMatchingSimpTheorems, "keys its retrievals on each set's pre and post trees \
     (getMatchWithExtraIn with the tree's usageTreeId), records each entry they return (noteTreeReturned) and each \
-    erased check (noteTreeName), Simp/Types.lean:625-636"),
+    erased check (noteTreeName), Simp/Types.lean:626-637"),
   (`Lean.Meta.Simp.rewritePre, "keys its retrievals (rewrite?, which records them and each erased check, \
     Rewrite.lean:233-234, 297, 305), Rewrite.lean:410-415"),
   (`Lean.Meta.Simp.rewritePost, "keys its retrievals (rewrite?), Rewrite.lean:417-422"),

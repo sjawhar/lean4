@@ -215,12 +215,10 @@ def Context.simpTheorems (c : Context) : SimpTheoremsArray :=
   -- usage selector: loaded
   s.foldl (fun x t => noteTreeWhole t.usageTree x) s
 
-/-- Whether `thmId` is erased in the running simp set; records the name it asks about (`SimpTheoremsArray.isErased`),
-except under its removal control (`readRecordOffTest`). -/
+/-- Whether `thmId` is erased in the running simp set; records the name it asks about (`SimpTheoremsArray.isErased`). -/
 @[noinline]
 def Context.isErased (c : Context) (thmId : Origin) : Bool :=
-  if readRecordOffTest 1 then c.simpTheoremsUnsealed.any (·.erased.contains thmId)
-  else c.simpTheoremsUnsealed.isErased thmId
+  c.simpTheoremsUnsealed.isErased thmId
 
 /-- A writer: the context with `thmId` erased from the running simp set (`SimpTheoremsArray.eraseTheorem`, which records
 the names it asks about). -/
@@ -235,11 +233,10 @@ def Context.addTheorem (c : Context) (thmId : Origin) (h : Expr) (config : Confi
   return { c with simpTheoremsRaw := .mk (← c.simpTheoremsUnsealed.addTheorem thmId h (config := config)) }
 
 /-- Whether the local definition `fvarId` is to unfold in the running simp set; records the name it asks about
-(`SimpTheoremsArray.isLetDeclToUnfold`), except under its removal control (`readRecordOffTest`). -/
+(`SimpTheoremsArray.isLetDeclToUnfold`). -/
 @[noinline]
 def Context.isLetDeclToUnfold (c : Context) (fvarId : FVarId) : Bool :=
-  if readRecordOffTest 3 then c.simpTheoremsUnsealed.any (·.toUnfold.contains fvarId.name)
-  else c.simpTheoremsUnsealed.isLetDeclToUnfold fvarId
+  c.simpTheoremsUnsealed.isLetDeclToUnfold fvarId
 
 /-- The context with `f` applied to the running simp set's first set (the one a simp call's arguments change); no
 change when the set is empty. -/
@@ -297,11 +294,10 @@ def Context.setZetaDeltaSet (c : Context) (zetaDeltaSet : FVarIdSet) (initUsedZe
   { c with zetaDeltaSet, initUsedZetaDelta }
 
 /-- Whether `declName` is to unfold in the running simp set; records the name it asks about
-(`SimpTheoremsArray.isDeclToUnfold`), except under its removal control (`readRecordOffTest`). -/
+(`SimpTheoremsArray.isDeclToUnfold`). -/
 @[noinline]
 def Context.isDeclToUnfold (ctx : Context) (declName : Name) : Bool :=
-  if readRecordOffTest 2 then ctx.simpTheoremsUnsealed.any (·.toUnfold.contains declName)
-  else ctx.simpTheoremsUnsealed.isDeclToUnfold declName
+  ctx.simpTheoremsUnsealed.isDeclToUnfold declName
 
 structure UsedSimps where
   -- We should use `PHashMap` because we backtrack the contents of `UsedSimps`
@@ -624,22 +620,19 @@ side's, as `DiscrTree.getMatchWithExtra` finds them in every set's `pre` and `po
 erased theorems left out. The recorded retrieval of LINUX-4034's seal, for code outside the toolchain that looks up the
 running set (machcsl-riscv's `regRead`): it records the keys it computes on each tree, each entry it returns and the
 name it asks about whether erased: the queries, returned entries and names that an `index` question of the trace is
-built from (C1 row 8). Under its removal control (`readRecordOffTest`) it records none of these: its queries run on
-tree `0`.
+built from (C1 row 8).
 -/
 @[noinline]
 def getMatchingSimpTheorems (e : Expr) : SimpM (Array (SimpTheorem × Nat)) := do
-  let off := readRecordOffTest 0
   let mut out := #[]
   for thms in (← getSimpTheoremsRaw) do
     for (tree, trie) in [(thms.pre, (0 : UInt64)), (thms.post, 1)] do
-      let usageTree := if off then 0 else usageTreeId thms.usageTree trie
+      let usageTree := usageTreeId thms.usageTree trie
       for (thm, n) in ← withSimpIndexConfig <| tree.getMatchWithExtraIn e usageTree do
         let thm := noteOriginReturned usageTree thm.origin thm
-        let erased := thms.erased.contains thm.origin
         -- usage precision: exact
         -- usage selector: loaded
-        unless (if off then erased else noteTreeName thm.origin.key erased) do
+        unless noteTreeName thm.origin.key (thms.erased.contains thm.origin) do
           out := out.push (thm, n)
   return out
 

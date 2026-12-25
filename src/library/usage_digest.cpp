@@ -2840,40 +2840,4 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_whole_reads() {
     }
     return r;
 }
-
-/* The removal control of a keyed reader's record (LINUX-4034), a test switch read once at startup:
-`LEAN_USAGE_READ_RECORD_OFF_TEST=<reader>[,<reader>...]` makes each reader it names record nothing of what it reads
-(`Lean.readRecordOffTest`); a name it does not know stops the process. */
-namespace {
-// The readers of `LEAN_USAGE_READ_RECORD_OFF_TEST`, in the order of their numbers (`Lean.readRecordOffTest`).
-char const * const g_read_record_readers[] = {
-    "getMatchingSimpTheorems", "isErased", "isDeclToUnfold", "isLetDeclToUnfold", "getGlobalInstancesByKey"};
-uint32_t const g_read_record_off_test = [] {
-    char const * v = std::getenv("LEAN_USAGE_READ_RECORD_OFF_TEST");
-    uint32_t bits = 0;
-    if (v == nullptr) return bits;
-    char const * p = v;
-    while (*p != 0) {
-        char const * end = std::strchr(p, ',');
-        size_t len = end ? static_cast<size_t>(end - p) : std::strlen(p);
-        bool known = false;
-        for (unsigned i = 0; i < sizeof(g_read_record_readers) / sizeof(g_read_record_readers[0]); ++i) {
-            if (std::strlen(g_read_record_readers[i]) == len && std::strncmp(g_read_record_readers[i], p, len) == 0) {
-                bits |= 1u << i;
-                known = true;
-            }
-        }
-        if (!known) {
-            std::fprintf(stderr, "LEAN_USAGE_READ_RECORD_OFF_TEST: unknown reader '%.*s'\n", static_cast<int>(len), p);
-            std::abort();
-        }
-        p += len;
-        if (*p == ',') ++p;
-    }
-    return bits;
-}();
-}
-extern "C" LEAN_EXPORT uint8 lean_usage_read_record_off_test(uint8 reader) {
-    return reader < 32 && ((g_read_record_off_test >> reader) & 1);
-}
 }

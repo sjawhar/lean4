@@ -528,17 +528,6 @@ symbol question (mode 4) of each grind extension read by key in that command. -/
 def noteTreeSymbol {α : Type u} (n : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteTreeNameNative n 1 x
 
-@[extern "lean_usage_read_record_off_test"]
-private opaque readRecordOffTestNative (reader : UInt8) : Bool
-
-/-- Whether the test switch `LEAN_USAGE_READ_RECORD_OFF_TEST` (read once at startup, `src/library/usage_digest.cpp`)
-names reader `reader`, which then records nothing of what it reads: the removal control of that reader's record
-(LINUX-4034, tests/lake/tests/usageCutoffRemovalControls). `0` `Simp.getMatchingSimpTheorems`, `1`
-`Simp.Context.isErased`, `2` `Simp.Context.isDeclToUnfold`, `3` `Simp.Context.isLetDeclToUnfold`, `4`
-`getGlobalInstancesByKey`, each named by its last component. -/
-@[inline] def readRecordOffTest (reader : UInt8) : Bool :=
-  if Internal.isStage0 () then false else readRecordOffTestNative reader
-
 /-- Records a read of the declaration of the simproc `decl` (`noteFound`), which ran: its code decides the step even
 when it declines. A simproc reads the running simp set only through its recorded readers (LINUX-4034's seal), so its
 run records nothing else. One call, not inlined, so the simp loop that tries simprocs keeps its code. -/
