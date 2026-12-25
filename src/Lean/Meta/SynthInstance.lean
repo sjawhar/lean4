@@ -1351,7 +1351,7 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
       unless debug.synthInstance.checkCacheHits.get (← getOptionsUnrestricted) do return
       -- The recomputation must not affect the elaboration it checks: its state changes are
       -- discarded and its heartbeats are not charged to the enclosing computation.
-      let heartbeats ← IO.getNumHeartbeats
+      let heartbeats ← IO.getNumHeartbeatsUnobserved
       let fresh? : Except String (Option AbstractMVarsResult) ← withoutModifyingState do
         -- A fresh heartbeat budget, and a throwing search counts as a divergence.
         try .ok <$> withCurrHeartbeats do
