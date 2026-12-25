@@ -60,8 +60,9 @@ open Lean Lean.ModuleUsage System
 
 namespace Lake.Usage
 
-/-- The format of the stored toolchain index, raised whenever `ToolchainIndex`, or a type its maps hold, changes. -/
-public def toolchainIndexFormat : Nat := 2
+/-- The format of the stored toolchain index, raised whenever `ToolchainIndex`, or a type its maps hold, changes: 3 since
+`Contributor` holds the kinds byte (`Contributor.kinds`, the ambiguous-declarer rule). -/
+public def toolchainIndexFormat : Nat := 3
 
 /-- The toolchain part of a build's `Memo` (see the module docstring). -/
 public structure ToolchainIndex where
