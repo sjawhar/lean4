@@ -10,6 +10,10 @@
 #   between the build and the sample to a kept module's source (stale-src), and one to an import (stale-import), and an
 #   edit of a source while the audit stages its inputs (stale-stage, held with `LAKE_TEST_HOLD_STAGE`): each edited
 #   module is stale, neither a difference nor a pass, and nothing is disabled.
+# - observed: a kept module whose compile read a data file that its identity does not hold (the kept entry's file
+#   checks name it): compiled again from the staged copy: same; the file changed after the build (observed-after) or
+#   while the inputs are staged (observed-stage): stale; changed after staging (observed-frozen): the compile reads the
+#   checked copy: same.
 # - confirmed: a planted wrong keep (the store held an entry whose .olean is another module's, and the build kept B from
 #   it), whose output files a later build replaced with a fresh compile's: a difference with the kept entry's blobs,
 #   compiled twice more from clean, those two agree: confirmed, the local ctl/cutoff disabled one generation later (read
@@ -183,27 +187,83 @@ if [ $rc = 2 ] && grep -q '^audit: B: stale: ' "$work/stale-import.out" && grep 
 then ok "stale-import: A edited after the build: B, C and D stale, UNKNOWN (exit 2), nothing disabled"
 else fail "stale-import: exit $rc: $(cat "$work/stale-import.out"); ctl/cutoff $(ctl_now), was $c0"; fi
 cp "$work/A.lean.saved" "$p/A.lean"
-# B's source edited while the audit stages B's inputs: after its imports, before its source (`LAKE_TEST_HOLD_STAGE`)
-mkdir -p "$work/hold"
-: > "$work/hold/B.hold"
-(cd "$p" && LAKE_TEST_HOLD_STAGE="$work/hold" "$LAKE" usage audit sample --decisions "$work/p2.dec") \
-  > "$work/stale-stage.out" 2>&1 &
-apid=$!
-for _ in $(seq 1 600); do [ -e "$work/hold/B.staging" ] && break; sleep 0.1; done
-if [ -e "$work/hold/B.staging" ]; then
-  printf 'def tb2 : TA := TA.b\n' >> "$p/B.lean"
-  rm "$work/hold/B.hold"
-  wait $apid && arc=0 || arc=$?
-  if [ $arc = 0 ] && grep -q '^audit: B: stale: .*is not the file its keep was decided on' "$work/stale-stage.out" &&
-      [ "$(ctl_now)" = "$c0" ]
-  then ok "stale-stage: B's source edited while its inputs were staged: B stale, nothing disabled"
-  else fail "stale-stage: exit $arc: $(cat "$work/stale-stage.out"); ctl/cutoff $(ctl_now), was $c0"; fi
-else
-  rm -f "$work/hold/B.hold"
-  wait $apid || true
-  fail "stale-stage: UNKNOWN: the audit never reached B's staging: $(cat "$work/stale-stage.out")"
-fi
+# held_audit NAME DIR MODULE POINT EDIT ARGS...: `lake usage audit sample ARGS` in DIR, held at MODULE's POINT
+# (`LAKE_TEST_HOLD_STAGE`: `stage`, after its imports are staged; `compile`, after all is staged), where the shell code
+# EDIT runs before the audit goes on; output in work/NAME.out, exit code in arc; held=0 when the hold was never reached
+held_audit() {
+  local name=$1 dir=$2 m=$3 point=$4 edit=$5
+  shift 5
+  rm -rf "$work/hold" && mkdir -p "$work/hold"
+  : > "$work/hold/$m.$point.hold"
+  (cd "$dir" && LAKE_TEST_HOLD_STAGE="$work/hold" "$LAKE" usage audit sample "$@") > "$work/$name.out" 2>&1 &
+  local apid=$!
+  for _ in $(seq 1 600); do [ -e "$work/hold/$m.$point" ] && break; sleep 0.1; done
+  held=0
+  if [ -e "$work/hold/$m.$point" ]; then held=1; eval "$edit"; fi
+  rm -f "$work/hold/$m.$point.hold"
+  arc=0
+  wait $apid || arc=$?
+}
+# B's source edited while the audit stages B's inputs: after its imports, before its source
+held_audit stale-stage "$p" B stage 'printf "def tb2 : TA := TA.b\n" >> "$p/B.lean"' --decisions "$work/p2.dec"
+if [ $held = 0 ]; then fail "stale-stage: UNKNOWN: the audit never reached B's staging: $(cat "$work/stale-stage.out")"
+elif [ $arc = 0 ] && grep -q '^audit: B: stale: .*is not the file its keep was decided on' "$work/stale-stage.out" &&
+    [ "$(ctl_now)" = "$c0" ]
+then ok "stale-stage: B's source edited while its inputs were staged: B stale, nothing disabled"
+else fail "stale-stage: exit $arc: $(cat "$work/stale-stage.out"); ctl/cutoff $(ctl_now), was $c0"; fi
 cp "$work/B.lean.saved" "$p/B.lean"
+
+## observed: a kept module's compile read a data file (`include_str` of a file of the `input_dir` its library needs),
+## which its identity does not hold: the kept entry's file checks name it, and the audit stages it as it stages the source
+r=$work/r
+mkdir -p "$r/data"
+printf 'name = "sample"\ndefaultTargets = ["R"]\n\n[[input_dir]]\nname = "data"\npath = "data"\n\n[[lean_lib]]\nname = "A"\n\n[[lean_lib]]\nname = "R"\nneeds = ["data"]\n' \
+  > "$r/lakefile.toml"
+printf 'prelude\ninductive TA where\n  | a\n  | b\n' > "$r/A.lean"
+printf 'import A\ndef r : String := include_str "data/r.txt"\n' > "$r/R.lean"
+printf one > "$r/data/r.txt"
+export LAKE_CACHE_DIR=$work/r.cache
+build r1 "$r" || fail "r1: the build failed (work/r1.out)"
+edit_a "$r"
+build r2 "$r" || fail "r2: the build failed (work/r2.out)"
+usage_kept "$work/r2.dec" R || fail "r2: R not kept (premise)"
+checks=$(python3 - "$LAKE_CACHE_DIR/usage/v1" "$(usage_decision "$work/r2.dec" R entry)" <<'EOF'
+import json, sys
+store, name = sys.argv[1:3]
+e = json.load(open(f"{store}/cas/{name}", encoding="utf-8"))
+print(" ".join(c[0] + "=" + c[2] for c in json.load(open(f"{store}/cas/{e['reads']}"))["checks"]) if e["reads"] else "")
+EOF
+) || checks=
+[[ " $checks" == *" ws:data/r.txt="* ]] && ok "r2: R's kept entry checks the data file it read ($checks) (premise)" ||
+  fail "r2: UNKNOWN: R's kept entry has no check of data/r.txt, so the rows show nothing: checks '$checks'"
+r0=$(ctl_now)
+audit observed-same "$r" --decisions "$work/r2.dec"
+[ $rc = 0 ] && grep -q '^audit: R: same' "$work/observed-same.out" &&
+  ok "observed-same: R compiled again from its staged data file: same" ||
+  fail "observed-same: exit $rc: $(cat "$work/observed-same.out")"
+# the data file changed between the build and the sample
+printf two > "$r/data/r.txt"
+audit observed-after "$r" --decisions "$work/r2.dec"
+if [ $rc = 2 ] && grep -q '^audit: R: stale: ws:data/r.txt, which its compile observed, has other bytes' "$work/observed-after.out" &&
+    [ "$(ctl_now)" = "$r0" ]
+then ok "observed-after: the data file R read changed after the build: R stale, UNKNOWN, nothing disabled"
+else fail "observed-after: exit $rc: $(cat "$work/observed-after.out"); ctl/cutoff $(ctl_now), was $r0"; fi
+printf one > "$r/data/r.txt"
+# the data file changed while the audit stages R's inputs (before its observed files)
+held_audit observed-stage "$r" R stage 'printf two > "$r/data/r.txt"' --decisions "$work/r2.dec"
+if [ $held = 0 ]; then fail "observed-stage: UNKNOWN: the audit never reached R's staging: $(cat "$work/observed-stage.out")"
+elif [ $arc = 2 ] && grep -q '^audit: R: stale: ws:data/r.txt, which its compile observed, has other bytes' "$work/observed-stage.out" &&
+    [ "$(ctl_now)" = "$r0" ]
+then ok "observed-stage: the data file changed while R's inputs were staged: R stale, nothing disabled"
+else fail "observed-stage: exit $arc: $(cat "$work/observed-stage.out"); ctl/cutoff $(ctl_now), was $r0"; fi
+printf one > "$r/data/r.txt"
+# the data file changed after R's inputs were staged, before it compiles: the compile reads the checked copy
+held_audit observed-frozen "$r" R compile 'printf two > "$r/data/r.txt"' --decisions "$work/r2.dec"
+if [ $held = 0 ]; then fail "observed-frozen: UNKNOWN: the audit never reached R's compile: $(cat "$work/observed-frozen.out")"
+elif [ $arc = 0 ] && grep -q '^audit: R: same' "$work/observed-frozen.out" && [ "$(ctl_now)" = "$r0" ]
+then ok "observed-frozen: the data file changed after staging: R's compile read the staged copy: same"
+else fail "observed-frozen: exit $arc: $(cat "$work/observed-frozen.out"); ctl/cutoff $(ctl_now), was $r0"; fi
+printf one > "$r/data/r.txt"
 
 ## confirmed: a planted wrong keep
 c=$work/c

@@ -559,24 +559,102 @@ def stageChecked (src dst : FilePath) (want? : Option String) : IO (Except Strin
 /-- The parts of `ImportArtifacts.toArrays`, by position: `#[#[olean, oleanServer?, oleanPrivate?], #[irSig, ir?]]`. -/
 def importPartNames : Array (Array String) := #[#["olean", "olean.server", "olean.private"], #["ir.sig", "ir"]]
 
-/-- Test hook, which only waits: with `LAKE_TEST_HOLD_STAGE`, the staging of a module whose `<dir>/<module>.hold`
-exists writes `<dir>/<module>.staging` after its imports and before its source, and waits until the hold file is
-gone. -/
-def holdStage (m : Name) : IO Unit := do
+/-- Test hook, which only waits: with `LAKE_TEST_HOLD_STAGE`, the audit of a module whose `<dir>/<module>.<point>.hold`
+exists writes `<dir>/<module>.<point>` and waits until the hold file is gone; `point` is `stage` (its imports are
+staged, its observed files and source are not) or `compile` (all is staged, nothing compiled). -/
+def holdAt (m : Name) (point : String) : IO Unit := do
   let some dir := (← IO.getEnv "LAKE_TEST_HOLD_STAGE").map FilePath.mk | return
-  let hold := dir / s!"{m}.hold"
+  let hold := dir / s!"{m}.{point}.hold"
   unless ← hold.pathExists do return
-  IO.FS.writeFile (dir / s!"{m}.staging") ""
+  IO.FS.writeFile (dir / s!"{m}.{point}") ""
   while (← hold.pathExists) do IO.sleep 50
 
 /--
-The inputs of `plan` staged under `dir` (`stageChecked`), each checked against `spec`, the COMPILE.json its keep was
-decided on, and its setup naming the copies: each import's files of the workspace (each `importArts` entry that is not
-the toolchain's) under `dir / "imports" / <module>`, its contribution record against `spec.contribDigests` and each
-part against that record's output binding; then its source, at the path the compile names it by, under `dir / "src"`,
-against `spec.source`. An error, the module stale, when an input is gone or is not the one `spec` names.
+Stages the object a check of the kept entry (`ReadCheck`, one observation of its compile that its identity does not
+hold) observed, under `wsDir`, the staged workspace, so that the fresh compiles observe the copy: the check is made on
+the bytes or listing read once, and those are what is staged. A workspace file (`ws:`) is staged at its path in the
+workspace; a directory's listing is checked here, and made in the copy at the end (`stageListings`); an object observed
+absent is absent from the copy. A toolchain file (`tc:`) is checked and not staged: the compile reads the admitted
+toolchain. Any other observation, or a link, cannot be frozen. An error, the module stale, when the check does not hold
+or the object cannot be frozen.
 -/
-def snapshotInputs (plan : CompilePlan) (spec : CompileSpec) (dir : FilePath) : IO (Except String ModuleSetup) := do
+def stageObserved (roots : ReadRoots) (wsDir : FilePath) (c : ReadCheck) : IO (Except String Unit) := do
+  let src := c.file roots
+  if c.path.startsWith "tc:" then
+    return match ← c.check roots with
+      | none => .ok ()
+      | some what => .error s!"the toolchain file {c.path} its compile observed {what}"
+  unless c.path.startsWith "ws:" do
+    return .error s!"its compile observed {c.path}, outside the workspace and the toolchain: it cannot be staged"
+  let dst := wsDir / (c.path.drop 3).toString
+  let changed (what : String) : Except String Unit := .error s!"{c.path}, which its compile observed, {what}"
+  let readOnce : IO (Option ByteArray) := return (← (IO.FS.readBinFile src).toBaseIO).toOption
+  let write (bytes : ByteArray) : IO (Except String Unit) := do
+    createParentDirs dst
+    IO.FS.writeBinFile dst bytes
+    return .ok ()
+  match c.expect.splitOn ":" with
+  | ["absent"] => return if ← src.pathExists then changed "exists now" else .ok ()
+  | ["kind", k] =>
+    match ← src.metadata.toBaseIO with
+    | .error _ => return changed "is absent"
+    | .ok m =>
+      unless kindName m.type == k do return changed "is another kind"
+      match k with
+      | "dir" => IO.FS.createDirAll dst; return .ok ()
+      | "file" =>
+        let some bytes ← readOnce | return changed "cannot be read"
+        write bytes
+      | _ => return .error s!"{c.path}, which its compile observed, is a {k}: it cannot be staged"
+  | [how, count, fnv] =>
+    unless how == "bytes" || how == "prefix" do return changed s!"has an unknown expectation {c.expect}"
+    let some n := count.toNat? | return changed s!"has an unknown expectation {c.expect}"
+    let some bytes ← readOnce | return changed "cannot be read"
+    if how == "bytes" && bytes.size != n then return changed "has other bytes"
+    if bytes.size < n || fnvHex bytes n != fnv then return changed "has other bytes"
+    write bytes
+  | ["sha256", hex] =>
+    let some bytes ← readOnce | return changed "cannot be read"
+    unless (sha256Bytes bytes).hex == hex do return changed "has other bytes"
+    write bytes
+  | ["names", names] =>
+    match ← src.readDir.toBaseIO with
+    | .ok es =>
+      let now := "/".intercalate (es.map (·.fileName) |>.qsort (fun a b => compare a b == .lt)).toList
+      unless now == names do return changed "has other entries"
+      IO.FS.createDirAll dst
+      return .ok ()
+    | .error _ => return changed "cannot be read"
+  | _ => return changed s!"has an unknown expectation {c.expect}"
+
+/-- Makes each listing that the checks `checks` observed (`names:`) in the staged workspace `wsDir`: an entry not staged
+otherwise is an empty file (only its name was observed), and the copy must list exactly the names observed. -/
+def stageListings (wsDir : FilePath) (checks : Array ReadCheck) : IO (Except String Unit) := do
+  for c in checks do
+    let ["names", names] := c.expect.splitOn ":" | continue
+    unless c.path.startsWith "ws:" do continue
+    let dst := wsDir / (c.path.drop 3).toString
+    let want := if names.isEmpty then [] else names.splitOn "/"
+    for n in want do
+      unless ← (dst / n).pathExists do IO.FS.writeFile (dst / n) ""
+    let es ← dst.readDir
+    let now := "/".intercalate (es.map (·.fileName) |>.qsort (fun a b => compare a b == .lt)).toList
+    unless now == names do
+      return .error s!"the listing of {c.path} cannot be staged: the copy lists {now}"
+  return .ok ()
+
+/--
+The inputs of `plan` staged under `dir` (`stageChecked`), each checked against `spec`, the COMPILE.json its keep was
+decided on, or against the kept entry's file checks `checks`, and its setup naming the copies, with the directory the
+compile runs in: each import's files of the workspace (each `importArts` entry that is not the toolchain's) under
+`dir / "imports" / <module>`, its contribution record against `spec.contribDigests` and each part against that record's
+output binding; then, under `dir / "ws"`, a copy of the workspace (`roots.workspace`) that holds each object the kept
+compile observed (`stageObserved`, `stageListings`) and the source, at the path the compile names it by in its package's
+directory (the compile's directory), against `spec.source`. An error, the module stale, when an input is gone or is not
+the one `spec` or `checks` names, or cannot be staged.
+-/
+def snapshotInputs (plan : CompilePlan) (spec : CompileSpec) (roots : ReadRoots) (checks : Array ReadCheck)
+    (dir : FilePath) : IO (Except String (ModuleSetup × FilePath)) := do
   let mut arts := plan.setup.importArts
   for (n, a) in plan.setup.importArts.toList do
     if a.origin? matches some .toolchain then continue
@@ -602,18 +680,32 @@ def snapshotInputs (plan : CompilePlan) (spec : CompileSpec) (dir : FilePath) : 
         placed := placed.push (place f)
       toArrays := toArrays.push placed
     arts := arts.insert n {a with toArrays, contrib? := some (place c)}
-  holdStage plan.module
-  if let .error why ← stageChecked plan.srcFile (dir / "src" / plan.srcName) (some spec.source.sha256.hex) then
+  holdAt plan.module "stage"
+  let wsDir := dir / "ws"
+  let some ws := normalizePath (← IO.FS.realPath roots.workspace)
+    | return .error s!"the workspace {roots.workspace} has no normal path"
+  let some pkg := normalizePath (← IO.FS.realPath plan.pkgDir)
+    | return .error s!"the package directory {plan.pkgDir} has no normal path"
+  let pkgRel ← if pkg == ws then pure "" else if pkg.startsWith (ws ++ "/") then pure (pkg.drop (ws.length + 1)).toString
+    else return .error s!"its package directory {pkg} is outside the workspace {ws}: it cannot be staged"
+  let cwd := if pkgRel.isEmpty then wsDir else wsDir / pkgRel
+  IO.FS.createDirAll cwd
+  for c in checks do
+    if let .error why ← stageObserved roots wsDir c then return .error why
+  if let .error why ← stageChecked plan.srcFile (cwd / plan.srcName) (some spec.source.sha256.hex) then
     return .error why
-  return .ok {plan.setup with importArts := arts}
+  if let .error why ← stageListings wsDir checks then return .error why
+  holdAt plan.module "compile"
+  return .ok ({plan.setup with importArts := arts}, cwd)
 
 /--
-Runs `plan`'s compile as `compileLeanModule` runs it, from the copies of its inputs under `inputs` (`setup`, from
-`snapshotInputs`), into `out`. `LEAN_PATH` names only the toolchain's `lib/lean`, so the compile reads no file of the
-workspace but the copies the setup names. Every 100 ms it asks `yield?`; when it says a build of the workspace started,
-it kills the compile. Gives the compile's exit code, or `none` when it yielded.
+Runs `plan`'s compile as `compileLeanModule` runs it, from the copies of its inputs (`setup`, from `snapshotInputs`),
+in the staged package directory `cwd`, into `out`. `LEAN_PATH` names only the toolchain's `lib/lean`, so the compile
+reads no file of the workspace but the copies the setup names and those staged under `cwd`. Every 100 ms it asks
+`yield?`; when it says a build of the workspace started, it kills the compile. Gives the compile's exit code, or `none`
+when it yielded.
 -/
-def runPlan (plan : CompilePlan) (setup : ModuleSetup) (inputs out : FilePath) (yield? : BaseIO Bool) :
+def runPlan (plan : CompilePlan) (setup : ModuleSetup) (cwd out : FilePath) (yield? : BaseIO Bool) :
     IO (Option UInt32) := do
   IO.FS.createDirAll out
   let place (f : FilePath) := out / (f.fileName.getD f.toString)
@@ -636,7 +728,7 @@ def runPlan (plan : CompilePlan) (setup : ModuleSetup) (inputs out : FilePath) (
     (if plan.leanEnv.any (·.1 == "PATH") then #[] else #[("PATH", some (leanCompilePath plan.lean))]) ++
     plan.leanEnv.map fun (n, v) => (n, some v)
   let child ← IO.Process.spawn {
-    cmd := plan.lean.toString, args, cwd := some (inputs / "src"), env, inheritEnv := Platform.isWindows
+    cmd := plan.lean.toString, args, cwd := some cwd, env, inheritEnv := Platform.isWindows
     stdin := .null, stdout := .null, stderr := .null }
   repeat
     if let some code ← child.tryWait then return some code
@@ -763,15 +855,25 @@ def auditPick (store : Store) (p : SamplePick) (dir : FilePath) (yield? : BaseIO
     return ← stale "its COMPILE.json is not the one its keep was decided on: an input changed after that build"
   unless compileIdentity spec == identity do
     return ← nc "its keep's record names another identity than its COMPILE.json has"
+  -- the kept entry's own file checks (`Entry.reads`): what its compile observed that its identity does not hold
+  let checks ← match entry.reads with
+    | none => pure #[]
+    | some h =>
+      let bytes ← match ← store.readBlob h with
+        | .ok b => pure b
+        | .error e => return ← nc s!"the file checks of its entry {name} cannot be read: {e}"
+      match ((String.fromUTF8? bytes).elim (.error "not UTF-8") Json.parse) >>= ReadCheck.fromJsonSet? with
+      | .ok cs => pure cs
+      | .error e => return ← nc s!"the file checks of its entry {name} cannot be read: {e}"
   let kept := entry.outputs.push ("qcontrib", some entry.contrib)
   let built := "a build of the workspace started, so the audit stopped"
   if ← yield? then return ← ret (.interrupted built) keep? #[]
-  let setup ← match ← (snapshotInputs plan spec (dir / "inputs")).toBaseIO with
+  let (setup, cwd) ← match ← (snapshotInputs plan spec (store.readRoots spec) checks (dir / "inputs")).toBaseIO with
     | .ok (.ok s) => pure s
     | .ok (.error why) => return ← stale why
     | .error e => return ← nc s!"its inputs cannot be copied: {e}"
   let compile (k : String) : IO (Except SampleOutcome (Array (String × Option Sha256))) := do
-    match ← runPlan plan setup (dir / "inputs") (dir / k) yield? with
+    match ← runPlan plan setup cwd (dir / k) yield? with
     | none => return .error (.interrupted built)
     | some 0 => return .ok (← freshDigests plan (dir / k) lakeAuditedParts)
     | some c => return .error (.notComparable s!"its fresh compile failed (exit code {c})")
@@ -803,11 +905,14 @@ def auditPick (store : Store) (p : SamplePick) (dir : FilePath) (yield? : BaseIO
   ret (.confirmed dk) keep? (shown #[f1, f2, f3])
 
 /--
-The sampled audit's compiles (`auditPick`), one module after another, each in its own directory under `dir`. An
-interrupted module (a build of the workspace started, or an input changed) stops it: the modules left are interrupted.
+The sampled audit's compiles (`auditPick`), one module after another, each in its own directory under `dir` (made
+absolute: each compile runs in a directory of its staged inputs). An interrupted module (a build of the workspace
+started) stops it: the modules left are interrupted.
 -/
 public def auditSampled (store : Store) (picks : Array SamplePick) (dir : FilePath) (yield? : BaseIO Bool) :
     IO (Array SampledModule) := do
+  IO.FS.createDirAll dir
+  let dir ← IO.FS.realPath dir
   let mut out := #[]
   for p in picks do
     if out.any (·.outcome matches .interrupted _) then

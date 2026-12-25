@@ -294,11 +294,11 @@ public structure ReadInputs where
   listings : Std.HashMap String (Option (Array String)) := {}
 
 /-- The FNV-1a 64 of `n` bytes as a record's `read` writes it: 16 lowercase hex digits. -/
-def fnvHex (bytes : ByteArray) (n : Nat) : String :=
+public def fnvHex (bytes : ByteArray) (n : Nat) : String :=
   String.ofList ((Nat.toDigits 16 (Lean.ReadRecord.digest bytes n.toUSize).toNat).leftpad 16 '0')
 
 /-- The kind of an object as `stateOf` names it. -/
-def kindName : IO.FS.FileType → String
+public def kindName : IO.FS.FileType → String
   | .dir => "dir"
   | .file => "file"
   | .symlink => "link"
