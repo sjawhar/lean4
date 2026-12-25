@@ -16,6 +16,8 @@ import Lake.Util.IO
 import Lean.Environment
 import Std.Time.DateTime.Timestamp
 import Init.Data.SInt.Basic
+import Std.Data.HashMap
+import Std.Data.HashSet
 
 /-!
 # The store (C4), local backend
@@ -262,19 +264,42 @@ public def Store.casPath (s : Store) (h : Sha256) : FilePath := s.root / "cas" /
 public def Store.idxPath (s : Store) (identity : Sha256) : FilePath := s.root / "idx" / identity.hex
 public def Store.ctlPath (s : Store) : FilePath := s.root / "ctl" / "cutoff"
 
-/-- Writes `bytes` to `path` through a temporary file renamed onto it, named by the process and 8 random bytes so
-that no other writer, thread or process, picks it. -/
+/-- A temporary name beside `path`, by the process and 8 random bytes, so that no other writer, thread or process,
+picks it. -/
+def tmpBeside (path : FilePath) : IO FilePath := do
+  let salt := (← IO.getRandomBytes 8).foldl (init := []) fun s b => s ++ (Nat.toDigits 16 (b.toNat + 256)).drop 1
+  return s!"{path}.tmp.{← IO.Process.getPID}.{String.ofList salt}"
+
+/-- Writes `bytes` to `path` through a temporary file renamed onto it (`tmpBeside`). -/
 def writeBinAtomic (path : FilePath) (bytes : ByteArray) : IO Unit := do
   createParentDirs path
-  let salt := (← IO.getRandomBytes 8).foldl (init := []) fun s b => s ++ (Nat.toDigits 16 (b.toNat + 256)).drop 1
-  let tmp : FilePath := s!"{path}.tmp.{← IO.Process.getPID}.{String.ofList salt}"
+  let tmp ← tmpBeside path
   try
     IO.FS.writeBinFile tmp bytes
     IO.FS.rename tmp path
   finally
     discard <| (removeFileIfExists tmp).toBaseIO
 
-/-- The bytes of blob `h`, or why they cannot be read: missing, unreadable, or not of SHA-256 `h`. -/
+/-- Makes `dest` a hard link of `src` through a temporary link renamed onto it: `true`, or `false` when the file system
+refuses the link (`src` on another file system, or one without hard links), with `dest` as it was. -/
+def linkAtomic (src dest : FilePath) : IO Bool := do
+  createParentDirs dest
+  let tmp ← tmpBeside dest
+  match ← (IO.FS.hardLink src tmp).toBaseIO with
+  | .error _ => return false
+  | .ok () =>
+    try
+      IO.FS.rename tmp dest
+      return true
+    finally
+      discard <| (removeFileIfExists tmp).toBaseIO
+
+/-- The marker beside a blob that the store had to copy (`Store.putFile`), which trim ages by time alone. -/
+public def copyMarker (blob : FilePath) : FilePath := blob.addExtension "copy"
+
+/-- The bytes of blob `h`, or why they cannot be read: missing, unreadable, or not of SHA-256 `h`. A blob with other
+bytes (damaged) is removed where it is found, so that the next put of those bytes makes it again: every keep of an
+entry that names it would else fail to restore it (`store-unreadable`) and compile. -/
 public def Store.readBlob (s : Store) (h : Sha256) : IO (Except String ByteArray) := do
   let path := s.casPath h
   match ← (IO.FS.readBinFile path).toBaseIO with
@@ -282,25 +307,46 @@ public def Store.readBlob (s : Store) (h : Sha256) : IO (Except String ByteArray
   | .error e => return .error s!"blob {h}: {e}"
   | .ok bytes =>
     if sha256Bytes bytes == h then return .ok bytes
-    else return .error s!"blob {h} does not have that SHA-256"
+    discard <| (removeFileIfExists path).toBaseIO
+    discard <| (removeFileIfExists (copyMarker path)).toBaseIO
+    return .error s!"blob {h} does not have that SHA-256, so it was removed"
 
-/-- Puts `bytes` into `cas/`, unless a blob of their SHA-256 with those bytes is there; returns that SHA-256. A blob
-that is there with other bytes (damaged) is replaced: else every later keep of an entry that names it would fail to
-restore it (`store-unreadable`) and compile, and the compile's own put would leave it damaged. -/
+/-- Puts `bytes` into `cas/`, unless a blob of their SHA-256 is there; returns that SHA-256. The blob that is there is
+not read again: a damaged one is removed where a read finds it (`Store.readBlob`). -/
 public def Store.putBytes (s : Store) (bytes : ByteArray) : IO Sha256 := do
   let h := sha256Bytes bytes
-  unless (← s.readBlob h) matches .ok _ do writeBinAtomic (s.casPath h) bytes
+  unless ← (s.casPath h).pathExists do writeBinAtomic (s.casPath h) bytes
   return h
 
-/-- Puts a copy of the file at `path` into `cas/`; returns its SHA-256. -/
+/--
+Puts the file at `path` into `cas/` as a hard link of it (as Lake's artifact cache holds an output), after reading it
+once for its SHA-256, which it returns: the store holds no second copy of a build's outputs. A blob of that SHA-256
+that is another file is linked again to this one, so that the blob of a build directory's current output is that
+output, and its link count tells trim whether a build directory still holds it (`Store.trim`). Where the file system
+refuses the link (another file system), the bytes are copied, once, and the blob gets its `copyMarker`.
+-/
 public def Store.putFile (s : Store) (path : FilePath) : IO Sha256 := do
-  s.putBytes (← IO.FS.readBinFile path)
+  let bytes ← IO.FS.readBinFile path
+  let h := sha256Bytes bytes
+  let dest := s.casPath h
+  if let .ok true ← (path.isSameFile dest).toBaseIO then return h
+  unless ← linkAtomic path dest do
+    unless ← dest.pathExists do
+      writeBinAtomic dest bytes
+      IO.FS.writeFile (copyMarker dest) ""
+  return h
 
-/-- Writes blob `h` to `dest` (through a temporary file), after checking its SHA-256. -/
+/-- Makes `dest` blob `h` (a hard link of it, through a temporary link renamed onto `dest`; a copy where the file
+system refuses the link), after checking its SHA-256. -/
 public def Store.restore (s : Store) (h : Sha256) (dest : FilePath) : IO Unit := do
   match ← s.readBlob h with
-  | .ok bytes => writeBinAtomic dest bytes
+  | .ok bytes => unless ← linkAtomic (s.casPath h) dest do writeBinAtomic dest bytes
   | .error e => throw <| IO.userError e
+
+/-- Writes entry `name`'s blob again with its own bytes (a new file renamed onto it), so that its status-change time
+says when it was last kept: trim ages an entry whose outputs the build service holds by that time (`Store.trim`). -/
+public def Store.touch (s : Store) (name : EntryName) : IO Unit := do
+  if let .ok bytes ← s.readBlob name then writeBinAtomic (s.casPath name) bytes
 
 /-- The names of the entries the index of `identity` holds, newest first; none if it has no index. -/
 public def Store.lookup (s : Store) (identity : Sha256) : IO (Except String (Array EntryName)) := do
@@ -352,5 +398,122 @@ public def Store.control (s : Store) : IO (Except String Control) := do
 
 public def Store.setControl (s : Store) (c : Control) : IO Unit :=
   writeBinAtomic s.ctlPath (canonicalJson c.toJson).toUTF8
+
+/-- How long trim keeps what no build directory holds (`Store.trim`), in seconds. -/
+public structure TrimPolicy where
+  /-- A blob with one link left (its build directories' files gone) for this long supersedes its entry; an unnamed
+  blob with one link for this long goes (`LAKE_USAGE_TRIM_AGE`, a day). -/
+  age : Nat := 86400
+  /-- An entry whose outputs the build service holds (no local `olean` blob) goes this long after it was last kept;
+  a blob the store had to copy (`copyMarker`) is aged by this too (`LAKE_USAGE_TRIM_HELD_AGE`, seven days). -/
+  heldAge : Nat := 604800
+
+/-- What one trim removed. -/
+public structure TrimReport where
+  entries : Nat := 0
+  blobs : Nat := 0
+  bytes : Nat := 0
+
+/-- Seconds from `t` to `now`; 0 when `t` is later. -/
+def secondsSince (now t : IO.FS.SystemTime) : Nat := (now.sec - t.sec).toNat
+
+/-- Every blob entry `e` names: its outputs, its records and its other blobs. -/
+def Entry.blobs (e : Entry) : Array Sha256 :=
+  #[e.trace, e.contrib] ++ e.reads.toArray ++ e.times.toArray ++ e.commands.toArray ++ e.outputs.filterMap (·.2)
+
+/-- Whether a store file's name is a writer's temporary file (`tmpBeside`). -/
+def isTmpName (name : String) : Bool := (name.splitOn ".tmp.").length > 1
+
+/-- Whether entry `name` (`e?`, `none` when its blob cannot be read) is superseded as of `now` under `p`
+(`Store.trim`). -/
+def Store.entrySuperseded (s : Store) (now : IO.FS.SystemTime) (p : TrimPolicy) (name : EntryName)
+    (e? : Option Entry) : IO Bool := do
+  let some e := e? | return true
+  let meta? (path : FilePath) : IO (Option IO.FS.Metadata) := return (← path.metadata.toBaseIO).toOption
+  -- An entry whose outputs the build service holds (no local `olean` blob) is aged since it was last kept
+  let held ← match e.output? "olean" with
+    | none => pure true
+    | some h => pure (← meta? (s.casPath h)).isNone
+  if held then
+    let some m ← meta? (s.casPath name) | return true
+    return secondsSince now m.statusChanged ≥ p.heldAge
+  -- Each output file's blob; the log is a record the store wrote, which no build directory holds
+  for (part, h?) in e.outputs do
+    let some h := h? | continue
+    if part == "log" then continue
+    let blob := s.casPath h
+    let some m ← meta? blob | return true
+    if ← (copyMarker blob).pathExists then
+      if secondsSince now m.statusChanged ≥ p.heldAge then return true
+    else if m.numLinks ≤ 1 && secondsSince now m.statusChanged ≥ p.age then
+      return true
+  return false
+
+/--
+Removes what no build directory holds any more, as of `now` under policy `p` (C4, "Trim"). An entry is current while
+a build directory holds all of its outputs: each output blob (`Store.putFile`) is a hard link of a build directory's
+file, so its link count falls to one when every build directory's file is gone, and that drop sets its status-change
+time. An entry is superseded when one of its output blobs has had one link for `p.age` (by that time, never by its
+modification time, so that an entry superseded a minute ago stays however old its outputs are), when an output blob
+it names is missing (it cannot be kept), when its blob cannot be read, or, for an entry whose outputs the build service
+holds (no local `olean` blob), when it was last kept (`Store.touch`) `p.heldAge` ago; a blob the store had to copy
+(`copyMarker`) is aged by `p.heldAge`, since its link count says nothing. Superseded entries leave their indexes, and
+a blob goes when no remaining entry names it and it has had one link for `p.age` (`p.heldAge` for a copy): so a blob
+an entry shares with a current one stays, and a blob a build put moments ago, whose entry is not written yet, stays.
+A blob that is gone makes a keep that read its entry before compile (`store-unreadable`); a lost index line loses a
+keep, never soundness.
+-/
+public def Store.trim (s : Store) (now : IO.FS.SystemTime) (p : TrimPolicy := {}) : IO TrimReport := do
+  let idxDir := s.root / "idx"
+  let casDir := s.root / "cas"
+  unless ← idxDir.isDir do return {}
+  -- Each index and its entries, each entry read once
+  let mut indexes : Array (FilePath × Array EntryName) := #[]
+  let mut entries : Std.HashMap String (EntryName × Option Entry) := {}
+  for d in ← idxDir.readDir do
+    if isTmpName d.fileName then continue
+    let .ok text ← (IO.FS.readFile d.path).toBaseIO | continue
+    let .ok names := Json.parse text >>= fromJson? (α := Array Sha256) | continue
+    indexes := indexes.push (d.path, names)
+    for n in names do
+      unless entries.contains n.hex do
+        let e? := match ← s.readEntry n with
+          | .ok e => some e
+          | .error _ => none
+        entries := entries.insert n.hex (n, e?)
+  -- Which entries are superseded
+  let mut superseded : Std.HashSet String := {}
+  for (key, (name, e?)) in entries.toList do
+    if ← s.entrySuperseded now p name e? then superseded := superseded.insert key
+  -- The blobs the remaining entries name, and their own blobs
+  let mut named : Std.HashSet String := {}
+  for (key, (_, e?)) in entries.toList do
+    if superseded.contains key then continue
+    if let some e := e? then
+      named := named.insert key
+      for h in e.blobs do named := named.insert h.hex
+  let mut report : TrimReport := {}
+  -- The indexes without the superseded entries
+  for (path, names) in indexes do
+    let keep := names.filter fun n => !superseded.contains n.hex
+    if keep.size == names.size then continue
+    if keep.isEmpty then
+      discard <| (removeFileIfExists path).toBaseIO
+    else
+      writeBinAtomic path (canonicalJson (toJson keep)).toUTF8
+  report := {report with entries := superseded.size}
+  -- The blobs no remaining entry names, each with one link for long enough
+  unless ← casDir.isDir do return report
+  for d in ← casDir.readDir do
+    let name := d.fileName
+    if isTmpName name || name.endsWith ".copy" || named.contains name then continue
+    let .ok m ← d.path.metadata.toBaseIO | continue
+    let copied ← (copyMarker d.path).pathExists
+    let old := secondsSince now m.statusChanged ≥ (if copied then p.heldAge else p.age)
+    if old && (copied || m.numLinks ≤ 1) then
+      if let .ok () ← (IO.FS.removeFile d.path).toBaseIO then
+        report := {report with blobs := report.blobs + 1, bytes := report.bytes + m.byteSize.toNat}
+        discard <| (removeFileIfExists (copyMarker d.path)).toBaseIO
+  return report
 
 end Lake.Usage

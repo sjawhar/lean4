@@ -3189,6 +3189,8 @@ def Module.keepFromStore (mod : Module) (presetup : ModulePreSetup) (depTrace : 
     match ← restore.toBaseIO with
     | .ok (log, reads) =>
       mod.checkSourceUnchanged presetup
+      -- The entry's blob says when it was last kept, which trim ages an entry by when the service holds its outputs
+      discard <| (store.touch name).toBaseIO
       let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
       let arts := {arts with contribSha256? := some entry.contrib.hex, qtraceSha256? := some entry.trace.hex}
       updateAction .replay
@@ -4468,10 +4470,14 @@ def Module.unchangedOutputs? (mod : Module) (savedTrace : SavedTrace) (inputHash
   let some descrs := savedTrace.moduleOutputDescrs? | return none
   let descrs := if hashFiles then {descrs with ltar? := none} else descrs
   let stamp? ← (← getStamps).find? mod.outputsStampFile mod.name.toString
-  let some (now, files) ← mod.stampOutputFiles descrs (fun _ m => pure (m.numLinks ≥ 2)) hashFiles | do
+  let cache ← getLakeCache
+  -- A second link is the cache's entry only when the cache's file is this one: the usage store links outputs too
+  -- (`Lake.Usage.Store.putFile`), so a file whose cache entry was evicted still has two
+  let isEntry (descr : ArtifactDescr) (m : IO.FS.Metadata) : JobM Bool :=
+    if m.numLinks < 2 then pure false else isCacheEntry cache descr m
+  let some (now, files) ← mod.stampOutputFiles descrs isEntry hashFiles | do
     mod.dropRewrittenOutputs descrs stamp?
     return none
-  let cache ← getLakeCache
   unless (← (cache.outputsFile mod.pkg.cacheScope inputHash).pathExists) do return none
   let restamp := stamp? != some now
   -- Each file's object as the stamp stored it with the trace's hash, or as Lake reads it again
