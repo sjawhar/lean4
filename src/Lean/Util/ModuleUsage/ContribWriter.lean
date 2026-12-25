@@ -182,7 +182,9 @@ private def viewRows (env : Environment) (d : ViewData) (namespaces : Array Name
     header := #[(v, d.reads.headerDigest)] }
 
 /-- The rows of the `ir` view of a `module` file: the module-entry and extension-state rows of the arrays its last IR
-part exports (`exportIREntries`), and its `[init]` declarations there with the digests of their IR declarations. -/
+part exports (`exportIREntries`), and its `[init]` declarations there with the digests of their IR declarations. Taken
+over the environment the IR parts are written from: the compile's (`Contrib.ofEnvironment`), or `leanir`'s when the
+module postpones code generation (its IR record, C2). -/
 private def irRows (env : Environment) : Contrib := Id.run do
   let arrays := exportIREntries env
   let rows := (arrays.filter (!·.2.isEmpty)).map (fun (x, es) => (View.ir, x, valueDigest es))
@@ -226,9 +228,7 @@ private def Contrib.ofEnvironment (env : Environment) (inputs : ContribInputs) :
       specKeys := exportedSpecKeys env, inits := ownInits env .exported }
     datas := #[exported, priv]
   let namespaces := localNamespaces env
-  let parts := datas.map (viewRows env · namespaces) ++
-    (if env.header.isModule && inputs.writeIR then #[irRows env] else #[])
-  let views := datas.map (·.view) ++ (if env.header.isModule && inputs.writeIR then #[View.ir] else #[])
+  let parts := datas.map (viewRows env · namespaces)
   let consts := parts.foldl (· ++ ·.consts) #[]
   let c : Contrib := { header with
     complete := inputs.recorded
@@ -244,7 +244,8 @@ private def Contrib.ofEnvironment (env : Environment) (inputs : ContribInputs) :
     inits := parts.foldl (· ++ ·.inits) #[]
     header := parts.foldl (· ++ ·.header) #[]
     byCommand := commandDeltas env inputs.cmdEnvs (datas.map (·.view)) consts namespaces }
-  return c.withViews views
+  let c := c.withViews (datas.map (·.view))
+  return if env.header.isModule && inputs.writeIR then c.addIRView (irRows env) else c
 
 /-- `env` carrying the `moduleDigest` of `c`'s data views, which `writeModule` then writes into its `.olean` parts. -/
 def setModuleDigests (env : Environment) (c : Contrib) : Environment :=

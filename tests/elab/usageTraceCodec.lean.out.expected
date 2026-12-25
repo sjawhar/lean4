@@ -120,6 +120,7 @@ bc43808a1f000000000000000200010102010302010000000000000001000000
 1c7137fc8cfa16000000000000000b02000000
 decodes to the record: true, encodes back byte for byte: true
 rebind keeps moduleDigest: true, decodes: accepted
+core: ir view false, ir binding false, decodes: accepted; core with the ir view and binding is the record: true
 secret through exported: false, through private: true
 inits, loaded private and ir, runtime: true, meta only: false
 wrong magic: not a .qcontrib record: wrong magic

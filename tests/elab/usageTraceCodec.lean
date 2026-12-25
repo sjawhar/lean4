@@ -162,6 +162,11 @@ def contrib : Contrib := Contrib.withViews (vs := #[.exported, .private, .ir]) {
   | .ok c => IO.println s!"decodes to the record: {c == contrib}, encodes back byte for byte: {c.encode == b}"
   let rebound := contrib.rebind #[("olean", b32 9), ("ir", b32 8)]
   IO.println s!"rebind keeps moduleDigest: {rebound.moduleDigest == contrib.moduleDigest}, decodes: {refusal (Contrib.decode? rebound.encode)}"
+  -- C2's IR addition: a record is its core with its `ir` view and the IR binding, byte for byte
+  let core := contrib.core
+  IO.println s!"core: ir view {core.hasIRView}, ir binding {core.outputs.any (·.1 == "ir")}, decodes: \
+    {refusal (Contrib.decode? core.encode)}; core with the ir view and binding is the record: \
+    {((core.addIRView contrib).rebind contrib.outputs).encode == b}"
   -- R6: no view stands in for another
   let secret : Question := { kind := .const, names := #[`Demo.N.secret], field := .semantic }
   IO.println s!"secret through exported: {(contrib.item? .exported false secret).isSome}, through private: {(contrib.item? .private false secret).isSome}"

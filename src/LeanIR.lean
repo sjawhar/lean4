@@ -26,6 +26,7 @@ import Lean.Meta.LevelDefEq
 import Lean.Meta.Match.MatchEqs
 import Lean.Elab.PreDefinition.Structural.Eqns
 import Lean.Parser
+import all Lean.Util.ModuleUsage.ContribWriter  -- for `irRows`, private: it reads the IR arrays' raw state
 
 /-! Lean codegen as a separate process. -/
 
@@ -73,17 +74,24 @@ def setConfigOption (opts : Options) (arg : String) : IO Options := do
 @[noinline]
 public def main (args : List String) : IO UInt32 := do
   let setupFile::irFile::c::optArgs := args | do
-    IO.println s!"usage: leanir <setup.json> <output.ir> <output.c> [--stat] <-Dopt=val>..."
+    IO.println s!"usage: leanir <setup.json> <output.ir> <output.c> [--stat] \
+      [--core-qcontrib=<record> --ir-qcontrib=<output>] <-Dopt=val>..."
     return 1
 
   let setup ← ModuleSetup.load setupFile
   let modName := setup.name
 
   let mut printStats := false
+  let mut coreRecord? : Option System.FilePath := none
+  let mut irRecord? : Option System.FilePath := none
   let mut opts := setup.options.toOptions
   for optArg in optArgs do
     if optArg == "--stat" then
       printStats := true
+    else if let some p := optArg.dropPrefix? "--core-qcontrib=" then
+      coreRecord? := some (System.FilePath.mk p.copy)
+    else if let some p := optArg.dropPrefix? "--ir-qcontrib=" then
+      irRecord? := some (System.FilePath.mk p.copy)
     else
       opts ← setConfigOption opts optArg
   opts := Compiler.compiler.inLeanIR.set opts true
@@ -172,6 +180,18 @@ public def main (args : List String) : IO UInt32 := do
   saveModuleDataParts (env.mainModule ++ `ir) #[
     (irSigFile, ← mkIRSigData env),
     (irFile, ← mkIRData env)]
+  -- The module's IR record (C2): its compile's record, which binds no IR part, with the `ir` view of the parts just
+  -- written and the binding of their bytes and of that record's, so that it pairs with no other compile's record
+  if let (some coreFile, some irRecordFile) := (coreRecord?, irRecord?) then
+    let coreBytes ← IO.FS.readBinFile coreFile
+    let core ← match ModuleUsage.Contrib.decode? coreBytes with
+      | .ok c => pure c.core
+      | .error e => throw <| .userError s!"{coreFile}: {e}"
+    let binding ← #[("ir.sig", irSigFile), ("ir", (irFile : System.FilePath))].mapM fun (p, f) =>
+      return (p, ModuleUsage.sha256 (← IO.FS.readBinFile f))
+    let record := (core.addIRView (ModuleUsage.irRows env)).rebind
+      (core.outputs ++ binding |>.push ("qcontrib", ModuleUsage.sha256 coreBytes))
+    IO.FS.writeBinFile irRecordFile record.encode
 
   let .ok out ← IO.FS.Handle.mk c .write |>.toBaseIO
     | IO.eprintln s!"failed to create '{c}'"

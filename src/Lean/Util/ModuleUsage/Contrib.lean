@@ -209,6 +209,39 @@ else, so the views' `moduleDigest` stays as it is. -/
 def Contrib.rebind (c : Contrib) (outputs : Array (String × ByteArray)) : Contrib :=
   { c with outputs := outputs.qsort (·.1 < ·.1) }
 
+/-- Whether `c` holds its module's `ir` view (C2's IR addition). -/
+def Contrib.hasIRView (c : Contrib) : Bool :=
+  c.moduleDigest.any (·.1 == .ir)
+
+/-- `c`'s core (C2): `c` without its IR addition, which is its `ir` view (the view's rows in every section and its
+`moduleDigest`) and the binding of `.ir.sig` and `.ir`. A module that postpones code generation writes exactly its core;
+the data views' rows and digests are the same in a record and in its core. -/
+def Contrib.core (c : Contrib) : Contrib :=
+  let keep {α : Type} (xs : Array α) (view : α → View) : Array α := xs.filter (view · != .ir)
+  { c with
+    consts := keep c.consts (·.view), namespaces := keep c.namespaces (·.1), entries := keep c.entries (·.1)
+    scopedEntries := keep c.scopedEntries (·.1), modEntries := keep c.modEntries (·.1), index := keep c.index (·.1)
+    instances := keep c.instances (·.1), code := keep c.code (·.1), spec := keep c.spec (·.1)
+    whole := keep c.whole (·.1), tables := keep c.tables (·.1), inits := keep c.inits (·.1)
+    header := keep c.header (·.1), moduleDigest := c.moduleDigest.filter (·.1 != .ir)
+    outputs := c.outputs.filter fun (p, _) => p != "ir.sig" && p != "ir" }
+
+/-- `c` with the `ir` view whose rows `ir` holds (C2's IR addition without its binding): those rows appended after
+`c`'s in each section (`ir` has the highest view tag, so each section keeps the order `decode?` requires), and every
+view's `moduleDigest` computed again (`withViews`), which leaves the data views' as they are. The one way a record gets
+its `ir` view, for a compile that writes IR parts (`Contrib.ofEnvironment`) and after `leanir` alike. -/
+def Contrib.addIRView (c ir : Contrib) : Contrib :=
+  let only {α : Type} (xs : Array α) (view : α → View) : Array α := xs.filter (view · == .ir)
+  let c' : Contrib := { c with
+    consts := c.consts ++ only ir.consts (·.view), namespaces := c.namespaces ++ only ir.namespaces (·.1)
+    entries := c.entries ++ only ir.entries (·.1), scopedEntries := c.scopedEntries ++ only ir.scopedEntries (·.1)
+    modEntries := c.modEntries ++ only ir.modEntries (·.1), index := c.index ++ only ir.index (·.1)
+    instances := c.instances ++ only ir.instances (·.1), code := c.code ++ only ir.code (·.1)
+    spec := c.spec ++ only ir.spec (·.1), whole := c.whole ++ only ir.whole (·.1)
+    tables := c.tables ++ only ir.tables (·.1), inits := c.inits ++ only ir.inits (·.1)
+    header := c.header ++ only ir.header (·.1) }
+  c'.withViews ((c.moduleDigest.map (·.1)).push .ir)
+
 /-- The bytes of `c`. Each field is written as given: a record whose sections are not sorted and unique, whose rows
 name a view it does not list, or whose `moduleDigest` is not its views' (`withViews`), encodes to bytes `decode?`
 refuses. -/
