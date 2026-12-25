@@ -23,9 +23,9 @@
 #                         CORPUS.kf. Refused when no producer Job (kernel_facts_submit.sh) made the package
 #   --phases base,head|head|base  the cold builds the Job runs (default both); a capture of one side has no truth.tsv
 #                         and is the corpus CORPUS.hONE (`.hhead`, `.hbase`); --aa needs head
-#   --profile MODULE      the module's compile, Lake's own command, runs with Lean's profiler
-#                         (-Dprofiler=true -Dprofiler.threshold=1000); its output and time go up with the build, or
-#                         with the partial log of a terminated build; the corpus is CORPUS.rDIGEST, no truth of the run
+#   --profile MODULE      Lean's profiler on in the module's source (set_option profiler true, profiler.threshold
+#                         1000, after its imports); its messages go up as profile.txt; the corpus is CORPUS.rDIGEST,
+#                         no truth of the run
 #   --dry-run             render and dry-run the Job; create nothing
 # The session that owns the Job is CAPTURE_SESSION (default OMP_SESSION_ID), titled CAPTURE_SESSION_TITLE. Prints the
 # run directory (under CAPTURE_RUNS, default $TMPDIR/usage-capture): inputs.json, job.json and job-record.txt. An

@@ -73,37 +73,57 @@ done
 "$TC/bin/lean" --githash > "$OUT/lean-githash.txt" && "$TC/bin/lake" --version > "$OUT/lake-version.txt" || exit 2
 stamp "toolchain $(cat "$OUT/lean-githash.txt") at $TC"
 
-# --profile MODULE: the toolchain's lean becomes a wrapper that runs the module's compile, Lake's own command, with
-# Lean's profiler on and keeps its output and time under $S/profile; it also writes each compile's lean process time
-# (seconds, exit code, source) to lean-times.txt, so that Lake's module times show how much lies outside lean. Each
-# build moves the files into its directory, and a terminated build uploads them with its partial log.
+# The toolchain stays as it is: S1's Lake verifies its lean against the toolchain manifest, and a changed bin/lean makes
+# every module "toolchain-unverified", with no store entry. --profile MODULE turns Lean's profiler on in the module's
+# own source instead (`profile_source`), and each build's proc-times.tsv comes from watching /proc (`SAMPLER`).
 PROFILE_SRC=$(input profile | python3 -c 'import sys; m = sys.stdin.read().strip()
 print("" if m in ("", "None", "null") else m.replace(".", "/") + ".lean")')
-if [ -n "$PROFILE_SRC" ]; then
-  mv "$TC/bin/lean" "$TC/bin/lean.real" || exit 2
-  cat > "$TC/bin/lean" <<EOF || exit 2
-#!/usr/bin/env bash
-src=
-for a in "\$@"; do case \$a in *.lean) src=\$a ;; esac; done
-[ -n "\$src" ] || exec "\$0.real" "\$@"
-mkdir -p $S/profile
-start=\$(date +%s%N)
-case \$src in
-  $PROFILE_SRC | */$PROFILE_SRC)
-    "\$0.real" -Dprofiler=true -Dprofiler.threshold=1000 "\$@" > >(tee -a $S/profile/profile-stdout.txt) \\
-      2> >(tee -a $S/profile/profile-stderr.txt >&2)
-    rc=\$? ;;
-  *) "\$0.real" "\$@"; rc=\$? ;;
-esac
-ms=\$(( (\$(date +%s%N) - start) / 1000000 ))
-secs=\$(printf '%d.%03d' \$((ms / 1000)) \$((ms % 1000)))
-printf '%s\t%s\t%s\n' "\$secs" "\$rc" "\$src" >> $S/profile/lean-times.txt
-case \$src in $PROFILE_SRC | */$PROFILE_SRC) echo "\$* exit \$rc, \$secs s" >> $S/profile/profile-time.txt ;; esac
-exit \$rc
-EOF
-  chmod +x "$TC/bin/lean"
-  stamp "profile: $PROFILE_SRC compiles with -Dprofiler=true -Dprofiler.threshold=1000 (perf: $(command -v perf || echo none))"
-fi
+# Each lean and clang process of a build, from /proc once a second: KIND, wall seconds, CPU seconds (user and system,
+# as last seen, so up to a second short), source. At SIGTERM the processes still running are written as KIND-running.
+SAMPLER=$(cat <<'PY'
+import os, signal, sys, time
+out, hz = open(sys.argv[1], 'a', buffering=1), os.sysconf('SC_CLK_TCK')
+uptime = lambda: float(open('/proc/uptime').read().split()[0])
+def scan():
+    cur = {}
+    for p in os.listdir('/proc'):
+        if not p.isdigit():
+            continue
+        try:
+            args = open(f'/proc/{p}/cmdline', 'rb').read().split(b'\0')
+            st = open(f'/proc/{p}/stat').read().rsplit(')', 1)[1].split()
+        except OSError:
+            continue
+        name = os.path.basename(args[0].decode(errors='replace')) if args and args[0] else ''
+        kind = 'lean' if name == 'lean' else 'clang' if name.startswith('clang') else None
+        if kind:
+            srcs = [a.decode(errors='replace') for a in args if a.endswith((b'.lean', b'.c'))]
+            cur[(p, st[19])] = (kind, int(st[19]) / hz, (int(st[11]) + int(st[12])) / hz, srcs[-1] if srcs else '-')
+    return cur
+def write(rows, suffix=''):
+    now = uptime()
+    for kind, start, cpu, src in rows:
+        out.write(f'{kind}{suffix}\t{now - start:.1f}\t{cpu:.2f}\t{src}\n')
+seen = {}
+signal.signal(signal.SIGTERM, lambda *_: (write(seen.values(), '-running'), sys.exit(0)))
+while True:
+    cur = scan()
+    write(v for k, v in seen.items() if k not in cur)
+    seen = cur
+    time.sleep(1)
+PY
+)
+profile_source() {  # FILE: Lean's profiler on in FILE, after its header's last import
+  python3 - "$1" <<'PY'
+import re, sys
+f = sys.argv[1]
+lines = open(f, encoding='utf-8').read().split('\n')
+last = max((i for i, l in enumerate(lines) if re.match(r'\s*(public\s+|private\s+)?(meta\s+)?import\s', l)), default=-1)
+lines[last + 1:last + 1] = ['set_option profiler true', 'set_option profiler.threshold 1000']
+open(f, 'w', encoding='utf-8').write('\n'.join(lines))
+print(f'after line {last + 1}')
+PY
+}
 
 # The sources: `git archive` trees as tar.zst, of the size Cloud Storage holds for their generation (zstd's frame
 # checksums then check the bytes as they unpack; a composite object has no MD5)
@@ -220,14 +240,16 @@ json.dump({'phase': name, 'commit': inputs[side], 'targets': inputs['targets'], 
            'modules_with_outputs': len(outputs['modules']) if isinstance(outputs, dict) else outputs,
            'source_manifest': read('manifest.json'), 'pod_memory_peak_bytes': peak, 'overlay': overlay,
            'records': read('records-count.json', f'{d}/records.tar.zst'), 'store': read('store-count.json'),
-           'decisions': read('decisions-count.json')},
+           'decisions': read('decisions-count.json'),
+           'toolchain_unverified_lines': int(open(f'{d}/toolchain-unverified.txt').read().strip() or 0)
+           if os.path.exists(f'{d}/toolchain-unverified.txt') else 'UNKNOWN: not built'},
           open(f'{d}/result.json', 'w'), indent=1, sort_keys=True)
 PY
 }
 
 # The pod's CPU time so far in microseconds (cgroup v2 cpu.stat): lean, Lake, the C compiler and this script together.
 # A build's cpu-usec.txt is the difference over its build; empty when the cgroup file is missing.
-CPU0=
+CPU0='' SAMPLER_PID=''
 cpu_usec() { awk '$1 == "usage_usec" {print $2}' /sys/fs/cgroup/cpu.stat 2> /dev/null; }
 
 running() {  # the lean processes running longer than 5 min, longest first: elapsed seconds and the source they compile
@@ -263,7 +285,8 @@ partial() {  # NAME DIR: on SIGTERM (the deadline, or a delete), the build log's
   running > "$2/partial/running.txt" 2>&1
   date -u +%FT%TZ > "$2/partial/terminated-at.txt"
   [ -n "$CPU0" ] && echo $(($(cpu_usec) - CPU0)) > "$2/partial/cpu-usec.txt"
-  [ -d "$S/profile" ] && cp "$S/profile"/* "$2/partial/"
+  [ -n "$SAMPLER_PID" ] && kill -TERM "$SAMPLER_PID" 2> /dev/null && wait "$SAMPLER_PID"
+  [ -f "$2/proc-times.tsv" ] && cp "$2/proc-times.tsv" "$2/partial/"
   publish "$1/partial"
   exit 143
 }
@@ -319,7 +342,16 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
     stamp "$name: $npatches patch(es) applied"
   fi
   stamp "$name: build of ${TARGETS[*]} (LEAN_CC=${LEAN_CC:-none}, ${BUILD_ENV[*]})"
+  if [ -n "$PROFILE_SRC" ]; then
+    if [ -f "$TREE/$PROFILE_SRC" ]; then
+      stamp "$name: profile: Lean's profiler on in $PROFILE_SRC, $(profile_source "$TREE/$PROFILE_SRC")"
+    else
+      stamp "$name: profile: no file $PROFILE_SRC in the tree, nothing profiled"
+    fi
+  fi
   CPU0=$(cpu_usec)
+  python3 -c "$SAMPLER" "$dir/proc-times.tsv" &
+  SAMPLER_PID=$!
   (cd "$TREE" && DECISIONS=$dir/decisions.jsonl benv bash tools/lb.sh "${TARGETS[@]}" -v) > "$dir/build.log" 2>&1 &
   local pid=$! tick=0
   trap 'partial "$name" "$dir"' TERM
@@ -339,8 +371,13 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
   stamp "$name: build exit $code"
   [ -n "$CPU0" ] && echo $(($(cpu_usec) - CPU0)) > "$dir/cpu-usec.txt"
   CPU0=
+  kill -TERM "$SAMPLER_PID" 2> /dev/null && wait "$SAMPLER_PID"
+  SAMPLER_PID=
   [ -f "$TREE/.lake/module-times.tsv" ] && cp "$TREE/.lake/module-times.tsv" "$dir/module-times.tsv"
-  [ -d "$S/profile" ] && mv "$S/profile"/* "$dir/" && rmdir "$S/profile"
+  # the profiled module's messages: Lake prints them after its status line (a mark, then `[DONE/TOTAL]`), up to the
+  # next status line
+  [ -z "$PROFILE_SRC" ] || awk -v m="$(input profile)" '/^[^ ]+ \[[0-9]+\/[0-9]+\] / {on = index($0, " " m " ") > 0} on' \
+    "$dir/build.log" > "$dir/profile.txt"
   python3 "$S/truth.py" outputs "$TREE" "$dir/outputs.json"
   python3 "$S/truth.py" records "$TREE" "$dir/records.tar.zst" "${EXTS[@]}" > "$dir/records-packed.json"
   python3 "$S/truth.py" count --json "$dir/records.tar.zst" > "$dir/records-count.json"
@@ -348,6 +385,8 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
   python3 "$S/truth.py" decisions "$dir/decisions.jsonl" > "$dir/decisions-count.json"
   [ -f "$dir/decisions.jsonl" ] && zstd -q -T0 --rm -f "$dir/decisions.jsonl"
   tail -n 200 "$dir/build.log" > "$dir/build-tail.log"
+  # a module Lake could not check against the toolchain's manifest writes no store entry: the capture fails on any
+  grep -ac 'toolchain-unverified' "$dir/build.log" > "$dir/toolchain-unverified.txt"
   zstd -q -T0 --rm -f "$dir/build.log"
   result "$dir" "$name" "$side" "$code" "$start"
   publish "$name" || failed=1
@@ -390,16 +429,20 @@ unknown = [p for p, r in summary['phases'].items() if isinstance(r['records'], s
 failed = [p for p, r in summary['phases'].items() if r['status'] != 'ok']
 # every module of a capture's build must be a fresh compile: a keep makes its outputs no truth
 kept = [p for p, r in summary['phases'].items() if isinstance(r['decisions'], dict) and r['decisions']['keep']]
+# a build in which Lake could not check its lean against the toolchain's manifest wrote no store entry
+unverified = [p for p, r in summary['phases'].items() if isinstance(r.get('toolchain_unverified_lines'), int)
+              and r['toolchain_unverified_lines'] > 0]
 # the overlay's sites per phase: how many lines its rewrite rewrote, and each site it could not place
 summary['overlay'] = {'identity': inputs['overlay']['identity'], 'commits': inputs['overlay']['list'],
                       'phases': {p: r['overlay'] for p, r in summary['phases'].items()},
                       'unplaced_sites': sum(len(r['overlay']['unplaced']) for r in summary['phases'].values())}
-summary['status'] = 'failed' if failed or unknown or kept or summary['overlay']['unplaced_sites'] or set(
+summary['status'] = 'failed' if failed or unknown or kept or unverified or summary['overlay']['unplaced_sites'] or set(
     summary['phases']) != set(inputs['phases'] + (['head-aa'] if inputs['aa'] else [])) else 'ok'
 summary['failed_phases'], summary['records_unknown'], summary['phases_with_keeps'] = failed, unknown, kept
+summary['phases_toolchain_unverified'] = unverified
 json.dump(summary, open(f'{out}/summary.json', 'w'), indent=1, sort_keys=True)
 print('status', summary['status'], 'failed', failed, 'records unknown', unknown, 'phases with keeps', kept,
-      'overlay sites not placed', summary['overlay']['unplaced_sites'])
+      'overlay sites not placed', summary['overlay']['unplaced_sites'], 'toolchain unverified', unverified)
 sys.exit(0 if summary['status'] == 'ok' else 1)
 PY
 stamp "done failed=$failed"
