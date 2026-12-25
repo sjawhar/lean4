@@ -940,6 +940,15 @@ verified recovery fails the job.
 
 Set `LAKE_ARTIFACT_CACHE=1` and `LAKE_RESTORE_ARTIFACTS=1` and share a `LAKE_CACHE_DIR` across checkouts on one filesystem to reuse verified files by hard link. A cache entry that disappears between lookup and restore is a miss. A missing cached archive does not invalidate a module whose existing outputs are current. Other restore errors are not treated as misses.
 
+With `LAKE_CACHE_PER_MOUNT=true` and `LAKE_CACHE_DIR` unset, Lake selects the shared cache by
+mount and user. It uses `<mount point>/.lake-cache-<uid>` or `lake-shared` in the user's cache
+directory when it is on the same mount. Lake uses a directory only when no other user can reach
+or change it. Builds hold a shared lock on `.lake-wrapper.lock`. `lake cache evict` takes the
+exclusive lock to remove artifacts that no workspace has linked for `LAKE_CACHE_EVICT_MINUTES`
+(one day by default), along with local output records that name them. If the variable is set,
+Lake can start eviction in the background once per hour. `lake cache clean` refuses shared
+caches. See `lake cache help evict`.
+
 The `remote` field in the trace and local cache mapping records the action digest and the digest
 and executable bit of each output.
 
