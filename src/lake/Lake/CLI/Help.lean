@@ -319,7 +319,7 @@ def helpUsage :=
 USAGE:
   lake usage dump <file>
   lake usage identity --compile <COMPILE.json>
-  lake usage audit sample [--decisions <file>] [--n <N>] [--seed <S>] [--json]
+  lake usage audit sample --decisions <file> [--n <N>] [--seed <S>] [--json]
     [--report <file>]
   lake usage audit clean --commit <SHA> --manifest <M>... [--json]
     [--clean-manifest <file> [--confirm-manifest <file> --confirm-manifest <file>]]
@@ -337,28 +337,31 @@ dump       prints a question trace (.qtrace), a contribution record
            (.qcontrib) or an ENTRY.json for people
 identity   prints the compile identity of a COMPILE.json (64 hex digits)
 audit sample
-           audits kept modules of the workspace, as a step of its own after
-           a build, which never makes a `lake build` wait: it takes no lock
+           audits the keeps of the build whose LAKE_USAGE_DECISIONS file
+           --decisions names (required), as a step of its own after that
+           build, which never makes a `lake build` wait: it takes no lock
            (a check that builds nothing gathers each module's compile), each
            compile runs from copies of its inputs into `.lake/audit`, and when
-           a `lake build` of the workspace starts, it stops (interrupted).
-           With --decisions (the build's LAKE_USAGE_DECISIONS file) it audits
-           that build: it samples the modules that build kept, N is by default
-           max(32, 2% of them), all when fewer, and S the SHA-256 of the file;
-           without it, --n is required. It takes the kept modules in the
-           order S gives until it compared N of them (all when fewer): a stale
-           or not comparable module is reported and the next takes its place.
-           Each module is bound to the build that
-           kept it: its COMPILE.json, computed again, must be the one its keep
-           was decided on, and each input is copied as the bytes whose digest
-           was checked; else it is stale, neither a difference nor a pass. A
-           module whose fresh compile differs from its keep's store entry (its
-           blobs, not the files at its output paths) is compiled twice more
-           from clean, from the same copies: when those two agree with each
-           other and differ from the entry, the wrong keep is confirmed and
-           the store's cutoff is disabled (one generation later, so every
-           module kept before compiles again); otherwise it is
-           nondeterministic and the cutoff stays on. Prints `audit: <module>:
+           a `lake build` of the workspace starts, before a gather or during a
+           compile, it stops (interrupted). N is by default max(32, 2% of the
+           keeps), all when fewer, and S the SHA-256 of the file. It takes the
+           kept modules in the order S gives until it compared N of them (all
+           when fewer): a stale or not comparable module is reported and the
+           next takes its place. Each module is bound to the build that kept
+           it: its COMPILE.json, computed again, must be the one its keep was
+           decided on, and each input (its source, its imports' files, the
+           files its compile observed, the libraries and plugins it loads) is
+           copied as the bytes whose digest was checked; else it is stale,
+           neither a difference nor a pass. A module whose fresh compile
+           differs from its keep's store entry (its blobs, not the files at its
+           output paths; a compile that fails differs too) is compiled twice
+           more from clean, from the same copies: when those two agree with
+           each other (two failures agree) and differ from the entry, the wrong
+           keep is confirmed and the store's cutoff is disabled (one
+           generation later, so every module kept before compiles again);
+           otherwise it is nondeterministic and the cutoff stays on. A compile
+           that cannot start or is killed by a signal, or a kept entry of
+           another runtime, is not comparable. Prints `audit: <module>:
            same | confirmed: <parts> | nondeterministic: <parts> | not
            comparable: <why> | stale: <why> | interrupted: <why>` and `usage
            audit: N kept modules recompiled, D differ, S stale`, or short of
@@ -368,9 +371,10 @@ audit sample
            keep's DECISION.json record, each part's kept and fresh digests),
            and so does the summary, on stdout (--json: only the JSON lines)
            and appended to --report. Exits 0 (pass), 1 (confirmed; the cutoff
-           is off), 2 (`UNKNOWN`: no kept module, or fewer than the full count
-           compared), 3 (interrupted), 5 (confirmed, but the disable was not
-           written) or 6 (nondeterministic).
+           is off), 2 (`UNKNOWN`: no kept module, fewer than the full count
+           compared, or the audit failed), 3 (interrupted), 5 (confirmed, but
+           the disable was not written) or 6 (nondeterministic). Every audit
+           that fails exits 2, never 1.
 audit clean
            compares each module a cutoff build of <SHA> kept (each --manifest:
            a manifest file or a shared store's manifest URL) with a clean
