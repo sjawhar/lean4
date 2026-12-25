@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The replay's corpus gate (LINUX-2693, script/usage/replay/README.md).
+"""The replay's corpus gate (script/usage/replay/README.md).
 
 Usage:
   replay.py gate CAPTURE_SUMMARY.json
