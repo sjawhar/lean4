@@ -5005,7 +5005,7 @@ outputs and records, and the new ones are written: a kill at any point leaves no
 def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt) (setup? : Option ModuleSetup)
     (lock : IO.Ref (Option IO.FS.Handle)) (pin? : Option ServiceRuntimePin := none) (skipCache := false)
-    (unrecorded := false) :
+    (unrecorded := false) (noCache := false) :
     JobK ρ RemoteBuild := do
   let pos ← getLogPos
   outcome.set (.error "request")
@@ -5013,8 +5013,9 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   let runRequest (skip : Bool) : JobK ρ (Nat × Except RemoteExec.Error RemoteExec.RunResult) := do
     let answer ← runRetryingLost s (fun byPath => ofJobK (JobK.lift do
       let answer ← mod.serviceRequest presetup s setup? byPath (inputs? := some request) (pin? := pin?)
-      -- An unrecorded compile neither reads nor fills the action cache (the probe's form)
-      let answer := if unrecorded then
+      -- With `noCache` (the unpinned compile after the runtime bound) the compile neither reads nor fills the action
+      -- cache (the probe's form)
+      let answer := if noCache then
         answer.map fun (params, inputs) =>
           ((params.setObjVal! "skipCacheLookup" (true : Json)).setObjVal! "doNotCache" (true : Json), inputs)
       else answer
@@ -5133,8 +5134,9 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     -- An unrecorded compile (one past the runtime bound, made without the pin: `Module.fetchRemote`) gives this build
     -- its outputs only: no store entry, no saved trace, no Lake cache entry and no publication (`untraced`)
     let arts := (arts.cacheIfKnown reads)
+    -- An unrecorded compile gets no store entry (no COMPILE.json to bind it) and no saved trace (`untraced`)
     let arts := if unrecorded then {arts with untraced := true} else arts
-    let arts ← mod.noteServiceRecords inputs.spec? reads ((← getLog).takeFrom pos)
+    let arts ← mod.noteServiceRecords (if unrecorded then none else inputs.spec?) reads ((← getLog).takeFrom pos)
       (files.map fun (_, file, o) => (o.digest, file)) arts
     let arts ← if arts.untraced && !held.isEmpty then do
         unless ← mod.fetchRecordedOutputs? record (held.toArray.map (·.1)) arts.descrs (some arts) do
@@ -5331,14 +5333,14 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   -- unrecorded one (`unrecorded`) gives this build its outputs only
   let build (presetup : ModulePreSetup) (pin? : Option ServiceRuntimePin) (repin? : Option (IO.Ref Bool))
       (skipCache : Bool)
-      (unrecorded : Bool) : JobK ρ (Option RemoteBuild) := do
+      (unrecorded : Bool) (noCache : Bool := false) : JobK ρ (Option RemoteBuild) := do
     let depTrace ← getTrace
     retryWhileUnavailable s line.outcome (repin? := repin?) fun attempt => do
       let lock ← IO.mkRef (none : Option IO.FS.Handle)
       try
         let b ← Internal.buildActionK depTrace mod.traceFile
           (mod.buildRemote presetup s line.outcome attempt none lock (pin? := pin?) (skipCache := skipCache)
-            (unrecorded := unrecorded))
+            (unrecorded := unrecorded) (noCache := noCache))
           (localHash? := some presetup.localTrace.hash)
           (remote? := (some ·.record)) (finalTrace := (·.depTrace)) (saveTrace := fun b => !b.arts.untraced)
         if b.arts.untraced then return b
@@ -5406,7 +5408,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     removeFileIfExists mod.traceFile
     presetup := presetup.withRuntime none
     setTrace (s.mixTimeout presetup.trace)
-    built? ← build presetup none none true true
+    built? ← build presetup none none true true (noCache := true)
   let some b := built?
     | return none
   line.outcome.set b.outcome
