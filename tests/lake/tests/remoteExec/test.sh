@@ -19,11 +19,12 @@ count_method() {
   "$PYTHON" -c 'import json,os,sys
 p=sys.argv[2]; print(0 if not os.path.exists(p) else sum(1 for l in open(p) if l.strip() and json.loads(l).get("method")==sys.argv[1]))' "$1" "$FAKE_LOG"
 }
-# run_targets SKIP: the sorted targets of the `run` requests after line SKIP of the fake's log, each once
+# run_targets SKIP: the sorted targets of the `run` requests after line SKIP of the fake's log, each once; the build's
+# runtime probe (`lean-runtime-probe`, one per build and worker selector) is not a module's run
 run_targets() {
   "$PYTHON" -c 'import json,os,sys
 p=sys.argv[1]; ls=open(p).read().splitlines()[int(sys.argv[2]):] if os.path.exists(p) else []
-print(" ".join(sorted({e["params"]["target"] for e in map(json.loads, filter(str.strip, ls)) if e.get("method")=="run"})))' \
+print(" ".join(sorted({e["params"]["target"] for e in map(json.loads, filter(str.strip, ls)) if e.get("method")=="run" and e["params"]["target"]!="lean-runtime-probe"})))' \
     "$FAKE_LOG" "$1"
 }
 # dead PID: PID is no longer running
