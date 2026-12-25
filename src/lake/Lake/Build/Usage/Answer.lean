@@ -78,17 +78,23 @@ def declarerQuestion (n : Name) : Question :=
   {kind := .const, names := #[n], selector := .loaded, field := .exact}
 
 /--
-Adds one record view's items to the index, once per record and view, in one update of each shared map. The check that
-the view is not indexed yet and its insertion hold the memo's index lock: without it, two jobs that index one view at
-once both added it (each contributor twice, so an ordered answer and a declarer count changed with the jobs' timing),
-and a job that skipped a view another job was adding answered from a part of it.
+Adds one record view's items to the index, once per record and view, in one update of each shared map. The view's
+items (`items ()`) are made only when the view is not indexed yet, and under the memo's index lock, so one job of the
+build makes them: every decision and self-check of a build indexes its closure again, and making the items of every
+record of `Lean`'s closure (about 3.2 million) took about 20 s per module job, made again by each job that started
+before the index existed. The check that the view is not indexed yet and its insertion hold the lock too: without it,
+two jobs that index one view at once both added it (each contributor twice, so an ordered answer and a declarer count
+changed with the jobs' timing), and a job that skipped a view another job was adding answered from a part of it.
 -/
-def Memo.indexItems (m : Memo) (cm : ClosureModule) (key : String) (items : Array (Question × Digest))
+def Memo.indexItems (m : Memo) (cm : ClosureModule) (key : String) (items : Unit → Array (Question × Digest))
     (countDeclarers : Bool) : BaseIO Unit := do
   let contrib := cm.loaded.sha256.hex
   let slot := s!"{contrib}:{key}"
+  -- A view that is indexed stays indexed, so a hit without the lock is final
+  if (← m.indexed.get).contains slot then return
   m.indexLock.atomically (m := BaseIO) do
     if (← m.indexed.get).contains slot then return
+    let items := items ()
     m.index.modify fun idx => items.foldl (init := idx) fun idx (q, d) =>
       let c : Contributor := {module := cm.name, contrib, view := key, digest := d}
       idx.insert q (((idx.find? q).getD #[]).push c)
@@ -110,14 +116,14 @@ declarers in loaded views, so that `closureLoads` looks only at names that two r
 def Memo.indexClosure (m : Memo) (c : Closure) : BaseIO Unit := do
   for cm in c.modules do
     let contrib := cm.loaded.contrib
-    m.indexItems cm (itemsKey cm.loadedView cm.isExported) (contrib.items cm.loadedView cm.isExported) true
+    m.indexItems cm (itemsKey cm.loadedView cm.isExported) (fun _ => contrib.items cm.loadedView cm.isExported) true
     if let some v := cm.viewFor .publicConst then
-      m.indexItems cm (itemsKey v cm.isExported) (contrib.items v cm.isExported) false
-    m.indexItems cm (itemsKey cm.irView cm.isExported) (contrib.items cm.irView cm.isExported) false
+      m.indexItems cm (itemsKey v cm.isExported) (fun _ => contrib.items v cm.isExported) false
+    m.indexItems cm (itemsKey cm.irView cm.isExported) (fun _ => contrib.items cm.irView cm.isExported) false
     let initRuntime := cm.initRuntime c.inServer
-    let inits := (contrib.initsItem? cm.loadedView cm.irView initRuntime).toArray.map fun d =>
-      (({kind := .inits} : Question).itemKey, d)
-    m.indexItems cm (initsKey cm.loadedView cm.irView initRuntime) inits false
+    m.indexItems cm (initsKey cm.loadedView cm.irView initRuntime) (fun _ =>
+      (contrib.initsItem? cm.loadedView cm.irView initRuntime).toArray.map fun d =>
+        (({kind := .inits} : Question).itemKey, d)) false
 
 /-- The closure's `Answer.outside` digest (C1 R2): its toolchain modules (no `importArts` parts) outside the compiler's
 identity (`isCompilerModule`) that the toolchain's manifest (`exact?`) lists, in import order, each with its row
