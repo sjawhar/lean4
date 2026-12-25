@@ -31,6 +31,7 @@ A Lake configuration file defines the package's basic configuration. It also typ
   + [TOML `require`](#toml-require)
 * [GitHub Release Builds](#github-release-builds)
 * [Artifact Cache: One Build per Input](#artifact-cache-one-build-per-input)
+* [The Build's Commit](#the-builds-commit)
 * [What a Compile Is Given](#what-a-compile-is-given)
 * [Keeping a Module's Earlier Outputs](#keeping-a-modules-earlier-outputs)
 * [Writing and Running Scripts](#writing-and-running-scripts)
@@ -552,6 +553,22 @@ A package with `enableArtifactCache = false` takes no lock, nor does one whose c
 
 A build never deletes a lock file. Lock files are deleted only together with the whole cache, by `lake cache clean`.
 
+## The Build's Commit
+
+A later build reuses a result of a build only when that build checked, after the result was made, that its toolchain is still the one it started with.
+
+When a build starts, Lake admits the toolchain once (`Lean.Toolchain.admitPinned`) and pins what it admitted: the stamp (device, inode, size, modification and status-change times) of each file that `lib/lean/compiler-digest.verified` lists, the manifest included, and the manifest's bytes, which the build's decisions and traces use and never read again. A toolchain that is not admitted turns off every reuse route: each stale module compiles, and the build writes no commit record and publishes nothing, so its results are this build's only. The build does not fail for that.
+
+Each build has an id, 128 random bits that the Lake process makes, and numbered segments. When a result finishes, Lake writes its trace file with the id and the open segment (the key `commit`). Every 60 seconds, and once when the jobs end, a checkpoint takes the publications queued so far, closes the open segment, and compares the toolchain with the pin. When they match, Lake writes the build's commit record, `<Lake cache>/builds/<id>` (the last closed segment), and only then the publications: Lake cache mappings, remote cache queue lines and the start of `lake cache push`, and usage store entries. A result that finishes while a checkpoint runs is in the next segment. When a check fails, the build fails and names the first file that differs; Lake deletes the trace files of the segments that no record covers, writes none of the queued publications, and marks each remote cache claim it holds `failed`.
+
+A trace counts only when the record of its build covers its segment, or when its build is the running one, by the id that this process made. Any other trace, and a trace with no commit (one that a Lake before this change wrote), is missing, and the target builds again. So a build that was killed leaves nothing reusable after its last passing checkpoint. A restore of a Lake cache or remote cache mapping, or of an archive that such a mapping names, writes the trace with the commit `{"restored": true}`, which counts at once: only a build whose check passed publishes a mapping. The records cover only results that were never published, so a copy of a cache without its `builds/` directory restores and reuses as before.
+
+A module's `.ltar` in the build directory has a sidecar, `<module>.ltar.commit`: the commit of the trace that was packed, that trace's input hash, and the archive's hash. Lake unpacks, reuses or caches that archive only when the sidecar names the archive's bytes and the input it is read for, and its commit counts; the unpacked trace takes the sidecar's commit. An archive without a sidecar, and a sidecar without an archive, give no reuse. Lake packs an archive only of a result whose trace counts: the `ltar` facet fails otherwise, and the `-o` file gets no entry for it, with a warning. leantar keeps no commit inside an archive, whose bytes stay the same for the same files.
+
+The toolchain's writers (elan, the `.ltar` unpack, the build service, Lake's own copies) replace a file by a rename and never write one in place. The pin and the checkpoints find a toolchain that was replaced or updated while a build ran. They do not find a swap from one file to another and back within one status-change-time tick on a file system without multigrain timestamps.
+
+Lake reads only mappings that a build with the commit wrote: a Lake cache mapping of format `2026-12-24`, an outputs file (`-o`, `lake cache stage`'s, a downloaded revision) whose first line is `"2026-12-24"`, a remote mapping under the scope `v2/…`, and a usage store entry of version 2. `lake cache add`, `put`, `stage` and `unstage` refuse an older outputs file and name it, a downloaded revision with an older header gives no mappings (with a warning), and an older store entry is refused with the rule `version`. So the first build after this change builds every module and native artifact once.
+
 ## What a Compile Is Given
 
 A module's trace, the key of its outputs in its trace file and in the caches, covers everything its compile is given, since code that runs at compile time can read all of it, and a compile whose key misses an input would be kept or restored where a fresh compile gives other outputs. Lake runs `lean` on a module with:
@@ -595,7 +612,7 @@ Earlier compiles are found in the store, the directory `usage/v1` in the Lake ca
 
 A keep restores every output the entry lists, the `.qtrace` and `.qcontrib`, and the file checks of the entry's read record, replays the entry's log, and writes the module's trace with the field `usageKeep` (the control generation of the store's `ctl/cutoff`). Lake's trace reuse treats such a trace as stale when the generation changed, so turning the cutoff off in the store undoes every keep at once. A keep then publishes its outputs by input hash, as a compile's are: it checks each restored part against the SHA-256 the entry gives it, saves the parts to Lake's cache, and writes the local mapping and the remote write-back queue line (`LAKE_REMOTE_CACHE_QUEUE`), each with the field `usageKeep`; a part that differs publishes nothing for that module, with a verbose line saying why. A mapping or a restored trace whose `usageKeep` generation is not the current one is stale: the module goes to the decision again. Under `--no-build` Lake makes no decision. A module whose trace is up to date makes no decision either.
 
-Before any reuse in a build (trace reuse, a cache restore, the service's action cache or the decision), and again before it writes entries, Lake admits the toolchain: each file of the toolchain must still have the stamp (device, inode, size, modification and status-change times) it had when `lean --verify-toolchain` last checked its bytes against the toolchain's manifest. Lake runs that check itself when the toolchain has none newer than its manifest. A file that changed since turns off every reuse route for the build (each stale module compiles with the rule `toolchain-unverified`, naming the file) and discards the build's entries, until `lean --verify-toolchain` runs again.
+Before any reuse in a build (trace reuse, a cache restore, the service's action cache or the decision), Lake admits the toolchain, once, when the build starts: each file of the toolchain must still have the stamp (device, inode, size, modification and status-change times) it had when `lean --verify-toolchain` last checked its bytes against the toolchain's manifest. Lake runs that check itself when the toolchain has none newer than its manifest. A file that changed since turns off every reuse route for the build (each stale module compiles with the rule `toolchain-unverified`, naming the file), and the build publishes nothing, no store entry included, until `lean --verify-toolchain` runs again. The build's checkpoints compare the toolchain with what it admitted (see [The Build's Commit](#the-builds-commit)).
 
 With `-v`, `lake build` prints `Kept <module> (<N> questions hold)` or `Compiling <module>: <reason>` for each decision, e.g., `Compiling C: resolve Demo.helper: absent → N (def)`. With `LAKE_USAGE_DECISIONS=<file>`, it appends one JSON line per decision to that file (DECISION.json: `verdict`, `rule`, `question`, `old`, `new`, ...). These commands make the same decision:
 
@@ -866,7 +883,7 @@ When replay and cache restore cannot supply a current output, the decision runs 
 
 ### The Archive Mark
 
-An `.ltar` archive does not keep the service's record. So a module that Lake restores from an archive has `null` for `action` and `outputs` in its line. With `LAKE_REMOTE_EXEC` set, whether or not the service answers, an unpack adds the one field `"fromArchive": true`, the archive mark, to the trace file that the archive holds. With `LAKE_REMOTE_EXEC` unset, an unpack writes no mark: the trace file stays as leantar wrote it.
+An `.ltar` archive does not keep the service's record. So a module that Lake restores from an archive has `null` for `action` and `outputs` in its line. With `LAKE_REMOTE_EXEC` set, whether or not the service answers, an unpack adds the one field `"fromArchive": true`, the archive mark, to the trace file that the archive holds. With `LAKE_REMOTE_EXEC` unset, an unpack writes no mark. Either way it adds the trace's commit (see [The Build's Commit](#the-builds-commit)).
 
 These writers copy the mark, with `LAKE_REMOTE_EXEC` set or unset: the Lake cache entry that an unpack writes, the trace file that a restore of a marked entry writes, and each Lake cache entry that Lake writes from the module's trace file. So outputs that an unpack in service mode wrote keep the mark through any number of restores and replays. A compile, a promotion and a keep write a trace with no mark.
 
