@@ -352,6 +352,8 @@ if want launcher; then (
   tree="$W/ln"
   make_chain "$tree"
   remote_build ln-seed "$tree" T.C
+  # The seed's Lake cache and store, as the first launcher left them
+  cp -a "$W/ln-cache" "$W/ln-cache-seed"
   # Another launcher that behaves the same: the same file with one byte more after its end
   cp "$W/reclient/lake-launch" "$W/lake-launch-2"
   printf '\n' >> "$W/lake-launch-2"
@@ -366,8 +368,8 @@ hits = [r['target'] for r in map(json.loads, open(sys.argv[1]))
         if r.get('answer') == 'run' and r.get('result', {}).get('cached')]
 assert not hits, f'action-cache hits across a launcher change: {hits}'
 PY
-  # No Lake cache restore: a fresh tree with the seed's Lake cache sends every module again
-  cp -a "$W/ln-cache" "$W/ln-cache-seed"
+  # No Lake cache restore or keep: a fresh tree with the seed's Lake cache and store (first launcher only) sends every
+  # module again through the second launcher
   rm -rf "$tree/.lake/build"
   LAKE_CACHE_DIR="$W/ln-cache-seed" LAKE_REMOTE_EXEC_LAUNCHER="$W/lake-launch-2" FAKE_CAS="$W/ln-cas-2" \
     remote_build ln-3 "$tree" -v T.C
