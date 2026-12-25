@@ -26,6 +26,10 @@ export LAKE_REMOTE_EXEC_LAZY=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=t
   test_exp "$(dep_hash "$before/I.trace")" = "$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["input"])' "$before/I.key")"
   test_exp "$(dep_hash "$before/I.trace")" != "$(dep_hash "$tree/$OUT/I.trace")"
   check_record_tree promote "$tree" "$LAKE_CACHE_DIR" promotion promote "${inventory[@]}"
+  service_at promote-stamp "$tree" build --no-build T.I:elabArts
+  test_cmd_eq '' requests promote-stamp run materialize
+  test_cmd "$PYTHON" "$REMOTE_FIXTURES/lines_check.py" "$W/promote-stamp.jsonl" --modules T.A,T.I \
+    --expect 'T.I:result=stamp,action=digest,outputs=digests,code=null'
   lazy_check promotion "$tree" "$W/promote.requests" "$W/promote.parts" T.A T.I T.W
   lazy_check cutoff "$tree" "$W/promote.parts" T.M
   test_cmd cmp "$before/open-A.olean" "$before/T.A.olean"

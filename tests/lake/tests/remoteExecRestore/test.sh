@@ -66,7 +66,7 @@ case_1() {
   line_result "restore-$s" T.A bucket
   test_cmd_eq T.B run_targets "restore-$s"
   restore_check untouched "$W/restore-$s.requests" "$W/restore-$s" T.A
-  restore_check by-path "$W/restore-$s.requests" T.B "$W/restore-$s" "$W/push-$s" T.A
+  restore_check by-path "$W/restore-$s.requests" T.B "$W/restore-$s" "$W/push-$s" T.A "$W/restore-$s.cache"
   restore_check mark "$W/restore-$s/$OUT/A.trace"
   restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
   "$PYTHON" "$RESTORE_CHECK" outputs "$W/restore-$s" T.A T.B > "$W/restore-$s.outputs"
@@ -83,7 +83,7 @@ case_1() {
   line_result "lazy-$s" T.A bucket
   test_cmd_eq T.B lazy_check runs "$W/lazy-$s.requests" LeanModule
   restore_check untouched "$W/lazy-$s.requests" "$W/lazy-$s" T.A
-  restore_check by-path "$W/lazy-$s.requests" T.B "$W/lazy-$s" "$W/push-$s" T.A
+  restore_check by-path "$W/lazy-$s.requests" T.B "$W/lazy-$s" "$W/push-$s" T.A "$W/lazy-$s.cache"
   restore_check mark "$W/lazy-$s/$OUT/A.trace"
   restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
   "$PYTHON" "$RESTORE_CHECK" messages "$W/lazy-$s.out" > "$W/lazy-$s.messages"
@@ -122,7 +122,7 @@ case_2() {
   restore_build "edited-$s" "restore-$s" "$W/restore-$s" T.B
   test_cmd_eq T.B run_targets "edited-$s"
   restore_check untouched "$W/edited-$s.requests" "$W/restore-$s" T.A
-  restore_check by-path "$W/edited-$s.requests" T.B "$W/restore-$s" "$W/push-$s" T.A
+  restore_check by-path "$W/edited-$s.requests" T.B "$W/restore-$s" "$W/push-$s" T.A "$W/restore-$s.cache"
   restore_check shared-reads "$SERVER_LOG" "$a_hash" 0
 }
 
@@ -310,7 +310,7 @@ case_10() {
   LAKE_CACHE_DIR="$W/replay-$s.cache" FAKE_CAS="$W/replay-$s.cas" remote_build "replay-edited-$s" "$tree" T.B
   restore_check untouched "$W/replay-edited-$s.requests" "$tree" T.A
   test_cmd_eq T.B run_targets "replay-edited-$s"
-  restore_check by-path "$W/replay-edited-$s.requests" T.B "$tree" "$push" T.A
+  restore_check by-path "$W/replay-edited-$s.requests" T.B "$tree" "$push" T.A "$W/replay-$s.cache"
   restore_check mark "$tree/$OUT/A.trace"
 
   # Only a restore's mark has that effect. An unpack outside service mode of an archive whose trace has the
