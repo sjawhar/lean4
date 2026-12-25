@@ -50,7 +50,8 @@ row_L5d() (
   lines L5d --modules "$MODS" --expect '*:result=executed'
   enter L5d-fresh; export LAKE_CACHE_DIR="$LW/L5d.cache"; log_to L5d-fresh
   test_run build Rx
-  lines L5d-fresh --modules "$MODS" --expect '*:result=local-cache,action=null,outputs=null,code=null'
+  # A restore of the service build's own entries, which carry its service record (`action`, `outputs`)
+  lines L5d-fresh --modules "$MODS" --expect '*:result=local-cache,code=null'
 )
 
 # L5i rewrites A's record during promotion. M retains the same read-only cache

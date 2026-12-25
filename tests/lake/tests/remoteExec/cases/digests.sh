@@ -11,8 +11,10 @@ for path in sys.argv[1:]:
     assert record["recorded"] is True and record["known"] is True and record["staged"] == [], (path, record)' "$@"
 }
 
-# A cold native build proves the request log can see all five compiles. In a
-# separate checkout, ordinary non-archive mappings require none of them.
+# A cold native build proves the request log can see all five compiles. In a separate checkout, an ordinary (local)
+# build's mappings restore none of them for a service build: a local compile and a compile through lake-launch are
+# different identities, and the restore key binds what the identity binds. The service build compiles each module
+# again, to the same bytes, and the next builds of that tree stamp them.
 row_D12() (
   local mods=Rx,Rx.A,Rx.B,Rx.C,Rx.M cache file
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -30,8 +32,7 @@ row_D12() (
   export LAKE_REMOTE_EXEC=grpc://fake:1
   logs D12
   test_run build Rx
-  test_cmd_eq 0 count_method run
-  check_lines "$LAKE_REMOTE_EXEC_LOG" --modules "$mods" --expect '*:result=local-cache,action=null,outputs=null,code=null'
+  check_lines "$LAKE_REMOTE_EXEC_LOG" --modules "$mods" --expect '*:result=executed'
   for file in Rx.olean Rx/A.olean Rx/B.olean Rx/C.olean Rx/M.olean; do
     test_cmd cmp "$GW/D12-ordinary/.lake/build/lib/lean/$file" ".lake/build/lib/lean/$file"
   done
