@@ -1069,6 +1069,64 @@ public def RemoteSession.runtimeProbeRequest (s : RemoteSession) (launcher : Rem
     ("skipCacheLookup", (true : Json)),
     ("doNotCache", (true : Json))]
 
+/--
+The file of the last pin of the service instance `endpoint`, the worker selector `platform` (which names the toolchain
+by digest) and the launcher `launcher` in the Lake cache `cache` (`lastPinnedRuntime`):
+`runtime-pins/<SHA-256 of the three>.json`, so that a build pointed at another service never takes this one's pin.
+-/
+def lastPinFile (cache : Cache) (endpoint : String) (platform : Json) (launcher : RemoteLauncher) : FilePath :=
+  let key := s!"{endpoint}\n{platform.compress}\n{launcher.sha256.hex}"
+  cache.dir / "runtime-pins" / s!"{(sha256Bytes key.toUTF8).hex}.json"
+
+/-- Records `runtime` as the last pin (`lastPinFile`), with the time it was probed, whole or not at all: to a temporary
+file beside it, then renamed onto it. -/
+def writeLastPin (cache : Cache) (endpoint : String) (platform : Json) (launcher : RemoteLauncher)
+    (runtime : Sha256) : IO Unit := do
+  let file := lastPinFile cache endpoint platform launcher
+  IO.FS.createDirAll (file.parent.getD ".")
+  let tmp := file.addExtension s!"tmp.{← IO.monoNanosNow}"
+  let probedAtMs := (Std.Time.Internal.UnitVal.val (← Std.Time.Timestamp.now).toMillisecondsSinceUnixEpoch).toNat
+  IO.FS.writeFile tmp (Json.compress (Json.mkObj [("runtime", Json.str runtime.hex),
+    ("probedAtMs", toJson probedAtMs)]))
+  IO.FS.rename tmp file
+
+/-- A recorded pin (`lastPinnedRuntime`): the runtime and when it was probed (milliseconds since the epoch). -/
+public structure RecordedPin where
+  runtime : Sha256
+  probedAtMs : Nat
+
+/--
+The pin of the last successful probe of the service instance, worker selector `platform` and launcher `launcher` that a
+build with this Lake cache recorded, for a build that cannot probe: one under `--no-build`, which sends no request, or
+one whose probe could not reach the service. Such a build keys its service-route modules under it, for its restores and
+its keep decisions alike, so that it stamps, restores and keeps what the service builds of that pin made. A build that
+can probe never reads it: it probes fresh and re-keys (`pinnedRuntime`). A record that is missing, torn or unreadable is
+no pin.
+-/
+public def lastPinnedRuntime (s : RemoteSession) (launcher : RemoteLauncher) (platform : Json) :
+    JobM (Option RecordedPin) := do
+  let file := lastPinFile (← getLakeCache) s.cfg.endpoint platform launcher
+  let .ok text ← (IO.FS.readFile file).toBaseIO | return none
+  let .ok j := Json.parse text | return none
+  let .ok hex := j.getObjValAs? String "runtime" | return none
+  let some runtime := Sha256.ofHex? hex | return none
+  return some {runtime, probedAtMs := (j.getObjValAs? Nat "probedAtMs").toOption.getD 0}
+
+/-- Whether this process printed the line of a recorded pin (`noteRecordedPin`). -/
+builtin_initialize recordedPinNoticed : IO.Ref Bool ← IO.mkRef false
+
+/-- Prints, once per build, that a build whose service could not be reached keys its service-route modules under the
+recorded pin `pin`: how long ago it was probed, and that the outputs it stamps, restores or keeps may come from a pool of
+workers since replaced. -/
+public def noteRecordedPin (pin : RecordedPin) : JobM Unit := do
+  if (← recordedPinNoticed.swap true) then return
+  let nowMs := match ← Std.Time.Timestamp.now.toBaseIO with
+    | .ok t => (Std.Time.Internal.UnitVal.val t.toMillisecondsSinceUnixEpoch).toNat
+    | .error _ => pin.probedAtMs
+  logInfo s!"the build service could not be reached: its outputs are reused under the runtime it was last pinned to, \
+    probed {(nowMs - pin.probedAtMs) / 1000} s ago ({pin.runtime.hex}); they may come from a pool of workers since \
+    replaced"
+
 /-- Probes the runtime of the service's workers of the selector `platform` for the pin of `epoch` (see
 `RemoteSession.runtimeProbeRequest`). The runtime is the first line the probe prints. A probe that the service did not
 answer is `unavailable`. -/
@@ -1085,6 +1143,8 @@ def probeRuntime (s : RemoteSession) (launcher : RemoteLauncher) (env : Array (S
     let first := ((r.stdout.splitOn "\n").headD "").trimAscii.copy
     let some runtime := Sha256.ofHex? first
       | return .error (.failed s!"the build service's runtime probe measured no runtime: {first.quote}")
+    -- The build's last pin of this selector and launcher, for a build that cannot probe (`lastPinnedRuntime`)
+    discard <| (writeLastPin (← getLakeCache) s.cfg.endpoint platform launcher runtime).toBaseIO
     return .ok {epoch, runtime, launcher}
 
 /--

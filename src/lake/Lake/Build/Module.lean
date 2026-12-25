@@ -2514,6 +2514,25 @@ def Module.repinRuntime (mod : Module) (s : RemoteSession) (stale : Nat) :
     | .error e => return .error (.failed e)
   Lake.repinRuntime s launcher (← remoteLeanEnv s.sysroot.toString) (s.platformJson mod.name.toString) stale
 
+/-- The recorded pin of the compiles of `mod` (`lastPinnedRuntime`) as a pin for a build that cannot probe, with the
+launcher it was probed through; with `notice`, the build's one line on it (`noteRecordedPin`). `none` without a launcher
+or a record. -/
+def Module.recordedPin? (mod : Module) (s : RemoteSession) (notice : Bool) : JobM (Option ServiceRuntimePin) := do
+  let .ok launcher ← remoteLauncher s | return none
+  let some recorded ← Lake.lastPinnedRuntime s launcher (s.platformJson mod.name.toString) | return none
+  if notice then noteRecordedPin recorded
+  return some {epoch := 0, runtime := recorded.runtime, launcher}
+
+/--
+The pin of a build that cannot probe, for `mod`'s restores and keep decisions alike (`Module.recordedPin?`): under
+`--no-build`, which sends no request, or when this process found the service unreachable. `none` for a build that can
+probe, which probes fresh and re-keys before every reuse route, and for a service that refused or failed in another way.
+-/
+def Module.unprobedPin? (mod : Module) (s : RemoteSession) : JobM (Option ServiceRuntimePin) := do
+  if (← getNoBuild) then return ← mod.recordedPin? s false
+  if (← sessionDecision s) matches .unreachable _ then return ← mod.recordedPin? s true
+  return none
+
 /-- The service record of the module's outputs `arts`, its job's result: its trace's, if the trace describes those
 outputs. -/
 def Module.serviceRecordOf? (mod : Module) (arts : ModuleOutputArtifacts) : JobM (Option RemoteExec.Record) := do
@@ -5312,7 +5331,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   -- follows a compile of another runtime (`stale?`)
   let noBuild ← getNoBuild
   let localRuntime := (← usageToolchain).toOption.bind (·.runtimeDigest)
-  let inUse ← if noBuild then pure false else buildUsesService s
+  let mut inUse ← if noBuild then pure false else buildUsesService s
   -- A probe the service did not answer leaves as a request does (`remoteUnavailable`): `wait` waits for the service and
   -- probes again, `fail` asks the service once more, `local` builds here (`none`)
   let pinThrough (stale? : Option Nat) : JobK ρ (Option (Except String ServiceRuntimePin)) :=
@@ -5351,6 +5370,8 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   let mut presetup := presetup
   for _ in [0:runtimeProbeAttempts] do
     let mut pin? : Option ServiceRuntimePin := none
+    -- A build that cannot probe decides under the recorded pin its restores used (`Module.unprobedPin?`)
+    let mut fromRecord := false
     if inUse then
       match ← pinThrough stale? with
       | none => return none
@@ -5359,6 +5380,9 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         -- Neither fallback of the reclient route (`wait`, `fail`) compiles here
         line.outcome.set (.error "runtime")
         error s!"{mod.name}: the build pinned no runtime of the build service's workers: {e}"
+    else
+      pin? ← mod.unprobedPin? s
+      fromRecord := pin?.isSome
     -- The module's key under this pin and its launcher, as the compile's identity binds them (the key `fetchService`
     -- made under the first pin, made again after a pin moved)
     if let some pin := pin? then
@@ -5384,6 +5408,11 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       line.outcome.set (.error "no-build")
     else if !(← useService s line.outcome) then
       return none
+    else if fromRecord then
+      -- The service answers again (`wait`): a recorded pin never vouches for a fresh compile, so the build probes, re-keys
+      -- and decides again before it sends any request
+      inUse := true
+      continue
     repin.set false
     if let some b ← build presetup pin? (some repin) stale?.isSome false then
       built? := some b
@@ -6059,16 +6088,25 @@ where
     | none =>
       -- The key a compile on the service is made under: the build's pinned runtime and its launcher
       -- (`Module.pinnedRuntime`), as the compile's identity binds them, so that no saved trace or Lake cache entry made
-      -- under another runtime or through another launcher is replayed or restored. A build that pins none keeps the
-      -- local key, under which no service compile was made, and `Module.fetchRemote` refuses or waits as its fallback
-      -- says
+      -- under another runtime or through another launcher is replayed or restored. A build that can probe probes here,
+      -- before every reuse route (the saved trace's replay, the Lake cache restore, the decision). A build that cannot
+      -- (under `--no-build`, or whose service could not be reached, at the session or at this probe) keys under the last
+      -- pin this Lake cache recorded for this service (`Module.unprobedPin?`), so that it stamps, restores and keeps
+      -- what the service builds of that pin made, which keep that pin as their provenance; with no record it keeps the
+      -- local key, under which no service compile was made. A probe that was refused or answered wrongly gives no pin
       let inUse ← if (← getNoBuild) then pure false else buildUsesService s
-      let presetup ← if !inUse then pure presetup else match ← mod.pinnedRuntime s with
-        | .ok pin =>
+      let pin? ← if inUse then
+          match ← mod.pinnedRuntime s with
+          | .ok pin => pure (some pin)
+          | .error (.unavailable ..) => mod.recordedPin? s true
+          | .error _ => pure none
+        else mod.unprobedPin? s
+      let presetup ← match pin? with
+        | some pin => do
           let keyed := presetup.withRuntime (some pin.runtime.hex) (some pin.launcher.sha256.hex)
           setTrace (s.mixTimeout keyed.trace)
           pure keyed
-        | .error _ => pure presetup
+        | none => pure presetup
       let stamps ← usesOutputsStamp
       if stamps then
         -- A replay that fails did not bring the outputs into the tree

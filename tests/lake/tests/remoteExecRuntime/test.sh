@@ -43,7 +43,7 @@ if [ "$UNAME" != Linux ]; then
   echo "SKIPPED: the runtime digest reads /proc/self/maps (Linux only)"
   exit 0
 fi
-: "${CASES=keep injected mixed mixedbound exit78 dropflag replaced cached promotion probewait launcher nolauncher}"
+: "${CASES=keep injected mixed mixedbound exit78 dropflag replaced cached promotion probewait launcher nolauncher nobuild down downkeep downup malformed otherservice tornrecord}"
 want() { case " $CASES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 SYSROOT=$LAKE_REMOTE_EXEC_SYSROOT
@@ -374,6 +374,120 @@ PY
   LAKE_CACHE_DIR="$W/ln-cache-seed" LAKE_REMOTE_EXEC_LAUNCHER="$W/lake-launch-2" FAKE_CAS="$W/ln-cas-2" \
     remote_build ln-3 "$tree" -v T.C
   test_exp "$(run_targets ln-3 | grep -vx lean-runtime-probe | sort | tr '\n' ' ')" = "T.A T.B T.C "
+); fi
+
+# The no-probe rule: a build that cannot probe (`--no-build`, or a service that could not be reached) keys under the last
+# pin this Lake cache recorded for this service, selector and launcher; a build that can probe always probes and re-keys.
+# pin_records CACHE: the recorded pins in the Lake cache CACHE
+pin_records() { find "$1/runtime-pins" -name '*.json' 2>/dev/null; }
+
+if want nobuild; then (
+  export LAKE_CACHE_DIR="$W/nb-cache" FAKE_CAS="$W/nb-cas" FAKE_WORKERS="$W/nb-pool"
+  make_worker "$FAKE_WORKERS/w1"
+  tree="$W/nb"
+  make_chain "$tree"
+  remote_build nb-seed "$tree" T.C
+  test_exp "$(pin_records "$LAKE_CACHE_DIR" | wc -l)" = 1
+  # `--no-build` sends no request, so it keys under the recorded pin: every module is up to date
+  remote_build nb "$tree" --no-build T.C
+  test_exp "$(probes nb)" = 0
+  test_cmd_eq '' run_targets nb
+); fi
+
+if want down; then (
+  export LAKE_CACHE_DIR="$W/dn-cache" FAKE_CAS="$W/dn-cas" FAKE_WORKERS="$W/dn-pool" LAKE_ARTIFACT_CACHE=true \
+    LAKE_RESTORE_ARTIFACTS=true
+  make_worker "$FAKE_WORKERS/w1"
+  tree="$W/dn"
+  make_chain "$tree"
+  remote_build dn-seed "$tree" T.C
+  # A fresh tree while the service does not answer, under `fail`: every module restores from the seed's entries under
+  # the recorded pin, with one line on that pin's age
+  rm -rf "$tree/.lake/build"
+  FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=fail remote_build dn "$tree" T.C
+  test_cmd_eq '' run_targets dn
+  match_text "the build service could not be reached: its outputs are reused under the runtime it was last pinned to" \
+    "$W/dn.out"
+  match_text "they may come from a pool of workers since replaced" "$W/dn.out"
+  test_exp "$(grep -c 'the build service could not be reached' "$W/dn.out")" = 1
+); fi
+
+if want downkeep; then (
+  export LAKE_CACHE_DIR="$W/dk-cache" FAKE_CAS="$W/dk-cas" FAKE_WORKERS="$W/dk-pool"
+  make_worker "$FAKE_WORKERS/w1"
+  tree="$W/dk"
+  make_chain "$tree"
+  remote_build dk-seed "$tree" T.C
+  # Down, under `fail`, in a fresh tree with no Lake cache restore: no module has a trace, so each goes to the decision,
+  # which takes the same recorded pin as the restores and keeps it from the seed's store entry; a decision under this
+  # machine's runtime would find no entry of that pin, and with no compile possible the build would fail
+  rm -rf "$tree/.lake/build"
+  FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=fail remote_build dk "$tree" -v T.C
+  test_cmd_eq '' run_targets dk
+  for m in T.A T.B T.C; do test_cmd usage_kept "$(decisions dk)" $m; done
+); fi
+
+if want downup; then (
+  export LAKE_CACHE_DIR="$W/du-cache" FAKE_CAS="$W/du-cas" FAKE_WORKERS="$W/du-pool" LAKE_ARTIFACT_CACHE=true \
+    LAKE_RESTORE_ARTIFACTS=true
+  make_worker "$FAKE_WORKERS/w1"
+  tree="$W/du"
+  make_chain "$tree"
+  remote_build du-seed "$tree" T.C
+  rm -rf "$tree/.lake/build"
+  FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=fail remote_build du-down "$tree" T.C
+  test_cmd_eq '' run_targets du-down
+  # The down build left its traces and mappings under the recorded pin; the pool is replaced and the service answers:
+  # the next build still probes, re-keys and compiles every module on the new pool
+  mv "$FAKE_WORKERS/w1" "$W/du-gone-w1"
+  make_worker "$FAKE_WORKERS/w3" changed
+  R3=$(runtime_of "$FAKE_WORKERS/w3")
+  remote_build du-up "$tree" -v T.C
+  test_exp "$(probes du-up)" = 1
+  test_exp "$(run_targets du-up | grep -vx lean-runtime-probe | sort | tr '\n' ' ')" = "T.A T.B T.C "
+  for m in A B C; do test_exp "$(trace_runtime "$tree/$OUT/$m")" = "$R3"; done
+); fi
+
+if want malformed; then (
+  export LAKE_CACHE_DIR="$W/mf-cache" FAKE_CAS="$W/mf-cas" FAKE_WORKERS="$W/mf-pool"
+  make_worker "$FAKE_WORKERS/w1"
+  tree="$W/mf"
+  make_chain "$tree"
+  remote_build mf-seed "$tree" T.C
+  # The probe runs and answers with no digest: that is no pin and no reason to fall back to the record, so nothing is
+  # replayed under it and the build fails, naming the probe
+  FAKE_PROBE_MALFORMED=1 remote_status 1 mf "$tree" T.C
+  match_text "the build service's runtime probe measured no runtime" "$W/mf.out"
+  no_match_text "the build service could not be reached" "$W/mf.out"
+); fi
+
+if want otherservice; then (
+  export LAKE_CACHE_DIR="$W/os-cache" FAKE_CAS="$W/os-cas" FAKE_WORKERS="$W/os-pool"
+  make_worker "$FAKE_WORKERS/w1"
+  tree="$W/os"
+  make_chain "$tree"
+  remote_build os-seed "$tree" T.C
+  # `--no-build` against another service: that service has no record here, so nothing is up to date under this one's pin
+  status=0
+  (lake_test_reclient "$W" && LAKE_REMOTE_EXEC=grpc://fake:2 FAKE_LOG="$W/os.requests" LAKE_REMOTE_EXEC_LOG="$W/os.jsonl" \
+    build_at os "$tree" --no-build T.C) || status=$?
+  test_exp "$status" != 0
+); fi
+
+if want tornrecord; then (
+  export LAKE_CACHE_DIR="$W/tr-cache" FAKE_CAS="$W/tr-cas" FAKE_WORKERS="$W/tr-pool"
+  make_worker "$FAKE_WORKERS/w1"
+  tree="$W/tr"
+  make_chain "$tree"
+  remote_build tr-seed "$tree" T.C
+  record=$(pin_records "$LAKE_CACHE_DIR")
+  test_exp -f "$record"
+  # A torn record is no pin: `--no-build` keys under no recorded pin, so nothing is up to date, and nothing errs on it
+  printf '{"runtime": "ab' > "$record"
+  status=0
+  remote_build tr "$tree" --no-build T.C || status=$?
+  test_exp "$status" != 0
+  no_match_text "runtime-pins" "$W/tr.out"
 ); fi
 
 if want nolauncher; then (

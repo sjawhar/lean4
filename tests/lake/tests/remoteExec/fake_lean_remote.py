@@ -723,6 +723,9 @@ def run_action(p):
                     kill(proc); out, err = proc.communicate()
                     raise timeout_error(p, action_digest(key), out, err, max(0, tree_bytes(root) - staged))
         ended = time.time()
+        # FAKE_PROBE_MALFORMED=1: the runtime probe answers with no digest, as a service that answered wrongly
+        if p.get("mnemonic") == "LeanRuntimeProbe" and os.environ.get("FAKE_PROBE_MALFORMED") == "1":
+            out = b"not a runtime digest\n"
         outs = [{"rel": o, "digest": put(os.path.join(root, o)), "executable": False}
                 for o in p["outputs"] if os.path.exists(os.path.join(root, o))]
         res = {"action": action_digest(key), "cached": False, "exitCode": proc.returncode,
