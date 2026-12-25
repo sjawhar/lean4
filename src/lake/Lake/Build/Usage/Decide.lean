@@ -151,19 +151,39 @@ public abbrev DecideM := ExceptT Reason IO
 
 def refuse (r : Reason) : DecideM α := throw r
 
-/-- Reads a record (a `.qcontrib`), once per build per content. -/
+/--
+Reads a record (a `.qcontrib`) once per build: a record whose stamp (`fileStamp`: device, inode, size, modification
+and status-change times) is the one it was read under is the record read then, so it is neither read nor hashed
+again, and each content is decoded once. Every write, truncation or replacement of the file sets its status-change
+time, which a writer cannot set back short of changing the system clock, so a changed record is read again. Only a
+stamp that stood for the bytes read is kept (`readFileStamped`: the same before and after the read, its status-change
+time settled before the read began): a file changed again within one tick of the file system's clock could keep its
+stamp.
+-/
 def Memo.loadContrib (m : Memo) (path : FilePath) : DecideM LoadedContrib := do
-  let bytes ← match ← (IO.FS.readBinFile path).toBaseIO with
-    | .ok b => pure b
+  let key := path.toString
+  if let some stamp ← fileStamp path then
+    if let some d := (← m.files.get).find? key then
+      if d.stamp == stamp then
+        if let some contrib := (← m.contribs.get).find? d.sha256.hex then
+          return {contrib, sha256 := d.sha256, path}
+  let (bytes, settled?) ← match ← (readFileStamped path).toBaseIO with
+    | .ok r => pure r
     | .error e => refuse {rule := .binding, detail := s!"{path}: {e}"}
   let sha256 := sha256Bytes bytes
-  if let some contrib := (← m.contribs.get).find? sha256.hex then return {contrib, sha256, path}
+  let remember : IO Unit := do
+    if let some stamp := settled? then
+      m.files.modify (·.insert key {stamp, sha256})
+  if let some contrib := (← m.contribs.get).find? sha256.hex then
+    remember
+    return {contrib, sha256, path}
   match Contrib.version? bytes with
   | some v => unless v == Contrib.version do refuse {rule := .version, detail := s!"{path}: version {v}"}
   | none => refuse {rule := .binding, detail := s!"{path} is not a contribution record"}
   match Contrib.decode? bytes with
   | .ok contrib =>
     m.contribs.modify (·.insert sha256.hex contrib)
+    remember
     return {contrib, sha256, path}
   | .error e => refuse {rule := .binding, detail := s!"{path}: {e}"}
 
