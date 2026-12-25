@@ -5,34 +5,38 @@ source ../remoteExec/lazy.sh
 source ../remoteExec/promotion.sh
 export LAKE_REMOTE_EXEC_LAZY=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 
-# P-1: promotion replaces local bytes, but an ordinary remote build still holds outputs.
+# P-1: promotion replaces local bytes, but an ordinary remote build still holds outputs. W's compile is held from
+# outside (`promote_watcher`), which hard-links A's local `.olean` first: a promotion that wrote it in place would
+# change that link.
 (
-  export LAKE_USAGE_CUTOFF=1
   inventory=(T.A:leaf T.I:plain T.W:plain T.M:plain)
   tree="$W/remote"
   before="$W/before"
+  outage="$W/outage"
   make_promotion "$tree"
-  mkdir "$before"
-  touch "$W/down"
-  PROMOTION_TREE="$tree" PROMOTION_SNAPSHOT="$before" PROMOTION_HARDLINK="$before/open-A.olean" \
-    FAKE_DOWN_FILE="$W/down" LAKE_REMOTE_EXEC_FALLBACK=local remote_build promote "$tree" T.M:elabArts
-  check_record_requests promote "$tree" on "${inventory[@]}"
+  mkdir "$before" "$outage"
+  touch "$outage/down"
+  promote_watcher "$tree" "$before" "$outage" "$W/promote.requests" "$before/open-A.olean" &
+  FAKE_DOWN_FILE="$outage/down" LAKE_REMOTE_EXEC_FALLBACK=local \
+    LAKE_TEST_HOLD_AFTER="lake-test-hold-promote=$outage/promote" remote_build promote "$tree" T.M:elabArts
+  check_record_requests promote "$tree" "${inventory[@]}"
   test_cmd_eq $'executed T.M\nlocal T.A\nlocal T.I\nlocal T.W' remote_results promote
   test_cmd_eq $'T.A\nT.I\nT.W\nT.M' module_runs promote
   test_cmd "$PYTHON" "$RECORD_CHECK" promotion-inputs "$W/promote.requests" "$tree" "$before"
 
-  # I's old key bound a different input hash. Its final key binds the retraced hash.
-  usepack_part "$before/I.usepack" k > "$before/I.key"
-  test_exp "$(dep_hash "$before/I.trace")" = "$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["input"])' "$before/I.key")"
+  # I's local compile bound another input hash; the promotion's records and store entry bind the retraced one.
   test_exp "$(dep_hash "$before/I.trace")" != "$(dep_hash "$tree/$OUT/I.trace")"
   check_record_tree promote "$tree" "$LAKE_CACHE_DIR" promotion promote "${inventory[@]}"
-  lazy_check promotion "$tree" "$W/promote.requests" "$W/promote.parts" T.A T.I T.W
-  lazy_check cutoff "$tree" "$W/promote.parts" T.M
+  # The promotions fetched every output; M's own service compile fetched only its records
+  lazy_check promotion "$tree" "$W/promote.requests" T.A T.I T.W
+  held_only "$tree" T.M
   test_cmd cmp "$before/open-A.olean" "$before/T.A.olean"
 
+  # A build on the service from the start, with no outage, writes the same records as the promotion did.
   make_promotion "$W/reference"
-  LAKE_CACHE_DIR="$W/reference-cache" build_at reference "$W/reference" T.M:elabArts
-  check_record_tree reference "$W/reference" "$W/reference-cache" index - "${inventory[@]}"
+  LAKE_CACHE_DIR="$W/reference-cache" FAKE_CAS="$W/reference-cas" remote_build reference "$W/reference" T.M:elabArts
+  FAKE_CAS="$W/reference-cas" check_record_tree reference "$W/reference" "$W/reference-cache" store reference \
+    "${inventory[@]}"
   compare_record_trees promote "$tree" reference "$W/reference" "${inventory[@]}"
 )
 

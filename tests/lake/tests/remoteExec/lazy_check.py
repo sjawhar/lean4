@@ -22,6 +22,12 @@ def trace(tree, module):
     return read_json(stem(Path(tree), module).with_suffix('.trace'))
 
 
+# The question records of a service compile, which Lake fetches in every mode, since it reads them at once
+RECORDS = ('qtrace', 'qcontrib', 'qtimes')
+# The service's read record, which Lake reads into the module's own record (`<module>.reads.json`) and removes
+SERVICE_READS = 'reads'
+
+
 def local_path(tree, module, ext):
     base = Path(tree) / '.lake/build' / ('ir' if ext in ('c', 'bc', 'ltar') else 'lib/lean')
     return base / f'{module_path(module)}.{ext}'
@@ -30,7 +36,8 @@ def local_path(tree, module, ext):
 def output_paths(tree, modules):
     for mod in modules:
         for ext, out in trace(tree, mod)['remote']['outputs'].items():
-            yield local_path(tree, mod, ext), out['digest']
+            if ext != SERVICE_READS:
+                yield local_path(tree, mod, ext), out['digest']
 
 
 def materializations(log):
@@ -60,7 +67,7 @@ def build_relative(path):
 
 def all_fetched(log, tree, *modules):
     want = {build_relative(path): value for path, value in output_paths(tree, modules)}
-    fetched = materializations(log)
+    fetched = [f for f in materializations(log) if not f['path'].endswith('.service-reads.json')]
     actual = {build_relative(f['path']): f['digest'] for f in fetched}
     assert want and actual == want and len(actual) == len(fetched), (log, want, fetched)
     for mod in modules:
@@ -68,11 +75,15 @@ def all_fetched(log, tree, *modules):
 
 
 def held(tree, module, *present):
+    """Each output of the module's record is in the build directory with the record's bytes when `present` names it or
+    it is a question record (`RECORDS`), else absent, with no `.hash` file."""
     rec = trace(tree, module)['remote']['outputs']
     assert rec and set(present) <= rec.keys(), (module, rec, present)
     for ext in rec:
+        if ext == SERVICE_READS:
+            continue
         path = local_path(tree, module, ext)
-        if ext in present:
+        if ext in present or ext in RECORDS:
             assert path.is_file(), path
             assert digest(path.read_bytes()) == rec[ext]['digest'], path
         else:
@@ -109,7 +120,9 @@ def no_write(tree, *modules):
     required = {stem(Path(tree), m).with_suffix('.trace') for m in modules}
     assert required <= actual, (tree, required - actual)
     stamps = {base / f'{kind}.stamps{suffix}' for kind in ('source', 'outputs') for suffix in ('', '.lock')}
-    unexpected = actual - required - stamps
+    # The question records and the module's own read record, which Lake writes or fetches in every mode
+    records = {Path(f'{stem(Path(tree), m)}.{ext}') for m in modules for ext in (*RECORDS, 'reads.json')}
+    unexpected = actual - required - stamps - records
     assert all(p.suffix == '.log' for p in unexpected), (tree, unexpected)
 
 
@@ -235,18 +248,19 @@ def mappings(seed, tree, seed_cache, cache, *modules):
         name = f"{lazy_trace['depHash']}.json"
         ref, actual = (read_json(Path(d) / 'outputs/cutoff' / name) for d in (seed_cache, cache))
         assert ref['data'] == actual['data'] and ref['remote'] == actual['remote'] == lazy_trace['remote'], (mod, ref, actual)
-        descrs = [d for v in actual['data'].values() for d in (v if isinstance(v, list) else [v])]
-        assert any(d.endswith('.olean') for d in descrs if isinstance(d, str)), (mod, actual['data'])
-        for descr in descrs:
-            if isinstance(descr, str) and not descr.endswith('.usepack'):
+        # The records that Lake keeps beside the outputs in every mode (the read record `rd`, the contribution record
+        # `qc`) are in the cache; every other output stays held
+        descrs = [(k, d) for k, v in actual['data'].items() for d in (v if isinstance(v, list) else [v])]
+        assert any(d.endswith('.olean') for _, d in descrs if isinstance(d, str)), (mod, actual['data'])
+        for key, descr in descrs:
+            if isinstance(descr, str) and key not in ('rd', 'qc', 'qcs'):
                 assert not (Path(cache) / 'artifacts' / descr).exists(), (mod, descr)
 
 
 def saved_artifacts(cache, tree, *specs):
     artifacts = Path(cache) / 'artifacts'
     olean_parts = ('olean', 'olean.server', 'olean.private')
-    output_keys = {'ilean': 'i', 'ir.sig': 'rs', 'ir': 'r', 'c': 'c', 'bc': 'b',
-                   'usage': 'u', 'resolved': 'v'}
+    output_keys = {'ilean': 'i', 'ir.sig': 'rs', 'ir': 'r', 'c': 'c', 'bc': 'b', 'qcontrib': 'qc'}
     for spec in specs:
         mod, ext = spec.split(':')
         saved = trace(tree, mod)
@@ -259,21 +273,6 @@ def saved_artifacts(cache, tree, *specs):
         expected = saved['remote']['outputs'][ext]['digest']
         actual = digest(path.read_bytes())
         assert actual == expected, (spec, path, expected, actual)
-
-
-def cutoff(tree, parts, *modules):
-    for mod in modules:
-        rec = trace(tree, mod)['remote']['outputs']
-        assert {'olean', 'usage', 'resolved'} <= rec.keys(), (mod, rec)
-        for ext, out in rec.items():
-            path = local_path(tree, mod, ext)
-            if ext == 'olean':
-                assert digest(path.read_bytes()) == out['digest'], path
-            else:
-                assert not path.exists() and not Path(f'{path}.hash').exists(), path
-            if ext in ('usage', 'resolved'):
-                part = Path(parts) / f"{mod}.{dict(usage='u', resolved='v')[ext]}"
-                assert digest(part.read_bytes()) == out['digest'], part
 
 
 def same_record(before, after, log, target):
@@ -294,7 +293,9 @@ def service_result(log, cas, target):
 
 
 def service_outputs(log, cas, target):
-    return {out['rel'].split(f'/{module_path(target)}.', 1)[1]: out
+    """The outputs of the service's result of `target`, by extension; the read record, at the fixed name
+    `reads.json` of the input root, is `reads`."""
+    return {SERVICE_READS if out['rel'] == 'reads.json' else out['rel'].split(f'/{module_path(target)}.', 1)[1]: out
             for out in service_result(log, cas, target)['outputs']}
 
 
@@ -304,18 +305,6 @@ def service_files(tree, log, cas, target):
             for ext, out in service_outputs(log, cas, target).items()}
     assert want and trace(tree, target)['remote'] == dict(action=result['action'], outputs=want), (tree, want)
     held(tree, target, *want)
-
-
-def untraced(log, cas, tree, *modules):
-    """Each module has no trace, and every output of its service result is in the build directory with the service's
-    bytes; Lake packs the cutoff records into the `.usepack`."""
-    for mod in modules:
-        assert not stem(Path(tree), mod).with_suffix('.trace').exists(), mod
-        outs = service_outputs(log, cas, mod)
-        assert {'olean', 'olean.server', 'olean.private', 'ilean', 'ir.sig', 'ir', 'c'} <= outs.keys(), (mod, outs)
-        for ext, out in outs.items():
-            if ext not in ('usage', 'resolved'):
-                assert digest(local_path(tree, mod, ext).read_bytes()) == out['digest'], (mod, ext)
 
 
 def service_fetched(seed, tree, log, cas, *specs):
@@ -330,16 +319,18 @@ def service_fetched(seed, tree, log, cas, *specs):
         assert Path(f'{got}.hash').read_text() == Path(f'{want}.hash').read_text(), (spec, got)
 
 
-def promotion(tree, log, seed_parts, *modules):
+def promotion(tree, log, *modules):
+    """Each output of each module's record (but the service's read record, which Lake reads and removes) was fetched in
+    `log` to its path in the build directory, and has the record's bytes there."""
     requested = {f['path'] for f in materializations(log)}
     for mod in modules:
         rec = trace(tree, mod)['remote']['outputs']
         assert rec, mod
         for ext, out in rec.items():
+            if ext == SERVICE_READS:
+                continue
             path = local_path(tree, mod, ext)
             assert any(build_relative(x) == build_relative(path) for x in requested), (path, requested)
-            if ext in ('usage', 'resolved'):
-                path = Path(seed_parts) / f"{mod}.{dict(usage='u', resolved='v')[ext]}"
             assert digest(path.read_bytes()) == out['digest'], path
 
 
@@ -476,7 +467,7 @@ def trace_state(tree):
 COMMANDS = {f.__name__.replace('_', '-'): f for f in (
     requests, runs, materialized, held, files, records, same_outputs, no_write, by_digest,
     hash_runs, action_cache, text, request_keys, trace_keys, trace_payload, verdict, fetch_once, mappings,
-    saved_artifacts, cutoff, same_record, service_files, untraced, service_fetched, promotion, setup_paths, all_fetched,
+    saved_artifacts, same_record, service_files, service_fetched, promotion, setup_paths, all_fetched,
     sandbox_result, reader_message, run_actions, kept_runs, record_copy, lost, trace_state,
 )}
 COMMANDS['digest'] = remote_digest

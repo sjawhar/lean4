@@ -1,0 +1,10 @@
+# Member tests of the route-lake r25 line that this line's design retired (read by r25-line-check.sh).
+# One per line: `<test directory under tests/lake/tests> <why the design no longer has it, and where its behaviour went>`.
+remoteExecUsageNoKeep the keep switch (LAKE_USAGE_CUTOFF_KEEP) is gone; the store's ctl/cutoff turns every keep off (usage_cutoff_off), deleted with the old usage records in f6bc8d74
+usageBodyAccess the usage key's body accessors are gone with the .usekey; a decision reads importers' .qcontrib by SHA-256 (Lake.Usage.decide, rule binding; usageFaults ib_contrib)
+usageBodyChanged a binding of a .usekey or .usage is gone; a decision binds each import's .qcontrib by its SHA-256 and compiles with rule binding when it changed (usageFaults ib_edit, ib_contrib)
+usageBodyMalformed the .usekey and its importer field are gone; a .qcontrib that does not decode makes the decision compile (usageDecideRecords)
+usageBodyPromoted the .usekey bytes a promotion could rewrite are gone; a promotion's .qcontrib reaches importers' decisions by its SHA-256 (UsageContext.contribs, remoteExecUsagePromoted)
+usageBodyUnpromotable the .usekey path-and-digest binding is gone; see usageBodyPromoted
+usageBodyVerdict the usage index and its pre-filter are gone; the decision reads the store's entries (usageDecideRecords)
+remoteExecLazyCutoff its rows keep modules under the old cutoff with held outputs (usepack, usage index); keeps of lazy service compiles under the decision are LINUX-2693 plan Task 4.10 (S4Service), which takes these rows

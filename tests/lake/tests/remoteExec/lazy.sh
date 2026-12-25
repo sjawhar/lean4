@@ -5,7 +5,7 @@ source ../remoteExec/usage-cutoff.sh
 source ../remoteExec/usage-keep.sh
 REMOTE_FIXTURES="$HERE/../remoteExec"
 LAZY_CHECK="$REMOTE_FIXTURES/lazy_check.py"
-export PYTHONDONTWRITEBYTECODE=1 LAKE_USAGE_CUTOFF=0
+export PYTHONDONTWRITEBYTECODE=1
 unset LAKE_REMOTE_EXEC_LAZY
 
 chain=(T.A T.B T.C)

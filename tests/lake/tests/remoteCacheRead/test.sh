@@ -600,8 +600,7 @@ case_service_retained_prefetch() (
   source ../remoteExec/usage-keep.sh
   cd "$WORK_DIR"
   source "$HERE/../remoteExec/restore.sh"
-  export LAKE_USAGE_CUTOFF=0 LAKE_REMOTE_CACHE_QUEUE=false LAKE_REMOTE_CACHE_CLAIMS=false
-  export LAKE_REMOTE_CACHE_ALIASES=false
+  export LAKE_REMOTE_CACHE_QUEUE=false LAKE_REMOTE_CACHE_CLAIMS=false
   local check="$TEST_DIR/retained_prefetch.py" producer="$W/retained-producer"
   local arm tree cache label status mapping
   local -a consumer_args

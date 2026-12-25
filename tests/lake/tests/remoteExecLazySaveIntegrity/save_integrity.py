@@ -86,7 +86,7 @@ def lake_build(case, label, tree, cache, args, cas=CAS, **settings):
                LAKE_REMOTE_EXEC="grpc://fake:1", LAKE_REMOTE_EXEC_CLIENT=FAKE,
                LAKE_REMOTE_EXEC_TOOLCHAIN="sha256:" + "0" * 63 + "1", LAKE_REMOTE_EXEC_SYSROOT=SYSROOT,
                LAKE_REMOTE_EXEC_CC=CC, LAKE_REMOTE_EXEC_PATH="/usr/bin:/bin",
-               LAKE_REMOTE_EXEC_LOG=str(log), LAKE_USAGE_CUTOFF="false", LAKE_REMOTE_EXEC_LAZY="0",
+               LAKE_REMOTE_EXEC_LOG=str(log), LAKE_REMOTE_EXEC_LAZY="0",
                FAKE_CAS=str(cas), FAKE_LOG=str(W / case / f"{label}.requests"))
     env.update(settings)
     proc = subprocess.Popen([LAKE, "build", *args], cwd=tree, env=env, stdout=subprocess.PIPE,
