@@ -560,6 +560,25 @@ idx_casesraw_obs=T.B
 idx_casesraw_twin_s0() { idx_raw_b '{repr ((← Lean.getEnv).getModuleIdx? `T.A |>.map (·.module))}'; }
 idx_casesraw_twin_s1() { idx_shift_s1; }
 idx_casesraw_twin_check() { uf_keep_bc; }
+# The positions of the modules that gave a declaration an indirect use (`IndirectModUseIdxs`, the state of
+# `indirectModUseExt`), read through its eliminator: X gives A's `myF` a non-local attribute, and B takes the state
+# apart for `myF`'s positions, which E joining before A in X moves. The type's position field is sealed in every form,
+# so B compiles (`uncacheable:sealed`). Twin: B asks whether `myF` has one, through the recording
+# `allIndirectModUseIdxs`, and keeps.
+idx_moduse_x() { uf_w T/X.lean "$@" 'import T.A' 'attribute [simp] myF' 'def x0 : Nat := 0'; }
+idx_moduse_s0() {
+  idx_raw_b '{repr ((Lean.indirectModUseExt.getState (← Lean.getEnv)).casesOn (motive := fun _ => Option (Array Nat)) fun ps => ps[`myF]?)}'
+  idx_moduse_x
+}
+idx_moduse_s1() { idx_moduse_x 'import T.E'; }
+idx_moduse_check() { uf_expect T.B compile uncacheable:sealed; }
+idx_moduse_obs=T.B
+idx_moduse_twin_s0() {
+  idx_raw_b '{(Lean.allIndirectModUseIdxs (← Lean.getEnv)).contains `myF}'
+  idx_moduse_x
+}
+idx_moduse_twin_s1() { idx_moduse_x 'import T.E'; }
+idx_moduse_twin_check() { uf_keep_bc; }
 
 # A namespace's visibility alone (`ns`), in `module` files: B asks whether `Bar` is a namespace, and J joins B's public
 # scope (X `public import`s J, B `public import`s X) declaring the public `Bar.x`, which B never names, so only the `ns`
@@ -1473,7 +1492,8 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ic_attr_simp ic_attr_simp_twin ic_attr_red ic_attr_red_twin ic_scoped ic_scoped_twin
   ic_incstr ic_incstr_twin ic_incstr_alone ic_allconsts ic_allconsts_twin ic_heartbeat ic_heartbeat_twin
   ic_tie ic_tie_twin ic_export ic_export_twin ic_dot ic_dot_twin ic_aux ic_aux_twin
-  mm_assert mm_assert_twin idx_shift idx_shift_twin idx_casesraw idx_casesraw_twin ns_join ns_join_twin
+  mm_assert mm_assert_twin idx_shift idx_shift_twin idx_casesraw idx_casesraw_twin idx_moduse idx_moduse_twin
+  ns_join ns_join_twin
   ro_order ro_none
   mu_lean_join mu_lean_join_twin pr_join pr_join_twin pr_leave pr_leave_twin
   vw_priv_const lv_private vw_exported vw_one_view vw_spec vw_table vw_paths_strong vw_paths_reorder vw_irphases
