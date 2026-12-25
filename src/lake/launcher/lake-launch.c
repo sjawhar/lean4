@@ -348,7 +348,9 @@ static int run_with_messages(const char *messages, const char *digests, const ch
     return 1;
   }
   int status = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : WIFSIGNALED(wstatus) ? 128 + WTERMSIG(wstatus) : 1;
-  int on_error = status > 0 ? status : 1;
+  /* As `lean_messages.py`, which keeps the raw negative code of a signal death until its last line: an error after
+  such a death exits 1, not 128+N. */
+  int on_error = WIFEXITED(wstatus) && status > 0 ? status : 1;
   if (publish(fd, tmp, messages) != 0) return on_error;
   if (copy_to_stdout(messages) != 0) return on_error;
   if (status != 0) return status;
