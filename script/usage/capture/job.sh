@@ -244,10 +244,12 @@ for secs, src in sorted(rows, reverse=True)[:12]:
 PY
 }
 
-partial() {  # NAME DIR: on SIGTERM (the deadline, or a delete), the build log's tail and the running processes
+partial() {  # NAME DIR: on SIGTERM (the deadline, or a delete), the build log's tail, the modules it built with their
+  # times, and the running processes
   stamp "$1: terminated; uploading the partial log"
   mkdir -p "$2/partial"
   [ -f "$2/build.log" ] && tail -n 400 "$2/build.log" > "$2/partial/build-tail.log"
+  [ -f "$2/build.log" ] && timeout 20 grep -aoE 'Built [^ ]+ \([^)]*\)' "$2/build.log" > "$2/partial/built.txt"
   running > "$2/partial/running.txt" 2>&1
   date -u +%FT%TZ > "$2/partial/terminated-at.txt"
   [ -d "$S/profile" ] && cp "$S/profile"/* "$2/partial/"
