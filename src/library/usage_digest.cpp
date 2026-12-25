@@ -2309,10 +2309,7 @@ void tree_release(tree_frame & f) {
 // `LEAN_USAGE_TREE_SKIP_OFF_TEST=1` (a test switch, read once at startup): skip events do not skip, and the next key
 // event claims each slot they dropped, as a temporary the compile allocates at a freed child's address would if the
 // retrieval sent no skip (the `tk_skip_*` cases' removal control).
-static bool const g_tree_skip_off_test = [] {
-    char const * v = std::getenv("LEAN_USAGE_TREE_SKIP_OFF_TEST");
-    return v != nullptr && v[0] == '1' && v[1] == 0;
-}();
+static bool const g_tree_skip_off_test = true;
 // `LEAN_USAGE_TREE_HELD_OFF_TEST=1` (a test switch, read once at startup): no child is held (`tree_slot::held`), so
 // each dropped child takes the content hash (the `tk_skip_held*` cases' removal control).
 static bool const g_tree_held_off_test = [] {
