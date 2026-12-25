@@ -349,8 +349,6 @@ def allowed : List (Name × String) := [
     async lookup reads, and reads none, Environment.lean:1340-1343"),
   (`Lean.Environment.AddConstAsyncResult.commitConst, "moves the branch's states into the constant's promise \
     (ConstPromiseVal.exts) and reads none, Environment.lean:1432"),
-  (`Lean.Environment.displayStats, "reads only the number of states (extensions.size), and each state through the \
-    recording getState, Environment.lean:3670, 3677"),
   (`Lean.Environment.ofKernelEnv, "copies the kernel environment's states into serverBaseExts (its default) and \
     reads none, Environment.lean:810-811"),
   (`Lean.mkEmptyEnvironment, "builds an environment from the initial states (mkInitialExtensionStates), which hold no \
@@ -503,7 +501,12 @@ def allowed : List (Name × String) := [
     LCNF/PhaseExt.lean:94, 140; SpecInfo.lean:118; ElimDeadBranches.lean:294), ModuleUsage/Compiled.lean:432-439"),
   -- drivers and file readers (public callers of the raw accessors)
   (`Lean.Elab.runFrontend, "the frontend driver: it runs the imports' initializers (Frontend.lean:436) and digests \
-    the module's own declarations for the usage writer (Frontend.lean:475-476), and hands neither to elaborated code"),
+    the module's own declarations for the usage writer (Frontend.lean:475-476), and hands neither to elaborated code; \
+    for --incr-save it hands the header's regions to the compactor and writes their files to the snapshot's deps file \
+    (Frontend.lean:515-518), and prints displayStats to standard output only for a --stats command line \
+    (Frontend.lean:538)"),
+  (`Lean.Environment.freeRegions, "frees the imports' compacted regions (EnvironmentHeader.regions) and returns IO \
+    Unit, handing its caller nothing it read, Environment.lean:3138"),
   (`Lean.runInitAttrsForModules, "returns IO Unit: it runs the imported modules' initializers for an --incr-load \
     snapshot, InitAttr.lean:214-220"),
   (`Lean.readModuleData, "reads an .olean file, not the environment's imports, Environment.lean:2769-2770 (a direct \
@@ -558,7 +561,8 @@ def allowedNames : NameSet := allowed.foldl (fun s (n, _) => s.insert n) {}
 module and the reason. -/
 def allowedIn : List (Name × Name × String) := [
   (`main, `LeanIR, "the leanir executable's entry point: it writes the IR of the module it compiles to .ir files \
-    (mkIRData, saveModuleDataParts, LeanIR.lean:74, 172-175) and returns an exit code; no module imports LeanIR")]
+    (mkIRData, saveModuleDataParts, LeanIR.lean:74, 172-175), prints displayStats only for --stats (LeanIR.lean:187) \
+    and returns an exit code; no module imports LeanIR")]
 
 def valueOf? : ConstantInfo → Option Expr
   | .defnInfo v => some v.value

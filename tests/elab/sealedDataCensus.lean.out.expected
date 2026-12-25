@@ -22,7 +22,7 @@ eliminators, no-confusion principles and matchers of those structures not sealed
 readers (Lean.sealedDataReaders equals S): missing from the list: []; listed but not in S: []
 symbols (Lean.sealedDataSymbols equals the symbols of S): missing from the list: []; listed but not of S: []
 unrecorded seeds found: true
-private fields of EnvironmentHeader: 5; missing from Lean.sealedDataReaders: []
+private fields of EnvironmentHeader: 6; missing from Lean.sealedDataReaders: []
 declarations returning a position as a number, not reviewed: [PlantedPosBox.mk, PlantedPosBox.noConfusion, PlantedPosBox.pos, plantedPos, plantedPosArray, plantedPosBox]; reviewed but returning none: []
 planted transitive helper plantedRawNat in S: true
 check 5 (private state of the sealed modules is a reader or explained): planted plantedRef reported: true; unexplained: []
