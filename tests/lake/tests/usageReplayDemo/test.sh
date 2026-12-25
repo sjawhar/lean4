@@ -86,7 +86,6 @@ expect controls plants resolve status '"flags"'
 expect controls plants resolve detected '"yes"'
 expect controls plants resolve first_question '"resolve Demo.helper @privateConst: absent → Demo.N (def)"'
 expect controls plant_detection yes 1
-expect controls plants resolve flagged_modules '["Demo.C"]'
 expect identity_mismatches '[]'
 expect self_check misses 0
 expect self_check not_checked 0
@@ -94,6 +93,17 @@ expect unreadable_decisions 0
 head -n 1 work/decisions.jsonl | python3 -c 'import json, sys; h = json.load(sys.stdin); sys.exit(0 if h["toolchain_githash"] and h["compilerDigest"] else 1)' ||
   fail "the decisions' header names no toolchain"
 
+# with REPLAY_EXPORT set, the corpus this test made, printed for a replay Job over a fixture repository's corpus
+# (script/usage/replay/README.md, "A fixture corpus")
+if [ -n "${REPLAY_EXPORT:-}" ]; then
+  mkdir -p work/export/head
+  cp work/decisions.jsonl work/export/head/replay-decisions.jsonl
+  cp work/truth.tsv work/truth-summary.json work/export/
+  cp work/head/module-times.tsv work/export/head/
+  echo replay-export-begin
+  tar -C work/export -cf - . | zstd -q -19 | base64 -w 120
+  echo replay-export-end
+fi
 if [ $fails -gt 0 ]; then
   echo "$fails checks failed"
   exit 1

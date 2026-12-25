@@ -56,6 +56,20 @@ lacks either.
 
 `score` exits 0, 1 when the judged rule keeps a known-changed module (or keep-all misses one), and 3 with `UNKNOWN`.
 
+## A fixture corpus
+
+Nothing in the replay names a repository: `submit.sh` takes the repository, the commits, the targets and the
+toolchain from the corpus's `summary.json`. To show it on a corpus of another repository, the question-trace demo
+(`tests/lake/examples/usageDemo`) serves as one: run `tests/lake/tests/usageReplayDemo` with `REPLAY_EXPORT=1`, which
+prints its corpus into its log, then
+
+```bash
+script/usage/replay/fixture.sh TEST_LOG fixture-usagedemo --rev REV --toolchain in/OBJECT@GENERATION#SHA256
+script/usage/replay/submit.sh --corpus capture/fixture-usagedemo/REV12/fixture
+```
+
+`fixture.sh` writes the manifest in the capture's form, naming the demo as its repository, and uploads the corpus.
+
 ## Checks
 
 - `tests/lake/tests/usageReplay`: `score` on synthetic decisions, with a wrong-keep row a score that takes every keep
