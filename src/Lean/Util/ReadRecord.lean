@@ -293,7 +293,7 @@ def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (
       reals := reals.push r
   let listed ← match listed? with
     | some l => pure l
-    | none => listedOf sysroot (memo.fold (init := #[]) fun acc _ r => r.elim acc acc.push)
+    | none => listedOf sysroot #[]
   let mut kept := #[]
   let mut underLib := false
   let mut underSys := false
