@@ -83,7 +83,7 @@ Lean/Util/CollectAxioms.lean
   noteAxiomsProvider [provider] coarsePending(entry, S5h)
 Init/Meta/Defs.lean
   getGithash [closure] exact
-files read: over 1000: true, call sites: 66
+files read: over 1000: true, call sites: 67
 unannotated: 0
 selectors the writer does not ask: 0
 sites with no class: 0
@@ -114,6 +114,8 @@ read kind 23 (noteImportAllModules): wholeRead
 read kind 25 (noteFoundPrivate): coarsePending(const sig, S5h)
 read kind 26 (noteOwnTableProvider): coarsePending(const sig, S5h)
 read kind 27 (noteAxiomsProvider): coarsePending(entry, S5h)
+read kind 30 (noteUsageModuleIR): exact
+read kind 31 (noteUsageStateIR): wholeRead
 read kind issues: 0
 writer: term mention: const semantic coarsePending(const sig, S5h)
 writer: interpreted or output name: const semantic exact

@@ -135,9 +135,9 @@ def readShapes : UInt8 → Array (QKind × Field)
   | 1 | 18 | 19 | 20 | 25 | 26 | 27 => #[(.const, .exact)]
   | 2 | 21 | 22 => #[(.resolve, .none)]
   | 3 => #[(.entry, .none), (.modEntries, .none)]
-  | 4 => #[(.modEntries, .none)]
+  | 4 | 30 => #[(.modEntries, .none)]
   | 5 => #[(.ns, .none), (.scope, .none)]
-  | 6 => #[(.whole, .none)]
+  | 6 | 31 => #[(.whole, .none)]
   | 7 => #[(.inst, .none)]
   | 8 => #[(.header, .none)]
   | 9 => #[(.const, .value)]
@@ -158,11 +158,12 @@ classes call different recorders, so that each read carries its site's class: th
 (`tests/elab/usageAccessorCensus.lean`) fails on a call site whose declared class differs from its recorder's. -/
 def classOfRead : UInt8 → Option PrecisionClass
   -- by-name reads of one constant's whole `ConstantInfo` (`find?`, `findEntryCached?`, the compiler's IR, LCNF and meta
-  -- reads, `moduleDeclares`), lookups of a name's provider, keyed entries, scopes and the closure's single facts
-  | 1 | 2 | 3 | 4 | 5 | 12 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 => some .exact
-  -- an extension's whole state (`getState`, `modifyState`, import callbacks, `ModuleData.entries`), every module's
-  -- header and kernel data, the whole name-to-module map, the module lists
-  | 6 | 8 | 10 | 11 | 13 | 23 => some .wholeRead
+  -- reads, `moduleDeclares`), lookups of a name's provider, keyed entries, a module's entries (through its IR array:
+  -- 30), scopes and the closure's single facts
+  | 1 | 2 | 3 | 4 | 5 | 12 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 30 => some .exact
+  -- an extension's whole state (`getState`, `modifyState`, import callbacks, `ModuleData.entries`; through its IR
+  -- arrays: 31), every module's header and kernel data, the whole name-to-module map, the module lists
+  | 6 | 8 | 10 | 11 | 13 | 23 | 31 => some .wholeRead
   -- instance synthesis reads a class's instances whole; S5a's retrieval records `index`
   | 7 => some (.coarsePending .index .none `S5a)
   -- the kernel's unfold records `value`, answered by the meaning digest until S5h's value item
