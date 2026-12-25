@@ -90,6 +90,9 @@ structure TraceInputs where
   /-- The closure's toolchain modules (`OwnData`): those the setup gave with origin `toolchain` or gave no artifacts
   of, or without a setup those whose `.olean` is in the toolchain's `lib/lean`. -/
   toolchainModules : NameSet := {}
+  /-- The toolchain's `lib/lean`, where the toolchain's record of each of its modules (`.qcontrib`, C3 step 4) lies
+  beside the module's parts: `traceOf` answers a toolchain module's `allConsts` from that record. -/
+  toolchainLibDir? : Option System.FilePath := none
   /-- Whether the compile ran with `importArtsComplete` and its header phase loaded nothing through the search path
   (`Trace.searchFree`). -/
   searchFree : Bool := false
@@ -337,6 +340,9 @@ private structure Closure where
   inServer : Bool
   /-- Per closure module, its loaded view's own data if it is a toolchain module. -/
   own : Array (Option (Thunk OwnLoaded))
+  /-- Per closure module, the toolchain's record of it if it is a toolchain module whose record `traceOf` read: only
+  when the compile asked `allConsts`, whose answer it gives. -/
+  records : Array (Option Contrib) := #[]
 
 private def Closure.name (c : Closure) (i : Nat) : Name := c.env.header.moduleNamesRaw[i]!
 
@@ -624,10 +630,13 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
     for i in [0:c.entries.size] do
       let some v := c.view? s i | continue
       if c.own[i]!.isSome then
+        -- the toolchain's record of the module holds every constant's digests (C3 step 4), from which Lake answers:
+        -- the item from it is Lake's, with no digest of each of the module's constants computed again (`localHash`)
+        if let some r := (c.records[i]?).join then
+          if let some d := r.allConstsItem? v then rows := rows.push (c.name i, d)
+          continue
         let some d := c.ownIn? i v | io := io.push s!"no own data:{c.name i}:{v.label}"; continue
-        let names := (d.constNames ++ d.extraConstNames).qsort Name.quickLt |>.eraseReps
-        let consts := names.filterMap fun x => (d.constItem x).map fun h => (x, h, h)
-        unless consts.isEmpty do rows := rows.push (c.name i, Answer.allConstsItem consts)
+        if let some item := d.allConstsItem? then rows := rows.push (c.name i, item)
         continue
       let some (digestAt, exactAt) := c.digestsIn? i v | io := io.push s!"no digests:{c.name i}:{v.label}"; continue
       let (kernel, extra) := importedOwnProvides c.env (c.idx i)
@@ -888,7 +897,21 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
         { data, insts := Thunk.mk fun _ => data.instRows
           scopes := Thunk.mk fun _ => scopeExts.foldl (fun acc x => acc.insert x (data.scopeRows x)) {}
           exported? := publicData[i]?.join.map fun d => Thunk.mk fun _ => OwnData.ofModuleData m .exported d extOf }
-  let c : Closure := { env, s, exts, inServer := inputs.serverImports, entries, isModule, own }
+  -- the toolchain's record of each toolchain module, when a question needs it (`allConsts`): read and decoded here, with
+  -- no record for a module whose file is missing or does not decode as its record, whose item `Closure.answer` then
+  -- computes from the module's data (`OwnData.allConstsItem?`; usageAllConstsRecords compares the two, byte for byte)
+  let records : Array (Option Contrib) ← match inputs.toolchainLibDir? with
+    | some libDir =>
+      if !questions.any (·.kind == .allConsts) then pure #[] else
+      env.header.moduleNamesRaw.mapIdxM fun i m => do
+        if own[i]!.isNone then return none
+        let path := modToFilePath libDir m "qcontrib"
+        unless ← path.pathExists do return none
+        match Contrib.decode? (← IO.FS.readBinFile path) with
+        | .ok r => return if r.module == m then some r else none
+        | .error _ => return none
+    | none => pure #[]
+  let c : Closure := { env, s, exts, inServer := inputs.serverImports, entries, isModule, own, records }
   -- an import with no data gives `const` and `resolve` no item: its IR array stands in
   for (m, as) in c.irArrayQuestions questions byQuestion do
     byQuestion := byQuestion.alter m fun e? =>
