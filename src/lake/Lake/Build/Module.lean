@@ -3460,40 +3460,6 @@ def Module.publishKept (mod : Module) (presetup : ModulePreSetup) (depTrace : Bu
   return cached
 
 /--
-The SHA-256 of each part of an import in `imports` that is not in the build directory because the build service holds it
-(`LAKE_REMOTE_EXEC_LAZY`): the digest its import's service record gives, which names those bytes. The decision and the
-self-check bind such a part by it (`decideFilesWith`), without fetching it; every other part is hashed on disk.
--/
-def heldImportParts (imports : NameMap ImportArtifacts) : JobM (Std.HashMap String Sha256) := do
-  let mut held := {}
-  unless (← getLakeEnv).remoteExec?.isSome do return held
-  for (n, paths) in ← missingImportOutputs imports do
-    let some imp ← findModule? n | continue
-    let promoted? ← (← moduleBuildState).promoted.atomically (m := BaseIO) (return (← get).find? n)
-    let arts ← promoted?.getDM ((← imp.elabArts.fetch).await : JobM _)
-    -- The record a fetch would take: the import's current outputs' (`serviceRecordOf?`), and one Lake did not reject
-    -- (`Module.recordRejected`), as `fetchRecordedOutputs?` requires; a part with none is hashed on disk
-    let some record ← imp.serviceRecordOf? arts | continue
-    if ← imp.recordRejected (some record) then continue
-    let rows := paths.toArrays
-    for i in [0:rows.size] do
-      for j in [0:rows[i]!.size] do
-        let path := rows[i]![j]!
-        if ← path.pathExists then continue
-        let some out := record.outputs.get? importArtExts[i]![j]! | continue
-        let some sha := Sha256.ofHex? out.digest.hash | continue
-        held := held.insert path.toString sha
-  return held
-
-/-- The decision's files on disk (`Lake.Usage.DecideFiles.disk`), but for the import parts `held` binds by their service
-record's digests (`heldImportParts`). -/
-def decideFilesWith (held : Std.HashMap String Sha256) : Lake.Usage.DecideFiles :=
-  {Lake.Usage.DecideFiles.disk with
-    partSha256 := fun m path => match held.get? path.toString with
-      | some sha => pure sha
-      | none => m.sha256File path}
-
-/--
 The decision of `mod` with the pre-setup `presetup` (`Lake.Usage.decide`), with its COMPILE.json when the build can make
 one and its record: rule `binding` when the build can make no compile identity (`Module.usageSpec`), and
 `toolchain-unverified` when the toolchain is not admitted (`usageAdmission`). It writes nothing.
@@ -3510,8 +3476,7 @@ def Module.usageDecision (mod : Module) (presetup : ModulePreSetup) :
     | .error e => return refuse none {rule := .binding, detail := s!"no compile identity: {e}"}
   if let some (file, why) ← usageAdmission then
     return refuse (some spec) {rule := .toolchainUnverified, path? := some file.toString, detail := s!"{file}: {why}"}
-  let files := decideFilesWith (← heldImportParts setup.importArts)
-  let (verdict, record) ← Lake.Usage.decide spec (← getBuildContext).usage.store (files := files)
+  let (verdict, record) ← Lake.Usage.decide spec (← getBuildContext).usage.store
   return (some spec, verdict, record)
 
 /--
@@ -3599,8 +3564,7 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
     | .error e =>
       logWarning s!"{mod.name}: its compile wrote a question trace that does not decode ({e}), so it gets no store entry"
       return
-  let decideFiles := decideFilesWith (← heldImportParts spec.setup.importArts)
-  match ← Lake.Usage.SelfCheck.run spec store trace (files := decideFiles) with
+  match ← Lake.Usage.SelfCheck.run spec store trace with
   | .error reason =>
     logVerbose s!"{mod.name}: no store entry: {reason.render}"
     return

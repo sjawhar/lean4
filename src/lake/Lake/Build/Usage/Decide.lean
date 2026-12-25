@@ -180,7 +180,11 @@ public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) (file
       unless recorded == cm.loaded.sha256 do
         refuse {rule := .binding, provider? := cm.name, detail := s!"{cm.loaded.path} is not what its producer wrote"}
       for (part, path) in importParts arts do
-        let sha256 ← files.partSha256 store.memo path
+        -- A part that is not on disk (one the build service holds, `LAKE_REMOTE_EXEC_LAZY`) binds nothing: the decision
+        -- refuses, so the module compiles, and never keeps over bytes it did not read
+        let sha256 ← match ← (files.partSha256 store.memo path).toBaseIO with
+          | .ok sha256 => pure sha256
+          | .error e => refuse {rule := .binding, provider? := cm.name, detail := s!"{path}: {e}"}
         unless boundOutput? contrib part == some sha256.hex do
           refuse {rule := .binding, provider? := cm.name, detail := s!"{path} is not the {part} its record binds"}
     | none =>
