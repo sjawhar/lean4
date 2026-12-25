@@ -70,7 +70,9 @@ grep -qx 'audit: sampled 2 of 2 kept modules; 0 differ' work/audit0.out || fail 
 
 ilean=$ws/.lake/build/lib/lean/Aud/B.ilean
 if [ -f "$ilean" ]; then
-  printf 'x' >> "$ilean"
+  # a new file in its place: with the artifact cache on, the build's copy is read-only, and appending to a hard link
+  # would change the cache's entry too
+  { cat "$ilean"; printf 'x'; } > "$ilean.new" && rm -f "$ilean" && mv "$ilean.new" "$ilean"
   echo "planted: one byte appended to $ilean"
 else
   fail "premise: no $ilean"
