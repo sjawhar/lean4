@@ -596,9 +596,7 @@ def runQueuedPush (ws : Workspace) (logger : MonadLog BaseIO) : BaseIO Unit := d
   | .error e => logger.logEntry (.warning s!"could not run `lake cache push`: {e}")
 
 def failedOnlyForService (bctx : BuildContext) (result : MonitorResult) : BaseIO Bool := do
-  let some rcfg := bctx.workspace.lakeEnv.remoteExec?
-    | return false
-  if rcfg.fallback == .compileLocally then return false
+  if bctx.workspace.lakeEnv.remoteExec?.isNone then return false
   return result.failures.size > 0 && result.failures.size == (← bctx.remoteStats.get).unavailableFailures
 
 def finalizeBuild
@@ -624,13 +622,13 @@ def finalizeBuild
     | .error e =>
       mctx.logger.logEntry (.warning s!"{mt.path}: failed to save module compile times: {e}")
   if showRemote then
+    -- `idle` means Lake did not need to check a worker.
     let state ← remoteDecisionState
     print! mctx.out s!"{({stats with state}).line}\n"
     let env := bctx.workspace.lakeEnv
     print! mctx.out s!"{stats.usageCutoffLine env.usageCutoff env.usageCutoffKeep}\n"
     flush mctx.out
-  -- The build is done with the service; stop the re-probe timer and the bridge before Lake goes on
-  -- (e.g. `lake exe` runs).
+  -- A command such as `lake exe` can continue after the build ends.
   shutdownRemote
   let remoteStatus ← bctx.remoteReadStatus.get
   -- What a probe did after the last read of the build, which no job logged

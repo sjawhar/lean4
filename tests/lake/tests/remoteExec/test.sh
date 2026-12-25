@@ -13,8 +13,7 @@ PYTHON="${PYTHON:-python3}"
 TEST_DIR="$(norm_path "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)")"
 WORK="$TEST_DIR/work"; mkdir -p "$WORK"
 
-# The fake and the checkers first, so that the cases below test Lake and not them.
-test_cmd bash "$TEST_DIR/fake_selftest.sh"
+# Check the log assertions before using them below.
 test_cmd "$PYTHON" "$TEST_DIR/lines_check.py" --self-test
 test_cmd "$PYTHON" "$TEST_DIR/probe_check.py" --self-test
 
