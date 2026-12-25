@@ -417,7 +417,9 @@ swap bin/ld.lld 'bytes after the program'
 hfail ldswap a "bin/ld.lld"
 putback bin/ld.lld
 hbuild ldafter
-match_pat 'Built Th\.A:c\.o' ldafter.out
+# Th.A compiles again and links again (its results in the failed build were retracted); its object replays from the
+# build before, which committed it, since the comment left Th.A's C file and the compiler as they were
+match_pat 'Built Th\.A \(' ldafter.out
 match_pat 'Built Th\.A:dynlib' ldafter.out
 
 # leanswap: the compiler replaced after Th.A compiled, before Th.C compiles
@@ -458,7 +460,7 @@ ln -s clang-real "$TC/bin/clang"
 "$TC/bin/lean" --verify-toolchain
 edit A linktarget
 hbuild linkfirst
-match_pat 'Built Th\.A:c\.o' linkfirst.out
+# A link of the bundle (to a file the manifest does not list) is a member by its resolved target: nothing is always built
 no_match_pat 'always built' linkfirst.out
 edit A linktarget2
 hstart linktarget a

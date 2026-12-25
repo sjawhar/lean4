@@ -413,7 +413,13 @@ if command -v jq > /dev/null; then # skip if no jq found
   test_out 'invalid JSON' build Test:static -v --iofail
   test_exp -f $libPath
   test_cmd rm -f $libPath $libPath.trace
+  # The data alone (the format before versions) is of an older namespace (PC14 r11): it is no mapping, not read
   echo '"bogus"' > "$CACHE_DIR/outputs/test/$inputHash.json"
+  test_out 'not read: a mapping of format' build Test:static -v --iofail
+  test_exp -f $libPath
+  test_cmd rm -f $libPath $libPath.trace
+  # A mapping of the current format whose data names no outputs is reported and built
+  printf '{"schemaVersion": "2026-12-24", "data": "bogus"}\n' > "$CACHE_DIR/outputs/test/$inputHash.json"
   test_out 'some output(s) have issues' build Test:static -v --iofail
   test_exp -f $libPath
 fi
