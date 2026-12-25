@@ -265,13 +265,17 @@ structure State where
   no digests (written without `--qtrace` and `--qcontrib`, or by a toolchain without this extension); otherwise its
   `Markers.entries`, then its digests sorted by name. For a `module` file loaded at the exported level these are its
   exported digests (E), for one loaded with its private part (`import all`, or a non-module importer) its private
-  digests (P). -/
-  importedModuleEntries : Array (Array (Name × Digest)) := #[]
+  digests (P). One array per closure module, at its position: private and sealed (`sealedDataReaders`,
+  `holdsRawStates`), as `ext`'s state records nothing when read and the arrays give the closure's order and count. -/
+  private importedModuleEntries : Array (Array (Name × Digest)) := #[]
   /-- The current module's private digests and markers, if `setLocalDigests` stored them for the `.olean` write. -/
   localDigests? : Option (Array (Name × Digest) × Markers) := none
   /-- A `module` file's exported digests and markers (E), if `setLocalDigests` stored them. -/
   localExported? : Option (Array (Name × Digest) × Markers) := none
-instance : Inhabited State := ⟨{}⟩
+/-- No digests, before the import. -/
+def State.empty : State := {}
+
+instance : Inhabited State := ⟨.empty⟩
 
 /-- The digest of node `c` if module `i` (the module defining `c`) wrote one. -/
 @[noinline]
@@ -346,10 +350,14 @@ private builtin_initialize ext : PersistentEnvExtension (Name × Digest) (Name �
 /-- The exported digests (E) of the `module` files an importer loads with their private part, which `ext` gives it
 their private digests of. -/
 structure ExportedState where
-  importedModuleEntries : Array (Array (Name × Digest)) := #[]
+  /-- One array per closure module, at its position: private and sealed, as `State.importedModuleEntries` is. -/
+  private importedModuleEntries : Array (Array (Name × Digest)) := #[]
   /-- The current module's exported payload, as `State.localExported?`. -/
   local? : Option (Array (Name × Digest) × Markers) := none
-instance : Inhabited ExportedState := ⟨{}⟩
+/-- No exported digests, before the import. -/
+def ExportedState.empty : ExportedState := {}
+
+instance : Inhabited ExportedState := ⟨.empty⟩
 
 /-- A `module` file's exported digests (E) again in its private part, for an importer that loads that part: its own
 exported digests refer to an import's exported digests, and its reads in the exported view are checked against them. -/
@@ -1380,16 +1388,20 @@ def sealedHeaderFields : List Name :=
 `field? := some i`, field `i` does). The toolchain's are `Kernel.Environment`, `Environment`, `AsyncConst` and
 `Environment.ConstPromiseVal` (the census prints them), `EnvironmentHeader`, whose raw fields are `sealedHeaderFields`,
 `ModuleHandle`, whose position (field 0) gives an import's place in the order with no record (`ModuleHandle.toNat`
-records `moduleIdx`), and `IndirectModUseIdxs`, whose positions (field 0) are the places of the modules that gave a
-declaration an indirect use (`allIndirectModUseIdxs` hands them out as handles), so that a compile that takes either
-apart reads past the seal. -/
+records `moduleIdx`), `IndirectModUseIdxs`, whose positions (field 0) are the places of the modules that gave a
+declaration an indirect use (`allIndirectModUseIdxs` hands them out as handles), the axioms extension's state
+(`ExportedAxiomsState`, private to `Lean.Util.CollectAxioms`), and the usage digests' states (`State`, `ExportedState`),
+whose field 0 keeps one array per closure module at its position, so that a compile that takes any of them apart reads
+past the seal. -/
 def holdsRawStates (env : Environment) (s : Name) (field? : Option Nat := none) : Bool := Id.run do
   let some (.inductInfo i) := env.find? s | return false
   let [c] := i.ctors | return false
   let some ci := env.find? c | return false
   if s == ``EnvironmentHeader then
     return field?.all fun k => (getStructureFields env s)[k]?.any sealedHeaderFields.contains
-  if s == ``ModuleHandle || s == `Lean.IndirectModUseIdxs then
+  if s == ``ModuleHandle || s == `Lean.IndirectModUseIdxs ||
+      s == mkPrivateNameCore `Lean.Util.CollectAxioms `Lean.ExportedAxiomsState || s == ``Lean.ModuleUsage.State ||
+      s == ``Lean.ModuleUsage.ExportedState then
     return field?.all (· == 0)
   return rawStateField env i.numParams field? ci.type 0
 

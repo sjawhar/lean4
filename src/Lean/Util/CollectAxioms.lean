@@ -121,6 +121,9 @@ thus cannot reference it. This state replicates `MapDeclarationExtension.find?`'
 binary search without requiring the extension object.
 -/
 structure ExportedAxiomsState where
+  /-- One array per closure module, at the module's position, as the import callback gets them. Sealed
+  (`sealedDataReaders`): the extension's recording `getState` answers only for the modules with entries, so a read of
+  the arrays themselves would also see the closure's module order and size; code reads them through `find?`. -/
   importedModuleEntries : Array (Array (Name × Array Name)) := #[]
   /-- The current module's entries, once `storeExportedAxioms` stored them; the export returns these. -/
   localEntries? : Option (Array (Name × Array Name)) := none

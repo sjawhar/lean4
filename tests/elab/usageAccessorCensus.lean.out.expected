@@ -52,6 +52,7 @@ Lean/Environment.lean
   noteFoundProvider [provider] exact
   noteModuleMember [closure] exact
   noteModuleMember [closure] exact
+  noteModuleList [closure] wholeRead
   noteUsageState [loaded] wholeRead
   noteUsageState [loaded] wholeRead
   noteResolved [provider] exact
@@ -107,7 +108,7 @@ Lean/Util/UsedByChecks.lean
   noteFound [publicConst, privateConst, provider] exact
 Init/Meta/Defs.lean
   getGithash [closure] exact
-files read: over 1000: true, call sites: 86
+files read: over 1000: true, call sites: 87
 unannotated: 0
 selectors the writer does not ask: 0
 sites with no class: 0
