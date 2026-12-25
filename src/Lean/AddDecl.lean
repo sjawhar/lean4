@@ -233,6 +233,22 @@ where
         return
       catch _ => pure ()
 
+/-- The primitives strict mode's `unsafe` kind forbids a strict module's own declarations to use: each can read or
+change the compile's data past every recorder (a cast of the header to a structure of the same layout; a cell made
+outside any `initialize`). `implemented_by` and pointer helpers are not among them (LINUX-2693, plan task 3.3). -/
+private def strictUnsafePrimitives : Array Name := #[``unsafeCast, ``unsafeBaseIO, ``unsafeIO, ``unsafeEIO]
+
+/-- In a strict compile (`usage.strict`), reports `unsafe` to the command that declares `decl` (`IO.observeBoundary`)
+when the declaration's stored types or values, before compilation, name one of `strictUnsafePrimitives`. Every
+declaration a module introduces passes through here, private, unsafe and auxiliary ones and `implemented_by` targets
+included, so a helper fails at the command that defines it. -/
+private def noteStrictUnsafe (decl : Declaration) : CoreM Unit := do
+  unless (← getOptions).getBool `usage.strict do return
+  let used ← decl.foldExprM (fun (acc : NameSet) e => pure (e.getUsedConstants.foldl NameSet.insert acc)) {}
+  if let some p := strictUnsafePrimitives.find? used.contains then
+    let names := decl.getNames.map fun n => toString ((privateToUserName? n).getD n)
+    IO.observeBoundary "unsafe" s!"{", ".intercalate names} (uses {p})"
+
 /--
 Adds the given declaration to the environment's private scope, deriving a suitable presentation in
 the public scope if under the module system and if the declaration is not private. If `forceExpose`
@@ -241,6 +257,7 @@ independently of `Environment.isExporting` and even for theorems.
 -/
 def addDecl (decl : Declaration) (forceExpose := false) : CoreM Unit := do
   recordDeclConsts decl
+  noteStrictUnsafe decl
   addDeclCore decl forceExpose
   discard <| decl.getTopLevelNames.mapM snapshotEnvLinterOptions
 

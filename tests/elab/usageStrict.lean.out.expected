@@ -1,10 +1,10 @@
 Lib: exit 0, .olean written: true
 StrictLib (-Dusage.strict=true): exit 0, .olean written: true
 Inits (-Dusage.strict=true): exit 1, .olean written: false
-  Inits.lean:3:0: error: usage.strict: this command declares cache, an initialize whose value holds a mutable cell (ioRef)
+  Inits.lean:3:0: error: usage.strict: this command declares cache, an initialize whose value holds a mutable cell or whose action makes one (ioRef)
   Inits.lean:4:0: error: usage.strict: this command declares cachesExt, an initialize that registers a non-persistent environment extension (envExtension)
-  Inits.lean:8:0: error: usage.strict: this command declares wrapped, an initialize whose value holds a mutable cell (ioRef)
-  Inits.lean:9:0: error: usage.strict: this command declares builtinCache, an initialize whose value holds a mutable cell (ioRef)
+  Inits.lean:8:0: error: usage.strict: this command declares wrapped, an initialize whose value holds a mutable cell or whose action makes one (ioRef)
+  Inits.lean:9:0: error: usage.strict: this command declares builtinCache, an initialize whose value holds a mutable cell or whose action makes one (ioRef)
 Inits: exit 0, .olean written: true
 Main (-Dusage.strict=true): exit 1, .olean written: false
   Main.lean:5:0: error: usage.strict: this command reads the environment variable HOME (getenv)
@@ -23,3 +23,9 @@ FileOnly: exit 1, .olean written: false
   FileOnly.lean:1:0: error: usage.strict: this module sets usage.strict in its source; strict mode takes it only from the compile's options (-Dusage.strict=true, or Lake's leanOptions)
 Weak (-Dweak.usage.strict=true): exit 1, .olean written: false
   Weak.lean:1:0: error: usage.strict: this command reads a clock through IO.monoMsNow (clock)
+Unsafe (-Dusage.strict=true): exit 1, .olean written: false
+  Unsafe.lean:3:0: error: usage.strict: this command declares peekImpl (uses unsafeCast), which a strict module may not use (unsafe)
+  Unsafe.lean:4:0: error: usage.strict: this command declares castImpl (uses unsafeCast), which a strict module may not use (unsafe)
+  Unsafe.lean:6:0: error: usage.strict: this command declares gRefImpl (uses unsafeBaseIO), which a strict module may not use (unsafe)
+  Unsafe.lean:9:0: error: usage.strict: this command declares againImpl (uses unsafeCast), which a strict module may not use (unsafe)
+Unsafe: exit 0, .olean written: true

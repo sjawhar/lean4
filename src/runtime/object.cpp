@@ -809,6 +809,17 @@ extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
 
 LEAN_THREAD_PTR(lean_task_object, g_current_task_object);
 
+/* The hooks through which a task takes on the command its spawner's reads were attributed to (LINUX-2693): the usage
+recorder (`src/library/usage_digest.cpp`) installs them; `capture` gives the calling thread's command, `swap` sets it and
+gives the one it replaces. Unset, a task runs under the command its worker thread has. */
+static uint64_t (*g_task_command_capture)() = nullptr;
+static uint64_t (*g_task_command_swap)(uint64_t) = nullptr;
+
+extern "C" LEAN_EXPORT void lean_set_task_command_hooks(uint64_t (*capture)(), uint64_t (*swap)(uint64_t)) {
+    g_task_command_capture = capture;
+    g_task_command_swap = swap;
+}
+
 static lean_task_imp * alloc_task_imp(obj_arg c, unsigned prio, bool keep_alive) {
     lean_task_imp * imp = (lean_task_imp*)lean_alloc_small_object(sizeof(lean_task_imp));
     imp->m_closure     = c;
@@ -818,6 +829,7 @@ static lean_task_imp * alloc_task_imp(obj_arg c, unsigned prio, bool keep_alive)
     imp->m_canceled    = false;
     imp->m_keep_alive  = keep_alive;
     imp->m_deleted     = false;
+    imp->m_usage_command = g_task_command_capture ? g_task_command_capture() : 0;
     return imp;
 }
 
@@ -1052,8 +1064,11 @@ class task_manager {
             scoped_current_task_object scope_cur_task(t);
             object * c = imp->m_closure;
             imp->m_closure = nullptr;
+            uint64_t cmd = imp->m_usage_command;
             lock.unlock();
+            uint64_t prev_cmd = g_task_command_swap ? g_task_command_swap(cmd) : 0;
             v = lean_apply_1(c, box(0));
+            if (g_task_command_swap) g_task_command_swap(prev_cmd);
             // If deactivation was delayed by `m_keep_alive`, deactivate after the final execution (`v != nulltpr`)
             if (v != nullptr && imp->m_keep_alive) {
                 lean_dec_ref((lean_object*)t);

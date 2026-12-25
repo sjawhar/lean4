@@ -434,16 +434,32 @@ private unsafe def evalFilePathUnsafe (stx : Syntax) : TermElabM System.FilePath
 @[implemented_by evalFilePathUnsafe]
 private opaque evalFilePath (stx : Syntax) : TermElabM System.FilePath
 
-/-- `path` lexically normalized (`.` dropped, each `..` cancelled against the component before it), and whether it
-stays in the directory it is relative to: a relative path that no `..` leads out of. -/
-private def normalizeIncluded (path : System.FilePath) : String × Bool := Id.run do
-  if path.isAbsolute then return (path.toString, false)
+/-- `path` as a message shows it: `.` dropped, each `..` cancelled against the component before it. -/
+private def shownIncluded (path : System.FilePath) : String := Id.run do
+  if path.isAbsolute then return path.toString
   let mut out : Array String := #[]
   for c in path.components do
     if c == "" || c == "." then continue
     if c == ".." && !out.isEmpty && out.back! != ".." then out := out.pop
     else out := out.push c
-  return ("/".intercalate out.toList, out[0]? != some "..")
+  return "/".intercalate out.toList
+
+/-- `IO.currentDir` for `include_str`'s own containment check: it records nothing, so the compile keeps its key (a
+recorded read of the working directory leaves a compile with none, src/runtime/io.cpp), and strict mode
+(`usage.strict`) does not judge it. On POSIX the path is physical: no symbolic link in it. -/
+@[extern "lean_io_current_dir_unobserved"] private opaque currentDirUnobserved : IO System.FilePath
+
+/-- `path` as shown (`shownIncluded`), and whether its real path (symbolic links resolved) lies in the working
+directory, the package: a link inside the package that names a file outside it is outside. A path that does not
+resolve is outside, so strict mode fails closed (LINUX-2693, S3Accept's IncludeLink). The working directory is read
+unobserved (`IO.currentDirUnobserved`, physical on POSIX), so the compile keeps its key; the file's real path is
+recorded like the read of it. Not observed by strict mode as a file access: it judges the read by this answer. -/
+private def includedInPackage (path : System.FilePath) : IO (String × Bool) := IO.withoutBoundaryObservation do
+  let root ← currentDirUnobserved
+  let real? ← try some <$> IO.FS.realPath path catch _ => pure none
+  let some real := real? | return (shownIncluded path, false)
+  let (rc, fc) := (root.components, real.components)
+  return (shownIncluded path, rc.length < fc.length && fc.take rc.length == rc)
 
 @[builtin_term_elab includeStr] def elabIncludeStr : TermElab
   | `(include_str $path:term), _ => do
@@ -455,8 +471,8 @@ private def normalizeIncluded (path : System.FilePath) : String × Bool := Id.ru
     let srcDir := (System.FilePath.mk ctx.fileName).parent.getD "."
     let path := srcDir / path
     -- The package is the directory `lean` runs in, where Lake runs it: strict mode (`usage.strict`) forbids a file
-    -- outside it, and judges the read here, by its path, in place of the read's own observation
-    let (shown, inPackage) := normalizeIncluded path
+    -- outside it, and judges the read here, by its real path, in place of the read's own observation
+    let (shown, inPackage) ← includedInPackage path
     unless inPackage do IO.observeBoundary "includeStr" shown
     mkStrLit <$> IO.withoutBoundaryObservation (IO.FS.readFile path)
   | _, _ => throwUnsupportedSyntax

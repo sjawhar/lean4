@@ -408,7 +408,7 @@ def runFrontend
     (qtraceIdentity? : Option ByteArray := none)
     (codegen : Environment → IO Unit := fun _ => pure ())
     : IO (Option Environment) := do
-  let startTime := (← IO.monoNanosNow).toFloat / 1000000000
+  let startTime := (← IO.monoNanosNowUnobserved).toFloat / 1000000000
   -- Without a recorder heap (`usageHeapUsable`), no recorder runs inside any command: its allocations would move the
   -- compile's own objects and change its heartbeats. The usage record then says why it is incomplete.
   let records := oleanFileName?.isSome && (qtraceFileName?.isSome || qcontribFileName?.isSome)
