@@ -1933,6 +1933,7 @@ def ImportReadPolicy.strict (p : ImportReadPolicy) : ImportReadPolicy :=
 private structure ImportReadMetadata where
   usagePolicy : ImportReadPolicy
   entryKey? : Option (EnvExtensionEntry → Name)
+  privateEntriesOf? : Option (Environment → EnvExtensionState → Name → Array EnvExtensionEntry) := none
 
 private builtin_initialize importReadMetadataRef : IO.Ref (Array (Option ImportReadMetadata)) ←
   IO.mkRef #[]
@@ -2570,6 +2571,14 @@ def entryKey? (ext : PersistentEnvExtension α β σ) : Option (α → Name) :=
   -- Only registration writes this slot, using this extension's exported entry type.
   unsafe unsafeCast ((importReadMetadata? ext.toEnvExtension.idx).bind (·.entryKey?))
 
+/-- The registration's keyed reader of its own entries (`registerPersistentEnvExtensionWithPolicy`), with the types
+restored: for an environment `env`, the extension's state `s` in it (as `exportEntriesFn` takes it) and a key `k`,
+exactly the entries of `(ext.exportEntriesFn env s).private` whose key (`entryKey?`) is `k`, in that order, read
+without exporting the others. -/
+def privateEntriesOf? (ext : PersistentEnvExtension α β σ) : Option (Environment → σ → Name → Array α) :=
+  -- Only registration writes this slot, using this extension's entry and state types.
+  unsafe unsafeCast ((importReadMetadata? ext.toEnvExtension.idx).bind (·.privateEntriesOf?))
+
 /--
 Returns the data saved by `ext.exportEntriesFn` when `m` was elaborated. See docs on the function for
 details. When using the module system, `level` can be used to select the level of data to retrieve,
@@ -2846,7 +2855,7 @@ private def registerUsageExtensionNative (idx : @& Nat) (name : @& Name) (policy
 unsafe def registerPersistentEnvExtensionWithPolicyUnsafe {α β σ : Type} [Inhabited σ]
     (descr : PersistentEnvExtensionDescr α β σ) (usagePolicy : ImportReadPolicy := {})
     (entryKey? : Option (α → Name) := none) (exportStateImports : Bool := true)
-    (mark? : Option ToolchainMark := none) :
+    (mark? : Option ToolchainMark := none) (privateEntriesOf? : Option (Environment → σ → Name → Array α) := none) :
     IO (PersistentEnvExtension α β σ) := do
   let pExts ← persistentEnvExtensionsRef.get
   if pExts.any (fun ext => ext.name == descr.name) then throw (IO.userError s!"invalid environment extension, '{descr.name}' has already been used")
@@ -2861,8 +2870,9 @@ unsafe def registerPersistentEnvExtensionWithPolicyUnsafe {α β σ : Type} [Inh
   -- frontend has ended initialization (`lean_io_mark_end_initialization`, before it processes the header), so
   -- `IO.initializing` is false for it; `Lean.initializing`, which is true during an import too, is not the test.
   let honoured := mark?.isSome || (← mintToolchainMark).isSome
-  let (usagePolicy, entryKey?, exportStateImports) :=
-    if honoured then (usagePolicy, entryKey?, exportStateImports) else (usagePolicy.strict, none, true)
+  let (usagePolicy, entryKey?, exportStateImports, privateEntriesOf?) :=
+    if honoured then (usagePolicy, entryKey?, exportStateImports, privateEntriesOf?)
+    else (usagePolicy.strict, none, true, none)
   let replay? := descr.replay?.map fun replay =>
     fun oldState newState newConsts s => { s with state := replay oldState.state newState.state newConsts s.state }
   let ext ← registerEnvExtension (asyncMode := descr.asyncMode) (replay? := replay?)
@@ -2885,7 +2895,7 @@ unsafe def registerPersistentEnvExtensionWithPolicyUnsafe {α β σ : Type} [Inh
   unless Internal.isStage0 () do
     importReadMetadataRef.modify fun metadata =>
       (metadata ++ .replicate (ext.idx - metadata.size) none).push (some {
-        usagePolicy, entryKey? := unsafeCast entryKey? })
+        usagePolicy, entryKey? := unsafeCast entryKey?, privateEntriesOf? := unsafeCast privateEntriesOf? })
   let readsState := usagePolicy.moduleEntries && usagePolicy.stateImports
   -- The wrapper hands out every module's entries whatever the policy, so its reads always record.
   unless Internal.isStage0 () do registerUsageExtensionNative ext.idx descr.name <|
@@ -2899,14 +2909,17 @@ unsafe def registerPersistentEnvExtensionWithPolicyUnsafe {α β σ : Type} [Inh
 /-- Registers a persistent extension with imported-read metadata kept outside its native layout.
 `entryKey?` supplies declaration keys for `usagePolicy.declKeyed` and namespace keys for
 `usagePolicy.namespaceKeyed`. Set `exportStateImports` to false only when the exporter is proved not
-to inspect imported sigma; its own getter calls and deferred computations still record reads. The relaxed flags, the
-key and `exportStateImports := false` hold only for the toolchain's own registrations: those made while it initializes,
-and those whose helper passes its mark (`mark?`, `ToolchainMark`). -/
+to inspect imported sigma; its own getter calls and deferred computations still record reads. `privateEntriesOf?` is
+the keyed reader `PersistentEnvExtension.privateEntriesOf?` returns: given `env`, a state `s` and a key `k`, exactly
+the entries of `(descr.exportEntriesFnEx env s).private` whose key is `k`, in that order; the usage writer answers a
+command's question about one key with it instead of exporting the whole state. The relaxed flags, the key,
+`exportStateImports := false` and the keyed reader hold only for the toolchain's own registrations: those made while it
+initializes, and those whose helper passes its mark (`mark?`, `ToolchainMark`). -/
 @[implemented_by registerPersistentEnvExtensionWithPolicyUnsafe]
 opaque registerPersistentEnvExtensionWithPolicy {α β σ : Type} [Inhabited σ]
   (descr : PersistentEnvExtensionDescr α β σ) (usagePolicy : ImportReadPolicy := {})
   (entryKey? : Option (α → Name) := none) (exportStateImports : Bool := true)
-  (mark? : Option ToolchainMark := none) :
+  (mark? : Option ToolchainMark := none) (privateEntriesOf? : Option (Environment → σ → Name → Array α) := none) :
   IO (PersistentEnvExtension α β σ)
 
 unsafe def registerPersistentEnvExtensionUnsafe {α β σ : Type} [Inhabited σ] (descr : PersistentEnvExtensionDescr α β σ) : IO (PersistentEnvExtension α β σ) :=

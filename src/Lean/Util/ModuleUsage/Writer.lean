@@ -638,6 +638,31 @@ private unsafe def sameStateImpl (a b : EnvExtensionState) : Bool := ptrEq a b
 (`localPart`): the state, and for each key its entries of the private-level export in their order. -/
 private abbrev OwnEntryIndex := EnvExtensionState × Std.HashMap Name (Array EnvExtensionEntry)
 
+/-- The state of extension `x` that its export at `env` reads (`PersistentEnvExtension.exportedEntriesRaw`). -/
+private def exportedState (x : PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)
+    (env : Environment) : EnvExtensionState :=
+  let mode := match x.toEnvExtension.asyncMode with | .async _ => .sync | m => m
+  x.getStateRaw (asyncMode := mode) env
+
+/-- The current module's entries of keyed extension `x` with key `k` at `env`, as the private level of its export at
+`env` holds them, read by the registration's keyed reader (`PersistentEnvExtension.privateEntriesOf?`) from the state
+at `env` alone; `none` for an extension whose registration has no keyed reader. -/
+def ownEntriesByKey? (x : PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)
+    (env : Environment) (k : Name) : Option (Array EnvExtensionEntry) :=
+  x.privateEntriesOf?.map fun read => read env (exportedState x env) k
+
+/-- The current module's entries of keyed extension `x` with key `k` at `env`, taken from its whole private-level
+export at `env` (`exportedEntriesForOutput`): what `ownEntriesByKey?` must equal. -/
+def ownEntriesByExport (x : PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)
+    (env : Environment) (k : Name) : Array EnvExtensionEntry :=
+  match x.entryKey? with
+  | some key => ((x.exportedEntriesForOutput env).get .private).filter (key · == k)
+  | none => #[]
+
+/-- The local part a key's own entries `group` give an `entry` question (`localPart`): `none` for no entry. -/
+def ownEntriesDigest? (group : Array EnvExtensionEntry) : Option Digest :=
+  if group.isEmpty then none else some (entryDigest (keyedEntriesValue group))
+
 /-- The local part (C1 R4) of `q`'s answer for a command that started from `env`, in the current module's own data;
 `none` where it is absent or not computed. Computed over the commands before that one (R4): constants that `env` holds
 (their digests and providers, which the final environment holds once a constant exists, as its type and value do:
@@ -645,12 +670,14 @@ the module's digests and provides are stored only at its end, `setLocalDigests`,
 namespaces and declaration entries. A constant a later command adds (a derived constant realized after the command,
 e.g. an equation lemma of an earlier definition) has no local part for it.
 
-A declaration entry's local part reads `index`, the extension's own entries grouped by key once per extension state:
-commands whose environments hold the same state object of the extension (most commands add no entry to a given
-extension) share one export and one grouping, so a question costs one lookup, not a pass over the module's entries; a
-command that changed the state regroups once. This takes an extension's private-level export to be a function of its
-state, as every exporter in Lean's tree makes it (`«private» := all`; only the exported and server levels consult the
-environment). -/
+A declaration entry's local part is the key's entries read from the command's own extension state by the
+registration's keyed reader (`ownEntriesByKey?`): one lookup, however many entries the module holds, also when every
+command adds one, as each definition does to the declaration ranges. Every declaration-keyed registration in Lean's
+tree has one. For an extension without it, the local part reads `index`, the extension's own entries grouped by key
+once per extension state: commands whose environments hold the same state object share one export and one grouping,
+and a command that changed the state regroups once. This takes an extension's private-level export to be a function
+of its state, as every exporter in Lean's tree makes it (`«private» := all`; only the exported and server levels
+consult the environment). -/
 private def localPart (final env : Environment) (q : Question)
     (index : IO.Ref (Std.HashMap Name OwnEntryIndex)) (exts : NameMap ExtInfo) :
     BaseIO (Option Digest) := do
@@ -682,8 +709,9 @@ private def localPart (final env : Environment) (q : Question)
   | .entry =>
     let some x := exts.find? n | return none
     let some key := x.ext.entryKey? | return none
-    let mode := match x.ext.toEnvExtension.asyncMode with | .async _ => .sync | m => m
-    let xs := x.ext.getStateRaw (asyncMode := mode) env
+    let k := q.names[1]!
+    if let some group := ownEntriesByKey? x.ext env k then return ownEntriesDigest? group
+    let xs := exportedState x.ext env
     let cached := (← index.get)[n]?.bind fun (xs', gs) => if sameState xs xs' then some gs else none
     let groups ← match cached with
       | some gs => pure gs
@@ -694,7 +722,7 @@ private def localPart (final env : Environment) (q : Question)
           gs.alter (key e) fun g? => some ((g?.getD #[]).push e)
         index.modify (·.insert n (xs, gs))
         pure gs
-    return (groups[q.names[1]!]?).map fun group => entryDigest (keyedEntriesValue group)
+    return (groups[k]?).bind ownEntriesDigest?
   | _ => return none
 
 /-- The trace flags of the compile, each with its detail, sorted by tag and detail, each once. -/
