@@ -1,4 +1,5 @@
 import Lake.Build.Usage.SelfCheck
+import Lean.Util.ModuleUsage.Trace
 
 /-!
 Lake's answers from contribution records (C1, R1-R6), over synthetic records of a root that imports a few modules.
@@ -349,6 +350,36 @@ def main : IO UInt32 := do
   let v1 ← answerOf #[{a with consts := #[row 1]}, b] #[`A, `B] qv
   check failures (s1.holds s0.digest && s0.digest == dig 40 && !v1.holds v0.digest)
     "const sig and value: a value edit holds the sig answer and changes the value answer"
+  -- fail-closed (Global constraints): a `const` question whose field tag no field has (9) makes a `.qtrace`
+  -- unreadable, and the decoder's error names the tag; a known field tag (3, `value`) in the same place decodes. The
+  -- trace holds one question and no command, so its question table is its last 24 bytes before the two empty tables
+  -- (kind, name count, name id, word count, selector, field, 16-byte answer, then its class list: one class, `exact`),
+  -- and the table's SHA-256 follows the magic, the version and the question count; the patch rewrites the field byte
+  -- and that SHA-256 alone.
+  let tq0 : Question := {kind := .const, names := #[`X], selector := .publicConst, field := .sig}
+  let tq : Trace := {
+    module := `B, identity := ⟨(List.replicate 32 (0 : UInt8)).toArray⟩, githash := "g", runtimeDigest := none,
+    questions := #[(tq0, dig 1)], classes := #[#[.exact]]}
+  let bytes := tq.encode
+  let tableLen := 24
+  let tableAt := bytes.size - 2 - tableLen
+  let table := bytes.extract tableAt (tableAt + tableLen)
+  let framed := (Trace.decode? bytes).isOk && bytes.extract 6 38 == Lean.ModuleUsage.sha256 table &&
+    table.get! 0 == QKind.const.tag && table.get! 5 == Field.sig.tag
+  check failures framed
+    "const field tag: the one-question trace decodes, and its question table and field byte are where the patch writes"
+  let patch (f : UInt8) : ByteArray :=
+    let t := table.set! 5 f
+    bytes.extract 0 6 ++ Lean.ModuleUsage.sha256 t ++ bytes.extract 38 tableAt ++ t ++
+      bytes.extract (tableAt + tableLen) bytes.size
+  let refused := match Trace.decode? (patch 9) with
+    | .error e => (e.splitOn "unknown field 9").length > 1
+    | .ok _ => false
+  let known := match Trace.decode? (patch Field.value.tag) with
+    | .ok t => t.questions.map (·.1.field) == #[.value]
+    | .error _ => false
+  check failures (framed && refused && known)
+    "const field tag 9: the trace is refused, naming `unknown field 9`; field tag 3 in its place decodes as `value`"
   -- an item question with no selector cannot be answered, so it holds nothing
   let bare ← answerOf #[a, b] #[`A, `B] {kind := .tables}
   check failures (!bare.holds Digest.absent) "an item question with the closure selector holds no recorded answer"
