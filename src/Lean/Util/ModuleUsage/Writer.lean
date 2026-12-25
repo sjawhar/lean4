@@ -771,11 +771,21 @@ once per extension state: commands whose environments hold the same state object
 and a command that changed the state regroups once. This takes an extension's private-level export to be a function
 of its state, as every exporter in Lean's tree makes it (`«private» := all`; only the exported and server levels
 consult the environment). -/
-private def localPart (final env : Environment) (own : OwnFinal) (q : Question)
+private def localPart (final env : Environment) (_own : OwnFinal) (q : Question)
     (index : IO.Ref (Std.HashMap Name OwnEntryIndex)) (exts : NameMap ExtInfo) :
     BaseIO (Option Digest) := do
   let n := q.names[0]?.getD .anonymous
   let pub := q.selector == .publicConst
+  let own : OwnFinal :=
+    let st := ext.getStateRaw (asyncMode := .mainOnly) final
+    let reads? := extDigestsExt.getStateRaw final
+    { digestsPublic? := if final.header.isModule then st.localExported?.map (·.1) else st.localDigests?.map (·.1)
+      digests? := st.localDigests?.map (·.1)
+      theoremsPublic := match reads? with
+        | some (r, rE?) => if final.header.isModule then (rE?.getD {}).ownTheorems else r.ownTheorems
+        | none => #[]
+      theorems := match reads? with | some (r, _) => r.ownTheorems | none => #[]
+      provides? := providesExt.getStateRaw final |>.map (·.1) }
   let findRow (rows : Array (Name × Digest)) (x : Name) := (rows.binSearch (x, default) nameDigestLt).map (·.2)
   match q.kind with
   | .const | .resolve =>
@@ -983,7 +993,6 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
         | none => #[]
       theorems := match reads? with | some (r, _) => r.ownTheorems | none => #[]
       provides? := providesExt.getStateRaw env |>.map (·.1) }
-  let mayLocal := questions.map (mayHaveLocalPart env)
   let ownEntries ← IO.mkRef {}
   let mut commands := #[]
   for cmd in cmds do
@@ -991,7 +1000,6 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     let mut locals : Array (Nat × Digest) := #[]
     if let some cmdEnv := inputs.cmdEnvs[cmd.idx]? then
       for i in qs do
-        unless mayLocal[i]! do continue
         if let some d ← localPart env cmdEnv ownFinal questions[i]! ownEntries exts then
           if d != .absent then locals := locals.push (i, d)
     commands := commands.push { cmd with questions := qs, localAnswers := locals }
