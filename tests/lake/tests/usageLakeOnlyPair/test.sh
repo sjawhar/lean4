@@ -74,13 +74,10 @@ target twinA : Dynlib := return Job.pure {name := "twina", path := "$PLUG/libtwi
 @[default_target] lean_lib Pair where
   globs := #[.submodules \`Pair]
 @[default_target] lean_lib Native where
-  globs := #[.submodules \`Native]
   precompileModules := true
 @[default_target] lean_lib Chain where
-  globs := #[.submodules \`Chain]
   dynlibs := #[\`@/chainA]
 @[default_target] lean_lib ChainTwin where
-  globs := #[.submodules \`ChainTwin]
   dynlibs := #[\`@/twinA]
 EOF
   printf 'def Pair.k1 : Nat := 1 + 1\n' > "$1/Pair/Keep1.lean"
@@ -93,6 +90,10 @@ EOF
   printf '#eval show IO Unit from do\n  let s ← IO.FS.readFile "lakefile.lean"\n  IO.println (decide (s.length > 0))\n' \
     > "$1/Pair/ReadsPkg.lean"
   printf 'import Lean.DocString.Links\n#eval Lean.manualLink "section" "pair"\n' > "$1/Pair/ManualLink.lean"
+  # each library's root module (its plugin's initializer is the root's, `initialize_pair_Native`)
+  printf 'import Native.Lib\n' > "$1/Native.lean"
+  printf 'import Chain.Uses\n' > "$1/Chain.lean"
+  printf 'import ChainTwin.Uses\n' > "$1/ChainTwin.lean"
   printf 'def Native.githashLength : IO Unit := IO.println Lean.githash.length\n' > "$1/Native/Lib.lean"
   printf 'def Native.forty : IO Unit := IO.println (40 : Nat)\n' >> "$1/Native/Lib.lean"
   printf 'import Native.Lib\n#eval Native.githashLength\n' > "$1/Pair/NativeGithash.lean"
