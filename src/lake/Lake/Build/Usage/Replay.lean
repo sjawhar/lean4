@@ -189,8 +189,9 @@ def fieldsDiffer (a b : Json) : Array String :=
 
 /-! ## `decide` -/
 
-/-- What every decision of a `decide` run shares: the base build's store, whose memo serializes on `lock` (`Memo`'s
-index is filled check-then-act), the plants, the optional analyses, and the base build's identities. -/
+/-- What every decision of a `decide` run shares: the base build's store, the lock that runs one decision at a time
+(so that each decision's `decideNs` and `answerNs` time it alone, for the cost check), the plants, the optional
+analyses, and the base build's identities. -/
 structure DecideCtx where
   store : Store
   lock : Std.Mutex Unit
