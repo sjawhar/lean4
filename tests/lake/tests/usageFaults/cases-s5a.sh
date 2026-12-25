@@ -165,6 +165,32 @@ s5a_libsimp_s0() {
 s5a_libsimp_s1() { uf_w T/J.lean "${s5a_zjoin[@]}"; s5a_libsimp_x 'import T.J'; }
 s5a_libsimp_check() { uf_expect T.B compile question '^whole Lean\.Meta\.simpExtension( |$)'; }
 
+## A name read in a command that reads no set by key. B's `open NQ` activates A's scoped `simp ←` entry for `nT`:
+## `addSimpTheorem` asks whether the forward `nT` is in the set (`eraseIfExists`) and, when it is, `eraseCore` erases it
+## and each theorem its `toUnfoldThms` entry lists. `s5a_name_nokey`: J gives `nT` the simp attribute and lists
+## `myF_myG` under it, so B's `open NQ` now erases `myF_myG`, and B's `simp` no longer proves its goal (2, not 1): B
+## compiles on the simp set's name question of `nT`, which the `open NQ` command asked. A writer that asked a name only
+## of the sets its command read by key kept B with state 0's value. Twin: J lists `myF_myG` under `myQ`, a name no read
+## of B's asks about: kept. J imports Lean in both states, so that the closure is the same.
+s5a_name_files() {
+  jr_package
+  jr_a 'theorem nT (n : Nat) : myQ (myG n) = myQ n := rfl' 'namespace NQ' 'attribute [scoped simp ←] nT' 'end NQ'
+  uf_w T/J.lean 'import T.A' 'import Lean'
+  jr_x 'import T.J'; jr_b $'open NQ\n'"$jr_b_simp"; jr_c
+}
+s5a_name_nokey_s0() { s5a_name_files; }
+s5a_name_nokey_s1() {
+  uf_w T/J.lean 'import T.A' 'import Lean' 'attribute [simp] nT' \
+    'run_meta Lean.Meta.simpExtension.add (.toUnfoldThms `nT #[`myF_myG])'
+}
+s5a_name_nokey_check() { uf_expect T.B compile question '^index Lean\.Meta\.simpExtension pre name nT( |$)'; }
+s5a_name_nokey_obs=T.B
+s5a_name_nokey_twin_s0() { s5a_name_files; }
+s5a_name_nokey_twin_s1() {
+  uf_w T/J.lean 'import T.A' 'import Lean' 'run_meta Lean.Meta.simpExtension.add (.toUnfoldThms `myQ #[`myF_myG])'
+}
+s5a_name_nokey_twin_check() { uf_keep_bc; }
+
 ## Fail-closed readers (PC-S5a §7; plan v33's rule: an undecodable trace gives `store-unreadable`, an undecodable
 ## contribution record `binding`, each naming the unknown item). `s5a_fc_qtrace`: B's stored trace gets a question of kind
 ## tag 99 (the blob, the entry naming it and the identity's index rewritten under their new SHA-256s, so only the tag is
@@ -216,5 +242,5 @@ s5a_fc_qcontrib_twin_check() { uf_keep_bc; }
 
 s5a_cases="s5a_simp_sel s5a_simp_samehead s5a_simp_otherroot s5a_inst_prio s5a_inst_othertype s5a_inst_otherclass
   s5a_grind_found s5a_grind_unfound s5a_probe_samebucket s5a_probe_newbucket s5a_probe_builtin s5a_probe_builtin_twin
-  s5a_probe_builtin_sel s5a_simproc_code s5a_simproc_code_twin s5a_libset_join s5a_ownchk s5a_libsimp s5a_fc_qtrace
-  s5a_fc_qtrace_twin s5a_fc_qcontrib s5a_fc_qcontrib_twin"
+  s5a_probe_builtin_sel s5a_simproc_code s5a_simproc_code_twin s5a_libset_join s5a_ownchk s5a_libsimp s5a_name_nokey
+  s5a_name_nokey_twin s5a_fc_qtrace s5a_fc_qtrace_twin s5a_fc_qcontrib s5a_fc_qcontrib_twin"
