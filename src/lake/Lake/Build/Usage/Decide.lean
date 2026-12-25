@@ -9,6 +9,7 @@ public import Lean.Util.ModuleUsage.Trace
 public import Lake.Build.Usage.Answer
 public import Lake.Build.ModuleReads
 import Lean.Util.ToolchainDigest
+import Lake.Build.Usage.Delta
 
 /-!
 # The decision (C5)
@@ -473,8 +474,8 @@ rewrites each candidate's trace after step 5 bound it: an offline fault of `lake
 `lake build`.
 -/
 public def decide (admission : Except (FilePath × String) Admission) (spec : CompileSpec) (store : Store)
-    (entries? : Option (Array EntryName) := none) (files : DecideFiles := .disk) (plant : Trace → Trace := id) :
-    IO (Verdict × DecisionRecord) := do
+    (entries? : Option (Array EntryName) := none) (files : DecideFiles := .disk) (plant : Trace → Trace := id)
+    (deltaCheck? : Option Bool := none) : IO (Verdict × DecisionRecord) := do
   let identity := compileIdentity spec
   let control ← store.control
   let generation := match control with | .ok c => c.generation | .error _ => 0
@@ -536,6 +537,23 @@ public def decide (admission : Except (FilePath × String) Admission) (spec : Co
   let answerNs := (← IO.monoNanosNow) - t0
   -- every question of every candidate is in the table; a lookup that misses holds nothing
   let answer (q : Question) : Answer := answers.getD q (Answer.unanswered "not computed")
+  -- `LAKE_USAGE_DELTA_CHECK=1` (or `deltaCheck?`): for every candidate whose entry records its closure and against which
+  -- the delta applies (`planDelta`), each question the delta takes as unchanged must hold, answered in full, and name no
+  -- ambiguous declarer; then the delta's verdict is the full answers' too. A difference fails the decision, naming the
+  -- question
+  if ← deltaCheck?.getDM deltaCheckOn then
+    let outside? := closure.outside? adm.exact?
+    for (cand?, _) in cands do
+      let some cand := cand? | continue
+      let some rec := cand.entry.closure | continue
+      let some plan ← planDelta store rec closure spec.toolchainGithash outside? | continue
+      for (q, d) in cand.trace.questions do
+        if plan.affects q then continue
+        let a := answer q
+        unless a.holds d && a.ambiguous?.isNone do
+          throw <| IO.userError s!"LAKE_USAGE_DELTA_CHECK: {spec.module}, entry {cand.name}: the delta takes \
+            {q.render} as unchanged, but answered in full it gives {a.text} for the recorded \
+            {(Answer.ofRecorded q d).text}{(a.ambiguous?.map (s!", and its declarers are ambiguous: " ++ ·)).getD ""}"
   -- a candidate's files are observed only when nothing before them refuses it (`candidateFailure`'s order)
   let roots := store.readRoots spec
   let mut ios : Std.HashMap String IoResult := {}

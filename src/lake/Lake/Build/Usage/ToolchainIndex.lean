@@ -159,7 +159,7 @@ through a descriptor the runtime proved to be the mapped object (`Lean.ModuleUsa
 that descriptor's stamp is not the settled one its record keeps (`tci/lake/`); or why there is none: a mapping no file
 at its path is, or a file that changed while it was hashed.
 -/
-def mappedCodeDigest (tci : FilePath) : IO (Except String String) := do
+public def mappedCodeDigest (tci : FilePath) : IO (Except String String) := do
   -- the realtime clock, read before the descriptors' stamps
   let start := (← Std.Time.Timestamp.now).toNanosecondsSinceUnixEpoch.val
   let files ← match ← mappedCode with

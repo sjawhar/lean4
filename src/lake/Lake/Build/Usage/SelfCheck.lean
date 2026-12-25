@@ -6,6 +6,7 @@ module
 
 prelude
 public import Lake.Build.Usage.Decide
+import Lake.Build.Usage.Delta
 
 /-!
 # The self-check (D8)
@@ -39,6 +40,10 @@ public structure SelfCheck where
   checked : Nat
   misses : Array (Question × Answer × Answer)
   searchLoads : Array Name := #[]
+  /-- The closure record the entry takes for the delta (`ClosureRecord`): only when the check passed, no answer the
+  trace recorded is the unvouched marker (which the check accepts on both sides but reuse never holds) and no question
+  names an ambiguous declarer (`ambiguousIn`), so that a later decision may take an unchanged question as holding. -/
+  closure? : Option ClosureRecord := none
 
 public def SelfCheck.ok (s : SelfCheck) : Bool := s.misses.isEmpty && s.searchLoads.isEmpty
 
@@ -74,7 +79,11 @@ public def SelfCheck.run (admission : Except (FilePath × String) Admission) (sp
     | .error e => return .error ((← failure.get).getD {rule := .binding, detail := toString e})
   if let .error r ← (checkClosure spec store adm closure files (← mayBeStrict spec)).run then return .error r
   let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo adm.exact?
-  return .ok (← SelfCheck.compare trace answerer)
+  let check ← SelfCheck.compare trace answerer
+  let certified := check.ok && trace.questions.all (fun (_, d) => d != unvouchedDigest) &&
+    (← trace.questions.allM fun (q, _) => return (← answerer.answer q).ambiguous?.isNone)
+  let closure? ← if certified then closureRecord? store closure spec.toolchainGithash answerer.outside? else pure none
+  return .ok {check with closure?}
 
 /-- The record of a self-check that found a difference, a diagnostic and no decision (`record: selfCheck`, no verdict):
 rule `selfCheckMiss`, its first question with the recorded (`old`) and the computed (`new`) answer, or, for a compile

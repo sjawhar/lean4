@@ -148,12 +148,15 @@ public structure Memo where
   that started before it was held read and decoded it again (every job of a build's first wave, for each record of
   `Lean`'s closure). -/
   contribLock : Std.Mutex Unit
+  /-- The answering code's identity (`answererIdentity`), once read: `some none` when this process has none. -/
+  answerer : IO.Ref (Option (Option String))
 
 public def Memo.new : BaseIO Memo := do
   return {
     files := ← IO.mkRef {}, contribs := ← IO.mkRef {}, index := ← IO.mkRef {}, indexed := ← IO.mkRef {}
     declarers := ← IO.mkRef {}, duplicated := ← IO.mkRef {}, toolchain := ← IO.mkRef none
-    toolchainModules := ← IO.mkRef {}, indexLock := ← Std.Mutex.new (), contribLock := ← Std.Mutex.new () }
+    toolchainModules := ← IO.mkRef {}, indexLock := ← Std.Mutex.new (), contribLock := ← Std.Mutex.new ()
+    answerer := ← IO.mkRef none }
 
 /-- The path of `mod`'s file with extension `ext` relative to a toolchain's `lib/lean`, `/`-separated. -/
 public def libRelPath (mod : Name) (ext : String) : FilePath :=

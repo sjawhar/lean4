@@ -85,17 +85,30 @@ def World.answer (w : World) (q : Question) : IO Digest := do
   return (← a.answer q).digest
 
 /-- Writes an entry of `w`'s compile whose trace has the bytes `traceBytes` (by default `t`'s); `stamp` keeps
-entries apart. -/
+entries apart; `closure?` is the closure record it holds for the delta. -/
 def World.addEntry (w : World) (t : Trace) (stamp : Nat := 0) (traceBytes? : Option ByteArray := none)
-    (reads : Option Sha256 := none) : IO EntryName := do
+    (reads : Option Sha256 := none) (closure? : Option ClosureRecord := none) : IO EntryName := do
   let trace ← w.store.putBytes (traceBytes?.getD t.encode)
   let entry : Entry := {
     module := `M, identity := compileIdentity w.spec, trace, contrib := ← w.store.putBytes "M record".toUTF8
     reads, times := none, commands := none
     outputs := outputParts.map fun p => (p, if p == "olean" then some (sha256Bytes "M olean".toUTF8) else none)
     toolchain := "g", compiler := w.spec.compilerDigest, writer := "lake", commit := none
-    createdAt := s!"2026-12-24T00:00:{stamp}Z" }
+    createdAt := s!"2026-12-24T00:00:{stamp}Z", closure := closure? }
   w.store.write entry
+
+/-- The closure of `w`'s compile as a decision reads it, with its `outside` digest. -/
+def World.closure (w : World) : IO (Closure × Option Digest) := do
+  let failure ← IO.mkRef none
+  let c ← Closure.ofSetup w.spec.setup (contribSource w.spec w.store failure) w.spec.imports w.spec.isModule
+  let exact? := ((← w.store.memo.toolchainExact w.spec.toolchainRoot).toOption).getD fun _ => none
+  return (c, c.outside? exact?)
+
+/-- A distinct nonzero digest per `n`. -/
+def dig (n : Nat) : Digest := ⟨0x5eed, n.toUInt64 + 1⟩
+
+/-- A constant row of `A`'s record (a non-module file's, view `plain`), with the digest of `n`. -/
+def row (name : Name) (n : Nat) : ConstRow := {view := .plain, name, kinds := 1, semantic := dig n, exact := dig n}
 
 /-- Puts `checks` into the store as an entry's `reads` blob (`ReadCheck.toJsonSet`). -/
 def World.putChecks (w : World) (checks : Array ReadCheck) : IO Sha256 :=
@@ -409,6 +422,61 @@ def main : IO UInt32 := do
     let h ← w.store.putBytes "blob".toUTF8
     IO.FS.writeBinFile (w.store.casPath h) "bolb".toUTF8
     check failures ((← w.store.readBlob h) matches .error _) "a blob with other bytes does not read"
+  -- The delta (C5 step 6): an entry records the closure its self-check answered (`ClosureRecord`); against a closure
+  -- that differs only in `A`'s record, a question none of whose keys the edit changed is unchanged, and the rest is
+  -- answered; the delta does not apply without the old record, or under another answering identity or shape
+  let x : Question := {kind := .const, names := #[`X], selector := .privateConst, field := .semantic}
+  let z : Question := {x with names := #[`Z]}
+  IO.FS.withTempDir fun dir => do
+    let w0 ← mkWorld dir (fun c => {c with consts := #[row `X 1]})
+    let (c0, o0) ← w0.closure
+    let some rec ← closureRecord? w0.store c0 w0.spec.toolchainGithash o0
+      | check failures false "delta: UNKNOWN: this process has no answering identity"
+    -- the old record is in the store, as an entry's `contrib` puts it
+    discard <| w0.store.putBytes (← IO.FS.readBinFile (dir / "A.qcontrib"))
+    let w1 ← mkWorld dir (fun c => {c with consts := #[row `X 1, row `Z 2]})
+    let (c1, o1) ← w1.closure
+    match ← planDelta w1.store rec c1 w1.spec.toolchainGithash o1 with
+    | none => check failures false "delta: it applies when only a record changed"
+    | some p =>
+      check failures (p.changed.size == 1) "delta: one module changed"
+      check failures (!p.affects x) "delta: a question of a key the edit left alone is unchanged"
+      check failures (p.affects z) "delta: a question of a key the edit added is answered"
+      check failures (p.affects {kind := .closureLoads}) "delta: closureLoads is answered once a record changed"
+      check failures (!p.affects {kind := .modules, selector := .closure}) "delta: a kind of the closure's entries is unchanged"
+    check failures ((← planDelta w1.store {rec with answerer := "another"} c1 w1.spec.toolchainGithash o1).isNone)
+      "delta: none under another answering identity"
+    check failures ((← planDelta w1.store rec c1 "another githash" o1).isNone) "delta: none under another githash"
+    match rec.records[0]? with
+    | some (_, old) =>
+      IO.FS.removeFile (w1.store.casPath old)
+      check failures ((← planDelta w1.store rec c1 w1.spec.toolchainGithash o1).isNone)
+        "delta: none when the store lacks the old record"
+    | none => check failures false "delta: UNKNOWN: the closure record lists no module"
+  -- LAKE_USAGE_DELTA_CHECK and its control: an unchanged question whose full answer holds passes and the entry keeps;
+  -- an entry whose closure record vouches for an answer that the closure never gave (which the self-check never
+  -- writes) fails the decision, naming the question
+  IO.FS.withTempDir fun dir => do
+    let w0 ← mkWorld dir (fun c => {c with consts := #[row `X 1]})
+    let (c0, o0) ← w0.closure
+    let some rec ← closureRecord? w0.store c0 w0.spec.toolchainGithash o0
+      | check failures false "delta check: UNKNOWN: this process has no answering identity"
+    discard <| w0.store.putBytes (← IO.FS.readBinFile (dir / "A.qcontrib"))
+    discard <| w0.addEntry (w0.asking #[(x, ← w0.answer x)]) (closure? := some rec)
+    let w1 ← mkWorld dir (fun c => {c with consts := #[row `X 1, row `Z 2]})
+    let adm := Admission.ofStart (← Lean.Toolchain.admitPinned w1.spec.toolchainRoot (dir / "verified")
+      IO.Process.output)
+    match ← (decide adm w1.spec w1.store (deltaCheck? := some true)).toBaseIO with
+    | .ok (v, _) => check failures (ruleOf v == "keep") s!"delta check: an unchanged question that holds passes, keep, got {ruleOf v}"
+    | .error e => check failures false s!"delta check: an unchanged question that holds passes, got: {e}"
+    discard <| w1.addEntry (w1.asking #[(x, dig 99)]) (stamp := 1) (closure? := some rec)
+    match ← (decide adm w1.spec w1.store (deltaCheck? := some true)).toBaseIO with
+    | .ok (v, _) => check failures false s!"delta check: a vouched answer the closure never gave fails, got {ruleOf v}"
+    | .error e => check failures ((toString e).contains "LAKE_USAGE_DELTA_CHECK")
+      s!"delta check: a vouched answer the closure never gave fails the decision ({e})"
+    match ← (decide adm w1.spec w1.store).toBaseIO with
+    | .ok (v, _) => check failures (ruleOf v == "keep") s!"delta check: off, the same decision keeps the older entry, got {ruleOf v}"
+    | .error e => check failures false s!"delta check: off, the decision does not fail, got: {e}"
   let fs ← failures.get
   if fs.isEmpty then
     IO.println "usageAnswer decide: all checks passed"

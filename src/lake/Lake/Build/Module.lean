@@ -3368,6 +3368,8 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
     | .error e =>
       logWarning s!"{mod.name}: its compile wrote a question trace that does not decode ({e}), so it gets no store entry"
       return
+  -- the closure record the entry takes for the delta (`SelfCheck.closure?`)
+  let mut closure? : Option Lake.Usage.ClosureRecord := none
   match ← Lake.Usage.SelfCheck.run (← usageAdmitted) spec store trace with
   | .error reason =>
     if let some record := Lake.Usage.SelfCheck.closureRecord? spec reason then appendDecision record
@@ -3385,6 +3387,7 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
           {m}, where its setup names its closure; it gets no store entry"
       | none, none => pure ()
       return
+    closure? := check.closure?
   let some tc := (← (ctx.usage.toolchain.atomically get : BaseIO _)).bind (·.toOption) | return
   if (← (ctx.usage.storeUnwritable.atomically get : BaseIO _)).isSome then return
   -- A store that cannot be written fails no compile: its first failure is kept for the build's one warning at its end
@@ -3404,7 +3407,7 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
         IO (Option Sha256))
       times := ← qtimes?.mapM (fun f => (store.putFile f : IO _)), commands := none
       outputs, toolchain := tc.githash, compiler := tc.compilerDigest, writer := "lake", commit := none
-      createdAt := ← utcNowText
+      createdAt := ← utcNowText, closure := closure?
     }
   match ← put.toBaseIO with
   | .ok entry => (ctx.usage.entries.atomically (modify (·.push entry)) : BaseIO Unit)

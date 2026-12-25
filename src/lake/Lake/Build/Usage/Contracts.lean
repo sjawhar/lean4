@@ -401,6 +401,33 @@ public abbrev EntryName := Sha256
 public def outputParts : Array String :=
   #["olean", "olean.server", "olean.private", "ilean", "ir.sig", "ir", "c", "bc", "log"]
 
+/--
+What an entry records of the closure its self-check answered (ENTRY.json's `closure`, C5's delta), written only when
+the self-check passed, no answer the trace recorded is the unvouched marker and no question names an ambiguous
+declarer: the answering code's identity (`answererIdentity`), the closure's shape (`closureShape`: everything an answer
+may read of the closure besides its records' items), and each closure module's record SHA-256, in import order. A
+later decision whose closure has the same answerer and shape answers only the questions whose keys a changed record
+changed (`Lake.Usage.planDelta`).
+-/
+public structure ClosureRecord where
+  answerer : String
+  shape : String
+  records : Array (Name × Sha256)
+  deriving BEq, Inhabited
+
+public def ClosureRecord.toJson (r : ClosureRecord) : Json :=
+  Json.mkObj [("answerer", Lean.toJson r.answerer), ("shape", Lean.toJson r.shape),
+    ("records", Json.arr (r.records.map fun (m, s) => Json.arr #[Lean.toJson m, Lean.toJson s]))]
+
+public def ClosureRecord.fromJson? (j : Json) : Except String ClosureRecord := do
+  exactKeys "ENTRY.json closure" j #["answerer", "records", "shape"]
+  let rows ← (← j.getObjValAs? (Array Json) "records").mapM fun r => do
+    let #[m, s] ← r.getArr? | throw "ENTRY.json closure: a record row is not [module, sha256]"
+    let m : Name ← Lean.fromJson? m
+    let s : Sha256 ← Lean.fromJson? s
+    return (m, s)
+  return {answerer := ← j.getObjValAs? String "answerer", shape := ← j.getObjValAs? String "shape", records := rows}
+
 /-- ENTRY.json (C4): one earlier compile's result. Every digest names a blob of the store's `cas/`. -/
 public structure Entry where
   module : Name
@@ -418,6 +445,9 @@ public structure Entry where
   writer : String
   commit : Option String
   createdAt : String
+  /-- What the entry records of its closure for the delta (`ClosureRecord`); `none` when its self-check gave no
+  certificate, or for an entry another writer made. -/
+  closure : Option ClosureRecord := none
 
 def entryKeys : Array String :=
   #["commands", "commit", "compiler", "contrib", "createdAt", "identity", "module", "outputs", "reads",
@@ -427,18 +457,21 @@ public def Entry.output? (e : Entry) (part : String) : Option Sha256 :=
   e.outputs.findSome? fun (p, d?) => if p == part then d? else none
 
 public def Entry.toJson (e : Entry) : Json :=
-  Json.mkObj [
+  Json.mkObj <| [
     ("v", Lean.toJson entryVersion), ("module", Lean.toJson e.module), ("identity", Lean.toJson e.identity),
     ("trace", Lean.toJson e.trace), ("contrib", Lean.toJson e.contrib), ("reads", optJson e.reads),
     ("times", optJson e.times), ("commands", optJson e.commands),
     ("outputs", Json.mkObj <| outputParts.toList.map fun p => (p, optJson (e.output? p))),
     ("toolchain", Lean.toJson e.toolchain), ("compiler", Lean.toJson e.compiler),
     ("reusedCommands", Lean.toJson e.reusedCommands), ("writer", Lean.toJson e.writer),
-    ("commit", optJson e.commit), ("createdAt", Lean.toJson e.createdAt)]
+    ("commit", optJson e.commit), ("createdAt", Lean.toJson e.createdAt)] ++
+    -- left out when absent, so that an entry with no closure record has the bytes, and the name, it had before
+    (e.closure.map fun r => [("closure", r.toJson)]).getD []
 
 public def Entry.fromJson? (j : Json) : Except String Entry := do
   checkVersion "ENTRY.json" j entryVersion
-  exactKeys "ENTRY.json" j entryKeys
+  -- `closure` is the one key an entry may leave out (an entry with no closure record, as every one before it)
+  exactKeys "ENTRY.json" j (entryKeys.push "closure")
   let outs ← j.getObjVal? "outputs"
   exactKeys "ENTRY.json outputs" outs outputParts
   let outputs ← outputParts.mapM fun p => return (p, ← optField outs p)
@@ -458,6 +491,9 @@ public def Entry.fromJson? (j : Json) : Except String Entry := do
     reusedCommands := ← j.getObjValAs? Nat "reusedCommands"
     commit := ← optField j "commit"
     createdAt := ← j.getObjValAs? String "createdAt"
+    closure := ← match j.getObjValD "closure" with
+      | .null => pure none
+      | c => some <$> ClosureRecord.fromJson? c
   }
 
 /-- The canonical bytes of an entry, which name it. -/

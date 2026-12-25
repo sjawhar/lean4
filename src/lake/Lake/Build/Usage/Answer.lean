@@ -92,7 +92,7 @@ public def Answer.ofRecorded (q : Question) (d : Digest) : Answer :=
       | none => (Answer.ofDigest d).text}
 
 /-- Whether `cm` runs the initializers of its non-`meta` declarations (`runInitAttrForMod`'s `initRuntime`). -/
-def ClosureModule.initRuntime (cm : ClosureModule) (inServer : Bool) : Bool :=
+public def ClosureModule.initRuntime (cm : ClosureModule) (inServer : Bool) : Bool :=
   inServer || cm.irPhases != .runtime
 
 /-- How the index names the items of a record at view `v` for an importer whose import of it is exported or not. -/
@@ -115,7 +115,7 @@ public structure ModuleKeys where
   inits : String
   deriving Inhabited
 
-def ModuleKeys.of (cm : ClosureModule) (inServer : Bool) : ModuleKeys where
+public def ModuleKeys.of (cm : ClosureModule) (inServer : Bool) : ModuleKeys where
   hex := cm.loaded.sha256.hex
   plain := itemsKey .plain cm.isExported
   exported := itemsKey .exported cm.isExported
@@ -124,11 +124,11 @@ def ModuleKeys.of (cm : ClosureModule) (inServer : Bool) : ModuleKeys where
   inits := initsKey cm.loadedView cm.irView (cm.initRuntime inServer)
 
 /-- The items key of view `v` (`itemsKey v` for the module's import). -/
-def ModuleKeys.view (k : ModuleKeys) : View → String
+public def ModuleKeys.view (k : ModuleKeys) : View → String
   | .plain => k.plain | .exported => k.exported | .private => k.priv | .ir => k.ir
 
 /-- The index's name for the item the module of `k`, `cm`, gives to `q`, or `none` when it gives `q` nothing. -/
-def ModuleKeys.keyFor (k : ModuleKeys) (cm : ClosureModule) (q : Question) : Option String :=
+public def ModuleKeys.keyFor (k : ModuleKeys) (cm : ClosureModule) (q : Question) : Option String :=
   if q.kind == .inits && q.selector == .ir then some k.inits else (cm.viewFor q.selector).map k.view
 
 /-- The question whose holders are a name's declarers, through each one's loaded view: their exact digests are what
