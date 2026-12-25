@@ -34,8 +34,8 @@ Lean/Environment.lean
   noteModuleList [closure] wholeRead
   noteModuleList [closure] wholeRead
   noteModuleList [closure] wholeRead
-  noteImportAllModules [closure] wholeRead
   noteModuleMember [closure] exact
+  noteImportAllModules [closure] wholeRead
   noteModulesUnderAnyRuntimeIR [closure] exact
   noteModuleList [closure] wholeRead
   noteUsageHeaders [loaded] wholeRead
