@@ -816,6 +816,7 @@ extern "C" LEAN_EXPORT obj_res lean_runtime_sweep(obj_arg) {
     lock_guard<mutex> lock(state_mutex());
     runtime_state & s = state();
     if (!s.measured || !s.digest_ok) return io_result_mk_ok(box(0));
+    auto t0 = std::chrono::steady_clock::now();  // measure (never merged)
     scan_new(s, nullptr);
     bool ok = s.loaded_ok;
     for (auto const & f : s.startup) {
@@ -825,6 +826,9 @@ extern "C" LEAN_EXPORT obj_res lean_runtime_sweep(obj_arg) {
             break;
         }
     }
+    if (getenv("LEAN_SWEEP_PROFILE"))
+        fprintf(stderr, "SWEEPCALL sweep_us=%lld ok=%d rows=%zu\n", (long long)std::chrono::duration_cast<
+            std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count(), ok ? 1 : 0, s.loaded.size());
     return io_result_mk_ok(box(ok ? 1 : 0));
 #else
     return io_result_mk_ok(box(0));
@@ -837,7 +841,11 @@ extern "C" LEAN_EXPORT obj_res lean_runtime_loaded_objects(obj_arg) {
     lock_guard<mutex> lock(state_mutex());
     runtime_state & s = state();
 #if defined(__linux__)
+    auto t0 = std::chrono::steady_clock::now();  // measure (never merged)
     if (s.measured) scan_new(s, nullptr);
+    if (getenv("LEAN_SWEEP_PROFILE"))
+        fprintf(stderr, "SWEEPCALL loaded_us=%lld rows=%zu\n", (long long)std::chrono::duration_cast<
+            std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count(), s.loaded.size());
 #endif
     object * arr = array_mk_empty();
     for (auto const & row : s.loaded) {
