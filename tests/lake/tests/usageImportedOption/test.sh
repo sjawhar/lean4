@@ -3,8 +3,11 @@
 # (J5's machcsl build on S1: `Unknown option 'linter.unreachableTactic'`, which Batteries registers; LINUX-2693). Each
 # case builds its own importer and reports PASS or FAIL with the build's error: a plain file importing a plain file
 # directly and through another module; a `module` file importing a `module` file privately, publicly, and through
-# another module; and a `module` library whose code generation is postponed (`compiler.postponeCompile`), directly and
-# transitively.
+# another module; a `module` library whose code generation is postponed (`compiler.postponeCompile`), directly and
+# transitively; and J5's shape across packages: Batteries 4453b52d's own `Batteries/Tactic/Unreachable.lean` and
+# `Batteries/Linter/UnreachableTactic.lean` (copied verbatim under `batteries/`) in a path package `batteries`, a
+# package `mid` that requires it, and a workspace that requires both, whose plain file sets
+# `linter.unreachableTactic` and reaches the registrar only through `mid`, by a plain or a `module` file of `mid`.
 source ../common.sh
 here=$(pwd)
 rm -rf work
@@ -44,11 +47,29 @@ done
 w Mixed/B.lean 'import Mod.A' 'set_option regopt.mod false in' 'def Mixed.b : Nat := 1'
 w Mixed/T.lean 'import Mod.M' 'set_option regopt.mod false in' 'def Mixed.t : Nat := 3'
 
-# case NAME MODULE: `lake build MODULE` in a fresh build directory
+# J5's shape across packages (work/batteries, work/mid, work/ws)
+mkdir -p "$here/work/batteries" "$here/work/mid/Mid" "$here/work/ws/W"
+cp -r "$here/batteries/Batteries" "$here/work/batteries/"
+printf '%s\n' 'name = "batteries"' '[[lean_lib]]' 'name = "Batteries"' 'globs = ["Batteries.+"]' \
+  > "$here/work/batteries/lakefile.toml"
+printf '%s\n' 'name = "mid"' '[[require]]' 'name = "batteries"' 'path = "../batteries"' \
+  '[[lean_lib]]' 'name = "Mid"' 'globs = ["Mid.+"]' > "$here/work/mid/lakefile.toml"
+printf '%s\n' 'import Batteries.Linter.UnreachableTactic' 'def Mid.use : Nat := 1' > "$here/work/mid/Mid/Use.lean"
+printf '%s\n' 'module' 'public import Batteries.Linter.UnreachableTactic' 'public def Mid.useM : Nat := 1' \
+  > "$here/work/mid/Mid/UseM.lean"
+printf '%s\n' 'name = "ws"' '[[require]]' 'name = "mid"' 'path = "../mid"' \
+  '[[require]]' 'name = "batteries"' 'path = "../batteries"' \
+  '[[lean_lib]]' 'name = "W"' 'globs = ["W.+"]' > "$here/work/ws/lakefile.toml"
+printf '%s\n' 'import Mid.Use' 'set_option linter.unreachableTactic false in' 'def W.t : Nat := 3' \
+  > "$here/work/ws/W/T.lean"
+printf '%s\n' 'import Mid.UseM' 'set_option linter.unreachableTactic false in' 'def W.tm : Nat := 3' \
+  > "$here/work/ws/W/TM.lean"
+
+# case NAME MODULE [DIR]: `lake build MODULE` in DIR (the package by default), every build directory fresh
 case_() {
-  local name=$1 mod=$2 rc=0
-  rm -rf "$pkg/.lake"
-  (cd "$pkg" && "$LAKE" build "$mod") > "work/$name.log" 2>&1 || rc=$?
+  local name=$1 mod=$2 dir=${3:-$pkg} rc=0
+  rm -rf "$pkg/.lake" "$here/work/batteries/.lake" "$here/work/mid/.lake" "$here/work/ws/.lake"
+  (cd "$dir" && "$LAKE" build "$mod") > "work/$name.log" 2>&1 || rc=$?
   if [ $rc = 0 ]; then echo "CASE $name ($mod): PASS"
   else
     echo "CASE $name ($mod): FAIL (exit $rc)"
@@ -67,9 +88,11 @@ case_ postponed_public Post.C
 case_ postponed_transitive Post.T
 case_ plain_of_module_direct Mixed.B
 case_ plain_of_module_transitive Mixed.T
+case_ packages_plain_mid W.T "$here/work/ws"
+case_ packages_module_mid W.TM "$here/work/ws"
 
 if [ $fails -gt 0 ]; then
-  echo "FAILURE: $fails of 10 cases fail"
+  echo "FAILURE: $fails of 12 cases fail"
   exit 1
 fi
 echo "every importer knows the option its import registers"
