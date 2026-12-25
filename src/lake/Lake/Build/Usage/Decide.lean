@@ -252,9 +252,10 @@ def readCandidate (spec : CompileSpec) (store : Store) (identity : Sha256) (name
   let trace ← match Trace.decode? bytes with
     | .ok t => pure t
     | .error e =>
-      -- a trace of a later format, which this Lake never reads in part: the entry binds a reader it does not know
+      -- an undecodable trace (C1 fail-closed readers): an unknown item, a trace of a later format this Lake never reads
+      -- in part, is named in the sentence
       match unknownItem? e with
-      | some what => refuse {rule := .binding, detail := s!"{what} in entry {name} .qtrace"}
+      | some what => refuse {rule := .storeUnreadable, detail := s!"{what} in entry {name} .qtrace"}
       | none => refuse {rule := .storeUnreadable, detail := s!"trace of entry {name}: {e}"}
   unless hexOfBytes trace.identity == identity.hex && trace.module == spec.module do
     refuse {rule := .binding, detail := s!"the trace of entry {name} names another compile"}
