@@ -182,20 +182,24 @@ public def probe (cfg : ClientConfig) : BaseIO (Except Error Json) :=
         ("reachable", toJson true), ("toolchainGithash", toJson hash), ("toolchainVerified", toJson verified)]
 
 /--
-The launcher that starts every remote Lean action (the runtime probe and each compile): `env` of the digest-pinned
-worker image, by path. With `-i` it clears the environment the worker passes, so an action sees exactly the variables
-that Lake requested (`launch`).
+Where every remote Lean action (the runtime probe and each compile) finds Lake's static launcher in its input root: the
+action stages the launcher file there (`lake-launch`, one statically linked file with no interpreter and no shared
+library), so its bytes are in the action digest.
 -/
-public def launcherEnv : String := "/usr/bin/env"
+public def launcherRel : String := "tools/lake-launch"
 
 /--
-`argv`, an assembled command, started through the launcher with exactly the environment `env`:
-`/usr/bin/env -i NAME=VALUE … argv…`. A worker may add default variables to an action (REAPI allows it), and a read of
-one could change a compile; `-i` drops them, and since the values are in argv they are part of the action digest. The
-action then passes no variable any other way (its `env` is empty, so `--env_var_allowlist` is too).
+`argv`, an assembled command, started through Lake's static launcher with exactly the environment `env`:
+`tools/lake-launch NAME=VALUE… [--messages MESSAGES DIGESTS] -- argv…`. The launcher clears the environment the worker
+passes (REAPI lets a worker add default variables, and a read of one could change a compile) and sets these variables,
+which, being in argv, are part of the action digest; the action passes no variable any other way (its `env` is empty, so
+`--env_var_allowlist` is too). With `messages?`, it writes the messages and digests files that `lean_messages.py`
+writes, byte for byte, and passes the exit status through (`src/lake/launcher/lake-launch.c`).
 -/
-public def launch (env : Array (String × String)) (argv : Array String) : Array String :=
-  #[launcherEnv, "-i"] ++ env.map (fun (n, v) => s!"{n}={v}") ++ argv
+public def launch (env : Array (String × String)) (messages? : Option (String × String)) (argv : Array String) :
+    Array String :=
+  #[launcherRel] ++ env.map (fun (n, v) => s!"{n}={v}") ++
+    (match messages? with | some (m, d) => #["--messages", m, d] | none => #[]) ++ #["--"] ++ argv
 
 def readPairs (o : JsonObject) (name : String) : Except String (Array (String × String)) := do
   let pairs ← o.getAs JsonObject name

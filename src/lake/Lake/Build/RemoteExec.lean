@@ -999,21 +999,41 @@ public def promoteOnce [BEq κ] [Hashable κ]
 /-! ## The runtime a build's compiles on the service require (runtime admission) -/
 
 /--
+Lake's static launcher (`lake-launch`) as this build sends it: its local file, which every remote Lean action stages at
+`RemoteExec.launcherRel`, that file's SHA-256, which a service compile's identity holds (`CompileSpec.launcher?`), and
+its size.
+-/
+public structure RemoteLauncher where
+  path : FilePath
+  sha256 : Sha256
+  size : Nat
+
+/-- The launcher as a `run` request's input: executable, at `RemoteExec.launcherRel`, staged only if its bytes are still
+the ones whose SHA-256 the build read (`expectedDigest`), so the action runs the launcher the identity names. -/
+public def RemoteLauncher.inputJson (l : RemoteLauncher) : Json :=
+  Json.mkObj [("rel", Json.str RemoteExec.launcherRel), ("path", Json.str l.path.toString),
+    ("executable", (true : Json)), ("expectedDigest", toJson ({hash := l.sha256.hex, size := l.size} :
+      RemoteExec.Digest))]
+
+/--
 The runtime that this process requires of its module compiles on the service for one worker selector (the action's
-platform, which names the worker image by digest): the digest that the build's probe printed (`lean --runtime-digest`,
-C3's `runtimeDigest`), and the count of the pins this process made (`epoch`), which a compile of another runtime ends
-(`repinRuntime`).
+platform: `toolchain=sha256:<digest>`, a queue property that does not name the runner image): the digest that the
+build's probe printed (`lean --runtime-digest`, C3's `runtimeDigest`), run through the launcher `launcher` that every
+compile of the build runs through; and the count of the pins this process made (`epoch`), which a compile of another
+runtime ends (`repinRuntime`).
 -/
 public structure RuntimePin where
   epoch : Nat
   runtime : Sha256
+  launcher : RemoteLauncher
 
 /-- The epoch of this process's current pins (`RuntimePin.epoch`). -/
 builtin_initialize runtimePinEpoch : IO.Ref Nat ← IO.mkRef 1
 
 /-- Each worker selector's pin of each epoch, made once by a probe (`pinnedRuntime`). -/
 builtin_initialize runtimePins :
-    Std.Mutex (Std.HashMap (String × Nat) (IO.Promise (Except PromotionError RuntimePin))) ← Std.Mutex.new {}
+    Std.Mutex (Std.HashMap (String × String × Nat) (IO.Promise (Except PromotionError RuntimePin))) ←
+      Std.Mutex.new {}
 
 /-- How many attempts a module compile on the service gets in all when it runs under another runtime than the pinned
 one (an exit with 78, or a returned trace of another runtime): after each, Lake probes again; after the last, the exit is
@@ -1022,17 +1042,17 @@ public def runtimeProbeAttempts : Nat := 3
 
 /--
 The `run` request of the runtime probe for the worker selector `platform`: `lean --runtime-digest` of the session's
-toolchain, started through the launcher with the environment `env` of a module compile (`RemoteExec.launch`), so that
-it measures what a compile maps. The action cache never answers it: it asks for no lookup (`skipCacheLookup`) and no
-store (`doNotCache`, reclient's `--remote_update_cache=false`), and an input file of a fresh random `nonce` makes its
-key one no other request has.
+toolchain, started through the launcher `launcher` (staged as an input) with the environment `env` of a module compile
+(`RemoteExec.launch`), so that it measures what a compile maps. The action cache never answers it: it asks for no lookup
+(`skipCacheLookup`) and no store (`doNotCache`, reclient's `--remote_update_cache=false`), and an input file of a fresh
+random `nonce` makes its key one no other request has.
 -/
-public def RemoteSession.runtimeProbeRequest (s : RemoteSession) (env : Array (String × String)) (platform : Json)
-    (nonce : String) : Json :=
+public def RemoteSession.runtimeProbeRequest (s : RemoteSession) (launcher : RemoteLauncher)
+    (env : Array (String × String)) (platform : Json) (nonce : String) : Json :=
   Json.mkObj [
-    ("argv", toJson (RemoteExec.launch env #[s!"{s.sysroot}/bin/lean", "--runtime-digest"])),
+    ("argv", toJson (RemoteExec.launch env none #[s!"{s.sysroot}/bin/lean", "--runtime-digest"])),
     ("env", Json.mkObj []),
-    ("inputs", Json.arr #[]),
+    ("inputs", Json.arr #[launcher.inputJson]),
     ("files", Json.arr #[Json.mkObj [("rel", "runtime-probe.nonce"), ("contents", Json.str nonce)]]),
     ("inputDirs", Json.arr #[]),
     ("outputs", Json.arr #[]),
@@ -1044,41 +1064,44 @@ public def RemoteSession.runtimeProbeRequest (s : RemoteSession) (env : Array (S
     ("doNotCache", (true : Json))]
 
 /-- Probes the runtime of the service's workers of the selector `platform` for the pin of `epoch` (see
-`RemoteSession.runtimeProbeRequest`). A probe that the service did not answer is `unavailable`. -/
-def probeRuntime (s : RemoteSession) (env : Array (String × String)) (platform : Json) (epoch : Nat) :
-    JobM (Except PromotionError RuntimePin) := do
+`RemoteSession.runtimeProbeRequest`). The runtime is the first line the probe prints. A probe that the service did not
+answer is `unavailable`. -/
+def probeRuntime (s : RemoteSession) (launcher : RemoteLauncher) (env : Array (String × String)) (platform : Json)
+    (epoch : Nat) : JobM (Except PromotionError RuntimePin) := do
   let nonce := String.join ((← IO.getRandomBytes 16).toList.map byteHex)
   let sent ← remoteEpoch
-  match ← runAction s sent (s.runtimeProbeRequest env platform nonce) with
+  match ← runAction s sent (s.runtimeProbeRequest launcher env platform nonce) with
   | .error e => return .error (.ofError e sent s!"the build service's runtime probe failed: {e.message}")
   | .ok r =>
-    let some runtime := Sha256.ofHex? r.stdout.trimAscii.copy | return .error (.failed
-      s!"the build service's runtime probe measured no runtime (exit code {r.exitCode}): {r.stderr.trimAscii.copy}")
     unless r.exitCode == 0 do
-      return .error (.failed s!"the build service's runtime probe exited with code {r.exitCode}")
-    return .ok {epoch, runtime}
+      return .error (.failed s!"the build service's runtime probe exited with code {r.exitCode}: \
+        {r.stderr.trimAscii.copy}")
+    let first := ((r.stdout.splitOn "\n").headD "").trimAscii.copy
+    let some runtime := Sha256.ofHex? first
+      | return .error (.failed s!"the build service's runtime probe measured no runtime: {first.quote}")
+    return .ok {epoch, runtime, launcher}
 
 /--
 The runtime that this process's module compiles on the service of the worker selector `platform` require
-(`RuntimePin`): probed once per build, selector and epoch (`probeRuntime`), with `env`, a module compile's environment,
-by the first job that needs it, while every other job waits for that probe. Only a pin is kept: after a probe that
-failed, or that the service did not answer, the jobs that waited for it get its error and the next job that needs the
-pin probes again.
+(`RuntimePin`): probed once per build, selector, launcher and epoch (`probeRuntime`), with `env`, a module compile's
+environment, by the first job that needs it, while every other job waits for that probe. Only a pin is kept: after a
+probe that failed, or that the service did not answer, the jobs that waited for it get its error and the next job that
+needs the pin probes again.
 -/
-public def pinnedRuntime (s : RemoteSession) (env : Array (String × String)) (platform : Json) :
-    JobM (Except PromotionError RuntimePin) := do
+public def pinnedRuntime (s : RemoteSession) (launcher : RemoteLauncher) (env : Array (String × String))
+    (platform : Json) : JobM (Except PromotionError RuntimePin) := do
   let epoch ← runtimePinEpoch.get
-  return (← promoteOnce runtimePins (platform.compress, epoch) (probeRuntime s env platform epoch)
-    (keep := (· matches .ok _))).1
+  return (← promoteOnce runtimePins (platform.compress, launcher.sha256.hex, epoch)
+    (probeRuntime s launcher env platform epoch) (keep := (· matches .ok _))).1
 
 /--
 The pin after `stale`, whose runtime a compile did not run under: the next epoch's (`pinnedRuntime`), started by the
 first job that finds `stale` failing; a job that finds it later takes that same next pin.
 -/
-public def repinRuntime (s : RemoteSession) (env : Array (String × String)) (platform : Json) (stale : Nat) :
-    JobM (Except PromotionError RuntimePin) := do
+public def repinRuntime (s : RemoteSession) (launcher : RemoteLauncher) (env : Array (String × String))
+    (platform : Json) (stale : Nat) : JobM (Except PromotionError RuntimePin) := do
   runtimePinEpoch.modify fun e => if e == stale then e + 1 else e
-  pinnedRuntime s env platform
+  pinnedRuntime s launcher env platform
 
 /-! ## Native actions (contract C3.1) -/
 
