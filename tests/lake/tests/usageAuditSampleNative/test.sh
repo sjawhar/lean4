@@ -80,7 +80,8 @@ if usage_kept "$work/l2.dec" Q && [ -n "$so" ] && [ -f "$work/l8/$so" ] && ! cmp
   cp "$l/$so" "$work/P.so.saved"
   held_audit library "$l" Q stage 'printf x >> "$l/$so"' --decisions "$work/l2.dec"
   if [ $held = 0 ]; then fail "library: UNKNOWN: the audit never reached Q's staging: $(cat "$work/library.out")"
-  elif [ $arc = 2 ] && grep -q '^audit: Q: stale: .*is not the library its keep was decided on\|^audit: Q: stale: .*is not the file its keep was decided on' "$work/library.out" &&
+  # Q's compile also read the library's bytes (a file check of its entry), so either check may refuse it first
+  elif [ $arc = 2 ] && grep -q "^audit: Q: stale: .*$(basename "$so").*\(is not the library its keep was decided on\|is not the file its keep was decided on\|which its compile observed, has other bytes\)" "$work/library.out" &&
       [ "$(ctl_now)" = "$l0" ]
   then ok "library: P's library ($so) replaced while Q's inputs were staged: Q stale, never confirmed"
   else fail "library: exit $arc (library '$so'): $(cat "$work/library.out"); ctl/cutoff $(ctl_now), was $l0"; fi
