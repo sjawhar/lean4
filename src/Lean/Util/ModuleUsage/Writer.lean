@@ -627,7 +627,9 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   let unanswered := indexed.fold (init := #[]) fun acc n _ => if iw.targets.contains n then acc else acc.push n
   unless unanswered.isEmpty do
     let nameCmds : Std.HashSet UInt64 := snap.treeRows.foldl (init := {}) fun s r =>
-      if r.1.size ≥ 3 && (r.1[2]! == 6 || r.1[2]! == 7) then s.insert r.1[0]! else s
+      match IndexRec.of? r with
+      | some row => if row.kind == 6 || row.kind == 7 then s.insert row.cmd else s
+      | none => s
     for cmd in nameCmds do
       for n in unanswered do asked := wholeOf cmd n asked
   -- an overflowed recorder (its query capacity or frame depth exceeded; a query past the node budget keeps its unknown
