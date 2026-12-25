@@ -335,7 +335,7 @@ public def Internal.beginBuildCommit (records : FilePath) : BaseIO Unit := do
     | .ok bytes =>
       let d (n : UInt8) := Char.ofUInt8 (if n < 10 then '0'.toUInt8 + n else 'a'.toUInt8 - 10 + n)
       pure <| bytes.foldl (init := "") fun s b => (s.push (d (b >>> 4))).push (d (b &&& 15))
-    | .error _ => pure s!"{← IO.monoNanosNow}p{← IO.Process.getPID}"
+    | .error _ => do pure s!"{← IO.monoNanosNow}p{← IO.Process.getPID}"
   runningCommit.set (some {id, records})
 
 /-- **For internal use only.** Ends the running build's commit, returning its state. -/
@@ -431,7 +431,10 @@ public def readTraceFile (path : FilePath) : LogIO SavedTrace := do
 or, for a restore from what only a committed build publishes (`restored`), as committed (`TraceCommit.restored`). -/
 public def BuildMetadata.writeFile (path : FilePath) (data : BuildMetadata) (restored := false) : IO Unit := do
   createParentDirs path
-  let commit? ← if restored then recordTraceWrite path *> pure (some .restored) else tagTraceWrite path
+  let commit? : Option TraceCommit ← if restored then do
+      recordTraceWrite path
+      pure (some TraceCommit.restored)
+    else tagTraceWrite path
   IO.FS.writeFile path (toJson {data with commit?}).pretty
 
 /--
