@@ -541,9 +541,9 @@ without binding it to the verification's SHA-256 and fails the row. Two conditio
 The decision checks no toolchain part's bytes (C5 step 3): the admission binds them, through the stamp of every file the
 manifest lists, and C2's write discipline keeps them, the toolchain installation being inside it, each manifest-listed
 file's resolved target included: its installers (the toolchain build's install, and `compiler-digest.py build`, which
-stamps each file through a temporary file renamed over it; a copy or extraction into a new directory) and Lake's
-toolchain copies preserve published inodes. PC14 r9's build-start snapshot and durable commit record are the defense
-in depth against a swap after admission.
+stamps each file through a temporary file it creates exclusively beside it and renames over it; a copy or extraction
+into a new directory) and Lake's toolchain copies preserve published inodes. PC14 r9's build-start snapshot and durable
+commit record are the defense in depth against a swap after admission.
 
 The build's commit (PC14 r9-r11). The toolchain's writers are trusted and replace a file by a rename, never in place;
 a writer that swaps installation files and restores them during a build is outside the model. The pin and the

@@ -390,6 +390,14 @@ def main():
          (r.stdout + r.stderr).strip().replace("\n", "; "))
     r = run("check", root)
     case("interrupted stamp: check passes after the next build", r.returncode == 0, r.stdout.strip().split("\n")[-1])
+    # A temporary that a killed build left is a file `make install` copies: `check` lists it, so it fails until the next
+    # build removes it
+    stray = "lib/lean/Init/.Prelude.olean.a1b2c3d4.stamp-tmp"
+    write(root, stray, b"olean, part of a write")
+    r = run("check", root)
+    case("control: check fails on a temporary a killed build left", r.returncode != 0 and stray in r.stdout,
+         r.stdout.strip().split("\n")[0])
+    os.remove(os.path.join(root, stray))
 
     # The tree of test.sh's admission rows: the same, with a `bin/lean` that runs (`RUNNABLE_LEAN`)
     r = build(tree("admit", runnable=True))
