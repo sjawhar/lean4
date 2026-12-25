@@ -29,6 +29,12 @@ makes the compile uncacheable (`uncacheable:runtime`). -/
 def runtimeDigest? : IO (Option ByteArray) :=
   return (← runtimeDigestOrUnmatched).toOption
 
+/-- The exit code of `lean --require-runtime=HEX` when the runtime digest it measured at startup is not `HEX`, or when
+it measured none: the build service's worker reports that exit as an infrastructure error, never as the action's
+result, so no result of a compile on another runtime is cached, stored or returned (Task 4.21 of LINUX-2693's plan,
+the runtime admission contract). -/
+def runtimeMismatchExitCode : UInt32 := 78
+
 /--
 The end-of-compile sweep: binds every object mapped since the last load (one the C library loads lazily, such as
 `libgcc_s` for a backtrace) as a load binds it, and returns whether every object mapped after startup matched its file
