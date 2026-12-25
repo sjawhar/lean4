@@ -531,7 +531,7 @@ private def addAttrEntry (s : AttributeExtensionState) (e : AttributeExtensionOL
 
 builtin_initialize attributeExtension : AttributeExtension ←
   -- The exporter reads newEntries, not the imported attribute map.
-  registerPersistentEnvExtensionWithPolicy (exportStateImports := false) (usagePolicy := { pureImport := some true }) {
+  registerPersistentEnvExtensionWithPolicy (exportStateImports := false) {
     mkInitial       := AttributeExtension.mkInitial
     addImportedFn   := AttributeExtension.addImported
     addEntryFn      := addAttrEntry
