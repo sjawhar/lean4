@@ -359,6 +359,10 @@ case_10() {
   LAKE_CACHE_DIR="$CASE_DIR/cache3" run_lake t3a 120 t3 build P.X
   expect_eq "compiles of P.X" 2 "$(lines "$COUNTER")"
   export LAKE_CACHE_DIR="$CASE_DIR/cache2"
+  # cache2 lacks the outputs, and gets t3's build records (`builds/`), without which t3's trace does not count with it
+  # and is no replay (PC14 r9)
+  test_cmd mkdir -p "$LAKE_CACHE_DIR"
+  test_cmd cp -r "$CASE_DIR/cache3/builds" "$LAKE_CACHE_DIR/"
   lock="$(lock_path "$HASH_P_X")"
   map="$(mapping_path "$HASH_P_X")"
   hold_lock "$lock"
