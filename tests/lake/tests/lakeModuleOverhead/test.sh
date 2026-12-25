@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Lake's build reads, hashes and indexes the closure's contribution records once per build (`Lake.Usage.Memo`), not
 # once per module job. stamp.lean: the memo reads a record once while its stamp holds and again after any change.
-# parts.lean: the memo of part hashes gives no old hash after an in-place rewrite within one tick of the clock.
-# count.py: the bytes and read calls of builds of 3 and 30 modules that import only Lean, whose marginal work per module
-# must stay under a tenth of the toolchain's records.
+# parts.lean: the memo of part hashes keeps no stamp that has not settled, hashes a settled part once, and gives no old
+# hash after an in-place rewrite. count.py: the bytes, read calls and CPU time of builds of 3 and 30 modules that
+# import only Lean, whose marginal work per module stays under its bounds (see count.py).
 source ../common.sh
 ./clean.sh
 mkdir -p work
