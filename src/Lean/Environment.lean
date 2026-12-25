@@ -3368,7 +3368,7 @@ partial def importModulesCore
   for i in imports do
     if let some mod := (← get).moduleNameMap[i.module]?.bind (·.mainModule?) then
       -- usage selector: closure
-      let isModule := noteModuleHeaderKind i.module mod.isModule
+      let isModule := mod.isModule
       if !isModule && globalLevel < .private then
         throw <| IO.userError s!"cannot import non-`module` {i.module} from `module`"
 /-
