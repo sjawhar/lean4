@@ -74,10 +74,13 @@ target twinA : Dynlib := return Job.pure {name := "twina", path := "$PLUG/libtwi
 @[default_target] lean_lib Pair where
   globs := #[.submodules \`Pair]
 @[default_target] lean_lib Native where
+  globs := #[.submodules \`Native]
   precompileModules := true
 @[default_target] lean_lib Chain where
+  globs := #[.submodules \`Chain]
   dynlibs := #[\`@/chainA]
 @[default_target] lean_lib ChainTwin where
+  globs := #[.submodules \`ChainTwin]
   dynlibs := #[\`@/twinA]
 EOF
   printf 'def Pair.k1 : Nat := 1 + 1\n' > "$1/Pair/Keep1.lean"
@@ -85,9 +88,9 @@ EOF
   printf 'import Lake\ndef Pair.lake : Nat := 3\n' > "$1/Pair/ImportsLake.lean"
   printf '#eval Lean.githash.length\n' > "$1/Pair/Githash.lean"
   printf '#eval (40 : Nat)\n' > "$1/Pair/NoGithash.lean"
-  printf '#eval show IO Unit from do\n  let b ← IO.FS.readBinFile ((← IO.appDir) / "lean")\n  IO.println (b.size > 0)\n' \
+  printf '#eval show IO Unit from do\n  let b ← IO.FS.readBinFile ((← IO.appDir) / "lean")\n  IO.println (decide (b.size > 0))\n' \
     > "$1/Pair/ReadsLean.lean"
-  printf '#eval show IO Unit from do\n  let s ← IO.FS.readFile "lakefile.lean"\n  IO.println (s.length > 0)\n' \
+  printf '#eval show IO Unit from do\n  let s ← IO.FS.readFile "lakefile.lean"\n  IO.println (decide (s.length > 0))\n' \
     > "$1/Pair/ReadsPkg.lean"
   printf 'import Lean.DocString.Links\n#eval Lean.manualLink "section" "pair"\n' > "$1/Pair/ManualLink.lean"
   printf 'def Native.githashLength : IO Unit := IO.println Lean.githash.length\n' > "$1/Native/Lib.lean"

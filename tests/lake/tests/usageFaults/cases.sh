@@ -17,7 +17,7 @@
 s5a_keep_cases="jr_simp_other"
 s5e_keep_cases="ic_export_twin"
 s5g_keep_cases="lk_derived_twin"
-s5i_keep_cases="ic_macro_twin cl_parser ke_key"
+s5i_keep_cases="ke_key"
 
 # Cases outside the model's trust boundary (plan task 3.3): a module that is not strict and breaks type abstraction to
 # read Environment internals (an `unsafeCast` to a mirror of `EnvironmentHeader`) reads past every recorder, and its
@@ -182,7 +182,11 @@ jr_scoped_obs=T.B
 ## Map entries, specialization keys, derived constants, kernel duplicates, default instances and unification hints.
 
 # A joined module's map entry under a name B read: B prints whether `T.docName` has a docstring, and J declares it
-# with one. Twin: J declares another name with a docstring.
+# with one. Twin: J declares another name with a docstring. B still compiles in the twin, on `modules`: J joins B's
+# closure, and B's docstring read goes through an extension's state wrapper, which asks `modules` beside `whole` under
+# F2 (C1 row 20, revision 4). This is this compiler's known over-compile (S1Lead's ruling (c), 2026-12-25); the next
+# compiler's narrowing (the wrapper's raw arrays sealed, only the public getter asks `modules`) is to make B keep again.
+# C reads nothing of J and keeps.
 lk_entry_s0() {
   jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"doc: {(← Lean.findDocString? (← Lean.getEnv) `T.docName).isSome}"'
 }
@@ -191,7 +195,7 @@ lk_entry_check() { uf_expect T.B compile question '^((const|resolve) T\.docName|
 lk_entry_obs=T.B
 lk_entry_twin_s0() { lk_entry_s0; }
 lk_entry_twin_s1() { jr_join '/-- A docstring. -/' 'def T.otherName : Nat := 1'; }
-lk_entry_twin_check() { uf_keep_bc; }
+lk_entry_twin_check() { uf_expect T.B compile question '^modules( |$)'; uf_expect T.C keep; }
 
 # Specialization keys. `M` specializes `myMap k`; `P`, which `M` imports, imports `Y` and in state 1 also `Y2`.
 # `lk_spec`: `Y` provides the key and `Y2` joins as a second provider. `lk_spec_gain`: the key gains its first provider,
@@ -320,8 +324,9 @@ ic_prio_twin_s1() { jr_a 'def aPlain : Nat := 5'; }
 ic_prio_twin_check() { uf_keep_bc; }
 
 # A macro rule for an existing syntax kind, added to the module that declares it: B compiles and reduces to 2. Twin: A
-# gains a plain declaration; B runs A's macro, code that S1 reads as A's `extra` question, so B compiles there and C,
-# which runs none, is kept (s5i-keep).
+# gains a plain declaration; B runs A's macro, and S5k asks `extra T.A decl` of each declaration whose code it ran, so
+# the plain declaration leaves every question B asked holding: B and C keep. The harness still compares every kept
+# output with the clean build's.
 ic_macro_a() { jr_a 'syntax "myterm" : term' 'macro_rules | `(myterm) => `(1)' "$@"; }
 ic_macro_s0() { jr_package; ic_macro_a; jr_x ''; jr_b $'def b0 : Nat := x0\n#reduce (myterm : Nat)'; jr_c; }
 ic_macro_s1() { ic_macro_a 'macro_rules | `(myterm) => `(2)'; }
@@ -329,7 +334,7 @@ ic_macro_check() { uf_expect T.B compile question; }
 ic_macro_obs=T.B
 ic_macro_twin_s0() { ic_macro_s0; }
 ic_macro_twin_s1() { ic_macro_a 'def aPlain : Nat := 5'; }
-ic_macro_twin_check() { uf_expect T.B compile question '^extra T\.A$'; uf_expect T.C keep; }
+ic_macro_twin_check() { uf_keep_bc; }
 
 # A new token: J declares the keyword `wombat`, which B uses as an identifier, so a clean B no longer parses. Twin: J
 # joins with a plain declaration.
@@ -584,8 +589,9 @@ idx_default_check() { uf_expect_log 0 'ranges: 0$'; }
 # A's position in B's closure too; B reads A's declaration ranges through that stored handle, and compares it with its
 # own handle of A. E joining before A in X moves A in B's closure only, so the stored handle's position then holds E,
 # which has no declarations: B must still log A's ranges and the same handle. `T.Ext`'s import callback is a workspace
-# one, which gets one array per closure module, so B also asks the closure's modules and compiles; the comparison with a
-# clean build checks the handle's answer.
+# one, which gets one array per closure module, so B also asks the closure's modules and compiles (F2's rule; the next
+# compiler keeps it). The clean comparison cannot see the handle then (both compiles are fresh), so the check also reads
+# B's log at build 1: a compile that read the stored handle's position would log E's 0 ranges.
 idx_foreign_s0() {
   jr_files $'import T.H\nimport Lean\nopen Lean\ndef b0 : Nat := x0\n#eval show CoreM Unit from do
   let env ← getEnv
@@ -602,7 +608,7 @@ idx_foreign_s0() {
   uf_w T/E.lean '-- no declarations'
 }
 idx_foreign_s1() { idx_shift_s1; }
-idx_foreign_check() { uf_expect_log 0 'ranges: [1-9][0-9]*, same: true$'; uf_expect T.B compile question '^modules( |$)'; }
+idx_foreign_check() { uf_expect_log 0 'ranges: [1-9][0-9]*, same: true$'; uf_expect_log 1 'ranges: [1-9][0-9]*, same: true$'; uf_expect T.B compile question '^modules( |$)'; }
 # A library extension's import callback gets one array per closure module, so it sees module positions and the
 # closure's size, which `whole` (only modules with entries) does not answer. E joins X's imports: a clean B logs another
 # count, so B must not keep.
@@ -1119,7 +1125,8 @@ hk_to_module_module_check() { uf_expect T.N compile no-entry; }
 # `aUsedP`'s compiled code and its closed terms in the interpreter, so B and C ask about them. An edit of `aOther`, which
 # nothing uses or references, leaves every record row of the later declarations byte-identical: the closed-term decls the
 # compiler saves for them must not depend on how many unique names the earlier commands used. C, which runs none of A's
-# code, keeps; B, which runs A's parser code, asks S1's coarse `extra T.A` question and compiles on it (s5i-keep).
+# code, keeps; B, which runs A's parser code, asks S5k's `extra T.A decl` of each declaration whose code it ran, which
+# the edit of `aOther` leaves holding, so B keeps too. The harness still compares every kept output with the clean build's.
 cl_a() {
   uf_w T/A.lean 'namespace T' '@[noinline] def aRef (n : Nat) : Nat := n + 1' 'def aUsed (n : Nat) : Nat := aRef n' \
     "def aOther : Nat := ${1:-1}" 'def tokStr (_ : Unit) : String := "aused!"' \
@@ -1146,7 +1153,7 @@ cl_parser_check() {
   if [ -z "$before" ]; then uf_fail "UNKNOWN: no row of tokStr or aUsedP in A's record at state 0"
   elif [ "$before" = "$after" ]; then echo "EXPECT ok: A's rows of tokStr and aUsedP are the same in both states"
   else uf_fail "EXPECT A's rows of tokStr and aUsedP are the same in both states: $(diff <(echo "$before") <(echo "$after"))"; fi
-  uf_expect T.B compile question '^extra T\.A$'; uf_expect T.C keep
+  uf_keep_bc
 }
 # Twin: the parser's precedence changes, which its compiled descriptor holds, so B compiles on a question about it.
 cl_parser_twin_s0() { cl_files; }
@@ -1647,7 +1654,10 @@ hd_constnames_twin_check() { uf_keep_bc; }
 # E, which declares nothing. `constNamesOf` reads the module the handle names (`ownHandle?`), so B still prints A's
 # names and keeps, with the clean build's messages; read at the handle's position, the clean build would print E's 0
 # names while the kept B prints A's. (A handle from `importModules` in B's own compile cannot show this: the import's
-# search-path probe makes B keyless.) Twin: B's own handle of A.
+# search-path probe makes B keyless.) Twin: B's own handle of A. `T.Ext`'s import callback is a workspace one, so B and
+# C ask the closure's modules (F2's rule, C1 row 20 revision 4; the next compiler keeps it), and E joining X makes both
+# compile on `modules`. The clean comparison cannot see the handle then (both compiles are fresh), so each check also
+# reads B's log at build 1: a compile that read the stored handle's position would print E's 0 names.
 hd_foreign_b() {
   jr_files $'import T.H\nimport Lean\nopen Lean\ndef b0 : Nat := x0\n#eval show CoreM Unit from do
   let env ← getEnv
@@ -1666,10 +1676,16 @@ hd_foreign_b() {
 }
 hd_foreign_s0() { hd_foreign_b 's'; }
 hd_foreign_s1() { idx_shift_s1; }
-hd_foreign_check() { uf_expect_log 0 'consts: [1-9][0-9]*, same: true$'; uf_keep_bc; }
+hd_foreign_check() {
+  uf_expect_log 0 'consts: [1-9][0-9]*, same: true$'; uf_expect_log 1 'consts: [1-9][0-9]*, same: true$'
+  uf_expect T.B compile question '^modules( |$)'; uf_expect T.C compile question '^modules( |$)'
+}
 hd_foreign_twin_s0() { hd_foreign_b '(env.getModuleHandle? `T.A).getD s'; }
 hd_foreign_twin_s1() { idx_shift_s1; }
-hd_foreign_twin_check() { uf_expect_log 0 'consts: [1-9][0-9]*, same: true$'; uf_keep_bc; }
+hd_foreign_twin_check() {
+  uf_expect_log 0 'consts: [1-9][0-9]*, same: true$'; uf_expect_log 1 'consts: [1-9][0-9]*, same: true$'
+  uf_expect T.B compile question '^modules( |$)'; uf_expect T.C compile question '^modules( |$)'
+}
 
 ## Keyed entries (PC-S3-entries, R2.6.2), machcsl-shaped: `Reg` registers `eciLike`, a keyed-entries extension keyed
 ## by its values' first component; `Add1` adds an entry under `k`; `Mid` imports `Add1`; `Imp` imports `Mid` only and

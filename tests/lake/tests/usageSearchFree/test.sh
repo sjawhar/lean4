@@ -62,7 +62,9 @@ if grep -qx 'searchFree false' "$W/fl.dump" && grep -qx "identity $ID" "$W/fl.du
   echo "EXPECT ok: flagless: the compile wrote a trace without searchFree, of T.K's identity"
 else fail "flagless: its trace is not one without searchFree of T.K's identity: $(head -n 6 "$W/fl.dump")"; fi
 # the trace, on every route: beside the outputs, in the cache mapping of T.K's input, and as the only entry of its
-# identity (the entry Lake wrote, with the flagless trace)
+# identity (the entry Lake wrote, with the flagless trace). The output `.qtrace` is a cached artifact, which Lake makes
+# read-only and may hard-link to its cache entry, so the planted trace replaces the file instead of writing into it.
+rm -f "$OUT.qtrace"
 cp "$W/fl/K.qtrace" "$OUT.qtrace"
 python3 - "$STORE" "$W/cache" "$ID" "$W/fl/K.qtrace" <<'EOF' || fail "flagless: placing the trace failed"
 import hashlib, json, os, sys
