@@ -449,6 +449,47 @@ def Store.entrySuperseded (s : Store) (now : IO.FS.SystemTime) (p : TrimPolicy) 
       return true
   return false
 
+/-- A blob that trim plans to remove (`Store.trimPlan`), with the link count and status-change time it was planned
+on. -/
+public structure TrimCandidate where
+  path : FilePath
+  numLinks : UInt64
+  statusChanged : IO.FS.SystemTime
+  byteSize : UInt64
+
+/-- The blobs of `cas/` that trim removes as of `now` under `p` (`Store.trim`), given the names that remaining entries
+name (`named`): each one no name keeps, with one link (no build directory holds it) for `p.age`, or a copy
+(`copyMarker`) for `p.heldAge`, by its status-change time. -/
+public def Store.trimPlan (s : Store) (now : IO.FS.SystemTime) (p : TrimPolicy) (named : Std.HashSet String) :
+    IO (Array TrimCandidate) := do
+  let casDir := s.root / "cas"
+  unless ← casDir.isDir do return #[]
+  let mut out := #[]
+  for d in ← casDir.readDir do
+    let name := d.fileName
+    if isTmpName name || name.endsWith ".copy" || named.contains name then continue
+    let .ok m ← d.path.metadata.toBaseIO | continue
+    let copied ← (copyMarker d.path).pathExists
+    let old := secondsSince now m.statusChanged ≥ (if copied then p.heldAge else p.age)
+    if old && (copied || m.numLinks ≤ 1) then
+      out := out.push {path := d.path, numLinks := m.numLinks, statusChanged := m.statusChanged, byteSize := m.byteSize}
+  return out
+
+/-- Removes each planned blob (`Store.trimPlan`) whose link count and status-change time are still the ones it was
+planned on: a second look at deletion time, as pivot's collector makes, so that a blob a build linked since the plan (a
+keep's restore, a put) or one written again stays. Returns how many blobs and bytes it removed. -/
+public def trimApply (cands : Array TrimCandidate) : IO (Nat × Nat) := do
+  let mut blobs := 0
+  let mut bytes := 0
+  for c in cands do
+    let .ok m ← c.path.metadata.toBaseIO | continue
+    unless m.numLinks == c.numLinks && m.statusChanged == c.statusChanged do continue
+    if let .ok () ← (IO.FS.removeFile c.path).toBaseIO then
+      blobs := blobs + 1
+      bytes := bytes + c.byteSize.toNat
+      discard <| (removeFileIfExists (copyMarker c.path)).toBaseIO
+  return (blobs, bytes)
+
 /--
 Removes what no build directory holds any more, as of `now` under policy `p` (C4, "Trim"). An entry is current while
 a build directory holds all of its outputs: each output blob (`Store.putFile`) is a hard link of a build directory's
@@ -465,7 +506,6 @@ keep, never soundness.
 -/
 public def Store.trim (s : Store) (now : IO.FS.SystemTime) (p : TrimPolicy := {}) : IO TrimReport := do
   let idxDir := s.root / "idx"
-  let casDir := s.root / "cas"
   unless ← idxDir.isDir do return {}
   -- Each index and its entries, each entry read once
   let mut indexes : Array (FilePath × Array EntryName) := #[]
@@ -502,18 +542,8 @@ public def Store.trim (s : Store) (now : IO.FS.SystemTime) (p : TrimPolicy := {}
     else
       writeBinAtomic path (canonicalJson (toJson keep)).toUTF8
   report := {report with entries := superseded.size}
-  -- The blobs no remaining entry names, each with one link for long enough
-  unless ← casDir.isDir do return report
-  for d in ← casDir.readDir do
-    let name := d.fileName
-    if isTmpName name || name.endsWith ".copy" || named.contains name then continue
-    let .ok m ← d.path.metadata.toBaseIO | continue
-    let copied ← (copyMarker d.path).pathExists
-    let old := secondsSince now m.statusChanged ≥ (if copied then p.heldAge else p.age)
-    if old && (copied || m.numLinks ≤ 1) then
-      if let .ok () ← (IO.FS.removeFile d.path).toBaseIO then
-        report := {report with blobs := report.blobs + 1, bytes := report.bytes + m.byteSize.toNat}
-        discard <| (removeFileIfExists (copyMarker d.path)).toBaseIO
-  return report
+  -- The blobs no remaining entry names, each with one link for long enough, removed only if unchanged since then
+  let (blobs, bytes) ← trimApply (← s.trimPlan now p named)
+  return {report with blobs, bytes}
 
 end Lake.Usage

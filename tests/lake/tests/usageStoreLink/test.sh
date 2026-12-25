@@ -18,7 +18,7 @@
 # Trim runs at the end of every build here (LAKE_USAGE_TRIM_INTERVAL=0); LAKE_USAGE_TRIM_AGE and
 # LAKE_USAGE_TRIM_HELD_AGE are set per build.
 source ../common.sh
-: "${CASES=link any ctime held race evicted copy}"
+: "${CASES=link any ctime held race evicted copy secondlook}"
 ./clean.sh
 mkdir -p work
 W=$PWD/work
@@ -175,5 +175,12 @@ EOF
     ;;
   esac
 done
+# secondlook: trim's second look (`trimApply`), a unit row in SecondLook.lean: a blob linked between the plan and the
+# removal stays; with nothing between, it goes
+case " $CASES " in
+  *" secondlook "*)
+    echo "=== case secondlook"
+    "$LAKE" env lean --run SecondLook.lean || { CASE=secondlook; fail "trim removed a blob linked after its plan"; } ;;
+esac
 [ "$fails" = 0 ] || { echo "$fails failures"; exit 1; }
 echo "all cases passed: $CASES"
