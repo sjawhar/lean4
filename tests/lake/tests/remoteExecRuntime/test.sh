@@ -428,7 +428,8 @@ PY
   rm -rf "$LAKE_CACHE_DIR/outputs"
   printf '\ndef bEdit : Nat := 0\n' >> "$tree/T/B.lean"
   rm -f "$FAKE_WORKERS/.seq"
-  FAKE_WORKER_SEQUENCE=w1,w2,w1,w1 remote_build pro "$tree" T.B
+  FAKE_WORKER_SEQUENCE=w1,w2,w1,w1 remote_build pro "$tree" -v T.B
+  echo "INFO: pro: T.A lines: $(grep '"T.A"' "$W/pro.jsonl" | cut -c1-300); cache: $(ls "$LAKE_CACHE_DIR" | tr '\n' ' ')"
   test_exp "$(runs_of pro T.A | tr '\n' ' ')" = "w2 78 w1 0 "
   test_exp "$(probes pro)" = 2
   test_cmd check_actions pro "$R1" "$W/reclient/lake-launch"
