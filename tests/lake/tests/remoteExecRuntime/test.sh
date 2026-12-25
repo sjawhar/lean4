@@ -193,25 +193,25 @@ PY
   # Recorded nowhere: its previous saved trace is gone and no new one is written, and no store entry binds it
   test_exp ! -e "$tree/$OUT/A.trace"
   test_cmd usage_no_entry_binds "$(usage_store)" "$tree" T.A
-  # The importers compiled pinned, under R1, and are recorded with bindings of T.A's actual (unpinned) result
+  # The importers compiled pinned, under R1, and are recorded, with bindings of T.A's actual (unpinned) result: B's
+  # request hands every file of T.A by the digest of the bytes the unpinned compile wrote (or by that file's path)
   for m in B C; do test_exp "$(trace_runtime "$tree/$OUT/$m")" = "$R1"; done
-  "$PYTHON" - "$(usage_store)" "$tree/$OUT/A.qcontrib" <<'PY'
+  test_cmd entry_binds "$(usage_store)" "$tree" T.B
+  "$PYTHON" - "$W/mb.requests" "$tree/$OUT" <<'PY'
 import hashlib, json, os, sys
-store, contrib = sys.argv[1:]
-want = hashlib.sha256(open(contrib, 'rb').read()).hexdigest()
-idx = os.path.join(store, 'idx')
-found = False
-for listing in os.listdir(idx):
-    if '.tmp.' in listing: continue
-    for name in json.load(open(os.path.join(idx, listing))):
-        e = json.load(open(os.path.join(store, 'cas', name)))
-        if e['module'] != 'T.B': continue
-        text = json.dumps(e)
-        for v in e.values():
-            if isinstance(v, str) and os.path.isfile(os.path.join(store, 'cas', v)):
-                text += open(os.path.join(store, 'cas', v), errors='ignore').read()
-        found = found or want in text
-assert found, f"no entry of T.B binds T.A's unpinned record {want}"
+log, out = sys.argv[1:]
+req, = [r['params'] for r in map(json.loads, open(log))
+        if r.get('method') == 'run' and r['params'].get('target') == 'T.B']
+parts = [i for i in req['inputs'] if os.path.basename(i['rel']).startswith('A.')]
+if not parts: sys.exit(f"UNKNOWN: T.B's request hands no file of T.A: {[i['rel'] for i in req['inputs']]}")
+for i in parts:
+    local = os.path.join(out, os.path.basename(i['rel']))
+    data = open(local, 'rb').read()
+    want = f'{hashlib.sha256(data).hexdigest()}/{len(data)}'
+    got = i.get('digest')
+    if isinstance(got, dict): got = f"{got['hash']}/{got['size']}"
+    assert got == want or (got is None and os.path.realpath(i.get('path', '')) == os.path.realpath(local)), \
+        f"{i['rel']}: T.B binds {got or i.get('path')}, not the unpinned result {want}"
 PY
   # A second build compiles T.A again: not up to date, no replay, no restore
   rm -rf "$FAKE_WORKERS/w2"
