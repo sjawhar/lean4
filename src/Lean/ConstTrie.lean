@@ -299,9 +299,14 @@ public def sealedDataModules : Array Name := #[
   `Lean.Attributes, `Lean.Class, `Lean.Compiler.IR.CompilerM, `Lean.Compiler.InitAttr, `Lean.Compiler.LCNF.Basic,
   `Lean.Compiler.LCNF.ElimDeadBranches, `Lean.Compiler.LCNF.PhaseExt, `Lean.Compiler.LCNF.SpecInfo,
   `Lean.Compiler.LCNF.Specialize, `Lean.Compiler.MetaAttr, `Lean.Compiler.ModPkgExt, `Lean.Elab.Frontend,
+  `Lean.Elab.Tactic.BVDecide, `Lean.Elab.Tactic.Conv.Simp, `Lean.Elab.Tactic.Grind.Main, `Lean.Elab.Tactic.SimpByKey,
+  `Lean.Elab.Tactic.SimpTrace,
+  `Lean.Elab.Tactic.Simpa,
   `Lean.EnvExtension, `Lean.ExtraModUses, `Lean.Meta.Basic, `Lean.Meta.Instances, `Lean.Meta.Match.MatcherInfo,
-  `Lean.Meta.SynthInstance, `Lean.Namespace, `Lean.ReducibilityAttrs, `Lean.ScopedEnvExtension, `Lean.Structure,
-  `Lean.Util.CollectAxioms, `Lean.Util.ModuleUsage.Compiled]
+  `Lean.Meta.SynthInstance, `Lean.Meta.Tactic.Grind.KeyedReads, `Lean.Meta.Tactic.Grind.Main,
+  `Lean.Meta.Tactic.Simp.KeyedReads, `Lean.Meta.Tactic.Simp.Rewrite, `Lean.Meta.Tactic.Simp.Types, `Lean.Namespace,
+  `Lean.ReducibilityAttrs,
+  `Lean.ScopedEnvExtension, `Lean.Structure, `Lean.Util.CollectAxioms, `Lean.Util.ModuleUsage.Compiled]
 
 -- `Thunk` fields have no `sizeOf` theorems
 set_option genSizeOfSpec false in
@@ -918,6 +923,26 @@ public def toList (m : ConstMap) : List (Name × ConstantInfo) :=
 end ConstMap
 
 /--
+The primitives only the toolchain's own code may run, each `(module, name, kind)` (a private name when `module` is
+not anonymous): each reads what its observed twin reads, hides or moves reads (a command's attribution, an extension's
+registrar), or reports import data no record covers (`displayStats` prints the imports' region count and sizes),
+without a record or a strict-mode report. A strict module's own declaration that names one is a strict-mode error of
+`kind` (`Lean.addDecl`), and a compile whose terms or interpreted code name or run one (`evalConst` by name included)
+writes it in its usage record (`sealedReads`, as `toolchainOnly.<name>`), so that Lake keeps neither it nor any
+importer (LINUX-2693).
+-/
+public def toolchainOnlyPrimitives : Array (Name × Name × String) := #[
+  (.anonymous, `IO.monoNanosNowUnobserved, "clock"),
+  (.anonymous, `IO.getNumHeartbeatsUnobserved, "heartbeats"),
+  (.anonymous, `IO.beginBoundaryExemption, "unsafe"),
+  (.anonymous, `IO.withoutBoundaryObservation, "unsafe"),
+  (.anonymous, `Lean.usageSetCommand, "unsafe"),
+  (.anonymous, `Lean.withUsageCommand, "unsafe"),
+  (.anonymous, `Lean.withInitializingModule, "unsafe"),
+  (.anonymous, `Lean.Environment.displayStats, "unsafe"),
+  (`Lean.Util.UsedByChecks, `Lean.usageSetCommandNative, "unsafe")]
+
+/--
 The private definitions through which code gets import data without a record (V2 requires a record for every read code
 makes of an import), each `(module, name)`: the census's set S (`tests/elab/sealedDataCensus.lean`), which equals this
 list. Constructors and theorems are not members: a constructor builds a value and reads none, and a theorem has no code.
@@ -958,6 +983,9 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.ConstTrie, `Lean.SealedData.get),
   (`Lean.ConstTrie, `Lean.SealedData.getUnsafe),
   (`Lean.ConstTrie, `Lean.SealedData.mkUnsafe),
+  (`Lean.Elab.Tactic.Grind.Main, `Lean.Elab.Tactic.mkGrindParamsCore),
+  (`Lean.Elab.Tactic.SimpByKey, `Lean.Elab.Tactic.mkSimpContextByKey),
+  (`Lean.Elab.Tactic.Simpa, `Lean.Elab.Tactic.Simpa.evalSimpaCore),
   (`Lean.EnvExtension, `Lean.mintMark),
   (`Lean.EnvExtension, `Lean.toolchainMark),
   (`Lean.Environment, `Lean.AsyncConst.exts?),
@@ -994,6 +1022,7 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Environment, `Lean.EnvironmentHeader.moduleName2Idx),
   (`Lean.Environment, `Lean.EnvironmentHeader.moduleNamesRaw),
   (`Lean.Environment, `Lean.EnvironmentHeader.modulesRaw),
+  (`Lean.Environment, `Lean.EnvironmentHeader.regions),
   (`Lean.Environment, `Lean.Kernel.Environment.extensions),
   (`Lean.Environment, `Lean.Kernel.Environment.irBaseExts),
   (`Lean.Environment, `Lean.ModuleData.entriesRaw),
@@ -1033,6 +1062,19 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Meta.Sym.Simp.Theorems, `Lean.Meta.Sym.Simp.toolchainMark),
   (`Lean.Meta.Tactic.Grind.Extension, `Lean.Meta.Grind.mintMark),
   (`Lean.Meta.Tactic.Grind.Extension, `Lean.Meta.Grind.toolchainMark),
+  (`Lean.Meta.Tactic.Grind.KeyedReads, `Lean.Meta.Grind.Extension.getStateByKey),
+  (`Lean.Meta.Tactic.Grind.Main, `Lean.Meta.Grind.getLiaExtensionsByKey),
+  (`Lean.Meta.Tactic.Grind.Main, `Lean.Meta.Grind.mkParamsByKey),
+  (`Lean.Meta.Tactic.Simp.KeyedReads, `Lean.Meta.Simp.getSimprocsByKey),
+  (`Lean.Meta.Tactic.Simp.KeyedReads, `Lean.Meta.SimpExtension.getTheoremsByKey),
+  (`Lean.Meta.Tactic.Simp.KeyedReads, `Lean.Meta.getSimpTheoremsByKey),
+  (`Lean.Meta.Tactic.Simp.Types, `Lean.Meta.Simp.Context.mk._flat_ctor),
+  (`Lean.Meta.Tactic.Simp.Types, `Lean.Meta.Simp.Context.mk.noConfusion),
+  (`Lean.Meta.Tactic.Simp.Types, `Lean.Meta.Simp.Context.modifyFirst),
+  (`Lean.Meta.Tactic.Simp.Types, `Lean.Meta.Simp.Context.simpTheoremsRaw),
+  (`Lean.Meta.Tactic.Simp.Types, `Lean.Meta.Simp.Context.simpTheoremsRaw._default),
+  (`Lean.Meta.Tactic.Simp.Types, `Lean.Meta.Simp.Context.simpTheoremsUnsealed),
+  (`Lean.Meta.Tactic.Simp.Types, `Lean.Meta.Simp.getSimpTheoremsRaw),
   (`Lean.Meta.Tactic.Simp.SimpTheorems, `Lean.Meta.mintMark),
   (`Lean.Meta.Tactic.Simp.SimpTheorems, `Lean.Meta.toolchainMark),
   -- `namespacesExt`'s import callback, the initializer `builtin_initialize` makes (its name is hygienic, so it is built
@@ -1091,6 +1133,8 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.Closure.initRowsIn),
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.Closure.initsItem?),
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.Closure.irArrayQuestions),
+  (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.Closure.keyedEntriesAnswer),
+  (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.Closure.keyedEntryItemIn),
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.Closure.modEntriesIn),
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.Closure.name),
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.Closure.ownIn?),
@@ -1175,6 +1219,12 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_ConstTrie_0__Lean_SealedData_get___boxed",
   "l___private_Lean_ConstTrie_0__Lean_SealedData_mkUnsafe",
   "l___private_Lean_ConstTrie_0__Lean_SealedData_mkUnsafe___boxed",
+  "l___private_Lean_Elab_Tactic_Grind_Main_0__Lean_Elab_Tactic_mkGrindParamsCore",
+  "l___private_Lean_Elab_Tactic_Grind_Main_0__Lean_Elab_Tactic_mkGrindParamsCore___boxed",
+  "l___private_Lean_Elab_Tactic_SimpByKey_0__Lean_Elab_Tactic_mkSimpContextByKey",
+  "l___private_Lean_Elab_Tactic_SimpByKey_0__Lean_Elab_Tactic_mkSimpContextByKey___boxed",
+  "l___private_Lean_Elab_Tactic_Simpa_0__Lean_Elab_Tactic_Simpa_evalSimpaCore",
+  "l___private_Lean_Elab_Tactic_Simpa_0__Lean_Elab_Tactic_Simpa_evalSimpaCore___boxed",
   "l___private_Lean_EnvExtension_0__Lean_mintMark",
   "l___private_Lean_EnvExtension_0__Lean_mintMark___boxed",
   "l___private_Lean_EnvExtension_0__Lean_toolchainMark",
@@ -1215,6 +1265,8 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Environment_0__Lean_EnvironmentHeader_moduleNamesRaw___boxed",
   "l___private_Lean_Environment_0__Lean_EnvironmentHeader_modulesRaw",
   "l___private_Lean_Environment_0__Lean_EnvironmentHeader_modulesRaw___boxed",
+  "l___private_Lean_Environment_0__Lean_EnvironmentHeader_regions",
+  "l___private_Lean_Environment_0__Lean_EnvironmentHeader_regions___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_ConstPromiseVal_exts",
   "l___private_Lean_Environment_0__Lean_Environment_ConstPromiseVal_exts___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_const2ModIdxCacheRef",
@@ -1321,6 +1373,32 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Meta_Tactic_Grind_Extension_0__Lean_Meta_Grind_mintMark___boxed",
   "l___private_Lean_Meta_Tactic_Grind_Extension_0__Lean_Meta_Grind_toolchainMark",
   "l___private_Lean_Meta_Tactic_Grind_Extension_0__Lean_Meta_Grind_toolchainMark___boxed",
+  "l___private_Lean_Meta_Tactic_Grind_KeyedReads_0__Lean_Meta_Grind_Extension_getStateByKey",
+  "l___private_Lean_Meta_Tactic_Grind_KeyedReads_0__Lean_Meta_Grind_Extension_getStateByKey___boxed",
+  "l___private_Lean_Meta_Tactic_Grind_Main_0__Lean_Meta_Grind_getLiaExtensionsByKey",
+  "l___private_Lean_Meta_Tactic_Grind_Main_0__Lean_Meta_Grind_getLiaExtensionsByKey___boxed",
+  "l___private_Lean_Meta_Tactic_Grind_Main_0__Lean_Meta_Grind_mkParamsByKey",
+  "l___private_Lean_Meta_Tactic_Grind_Main_0__Lean_Meta_Grind_mkParamsByKey___boxed",
+  "l___private_Lean_Meta_Tactic_Simp_KeyedReads_0__Lean_Meta_SimpExtension_getTheoremsByKey",
+  "l___private_Lean_Meta_Tactic_Simp_KeyedReads_0__Lean_Meta_SimpExtension_getTheoremsByKey___boxed",
+  "l___private_Lean_Meta_Tactic_Simp_KeyedReads_0__Lean_Meta_Simp_getSimprocsByKey",
+  "l___private_Lean_Meta_Tactic_Simp_KeyedReads_0__Lean_Meta_Simp_getSimprocsByKey___boxed",
+  "l___private_Lean_Meta_Tactic_Simp_KeyedReads_0__Lean_Meta_getSimpTheoremsByKey",
+  "l___private_Lean_Meta_Tactic_Simp_KeyedReads_0__Lean_Meta_getSimpTheoremsByKey___boxed",
+  "l___private_Lean_Meta_Tactic_Simp_Types_0__Lean_Meta_Simp_Context_mk___flat__ctor",
+  "l___private_Lean_Meta_Tactic_Simp_Types_0__Lean_Meta_Simp_Context_mk___flat__ctor___boxed",
+  "l___private_Lean_Meta_Tactic_Simp_Types_0__Lean_Meta_Simp_Context_mk_noConfusion",
+  "l___private_Lean_Meta_Tactic_Simp_Types_0__Lean_Meta_Simp_Context_mk_noConfusion___boxed",
+  "l___private_Lean_Meta_Tactic_Simp_Types_0__Lean_Meta_Simp_Context_modifyFirst",
+  "l___private_Lean_Meta_Tactic_Simp_Types_0__Lean_Meta_Simp_Context_modifyFirst___boxed",
+  "l___private_Lean_Meta_Tactic_Simp_Types_0__Lean_Meta_Simp_Context_simpTheoremsRaw",
+  "l___private_Lean_Meta_Tactic_Simp_Types_0__Lean_Meta_Simp_Context_simpTheoremsRaw___boxed",
+  "l___private_Lean_Meta_Tactic_Simp_Types_0__Lean_Meta_Simp_Context_simpTheoremsRaw___default",
+  "l___private_Lean_Meta_Tactic_Simp_Types_0__Lean_Meta_Simp_Context_simpTheoremsRaw___default___boxed",
+  "l___private_Lean_Meta_Tactic_Simp_Types_0__Lean_Meta_Simp_Context_simpTheoremsUnsealed",
+  "l___private_Lean_Meta_Tactic_Simp_Types_0__Lean_Meta_Simp_Context_simpTheoremsUnsealed___boxed",
+  "l___private_Lean_Meta_Tactic_Simp_Types_0__Lean_Meta_Simp_getSimpTheoremsRaw",
+  "l___private_Lean_Meta_Tactic_Simp_Types_0__Lean_Meta_Simp_getSimpTheoremsRaw___boxed",
   "l___private_Lean_Meta_Tactic_Simp_SimpTheorems_0__Lean_Meta_mintMark",
   "l___private_Lean_Meta_Tactic_Simp_SimpTheorems_0__Lean_Meta_mintMark___boxed",
   "l___private_Lean_Meta_Tactic_Simp_SimpTheorems_0__Lean_Meta_toolchainMark",
@@ -1430,6 +1508,10 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_Closure_initsItem_x3f___boxed",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_Closure_irArrayQuestions",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_Closure_irArrayQuestions___boxed",
+  "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_Closure_keyedEntriesAnswer",
+  "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_Closure_keyedEntriesAnswer___boxed",
+  "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_Closure_keyedEntryItemIn",
+  "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_Closure_keyedEntryItemIn___boxed",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_Closure_modEntriesIn",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_Closure_modEntriesIn___boxed",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_Closure_name",
