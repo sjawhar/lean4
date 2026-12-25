@@ -747,28 +747,54 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   -- per command, the questions it asked and their local parts
   let ownEntries ← IO.mkRef {}
   let mut commands := #[]
+  let mut byKind : Std.HashMap String (Nat × Nat) := {}
   for cmd in cmds do
     let qs := sortDedup ((byAttribution[cmd.idx.toUInt64 + 2]?).getD #[]) (· < ·)
     let mut locals : Array (Nat × Digest) := #[]
     if let some cmdEnv := inputs.cmdEnvs[cmd.idx]? then
       for i in qs do
-        if let some d ← localPart env cmdEnv questions[i]! ownEntries exts then
+        let q := questions[i]!
+        let k0 ← IO.monoNanosNow
+        let r ← localPart env cmdEnv q ownEntries exts
+        let k1 ← IO.monoNanosNow
+        let key := match q.kind with
+          | .entry | .scope | .modEntries => s!"{repr q.kind} {q.names[0]?.getD .anonymous}"
+          | _ => s!"{repr q.kind}"
+        byKind := byKind.alter key fun v? => let (t, c) := v?.getD (0, 0); some (t + (k1 - k0), c + 1)
+        if let some d := r then
           if d != .absent then locals := locals.push (i, d)
     commands := commands.push { cmd with questions := qs, localAnswers := locals }
-  discard <| lap s!"local parts ({cmds.size} commands)" tq
+  tq ← lap s!"local parts ({cmds.size} commands)" tq
+  if qp then
+    for (k, (t, c)) in (byKind.toArray.qsort fun a b => a.2.1 > b.2.1).toList.take 12 do
+      IO.eprintln s!"QREC     local part {k}: {t / 1000000} ms over {c} questions"
   let commandCount := cmds.size.toUInt64
   let unattributed := questions.filterMap fun q =>
     let as := byQuestion[q]!
     if as.any fun a => a == 0 || (a ≥ 2 && a - 2 ≥ commandCount) then some ids[q]! else none
+  tq ← lap s!"unattributed ({unattributed.size})" tq
+  let flags := traceFlags snap inputs io
+  discard <| lap s!"traceFlags ({io.size} io lines, {flags.size} flags)" tq
   return {
     module := env.mainModule, identity := inputs.identity, githash := inputs.githash
-    runtimeDigest := inputs.runtimeDigest?, flags := traceFlags snap inputs io
+    runtimeDigest := inputs.runtimeDigest?, flags
     sealedReaders := inputs.sealedReaders, questions := table, commands, unattributed }
 
 /-- Writes `traceOf env snap cmds inputs` to `path` (`Trace.encode`). Its only output is the file. -/
 @[noinline] def writeTrace (env : Environment) (snap : ReadSnapshot) (cmds : Array CommandInfo) (inputs : TraceInputs)
     (path : System.FilePath) : IO Unit := do
-  writeFileReplacing path (← traceOf env snap cmds inputs).encode
+  let qp := (← IO.getEnv "LEAN_QREC_PROFILE").isSome
+  let t0 ← IO.monoNanosNow
+  let t ← traceOf env snap cmds inputs
+  let t1 ← IO.monoNanosNow
+  let bytes := t.encode
+  let n := bytes.size
+  let t2 ← IO.monoNanosNow
+  writeFileReplacing path bytes
+  let t3 ← IO.monoNanosNow
+  if qp then
+    IO.eprintln s!"QREC   writeTrace: traceOf {(t1 - t0) / 1000000} ms, encode {(t2 - t1) / 1000000} ms ({n} bytes, \
+      {t.questions.size} questions), write {(t3 - t2) / 1000000} ms"
 
 /-- The `reconstructed` contribution record of toolchain module `module` from its source header (`source`, as Lean's
 parser gives it) and its parts `base.<ext>` (`toolchainPartExts`, those that exist, as an import reads them), with its
