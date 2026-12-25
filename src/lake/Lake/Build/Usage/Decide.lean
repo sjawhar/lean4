@@ -84,9 +84,46 @@ public def DecideFiles.disk : DecideFiles where
   realPath path := IO.FS.realPath path
   check roots c := c.check roots
 
-/-- The first reason a candidate cannot be kept: a trace flag, then a changed answer, then a changed file. -/
-def candidateFailure (t : Trace) (answer : Question → Answer) (io : IoResult) : Option Reason :=
-  if let some (flag, detail) := t.flags[0]? then
+/-- The toolchain-only primitives a record can name (`toolchainOnly.<name>` in its sealed readers) that read what their
+ordinary twins read: `IO.monoNanosNow` and `IO.getNumHeartbeats` are these same reads with a boundary report that only
+strict mode observes (`src/runtime/io.cpp`, `lean_io_observe_boundary`). Outside strict mode neither twin records
+anything, so a module that names one of these reads nothing that a module naming the ordinary twin, which is kept, does
+not (effects that depend on the clock, as `withTraceNode`'s timing threshold, are inside that same model). The other
+toolchain-only primitives hide or move reads, and always refuse. -/
+def clockReaders : Array Name :=
+  #[`toolchainOnly ++ `IO.monoNanosNowUnobserved, `toolchainOnly ++ `IO.getNumHeartbeatsUnobserved]
+
+/-- Whether a read past the seal is excused for the consuming compile: it is not strict (`consumerStrict` false, of the
+compile being decided, never of the module that read: a strict importer that runs a non-strict module's code gets no
+boundary report from it) and the readers are a non-empty list of `clockReaders` alone. An empty list never is. One
+predicate for the closure's records (`checkClosure`), a candidate's `sealed` flag (`candidateFailure`) and whether its
+file checks are observed (`decide`). -/
+public def clockOnly (consumerStrict : Bool) (readers : Array Name) : Bool :=
+  !consumerStrict && !readers.isEmpty && readers.all clockReaders.contains
+
+/-- A trace's flags, without its `sealed` flag when `clockOnly` excuses its sealed readers. -/
+def refusingFlags (consumerStrict : Bool) (t : Trace) : Array (ModuleUsage.TraceFlag × String) :=
+  if clockOnly consumerStrict t.sealedReaders then t.flags.filter (·.1 != .sealed) else t.flags
+
+/-- Whether the compile `spec` describes may be strict (`usage.strict`), closed: its flags name the option, its setup's
+options set it to anything but `false`, or its source's text names it (a `set_option usage.strict … in` that only a
+parse would see) or cannot be read. -/
+public def mayBeStrict (spec : CompileSpec) : IO Bool := do
+  let names (s : String) := (s.splitOn "usage.strict").length > 1
+  if spec.leanFlags.any names then return true
+  for n in [`usage.strict, `weak.usage.strict] do
+    match spec.setup.options.values.find? n with
+    | none | some (.ofBool false) => pure ()
+    | some _ => return true
+  match ← (IO.FS.readFile spec.sourcePath).toBaseIO with
+  | .ok src => return names src
+  | .error _ => return true
+
+/-- The first reason a candidate cannot be kept: a trace flag (`refusingFlags`), then a changed answer, then a changed
+file. -/
+def candidateFailure (t : Trace) (answer : Question → Answer) (io : IoResult) (consumerStrict : Bool) :
+    Option Reason :=
+  if let some (flag, detail) := (refusingFlags consumerStrict t)[0]? then
     some {rule := .uncacheable flag, detail}
   else if let some (q, old, new) := firstChanged t answer then
     some {rule := .question, question? := some q, old? := some old, new? := some new, provider? := new.provider?}
@@ -94,13 +131,14 @@ def candidateFailure (t : Trace) (answer : Question → Answer) (io : IoResult) 
     | .holds => none
     | .changed path what => some {rule := .io, path? := some path, detail := what}
 
-/-- C5 step 6: the newest candidate (first in `cands`) with no flag whose questions all hold and whose file checks
-hold gives `keep`; else the newest candidate's first failure, or `no-entry`. -/
-public def decidePure (cands : Array (EntryName × Entry × Trace)) (answer : Question → Answer) (io : IoCheck) :
-    Verdict := Id.run do
+/-- C5 step 6: the newest candidate (first in `cands`) with no refusing flag whose questions all hold and whose file
+checks hold gives `keep`; else the newest candidate's first failure, or `no-entry`. `consumerStrict` is whether the
+compile may be strict (`mayBeStrict`; closed when unknown). -/
+public def decidePure (cands : Array (EntryName × Entry × Trace)) (answer : Question → Answer) (io : IoCheck)
+    (consumerStrict : Bool := true) : Verdict := Id.run do
   let mut first? : Option Reason := none
   for (name, _, t) in cands do
-    match candidateFailure t answer (io name) with
+    match candidateFailure t answer (io name) consumerStrict with
     | none => return .keep name
     | some r => if first?.isNone then first? := some r
   return .compile (first?.getD {rule := .noEntry, detail := "no entry has this identity"})
@@ -210,7 +248,12 @@ def toolchainFile? (spec : CompileSpec) (p : FilePath) : Option FilePath :=
 
 /--
 C5 steps 3 and 4 over a closure: each module's record binds the parts the compile loads and is the record its
-producer wrote, and no module read past the seal, recorded incompletely, or opens a sealed internal with `import all`.
+producer wrote, and no module read past the seal or recorded incompletely. An `import all` of a module with sealed
+internals refuses nothing by itself: what an importer reaches through it is judged by what its own record names. Every
+unrecorded raw read is a member of the sealed set, and `sealedReadsOf` names each one the importer's nodes refer to
+after compilation (copies inlined into its code included), each one its compile used or ran, each raw-state projection
+and each `@[extern]` that names a sealed symbol. Any other private name is code whose reads are recorded as public
+code's are, so a record with none of them reads nothing past the seal.
 Each record is checked against its digest in COMPILE.json's `contrib_digests` (`CompileSpec.contribDigests`): a
 workspace module's as its producer recorded it, a toolchain module's as the toolchain's manifest lists it. Its parts
 are checked as its `importArts` entry's origin says (`ClosureModule.origin`), never by whether it has an entry: a
@@ -232,7 +275,7 @@ its name, when an `lstat` shows that the name is not itself a symbolic link: `re
 every component of every file's path again. A name that is a link, or whose `lstat` fails, is resolved whole.
 -/
 public def checkClosure (spec : CompileSpec) (store : Store) (adm : Admission) (c : Closure)
-    (files : DecideFiles := .disk) : DecideM Unit := do
+    (files : DecideFiles := .disk) (consumerStrict : Bool := true) : DecideM Unit := do
   -- the admitted root, with its symbolic links resolved, once for the closure's toolchain modules
   let root? ← if c.modules.any (·.origin == .toolchain) then do
       match ← (files.realPath adm.root).toBaseIO with
@@ -293,18 +336,12 @@ public def checkClosure (spec : CompileSpec) (store : Store) (adm : Admission) (
         unless (exact? (toolchainRel cm.name part)).isSome do
           fail s!"the toolchain's manifest lists no {part} of {cm.name}"
   for cm in c.modules do
-    if cm.loaded.contrib.sealedRead then
-      refuse {rule := .sealedClosure, provider? := cm.name, detail := s!"{cm.name}'s compile read past the seal"}
+    if cm.loaded.contrib.sealedRead && !clockOnly consumerStrict cm.loaded.contrib.sealedReaders then
+      let names := ", ".intercalate (cm.loaded.contrib.sealedReaders.map toString).toList
+      refuse {rule := .sealedClosure, provider? := cm.name,
+              detail := s!"{cm.name}'s compile read past the seal: {if names.isEmpty then "(no name recorded)" else names}"}
     unless cm.loaded.contrib.complete do
       refuse {rule := .incompleteClosure, provider? := cm.name, detail := s!"{cm.name}'s record is incomplete"}
-  let importers := #[(spec.module, spec.imports)] ++
-    (c.modules.filter (·.origin == .workspace)).map fun cm => (cm.name, cm.loaded.contrib.imports)
-  for (importer, imports) in importers do
-    for i in imports do
-      if i.importAll then
-        if let some target := c.find? i.module then
-          if target.loaded.contrib.sealedInternals then
-            refuse {rule := .sealBreach, provider? := importer, detail := s!"{importer} opens {i.module} with `import all`"}
 
 /-- Where `decide` reads each closure module's record: the `.qcontrib` its `importArts` entry names (`contrib?`), a
 `toolchain` entry's under the toolchain's `lib/lean`. A module with no entry, or a workspace module whose entry names no
@@ -421,8 +458,8 @@ The decision for one candidate compile (C5), in this order, each failure a `comp
    (`SelfCheck.run`), and a fault there is a `selfCheck` record with its closure rule. With entries:
 3. every closure module's record binds the parts the compile loads, and is the one its producer recorded, against the
    admission's manifest (`checkClosure`): `binding`.
-4. no closure module read past the seal or recorded incompletely, and none opens a sealed internal with `import all`:
-   `sealed-closure`, `incomplete-closure`, `seal-breach`.
+4. no closure module read past the seal or recorded incompletely (`sealed-closure`, `incomplete-closure`); an
+   `import all` alone refuses nothing (`checkClosure`).
 5. the identity's entries (`entries?`, else the store's index): each must read, its trace decode, name this identity,
    carry this runtime and have `searchFree` (`searchFreeRefusal?`), and its file checks read: else `binding`,
    `store-unreadable` or `version`.
@@ -471,7 +508,9 @@ public def decide (admission : Except (FilePath × String) Admission) (spec : Co
     | .ok c => pure c
     | .error e =>
       return ← finish (.compile ((← failure.get).getD {rule := .binding, detail := toString e}))
-  if let .error r ← (checkClosure spec store adm closure files).run then
+  -- whether this compile may be strict, which decides whether a read of the two clock primitives is excused
+  let consumerStrict ← mayBeStrict spec
+  if let .error r ← (checkClosure spec store adm closure files consumerStrict).run then
     return ← finish (.compile r)
   if spec.runtimeDigest.isNone then
     return ← finish (.compile {rule := .uncacheable .runtime, detail := "a mapping of the runtime was not matched"})
@@ -499,13 +538,13 @@ public def decide (admission : Except (FilePath × String) Admission) (spec : Co
   let mut ios : Std.HashMap String IoResult := {}
   for (cand?, _) in cands do
     let some cand := cand? | continue
-    if cand.trace.flags.isEmpty && (firstChanged cand.trace answer).isNone then
+    if (refusingFlags consumerStrict cand.trace).isEmpty && (firstChanged cand.trace answer).isNone then
       ios := ios.insert cand.name.hex (← observe files roots cand)
   let io : IoCheck := fun n => ios.getD n.hex (.changed n.hex "not observed")
   let valid := cands.filterMap (·.1) |>.map fun c => (c.name, c.entry, c.trace)
   -- a candidate that could not be read is reported when it is newer than every candidate that was
   let (verdict, reported?) : Verdict × Option (EntryName × Entry × Trace) :=
-    match decidePure valid answer io, cands[0]? with
+    match decidePure valid answer io consumerStrict, cands[0]? with
     | .compile _, some (none, some r) => (.compile r, none)
     | .keep name, _ => (.keep name, valid.find? (·.1 == name))
     | v, _ => (v, valid[0]?)

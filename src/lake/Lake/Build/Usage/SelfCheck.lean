@@ -72,7 +72,7 @@ public def SelfCheck.run (admission : Except (FilePath × String) Admission) (sp
       spec.isModule).toBaseIO with
     | .ok c => pure c
     | .error e => return .error ((← failure.get).getD {rule := .binding, detail := toString e})
-  if let .error r ← (checkClosure spec store adm closure files).run then return .error r
+  if let .error r ← (checkClosure spec store adm closure files (← mayBeStrict spec)).run then return .error r
   let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo adm.exact?
   return .ok (← SelfCheck.compare trace answerer)
 
