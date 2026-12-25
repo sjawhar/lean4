@@ -36,7 +36,8 @@ def rnd (n : Nat) : Rand Nat := do
   return ((s >>> 33).toNat % n)
 
 /-- A random term of type `Nat` below depth `d`: `F`, `G`, `H`, the projection `PP.1` (key `proj`), `K` of an arrow
-(key `→`) or of `Prop` (key `other`), `A`, `B`, the literals 0 to 2, and the metavariables `mvars` (key `*`). -/
+(key `→`) or of `Prop` (key `other`), `A`, `B`, the literals 0 to 2, and the metavariables `mvars` (key `*` in an entry
+and in a unification query, `other` in a strict query). -/
 partial def genExpr (depth : Nat) (mvars : Array Expr) : Rand Expr := do
   let leaf : Rand Expr := do
     match ← rnd (8 + mvars.size) with
@@ -127,13 +128,12 @@ structure Case where
 
 def genCase (seed : UInt64) (i : Nat) (isMatch : Bool) : MetaM Case := do
   let mvars ← mkMVars 3
-  let qmvars := if isMatch then #[] else mvars
   let ((ents, q, op, extra), _) ← (show Rand _ from do
     let n := 4 + (← rnd 14)
     let mut ents : Array (Expr × Nat) := #[]
     for j in [0:n] do ents := ents.push (← genExpr ((← rnd 4) + 1) mvars, j)
     let deep := (← rnd 50) == 0
-    let q ← if deep then pure deepTerm else genExpr ((← rnd 4) + 1) qmvars
+    let q ← if deep then pure deepTerm else genExpr ((← rnd 4) + 1) mvars
     -- entries derived from the query, so that it retrieves some
     for j in [0:(← rnd 3)] do ents := ents.push (← generalize q mvars 3, n + j)
     if deep then ents := ents.push (q, n + 3)
@@ -175,7 +175,7 @@ def classify (r0 r1 : Array V) : Array String := Id.run do
 /-- What a run's cases cover, each class a count of cases (`key.*`: of recorded query positions). `test.sh` requires
 each class the index can reach. -/
 def coverageClasses : Array String := #["returns", "drops", "reorders", "nothing-then-returns", "star-entry-returned",
-  "key.star", "key.other", "key.lit", "key.proj", "key.arrow", "stopped-queries", "truncated-queries"]
+  "query-mvars", "key.star", "key.other", "key.lit", "key.proj", "key.arrow", "stopped-queries", "truncated-queries"]
 
 def main : MetaM Unit := do
   let env (n d : String) : IO String := return (← IO.getEnv n).getD d
@@ -213,6 +213,7 @@ def main : MetaM Unit := do
     if encodeIndexKeys q != some (ws, ns) then roundtrip := roundtrip + 1
     for k in classify c.r0 c.r1 do cov := cov.modify k (· + 1)
     if c.starHit then cov := cov.modify "star-entry-returned" (· + 1)
+    if c.q.hasMVar then cov := cov.modify "query-mvars" (· + 1)
     for p in q do
       match p with
       | some (k, _) => cov := cov.modify (keyClass k) (· + 1)

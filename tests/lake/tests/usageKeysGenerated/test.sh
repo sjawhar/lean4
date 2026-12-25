@@ -80,8 +80,9 @@ run_index() {
   fi
 }
 
-all="returns drops reorders nothing-then-returns star-entry-returned key.other key.lit key.proj key.arrow stopped-queries truncated-queries"
-# a strict query keys a metavariable `other` (`getKeyArgs` with `isMatch`), so only unification queries hold a `*`
+all="returns drops reorders nothing-then-returns star-entry-returned query-mvars key.other key.lit key.proj key.arrow stopped-queries truncated-queries"
+# a strict query keys a metavariable `other` (`getKeyArgs` with `isMatch`), so only unification queries hold a `*`;
+# gen_simp's queries with metavariables (`query-mvars`) check the strict walk at those positions
 case_on gen_simp && run_index gen_simp simp "$all"
 case_on gen_inst && run_index gen_inst inst "$all key.star"
 
