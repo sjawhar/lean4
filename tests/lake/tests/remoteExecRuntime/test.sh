@@ -421,15 +421,16 @@ if want promotion; then (
   tree="$W/pro"
   make_chain "$tree"
   remote_build pro-seed "$tree" T.B
+  dep_seed=$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["depHash"])' "$tree/$OUT/A.trace")
   test_cmd "$PYTHON" - "$tree/$OUT/A.trace" <<'PY'
 import json, sys
 t = json.load(open(sys.argv[1])); t.pop('remote'); json.dump(t, open(sys.argv[1], 'w'))
 PY
-  rm -rf "$LAKE_CACHE_DIR/outputs"
+  rm -rf "$LAKE_CACHE_DIR/builds" "$LAKE_CACHE_DIR/outputs"
   printf '\ndef bEdit : Nat := 0\n' >> "$tree/T/B.lean"
   rm -f "$FAKE_WORKERS/.seq"
   FAKE_WORKER_SEQUENCE=w1,w2,w1,w1 remote_build pro "$tree" -v T.B
-  echo "INFO: pro: T.A lines: $(grep '"T.A"' "$W/pro.jsonl" | cut -c1-300); cache: $(ls "$LAKE_CACHE_DIR" | tr '\n' ' ')"
+  echo "INFO: pro: T.A lines: $(grep '"T.A"' "$W/pro.jsonl" | cut -c1-300)"
   test_exp "$(runs_of pro T.A | tr '\n' ' ')" = "w2 78 w1 0 "
   test_exp "$(probes pro)" = 2
   test_cmd check_actions pro "$R1" "$W/reclient/lake-launch"
@@ -441,6 +442,8 @@ a = [r for r in rows if r.get('target') == 'T.A']
 assert a and all(r.get('result') not in ('executed', 'cached') for r in a), a
 PY
   for m in A B; do test_exp "$(trace_runtime "$tree/$OUT/$m")" = "$R1"; done
+  # The promotion's trace is under the pinned key of T.A, with the service's record
+  test_exp "$("$PYTHON" -c 'import json,sys; t=json.load(open(sys.argv[1])); print(t["depHash"] if t.get("remote") else "no-record")' "$tree/$OUT/A.trace")" = "$dep_seed"
   remote_build pro-again "$tree" T.B
   test_cmd_eq '' module_runs pro-again
 ); fi
