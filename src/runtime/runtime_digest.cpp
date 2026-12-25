@@ -277,7 +277,8 @@ std::vector<opened> open_matched(std::vector<mapping> const & ms, long long cuto
             close(fd);
             continue;
         }
-        if (cutoff != 0 && ctime_ns(out[i].st) >= cutoff) {
+        // mutant (never merged): the status-change time is not checked
+        if (cutoff != 0 && ctime_ns(out[i].st) >= cutoff && false) {
             close(fd);
             out[i].changed = true;
             continue;
