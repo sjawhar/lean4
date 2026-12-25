@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The question-trace demo. `./demo.sh N` runs step N, from 1 to 8 in order, in `work/demo` beside this script (step 1
-# starts it afresh), and prints what each build decided (`Kept M (K questions hold)` or `Compiling M: <reason>`), the
-# messages of `Demo.C` (`c` and `d`) and, where the step is about C, `lake explain Demo.C`. The local store is
-# `work/demo/.lake/cache/usage/v1`. The sources of each state are in `states.sh`.
+# starts it afresh), and prints what each build decided (`Kept M (K questions hold)` or `Compiling M: <reason>`) and
+# the messages of `Demo.C` (`c` and `d`); where the step is about C, `lake explain Demo.C` runs first, before the build,
+# and prints the decision the build then makes. The local store is `work/demo/.lake/cache/usage/v1`. The sources of
+# each state are in `states.sh`.
 #   1  build
 #   2  add module N (an unrelated definition) and `import N` in A: A compiles, B and C are kept
 #   3  add `Demo.helper` to N: C compiles, `resolve Demo.helper: absent → Demo.N (def)`
@@ -34,6 +35,8 @@ build() {
   fi
   return $rc
 }
+# `lake explain Demo.C`: builds C's imports as `lake build` does and prints C's decision, writing nothing of C; run
+# before the build, it prints the decision the build is about to make (after it, the one the next build would make)
 explain() { echo "lake explain Demo.C:"; (cd "$demo" && "$LAKE" explain Demo.C); }
 
 # Puts step 2's contribution record of N beside step 3's outputs where no repair reaches it. N's trace and the record's
@@ -74,16 +77,16 @@ case $step in
     build
     cp "$demo/.lake/build/lib/lean/Demo/N.qcontrib" "$work/N.qcontrib.step2"
     cp "$demo/.lake/build/lib/lean/Demo/N.qcontrib.hash" "$work/N.qcontrib.hash.step2" ;;
-  3) (cd "$demo" && demo_n_helper); build; explain ;;
-  4) (cd "$demo" && demo_n_simp); build; explain ;;
-  5) (cd "$demo" && demo_n_unrelated); build; explain ;;
+  3) (cd "$demo" && demo_n_helper); explain; build ;;
+  4) (cd "$demo" && demo_n_simp); explain; build ;;
+  5) (cd "$demo" && demo_n_unrelated); explain; build ;;
   6) (cd "$demo" && "$LAKE" usage audit sample --n 3) ;;
   7)
     (cd "$demo" && demo_n_helper && "$LAKE" build Demo.N > "$work/step7.N.log" 2>&1)
     plant_n_record
     echo "planted: step 2's Demo/N.qcontrib beside step 3's Demo/N.olean, which N's trace names as its record"
-    build
-    explain ;;
+    explain
+    build ;;
   8)
     rm -rf "$demo/.lake/build"
     build

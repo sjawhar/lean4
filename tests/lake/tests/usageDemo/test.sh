@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The eight steps of the question-trace demo (`tests/lake/examples/usageDemo/demo.sh`), run as the owner runs them and
 # checked: each step's verdicts are judged from its decision records (`LAKE_USAGE_DECISIONS`, read with
-# `usage_decision`), `lake explain Demo.C` must give the reason the build printed, and step 7 is the planted case.
+# `usage_decision`), `lake explain Demo.C` (run before the build) must give the reason the build then prints, and step
+# 7 is the planted case.
 source ../common.sh
 here=$(pwd)
 rm -rf work
@@ -43,13 +44,17 @@ expect_re() {
 }
 compiles() { local s=$1 r=$2 m; shift 2; for m in "$@"; do expect "$s" "$m" verdict compile; expect "$s" "$m" rule "$r"; done; }
 kept() { local s=$1 m; shift; for m in "$@"; do expect "$s" "$m" verdict keep; done; }
-# The line the step's build printed for Demo.C and the line `lake explain Demo.C` printed must be one.
+# `lake explain Demo.C` runs before the step's build: the decision line it printed and the line the build then printed
+# for Demo.C must be one. After the `lake explain Demo.C:` header, explain prints its imports' build progress and then
+# its one decision line, and the build prints its own: exactly two lines for Demo.C, explain's first, so explain's
+# line can never stand for the build's.
 same_reason() {
-  local b e
-  b=$(grep -E '^(Kept|Compiling) Demo\.C( |:)' "work/step$1.out" | tail -n 1) || :
-  e=$(sed -n '/^lake explain Demo.C:$/{n;p;}' "work/step$1.out")
-  if [ -n "$b" ] && [ "$b" = "$e" ]; then echo "EXPECT ok: step $1: build and explain say '$b'"
-  else fail "step $1: the build says '$b', lake explain says '$e'"; fi
+  local -a lines
+  mapfile -t lines < <(sed '1,/^lake explain Demo.C:$/d' "work/step$1.out" | grep -E '^(Kept|Compiling) Demo\.C( |:)')
+  if [ ${#lines[@]} != 2 ]; then
+    fail "step $1: ${#lines[@]} lines for Demo.C after 'lake explain Demo.C:', not explain's and the build's: ${lines[*]}"
+  elif [ "${lines[0]}" = "${lines[1]}" ]; then echo "EXPECT ok: step $1: explain, then the build, say '${lines[1]}'"
+  else fail "step $1: lake explain says '${lines[0]}', the build then says '${lines[1]}'"; fi
 }
 # C's messages (`c` and `d`) in step N's output.
 c_msgs() { grep -E '^info: [^ ]*C\.lean:[0-9]+:[0-9]+: ' "work/step$1.out" | sed -E 's/^info: [^ ]+: //' | tr '\n' ' '; }
@@ -111,6 +116,21 @@ elif grep -qE '(Built|Compiling) Demo\.|does not hold the bytes its trace record
 elif ! grep -qE 'Replayed Demo\.N( |$)' "$noop.out"; then
   fail "step 5: UNKNOWN: the no-op build after the keeps did not replay Demo.N:"; cat "$noop.out"
 else echo "EXPECT ok: step 5: a no-op build after the keeps replays them and compiles nothing"; fi
+# `lake explain` writes nothing of the module and, with nothing changed, nothing at all: after the no-op build, every
+# file under the build directory and the store `cache/usage` (path, inode, ns modification time, size) is the same
+# before and after (`cache/builds/`, Lake's record of the builds running on this machine, is no output and no store)
+tree_stat() {
+  (cd "$demo/work/demo/.lake" && find build cache/usage -type f -printf '%p %i %T@ %s\n' | LC_ALL=C sort)
+}
+before_x=$(tree_stat)
+out_x=$(cd "$demo/work/demo" && LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false "$LAKE" explain Demo.C 2>&1) || \
+  fail "step 5: lake explain after the no-op build exits non-zero: $out_x"
+after_x=$(tree_stat)
+if [ -z "$before_x" ]; then fail "step 5: UNKNOWN: no file under .lake/build or .lake/cache/usage"
+elif [ "$before_x" != "$after_x" ]; then
+  fail "step 5: lake explain changed files of the build directory or the store:"
+  diff <(printf '%s\n' "$before_x") <(printf '%s\n' "$after_x") | head -n 20
+else echo "EXPECT ok: step 5: lake explain ($out_x) left the build directory and the store untouched"; fi
 
 # Every output part under the build directory, by inode, modification time (ns) and size: an audit must leave the
 # outputs it audits untouched (it compiles into a scratch directory)
