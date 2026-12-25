@@ -616,6 +616,11 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     if r.kind == 24 && stands r.cmd r.a then continue
     if r.kind == 7 && classReaders.any (stands r.cmd ·) then continue
     asked := questionsOf env exts indexed r asked
+  -- an overflowed recorder may have lost the name reads of a command that read no set by key (`IndexWriter.part` asks
+  -- each name of every extension), so each indexed extension is then read whole, by the module as a whole
+  unless snap.treeComplete do
+    for (n, _) in iw.targets.toArray do
+      asked := questionsOf env exts indexed { cmd := 0, kind := 6, a := n, b := .anonymous } asked
   -- a running simp set's accessor's whole read names its extension by tag, a hash of the name: each extension with
   -- that tag is asked, so that all must hold
   let byTag : Std.HashMap UInt64 (Array Name) := indexed.fold (init := {}) fun m n _ =>
