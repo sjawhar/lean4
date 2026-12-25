@@ -1212,14 +1212,16 @@ def sealedDropTest : IO NameSet := do
   return if groups.contains "takeApart" then s.insert `takeApart else s
 
 /-- The members of `Lean.sealedDataReaders` that the compile named, taken from the raw sets before any name is left out
-for want of a digest: `used` (the constants of its terms, and the declarations its IR interpreter ran, `usedNames`) and
+for want of a digest: `used` (the constants of its terms, `usedNames`, and the declarations its IR interpreter resolved,
+`interpreterResolved`) and
 its nodes' references (their values, types and `implemented_by` targets); as `takeApart.<c>`, each constant of those
 sets that takes apart a structure holding raw extension states (`takesApartConst`), and as `takeApart.proj.<structure>`,
 each such structure whose raw-state field the code of one of its own declarations projects (`projectsRawState`); and, as
 `extern.<symbol>`, each symbol of `Lean.sealedDataSymbols` that one of its own `@[extern]` declarations binds, or that
 an inline extern pattern of one contains. Sorted. A reader the compile only found by name (its by-name reads, `found`)
 is no sealed read: finding it reads its declaration, not import data, and every path that runs a declaration found by
-name puts it in `used` (the interpreter records each declaration it resolves, `evalConst`'s included, `recordUsedName`;
+name puts it in `used` (the interpreter records each declaration it resolves, `evalConst`'s included,
+`recordInterpResolved`;
 LINUX-2693 ruling c554ea81). A compile that names none of them reads no import data past the seal except through code
 outside its terms (FFI, `unsafeCast`). The writer writes it with `sealedReadsComplete`, false when the raw sets may miss
 reads (an `--incr-load` run, or recording off). `drop` is `sealedDropTest`'s. -/

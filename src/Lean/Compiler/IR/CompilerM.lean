@@ -146,11 +146,13 @@ private def exportIREntries (env : Environment) : Array (Name × Array EnvExtens
 def findEnvDecl (env : Environment) (declName : Name) : Option Decl :=
   Compiler.LCNF.findExtEntryByName? env declMapExt declName findAtSorted? (·.2.find?)
 
+/-- The IR declaration the interpreter runs for `declName`. A read through this records nothing: the interpreter
+records `code` where it enters a declaration's code (`src/library/ir_interpreter.cpp`, `note_code`), and fetching one
+to make a closure runs none of it. A sealed reader (`sealedDataReaders`). -/
 @[export lean_ir_find_env_decl]
 private def findInterpDecl (env : Environment) (declName : Name) : Option Decl :=
   -- This function is never used in `leanir`, so no need for `findExtEntryByName?`
-  -- usage selector: provider
-  match noteFoundProvider declName (env.getModuleIdxFor? declName) with
+  match env.getModuleIdxFor? declName with
   | some modIdx =>
     -- `meta import/import all` and additional server-mode IR
     findAtSorted? (declMapExt.getModuleIREntriesRaw env modIdx) declName <|>
@@ -168,8 +170,7 @@ private def findInterpDeclBoxed (env : Environment) (declName : Name) : Option D
   -- latter's module index would be `none` and we may do an expensive blocking wait on the
   -- environment extension state even if in this situation we definitely know that `declName'` is
   -- not a local declaration.
-  -- usage selector: provider
-  match noteFoundProvider boxed (env.getModuleIdxFor? declName) with
+  match env.getModuleIdxFor? declName with
   | some modIdx =>
     findAtSorted? (declMapExt.getModuleIREntriesRaw env modIdx) boxed <|>
     findAtSorted? (declMapExt.getModuleEntriesRaw env modIdx) boxed
@@ -224,9 +225,18 @@ def getDecl' (n : Name) (decls : Array Decl) : CompilerM Decl := do
   let (some decl) ← findDecl' n decls | throwError s!"unknown declaration `{n}`"
   return decl
 
-@[export lean_decl_get_sorry_dep]
 def getSorryDep (env : Environment) (declName : Name) : Option Name :=
   match findEnvDecl env declName with
+  | some (.fdecl (info := { sorryDep? := dep?, .. }) ..) => dep?
+  | _ => none
+
+/-- `getSorryDep` for the interpreter's `evalConst` (`run_boxed`, src/library/ir_interpreter.cpp), which then runs
+`declName`: the check reads the IR declaration that run enters, so it records the run's question, `code declName`,
+rather than the whole constant. -/
+@[export lean_decl_get_sorry_dep_run]
+private def getSorryDepRun (env : Environment) (declName : Name) : Option Name :=
+  -- usage selector: ir
+  noteCodeRun declName <| match findInterpDecl env declName with
   | some (.fdecl (info := { sorryDep? := dep?, .. }) ..) => dep?
   | _ => none
 

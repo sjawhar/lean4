@@ -607,7 +607,8 @@ def runFrontend
         | none => pure {}
       let recordNames := ((ModuleUsage.tableExt.getStateRaw env).map (·.1.digests.map (·.1))).getD #[]
       let outputNames := nodes.foldl (fun acc n => acc ++ n.refs) recordNames
-      let usedAll := cmdUsed.foldl (fun acc u => u.foldl (·.insert ·) acc) snapshot.interpreted
+      let usedAll := cmdUsed.foldl (fun acc u => u.foldl (·.insert ·) acc) snapshot.used
+      let usedAll := snapshot.interpResolved.foldl (·.insert ·) usedAll
       let usedAll := recordNames.foldl (·.insert ·) usedAll
       let sealedReaders := (ModuleUsage.sealedReadsOf env nodes usedAll (drop := ← ModuleUsage.sealedDropTest) ++
         (← usageRefusedNames).map (`refusedDescriptor ++ ·)).qsort Name.quickLt |>.eraseReps

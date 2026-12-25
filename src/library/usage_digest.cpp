@@ -1413,7 +1413,9 @@ enum attributed_kind : uint8_t {
     read_found = 1, read_resolved, read_decl, read_module, read_scope, read_state, read_instance, read_header,
     read_body, read_found_all, read_all_resolved, read_module_member, read_module_list, read_module_idx,
     read_module_order, read_toolchain_info, read_modules_under_ir, read_found_public, read_found_private,
-    read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules
+    read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules,
+    // the IR interpreter entered a declaration's code (`lean_usage_record_code`)
+    read_code = 42
 };
 
 void note_attributed(uint8_t kind, object * a, object * b) {
@@ -1897,6 +1899,37 @@ extern "C" LEAN_EXPORT void lean_usage_note_body_read(b_obj_arg n) {
     hb_plant();
     compile_heap_keep(n);
     note_single(read_body, get_seen_body_reads(), *g_body_reads, n);
+}
+namespace {
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_code_cmd);
+}
+/* Called by the IR interpreter (`src/library/ir_interpreter.cpp`) each time it enters declaration `n`'s code: a call, a
+constant, a closure applied, a boxed entry. Like `lean_usage_note_found`: one pointer compare or one thread-local probe
+for a repeated name; a name's first entry in a command and thread is an attributed read, `code n` through `ir`. */
+extern "C" LEAN_EXPORT void lean_usage_record_code(b_obj_arg n) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return;
+    hb_plant();
+    compile_heap_keep(n);
+    if (object * k = get_seen_code_cmd().get().insert_kept(n)) note_attributed(read_code, k, nullptr);
+}
+/* `Lean.noteCodeRun`. */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_code(b_obj_arg n, obj_arg x) {
+    lean_usage_record_code(n);
+    compile_heap_keep(x);
+    return x;
+}
+namespace {
+static atomic<bool> g_closure_representation(false);
+}
+/* Called by `lean_compacted_region_save` (`library/module.cpp`) when it compacted a closure: the file holds the IR
+declaration the closure carries, whether or not anything ran it, so the compile is not reusable
+(`Lean.closureRepresentationRead`). */
+extern "C" LEAN_EXPORT void lean_usage_note_closure_representation() {
+    g_closure_representation.store(true);
+}
+/* `Lean.closureRepresentationRead`. */
+extern "C" LEAN_EXPORT uint8 lean_usage_closure_representation() {
+    return g_closure_representation.load();
 }
 extern "C" LEAN_EXPORT uint8 lean_usage_found_all() { return atomic_load_explicit(&g_found_all, memory_order_relaxed); }
 extern "C" LEAN_EXPORT obj_res lean_usage_read_states() {

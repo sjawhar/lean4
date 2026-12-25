@@ -74,8 +74,21 @@ when it holds a reference. A read through this records nothing: only the usage w
 private def valueDigest {α : Type} (a : α) : Digest :=
   (objDigest a).getD unvouchedDigest
 
-/-- The `inits` rows of a data view: each `[init]` declaration of `entries` (declaration, initializer) with the digests
-of both (`digestAt`, absent where there is none) and whether it is `meta` (`isMeta`), in order of declaration. -/
+/-- C1 row 10's item: the digest of the IR declaration named `n` in `decls`, an extension array of IR declarations
+sorted by name (`Name.quickLt`, as `IR.declMapExt` exports them), which an importer's interpreter searches
+(`findInterpDecl`); `none` when `decls` holds none. -/
+private def irDeclDigest? (decls : Array IR.Decl) (n : Name) : Option Digest :=
+  if n.isAnonymous then none else
+  (decls.binSearch (IR.Decl.extern n #[] default default) (fun a b => Name.quickLt a.name b.name)).map valueDigest
+
+/-- The `code` rows of view `v` (C2 section 8): each IR declaration of `decls` (sorted by name) with its digest. -/
+private def codeRows (v : View) (decls : Array IR.Decl) : Array (View × Name × Digest) :=
+  decls.map fun d => (v, d.name, valueDigest d)
+
+/-- The `inits` rows of a view: each `[init]` declaration of `entries` (declaration, initializer) with the digests of
+both (`digestAt`, absent where there is none) and whether it is `meta` (`isMeta`), in order of declaration. The
+digests are those of the IR declarations in that view (`irDeclDigest?`): the code each row's run starts from, not what
+it closes over. -/
 def initRows (entries : Array (Name × Name)) (digestAt : Name → Option Digest) (isMeta : Name → Bool) :
     Array (Name × Name × Digest × Digest × Bool) :=
   (entries.qsort (Name.quickLt ·.1 ·.1)).map fun (n, f) =>
@@ -161,11 +174,12 @@ private structure ViewData where
   record : TableRecord
   specKeys : Array (Digest × Name)
   inits : Array (Name × Name)
+  /-- The IR declarations the view's `.olean` exports (`IR.declMapExt`, the same at every level). -/
+  decls : Array IR.Decl
 
 /-- The rows of data view `d`. -/
 private def viewRows (env : Environment) (d : ViewData) (namespaces : Array Name) : Contrib := Id.run do
   let v := d.view
-  let ownMap : Std.HashMap Name Digest := d.own.foldl (fun m (n, x) => m.insert n x) {}
   return {
     module := env.mainModule, isModule := env.header.isModule, isPrelude := false, imports := #[], outputs := #[]
     consts := constRows v d.own d.reads.ownTheorems d.provides
@@ -178,22 +192,32 @@ private def viewRows (env : Environment) (d : ViewData) (namespaces : Array Name
       |>.qsort fun a b => cmpArrays compare a.2.1 b.2.1 == .lt
     whole := d.reads.extMods.map fun (x, h) => (v, x, h)
     tables := (tablesItem? d.record).toArray.map (v, ·)
-    inits := (initRows d.inits (ownMap[·]?) (isMarkedMeta env)).map fun (n, f, dn, df, m) => (v, n, f, dn, df, m)
+    code := codeRows v d.decls
+    inits := (initRows d.inits (irDeclDigest? d.decls) (isMarkedMeta env)).map fun (n, f, dn, df, m) =>
+      (v, n, f, dn, df, m)
     header := #[(v, d.reads.headerDigest)] }
 
 /-- The rows of the `ir` view of a `module` file: the module-entry and extension-state rows of the arrays its last IR
-part exports (`exportIREntries`), and its `[init]` declarations there with the digests of their IR declarations. -/
+part exports (`exportIREntries`), its IR declarations (`code`), and its `[init]` declarations there with the digests
+of their IR declarations. -/
 private def irRows (env : Environment) : Contrib := Id.run do
   let arrays := exportIREntries env
   let rows := (arrays.filter (!·.2.isEmpty)).map (fun (x, es) => (View.ir, x, valueDigest es))
     |>.qsort fun a b => Name.quickLt a.2.1 b.2.1
-  let decls := (PersistentEnvExtension.getStateRaw IR.declMapExt env).2
-  let irDigest (n : Name) : Option Digest := if n.isAnonymous then none else (decls.find? n).map valueDigest
+  let decls : Array IR.Decl := match arrays.find? (·.1 == PersistentEnvExtension.name IR.declMapExt) with
+    | some (_, es) => unsafe unsafeCast es
+    | none => #[]
   let inits : Array (Name × Name) := (regularInitAttr.ext.exportEntriesFn env (regularInitAttr.ext.getStateRaw env)).private
   return {
     module := env.mainModule, isModule := true, isPrelude := false, imports := #[], outputs := #[]
-    modEntries := rows, whole := rows
-    inits := (initRows inits irDigest (isMarkedMeta env)).map fun (n, f, dn, df, m) => (.ir, n, f, dn, df, m) }
+    modEntries := rows, whole := rows, code := codeRows .ir decls
+    inits := (initRows inits (irDeclDigest? decls) (isMarkedMeta env)).map fun (n, f, dn, df, m) =>
+      (.ir, n, f, dn, df, m) }
+
+/-- The IR declarations the current module's `.olean` exports at `level`, sorted by name: what an importer's
+interpreter finds in its data (`findInterpDecl`). -/
+private def ownIRDecls (env : Environment) (level : OLeanLevel) : Array IR.Decl :=
+  (PersistentEnvExtension.exportedEntriesRaw IR.declMapExt env).get level
 
 /-- The current module's `[init]` entries as its `.olean` exports them at `level`: what the initializer runner of an
 importer reads (`runInitAttrForMod`). -/
@@ -216,14 +240,14 @@ private def Contrib.ofEnvironment (env : Environment) (inputs : ContribInputs) :
   let some (record, recordE?) := tableExt.getStateRaw env | return header
   let priv : ViewData := {
     view := if env.header.isModule then .private else .plain, own, provides, reads, record
-    specKeys := ownSpecKeys env, inits := ownInits env .private }
+    specKeys := ownSpecKeys env, inits := ownInits env .private, decls := ownIRDecls env .private }
   let mut datas := #[priv]
   if env.header.isModule then
     let some (ownE, _) := st.localExported? | return header
     let (some pE, some rE, some tE) := (providesE?, readsE?, recordE?) | return header
     let exported : ViewData := {
       view := .exported, own := ownE, provides := pE, reads := rE, record := tE
-      specKeys := exportedSpecKeys env, inits := ownInits env .exported }
+      specKeys := exportedSpecKeys env, inits := ownInits env .exported, decls := ownIRDecls env .exported }
     datas := #[exported, priv]
   let namespaces := localNamespaces env
   let parts := datas.map (viewRows env · namespaces) ++
@@ -238,6 +262,7 @@ private def Contrib.ofEnvironment (env : Environment) (inputs : ContribInputs) :
     scopedEntries := parts.foldl (· ++ ·.scopedEntries) #[]
     modEntries := parts.foldl (· ++ ·.modEntries) #[]
     instances := parts.foldl (· ++ ·.instances) #[]
+    code := parts.foldl (· ++ ·.code) #[]
     spec := parts.foldl (· ++ ·.spec) #[]
     whole := parts.foldl (· ++ ·.whole) #[]
     tables := parts.foldl (· ++ ·.tables) #[]
@@ -398,19 +423,15 @@ private def tablesItem (d : OwnData) : Option Digest :=
   if Answer.anyUnvouched digests then some unvouchedDigest else
     some <| Answer.tagged "ownTables" (·.varray digests fun e d => e.digest d)
 
-/-- The `inits` rows (`initRows`): each `[init]` declaration of the view with its initializer, their `const` items (in
-the `ir` view the object digests of their IR declarations) and whether the view marks the declaration `meta`. -/
+/-- The `inits` rows (`initRows`): each `[init]` declaration of the view with its initializer, the digests of their IR
+declarations in the view, and whether the view marks the declaration `meta`. -/
 private def initRowsOwn (d : OwnData) : Array (Name × Name × Digest × Digest × Bool) :=
   if !d.keyed then #[] else
   let entries : Array (Name × Name) := unsafe unsafeCast (d.entriesOf regularInitAttr.ext.name)
   if entries.isEmpty then #[] else
   let metas : Array Name := unsafe unsafeCast (d.entriesOf (PersistentEnvExtension.name metaExt))
-  let digestAt : Name → Option Digest :=
-    if d.view == .ir then
-      let decls : Array IR.Decl := unsafe unsafeCast (d.entriesOf (PersistentEnvExtension.name IR.declMapExt))
-      fun n => if n.isAnonymous then none else (decls.find? (·.name == n)).map valueDigest
-    else d.constItem
-  initRows entries digestAt metas.contains
+  let decls : Array IR.Decl := unsafe unsafeCast (d.entriesOf (PersistentEnvExtension.name IR.declMapExt))
+  initRows entries (irDeclDigest? decls) metas.contains
 
 /-- Those of the extensions `names` the view holds entries of, sorted, each once. -/
 private def extNames (d : OwnData) (names : Array Name) : Array Name :=

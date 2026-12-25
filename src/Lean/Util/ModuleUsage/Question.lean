@@ -203,6 +203,8 @@ def Question.malformed? (q : Question) : Option String :=
     some "a moduleOrder question's modules are not two in Name.quickLt order"
   else if q.kind.ofClosure != (q.selector == .closure) then
     some s!"a {q.kind.label} question has selector {q.selector.label}"
+  else if (q.kind == .code || q.kind == .inits) && q.selector != .ir then
+    some s!"a {q.kind.label} question has selector {q.selector.label}"
   else none
 
 /-- How the closure holds one module (C1 rows 19, 20 and 24): Lean's `EffectiveImport` of it, which the compile reads

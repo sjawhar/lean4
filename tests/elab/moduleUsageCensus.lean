@@ -45,8 +45,8 @@ Lake rebuilds a module when a closure module changes what such a name resolves t
 records the keys it looked up and exports the keys it created, and Lake rebuilds it when the providers of a
 looked-up key in its closure change; only keys and specialization names are compared. In the pass manager and
 folder tables (`R5`), entries are in `tableDigest` with the installer's or folder's digest, state written
-without an entry is not exported, so it changes only the writing module's own compile, and a compile with any
-pass or folder beyond the built-in ones makes every digested import an extra use (`recordCompilerCode`).
+without an entry is not exported, so it changes only the writing module's own compile, and an installed pass or
+folder runs as interpreted code, which asks `code` of each declaration it enters.
 
 The classification is compared with two hand-written lists, not with what the digest code reads: every table
 classified `R1` or `R1R5` must be listed in `ModuleUsage.digestedOwnTables` (src/Lean/Util/ModuleUsage/Compiled.lean),
@@ -61,9 +61,9 @@ initializer (`initialize`, `builtin_initialize`) that is not a registered persis
 declarations and internal exception ids are covered by their type: an option's value comes from the module's
 options, which are in its trace, or from code that sets options around a compile, which is a hook; an exception
 id only names an exception. Every other one needs a row in `globals` (`GlobalClass`); a reached global without a
-row fails the test. The hooks are the values that hold code the compile calls (`hook`): each is either compared
-with its built-in value at every compile or private, so that a module that installs other code there gets every
-digested import as an extra use (`recordCompilerCode`).
+row fails the test. The hooks are the values that hold code the compile calls (`hook`): the code an import installs
+there runs as interpreted code, which asks `code` of each declaration it enters, and its installation is an
+initializer the `inits` question covers.
 -/
 -- The private declaration `n` of module `m`: `objDigest` is private to the usage writer.
 open Lean Elab Term in
@@ -191,9 +191,9 @@ def classification : List (Name × UsageClass × String) := [
     entry is in the module's cross-module table digest with the installer's digest, and installers apply in \
     import order (closure digests hash the closure in import order). State written without an entry is not \
     exported, so it changes only the writing module's own compile, whose results are in its compiled entries \
-    and, for specializations, in the providers importers check. An installed pass runs inside the compiler and \
-    can read any environment state, so a module compiled with any pass beyond the built-in ones has every \
-    imported module with digests as an extra use (`recordCompilerCode`)."),
+    and, for specializations, in the providers importers check. An installed pass runs as interpreted code, \
+    which asks `code` of each declaration it enters, and each environment read it makes asks its own question \
+    (cases `ci_cpass_twin`, `ci_cpass_env`)."),
   (Lean.mkPrivateNameCore `Lean.ExtraModUses `Lean.extraModUses, .recording,
     "Infrastructure for `shake`'s extra-import-dependency recording (module docstring of src/Lean/ExtraModUses.lean); \
     written/read by `recordExtraModUseCore`/`recordExtraModUseFromDecl` (src/Lean/ExtraModUses.lean) \
@@ -225,9 +225,9 @@ def classification : List (Name × UsageClass × String) := [
     each exported entry is in the module's cross-module table digest with the folder's digest, and \
     applied in import order (closure digests hash the closure in import order). State written without an \
     entry is not exported, so it changes only the writing module's own compile, whose results are in its \
-    compiled entries and, for specializations, in the providers importers check. A folder runs inside the \
-    compiler and can read any environment state, so a module compiled with any folder beyond the built-in ones \
-    has every imported module with digests as an extra use (`recordCompilerCode`)."),
+    compiled entries and, for specializations, in the providers importers check. A folder runs as interpreted \
+    code, which asks `code` of each declaration it enters, and each environment read it makes asks its own \
+    question (cases `ci_fold`, `ci_fold_twin`, `ci_fold_env`)."),
   (`Lean.Compiler.LCNF.monoExt, .R1, "Own-declaration LCNF mono-phase code, read by `entriesEnc` whoever wrote it. An entry written for another module's name is not read: importers resolve a name's code through its defining module."),
   (Lean.mkPrivateNameCore `Lean.AuxRecursor `Lean.sparseCasesOnExt, .R1,
     "`markSparseCasesOn` (src/Lean/AuxRecursor.lean:57-58) is public; the elaborator calls it in \
@@ -291,8 +291,8 @@ def classification : List (Name × UsageClass × String) := [
     the table digest stays exact against the matcher. The hints that match inside a compile are recorded \
     (`recordHintsIfCompiling` in `tryUnificationHints`): if one comes from an imported module with digests, \
     the trace asks the `extra` question of every closure module (`ModuleUsage.writeTrace`; a toolchain hint is \
-    bound by the compiler digest). An instance a hint resolves records compiler code (`recordIfCompiling` in \
-    `synthInstanceCore?`, src/Lean/Meta/SynthInstance.lean) (case `tc_hint`)."),
+    bound by the compiler digest). An instance a hint resolves asks its class's `inst` question in \
+    `synthInstanceCore?` (src/Lean/Meta/SynthInstance.lean) (case `tc_hint`)."),
   (`Lean.auxParentProjInfoExt, .R1,
     "`addAuxParentProjectionInfo` (src/Lean/ProjFns.lean:77-78) is public; the elaborator calls it in \
     `mkCoercionToCopiedParent` (src/Lean/Elab/Structure.lean:1440) for the parent projection of the \
@@ -562,13 +562,11 @@ inductive GlobalClass where
 /-- `global → (class, reason)`, keyed by the name without the private-name prefix. -/
 def globals : List (Name × GlobalClass × String) := [
   (`Lean.compileDeclsRef, .hook,
-    "Public `IO.Ref` holding the implementation `compileDecls` calls (src/Lean/CoreM.lean); an imported `initialize` can wrap it. `runCompileDecls` compares it by pointer with the value the compiler installed (`setBuiltinCompileDecls`, set once from the compiler's `builtin_initialize` in src/Lean/Compiler/LCNF/Main.lean) at every call, from `compileDecls` and `resumeCompilation`, and calls `recordCompilerCode` on any other value (cases `hk_fail`, `hk_opt`)."),
-  (`Lean.builtinCompileDeclsRef, .hook,
-    "Private; the compiler's own `compileDecls` implementation, set once by `setBuiltinCompileDecls`, which throws on a second call, and read by `runCompileDecls` to compare `compileDeclsRef` with."),
+    "Public `IO.Ref` holding the implementation `compileDecls` calls (src/Lean/CoreM.lean); an imported `initialize` can wrap it. The wrapper runs as interpreted code, which asks `code` where it runs, and its installation is an initializer the `inits` question covers (cases `ci_hk_body`, `ci_hk_fail`, `ci_hk_opt`, `ci_hk_ctl`)."),
   (`Lean.reservedNamePredicatesExt, .hook,
-    "Predicates `Environment.find?` calls (`isReservedName`, src/Lean/ResolveName.lean). An environment starts with the array `reservedNamePredicatesRef` holds (the initial state of `reservedNamePredicatesExt`); `runCompileDecls` compares the state with that array by pointer at every compile, so a predicate the module adds to its own environment records compiler code (case `rp_own`), as does one an import registers after the environment exists (it changes the ref, not the environment: over-recorded, never missed). A plugin's predicates are registered before the environment exists, so `registerReservedNamePredicate` records compiler code when a plugin's initializers register one (`pluginLoading`, set by `loadPlugin`)."),
+    "Predicates `Environment.find?` calls (`isReservedName`, src/Lean/ResolveName.lean). An environment starts with the array `reservedNamePredicatesRef` holds (the initial state of `reservedNamePredicatesExt`). A predicate a module or an import adds runs as interpreted code, which asks `code` where it runs; a plugin's is bound by the plugin's bytes in the compile identity."),
   (`Lean.reservedNamePredicatesRef, .hook,
-    "The predicates registered so far (`registerReservedNamePredicate`, initialization only), the initial state of `reservedNamePredicatesExt`; `runCompileDecls` reads it to compare the environment's predicates with. An import's initializers run after the environment's extension states exist (`finalizeImport`), so a predicate an import registers is not in the environment and makes the comparison fail (compiler code recorded)."),
+    "The predicates registered so far (`registerReservedNamePredicate`, initialization only), the initial state of `reservedNamePredicatesExt`: an import's are registered by its initializers, which the `inits` question covers, and run as interpreted code (`code`)."),
   (`Lean.ppExt, .messagesOnly,
     "Pretty-printing functions, called to format messages (src/Lean/Util/PPExt.lean:66-67,84-127); their state is `ppFnsRef` when the environment is created."),
   (`Lean.internalExceptionsRef, .messagesOnly,
@@ -580,7 +578,6 @@ def globals : List (Name × GlobalClass × String) := [
   (`Lean.usedByChecksRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean)."),
   (`Lean.usageRecordingRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean)."),
   (`Lean.specLookupsRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean)."),
-  (`Lean.compilerCodeRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean); only ever set to `true`."),
   (`Lean.compileHintsRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean); only ever added to."),
   (`Lean.extraModUsesByChecksRef, .recording, "Private (src/Lean/ExtraModUses.lean)."),
   (`Lean.Compiler.LCNF.baseTransparentDeclsExt, .moduleLocal,
@@ -608,8 +605,8 @@ def globals : List (Name × GlobalClass × String) := [
 inductive MetaClass where
   /-- Reduces or infers types: reads the definitions it unfolds (used names, digested), their reducibility
   (`attrsEnc`, `tableDigest`), projection and structure data (`attrsEnc`), and through `isDefEq` can reach
-  unification hints and instance resolution, which a compile records (`recordHintsIfCompiling`,
-  `recordIfCompiling`). -/
+  unification hints and instance resolution, which a compile records (`recordHintsIfCompiling`, and the class's
+  `inst` question). -/
   | reduces
   /-- Reads one declaration's attribute data by name (matcher info, instance membership, inductive kind), which
   `attrsEnc` or the declaration's digest covers. -/
@@ -790,13 +787,14 @@ def prefixReaders : List (Name × Bool × String) := [
   let env ← getEnv
   -- Roots: `compileDecls`, which every compile goes through, the LCNF/IR code-generation entry points, plus the
   -- Lean functions behind the bodiless `extern "C" lean_*` declarations of `src/library/ir_interpreter.cpp`
-  -- (implemented in Lean via `@[export lean_*]`); two are `private`, whose real name is computed the way
+  -- (implemented in Lean via `@[export lean_*]`); three are `private`, whose real name is computed the way
   -- `Lean.mkPrivateName` does: `_private.<module>.0 ++ <decl>`.
   let roots := [
     ``Lean.compileDecls, ``Lean.Compiler.LCNF.main, ``Lean.IR.compile, ``Lean.Compiler.LCNF.emitC,
     ``Lean.Compiler.LCNF.builtinPassManager, ``Lean.Compiler.LCNF.Simp.ConstantFold.builtinFolders,
     ``Float.ofNat, ``Float32.ofNat, ``Lean.getSymbolStem, ``Lean.mkMangledBoxedName,
-    ``Lean.getRegularInitFnNameFor?, ``Lean.getExportNameFor?, ``Lean.IR.getSorryDep,
+    ``Lean.getRegularInitFnNameFor?, ``Lean.getExportNameFor?,
+    Lean.mkPrivateNameCore `Lean.Compiler.IR.CompilerM `Lean.IR.getSorryDepRun,
     Lean.mkPrivateNameCore `Lean.Compiler.IR.CompilerM `Lean.IR.findInterpDecl,
     Lean.mkPrivateNameCore `Lean.Compiler.IR.CompilerM `Lean.IR.findInterpDeclBoxed,
     Lean.mkPrivateNameCore `Lean.Compiler.IR.Format `Lean.IR.formatFnBodyHead']
@@ -1704,8 +1702,6 @@ def walkStops : List (Name × String) := [
     "a compiler cache is a nonpersistent EnvExtension: no imported entries, no usage policy"),
   (`Lean.Compiler.LCNF.CacheExtension.insert,
     "a compiler cache is a nonpersistent EnvExtension: no imported entries, no usage policy"),
-  (`Lean.isBuiltinCompileUnsafe,
-    "compares the pointer of reservedNamePredicatesExt's state; that extension is not persistent"),
   (`Lean.Compiler.LCNF.getLocalImpureDecl?, "impureExt is not persistent: no imported entries, no usage policy"),
   (`Lean.Compiler.LCNF.checkTemplateVisibility.go, "local baseExt state discards imports"),
   (`Lean.Meta.isEqnThm?, "eqnsExt is not persistent (Eqns.lean): no imported entries, no usage policy"),

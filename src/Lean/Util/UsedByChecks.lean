@@ -9,6 +9,7 @@ public import Lean.Declaration
 public import Init.System.IO
 import Init.Meta.Defs
 import Lean.Util.FoldConsts
+import Lean.Util.UsageSlices
 public section
 namespace Lean
 
@@ -94,18 +95,33 @@ heap. Pass a closed `record`, which the compiler allocates once, and its data as
   IO.setNumHeartbeats heartbeats
 
 /--
-Records `n` as used when recording is on: names that reach the current module's compiled code or elaboration
-without occurring in any of its terms, namely a specialization the specialization cache returns (possibly another
-module's), the replacement of a `@[csimp]` theorem, and every declaration the IR interpreter resolves (called from
-`src/library/ir_interpreter.cpp`, possibly on several threads).
+Records `n` as used when recording is on: names that reach the current module's compiled code without occurring in any
+of its terms, namely a specialization the specialization cache returns (possibly another module's) and the replacement
+of a `@[csimp]` theorem.
 -/
-@[export lean_usage_record_used]
 def recordUsedName (n : Name) : BaseIO Unit := do
   if (← usageRecordingRef.get) then recordUncounted (fun n => usedByChecksRef.modify (·.insert n)) n
 
 /-- The names recorded as used so far. -/
 def usedNames : BaseIO NameSet :=
   usedByChecksRef.get
+
+/-- See `recordInterpResolved`. -/
+private builtin_initialize interpResolvedRef : IO.Ref NameSet ← IO.mkRef {}
+
+/--
+Records `n` as a declaration the IR interpreter resolved, when recording is on (called from
+`src/library/ir_interpreter.cpp`, possibly on several threads): code that runs it, or a closure over it that native code
+applies later unseen, can read through it, so the sealed-reads check counts it (`ModuleUsage.sealedReadsOf`). It asks
+no question: the interpreter records `code` where it enters a declaration's code (`noteCodeRun`).
+-/
+@[export lean_usage_record_interp_resolved]
+def recordInterpResolved (n : Name) : BaseIO Unit := do
+  if (← usageRecordingRef.get) then recordUncounted (fun n => interpResolvedRef.modify (·.insert n)) n
+
+/-- The names `recordInterpResolved` recorded so far. -/
+def interpreterResolved : BaseIO NameSet :=
+  interpResolvedRef.get
 
 /--
 Records a lookup of `key` in the specialization cache when recording is on: whether an imported module provides
@@ -215,6 +231,18 @@ def noteFoundProviderNative {α : Type u} (n : @& Name) (x : α) : α := x
 @[inline, never_extract]
 def noteFoundProvider {α : Type u} (n : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteFoundProviderNative n x
+
+@[never_extract, extern "lean_usage_note_code"]
+def noteCodeRunNative {α : Type u} (n : @& Name) (x : α) : α := x
+
+/-- Returns `x`, recording when imported-read recording is on that the IR interpreter enters declaration `n`'s code
+(read kind 42): the trace asks `code n` through selector `ir`. The interpreter's own entries record natively
+(`src/library/ir_interpreter.cpp`, `note_code`). -/
+@[inline, never_extract]
+def noteCodeRun {α : Type u} (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteCodeRunNative n x
+
+builtin_initialize ModuleUsage.registerUsageSlice `S5i
 
 @[never_extract, extern "lean_usage_note_found_all"]
 def noteFoundAllNative {α : Type u} (x : α) : α := x
@@ -474,24 +502,14 @@ threads spent while it was theirs, in order of command; for measurement only (`.
 def usageCommandTimes : BaseIO (Array (UInt64 × UInt64 × UInt64)) :=
   if Internal.isStage0 () then pure #[] else usageCommandTimesNative
 
-/-- See `recordCompilerCode`. -/
-private builtin_initialize compilerCodeRef : IO.Ref Bool ← IO.mkRef false
+@[extern "lean_usage_closure_representation"]
+private opaque closureRepresentationNative : BaseIO Bool
 
-/--
-Records that a compile in this process ran code or read state the module's used names do not cover: passes or
-constant folders beyond the built-in ones (`Lean.Compiler.LCNF.PassManager.run`), an implementation of `compileDecls`
-other than the compiler's own or reserved-name predicates other than those an environment starts with
-(`Lean.runCompileDecls`), a predicate a plugin registers (`Lean.registerReservedNamePredicate`), or instance
-resolution inside the compile (`recordIfCompiling`). The module's question trace then asks the `extra` question of
-every closure module (`ModuleUsage.writeTrace`). Never cleared. Unlike the other recorders it
-does not wait for `enableUsageRecording`: plugins are loaded before `runFrontend` switches recording on.
--/
-def recordCompilerCode : BaseIO Unit :=
-  compilerCodeRef.set true
-
-/-- Whether `recordCompilerCode` ran in this process. -/
-def compilerCodeSeen : BaseIO Bool :=
-  compilerCodeRef.get
+/-- Whether this process compacted a closure (`CompactedRegion.save (allowClosures := true)`, `--incr-save`,
+`--incr-header-save`): the file holds the IR declaration the closure carries, which no question covers when nothing
+ran it, so the compile's trace flags it (`io`) and its entry is not reused. -/
+def closureRepresentationRead : BaseIO Bool :=
+  if Internal.isStage0 () then pure false else closureRepresentationNative
 
 /-- Whether a plugin's initializers are running (`withPluginLoading`). -/
 private builtin_initialize pluginLoadingRef : IO.Ref Bool ← IO.mkRef false
@@ -507,14 +525,8 @@ def pluginLoading : BaseIO Bool :=
   pluginLoadingRef.get
 
 /-- The option `Lean.Compiler.LCNF.main` sets while it compiles. Not a registered option: only `main` sets it,
-`PassManager.run` drops it from the options it stores for a postponed compile, and `recordIfCompiling` and
-`recordHintsIfCompiling` read it. -/
+`PassManager.run` drops it from the options it stores for a postponed compile, and `recordHintsIfCompiling` reads it. -/
 def inCompileOption : Name := `_inCompile
-
-/-- Records compiler code (`recordCompilerCode`) if `opts` are a compile's (`inCompileOption`). Instance resolution
-calls it: it reads the instance table, its priorities and scoped activation, which no used name records. -/
-def recordIfCompiling (opts : Options) : BaseIO Unit := do
-  if opts.get inCompileOption false then recordCompilerCode
 
 /-- The unification hints that matched inside a compile in this process (`recordHintsIfCompiling`). -/
 private builtin_initialize compileHintsRef : IO.Ref NameSet ← IO.mkRef {}
@@ -522,7 +534,7 @@ private builtin_initialize compileHintsRef : IO.Ref NameSet ← IO.mkRef {}
 /-- Records `hints`, the unification hints that match a query, if `opts` are a compile's (`inCompileOption`). A hint
 from an imported module with digests makes the trace ask the `extra` question of every closure module (`writeTrace`):
 the hint table is cross-module state no used name records. A toolchain hint is pinned by the Lean githash, and an
-instance it resolves is recorded by `recordIfCompiling`. -/
+instance it resolves asks its class's `inst` question. -/
 def recordHintsIfCompiling (opts : Options) (hints : Array Name) : BaseIO Unit := do
   if opts.get inCompileOption false then compileHintsRef.modify fun s => hints.foldl (·.insert ·) s
 

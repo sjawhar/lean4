@@ -281,6 +281,8 @@ static std::vector<std::pair<size_t, ptrdiff_t>> read_lib_table_from_buffer(char
     return relocs;
 }
 
+extern "C" void lean_usage_note_closure_representation();
+
 extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_obj_arg mod, b_obj_arg odata,
                                                            b_obj_arg odep_regions, obj_arg oprev,
                                                            uint8 allow_closures_u8, object *) {
@@ -374,6 +376,8 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
             compactor.alloc(sizeof(size_t));
 
             compactor(odata);
+            // a compacted closure writes the IR declaration it carries, run or not: no recorded question covers it
+            if (!compactor.closure_offsets().empty()) lean_usage_note_closure_representation();
 
             size_t data_offset = file_offset + sizeof(olean_header) + sizeof(size_t);
             size_t data_size = compactor.size() - data_offset;

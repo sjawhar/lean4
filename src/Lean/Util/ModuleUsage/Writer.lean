@@ -37,14 +37,16 @@ the trace. -/
 structure ReadSnapshot where
   /-- The reads the recorders attributed to commands (`Lean.attributedReads`). -/
   reads : Array AttributedRead
-  /-- The declarations the interpreter ran (`Lean.usedNames`). -/
-  interpreted : NameSet
+  /-- The names the compiler used beside its terms (`Lean.usedNames`: specializations, `@[csimp]` replacements). -/
+  used : NameSet
+  /-- The declarations the IR interpreter resolved (`Lean.interpreterResolved`), for the sealed-reads check only. -/
+  interpResolved : NameSet
   /-- The specialization-cache keys looked up (`Lean.lookedUpSpecKeys`). -/
   specLookups : Array Expr
   /-- The extra module uses of commands whose environment was discarded (`Lean.extraModUsesByChecks`). -/
   extraModUses : Array ExtraModUse
-  /-- Whether the compile ran code or read state no used name covers (`Lean.compilerCodeSeen`). -/
-  compilerCode : Bool
+  /-- Whether the process compacted a closure (`Lean.closureRepresentationRead`). -/
+  closureRepresentation : Bool
   /-- The unification hints that matched inside a compile (`Lean.compileHints`). -/
   compileHints : NameSet
   /-- Whether a heartbeat limit was exceeded (`Lean.Core.heartbeatExhausted`). -/
@@ -56,8 +58,9 @@ structure ReadSnapshot where
 /-- Takes the reads recorded so far. -/
 def ReadSnapshot.take : BaseIO ReadSnapshot := do
   return {
-    reads := ← attributedReads, interpreted := ← usedNames, specLookups := ← lookedUpSpecKeys
-    extraModUses := (← extraModUsesByChecks).toArray, compilerCode := ← compilerCodeSeen
+    reads := ← attributedReads, used := ← usedNames, interpResolved := ← interpreterResolved
+    specLookups := ← lookedUpSpecKeys, extraModUses := (← extraModUsesByChecks).toArray
+    closureRepresentation := ← closureRepresentationRead
     compileHints := ← Lean.compileHints, heartbeatsExhausted := ← Core.heartbeatExhausted
     githashReadUnhooked := Lean.githashReadUnhooked () }
 
@@ -122,6 +125,7 @@ def selectorsOf : UInt8 → Array Selector
   | 2 | 11 | 20 => #[.provider]
   | 4 | 6 => #[.loaded, .ir]
   | 3 | 5 | 7 | 8 => #[.loaded]
+  | 42 => #[.ir]
   | _ => #[.closure]
 
 /-- The questions of recorded read `r`. `exts` gives each persistent extension by name. -/
@@ -328,6 +332,12 @@ private def Closure.fold (c : Closure) (s : Selector) (item : Nat → View → O
     if let some d := item i v then rows := rows.push (c.name i, d)
   return Answer.ordered rows
 
+/-- Module `i`'s IR declarations in view `v`, sorted by name: its IR part's when `v` is `ir` and the module was loaded
+with data, else its loaded data's (`findInterpDecl` reads them in that order). -/
+private def Closure.irDeclsIn (c : Closure) (i : Nat) (v : View) : Array IR.Decl :=
+  if v == .ir && c.loaded i != .ir then IR.declMapExt.getModuleIREntriesRaw c.env (c.idx i)
+  else IR.declMapExt.getModuleEntriesRaw c.env (c.idx i)
+
 /-- Module `i`'s `[init]` rows in view `v`, as the contribution writer writes them (`initRows`). -/
 private def Closure.initRowsIn (c : Closure) (i : Nat) (v : View) : Array (Name × Name × Digest × Digest × Bool) :=
   if c.own[i]!.isSome then ((c.ownIn? i v).map (·.initRowsOwn)).getD #[] else
@@ -335,14 +345,20 @@ private def Closure.initRowsIn (c : Closure) (i : Nat) (v : View) : Array (Name 
     if v == .ir && c.loaded i != .ir then regularInitAttr.ext.getModuleIREntriesRaw c.env (c.idx i)
     else regularInitAttr.ext.getModuleEntriesRaw c.env (c.idx i)
   if entries.isEmpty then #[] else
-  let digestAt : Name → Option Digest :=
-    if v == .ir then
-      let decls : Array IR.Decl :=
-        if c.loaded i != .ir then IR.declMapExt.getModuleIREntriesRaw c.env (c.idx i)
-        else IR.declMapExt.getModuleEntriesRaw c.env (c.idx i)
-      fun n => if n.isAnonymous then none else (decls.find? (·.name == n)).map valueDigest
-    else c.s.findAt? (c.idx i)
-  initRows entries digestAt (isMarkedMeta c.env)
+  initRows entries (irDeclDigest? (c.irDeclsIn i v)) (isMarkedMeta c.env)
+
+/-- C1 row 10: the IR declaration named `n` in the first of its declarers, in import order, whose view through `s`
+holds one (`irDeclDigest?`, as the contribution writer's `code` rows digest it). A `_boxed` declaration is looked up
+with its base name's declarers, as `findInterpDeclBoxed` does. -/
+private def Closure.codeAnswer (c : Closure) (n : Name) (s : Selector) : Digest := Id.run do
+  let ds := c.declarers n
+  let ds := if !ds.isEmpty then ds else match n with
+    | .str p "_boxed" => c.declarers p
+    | _ => ds
+  for i in ds do
+    let some v := c.view? s i | continue
+    if let some d := irDeclDigest? (c.irDeclsIn i v) n then return Answer.first #[(c.name i, d)]
+  return .absent
 
 /-- C1 row 16 for module `i`, as `Contrib.initsItem?` computes it from the module's record. -/
 private def Closure.initsItem? (c : Closure) (i : Nat) : Option Digest :=
@@ -471,7 +487,8 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
       if ds.size ≥ 2 then dups := dups.push (x, ds)
     return (Answer.closureLoads (dups.qsort fun a b => Name.quickLt a.1 b.1), io)
   | .toolchainInfo => (Answer.toolchainInfo githash, #[])
-  | .index | .code => (.absent, #[s!"unrecorded kind:{q.kind.label}"])
+  | .code => (c.codeAnswer n s, #[])
+  | .index => (.absent, #[s!"unrecorded kind:{q.kind.label}"])
   | _ => ((q.closureAnswer c.entries).getD .absent, #[])
 
 /-- The local part (C1 R4) of `q`'s answer for command `k`, which started from `env`, in the current module's own data;
@@ -533,6 +550,9 @@ private def traceFlags (snap : ReadSnapshot) (inputs : TraceInputs) (io : Array 
   let flags := if inputs.serverImports then flags.push (.serverImports, "") else flags
   let flags := if inputs.sealedReaders.isEmpty then flags else flags.push (.sealed, "")
   let flags := io.foldl (fun fs d => fs.push (.io, d)) flags
+  -- a compacted closure holds the IR declaration it was made from, which no `code` question covers when nothing ran it
+  let flags := if snap.closureRepresentation then
+      flags.push (.io, "closure representation: CompactedRegion.save (allowClosures := true)") else flags
   let flags := if inputs.runtimeDigest?.isNone then flags.push (.runtime, "no runtime digest") else flags
   let flags := if inputs.runtimeSweepOk then flags else flags.push (.runtime, "mapping changed during the compile")
   (flags.qsort fun a b => a.1.tag < b.1.tag || (a.1.tag == b.1.tag && a.2 < b.2)).eraseReps
@@ -547,7 +567,16 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   let mut exts : NameMap ExtInfo := {}
   for x in (← persistentEnvExtensionsRef.get) do exts := exts.insert x.name { ext := x }
   let mut asked : Asked := {}
-  for r in snap.reads do asked := questionsOf env exts r asked
+  for r in snap.reads do
+    if r.kind == 42 then
+      -- the IR interpreter entered `r.a`'s code (C1 row 10): a question of an imported module's declaration; the
+      -- current module's own code is in its source, a toolchain module's in the identity (`compilerDigest`,
+      -- `Answer.outside`), as `extra` leaves them out below
+      let base := match r.a with | .str p "_boxed" => p | n => n
+      if let some i := env.getModuleIdxFor? r.a <|> env.getModuleIdxFor? base then
+        unless inputs.toolchainModules.contains i.module do
+          asked := asked.ask { kind := .code, names := #[r.a], selector := .ir } r.cmd
+    else asked := questionsOf env exts r asked
   -- the constants each command's terms name, through the views the command found them in (a `provider` read gives the
   -- loaded view, as `privateConst` does); through either constant map when it recorded no lookup of the name
   let mut foundVia : Std.HashMap (Attribution × Name) (Array Selector) := {}
@@ -562,16 +591,16 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     for n in used.toArray do
       for s in (foundVia[(by_, n)]?).getD #[.publicConst, .privateConst] do
         asked := asked.ask { kind := .const, names := #[n], selector := s, field := .semantic } by_
-  -- what the module's outputs and its interpreted code depend on, and the derived names the compiler reads with them
+  -- what the module's outputs depend on, and the derived names the compiler reads with them
   let mut roots : Std.HashSet Name := {}
-  for n in snap.interpreted.toArray do roots := roots.insert n
+  for n in snap.used.toArray do roots := roots.insert n
   for n in inputs.outputNames do roots := roots.insert n
   for used in inputs.cmdUsed do for n in used.toArray do roots := roots.insert n
   let mut derived : NameHashSet := {}
   for x in roots.toArray do
     for sfx in derivedSuffixes do derived := derived.insert (x.str sfx)
     derived := addInternalPrefixes derived x
-  for n in snap.interpreted.toArray ++ inputs.outputNames do
+  for n in snap.used.toArray ++ inputs.outputNames do
     asked := asked.ask { kind := .const, names := #[n], selector := .privateConst, field := .semantic } 1
   for d in (derived : Std.HashSet Name).toArray do
     asked := asked.ask { kind := .resolve, names := #[d], selector := .provider } 1
@@ -582,7 +611,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   let importedHint := snap.compileHints.toList.any fun n =>
     let r? := env.getModuleIdxFor? n
     r?.any (s.hasEntries ·) || (env.getKernelDeclarersIfOther? n r?).any (·.any (s.hasEntries ·))
-  let extraMods : Array Name := if snap.compilerCode || importedHint then env.header.moduleNamesRaw
+  let extraMods : Array Name := if importedHint then env.header.moduleNamesRaw
     else ((getLocalExtraModUses env) ++ snap.extraModUses).map (·.module)
   for m in extraMods do
     -- a compiler module's every byte is in the compile identity (`compilerDigest`)

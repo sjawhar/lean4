@@ -201,14 +201,21 @@ option_ref<decl> find_ir_decl_boxed(elab_environment const & env, name const & n
 }
 
 // `BaseIO Unit`: the compiled function takes no world token and returns a boxed unit.
-extern "C" object * lean_usage_record_used(obj_arg n);
-/** \brief Record `n` as used by the module being elaborated, for its usage data (`Lean.recordUsedName`). */
+extern "C" object * lean_usage_record_interp_resolved(obj_arg n);
+/** \brief Record `n` as resolved by the interpreter (`Lean.recordInterpResolved`), for the sealed-reads check only: a
+closure over it can run later where the interpreter does not see it (natively). */
 static void record_used(name const & n) {
-    lean_dec(lean_usage_record_used(n.to_obj_arg()));
+    lean_dec(lean_usage_record_interp_resolved(n.to_obj_arg()));
+}
+
+extern "C" void lean_usage_record_code(b_obj_arg n);
+/** \brief Record that the interpreter enters `n`'s code (`Lean.noteCodeRun`): the module's usage trace asks `code n`. */
+static inline void note_code(name const & n) {
+    lean_usage_record_code(n.raw());
 }
 
 /** \brief Whether usage recording is on, so that `record_used` records. Once it is, it stays on, and a name recorded
-stays recorded (`Lean.usedNames`). */
+stays recorded (`Lean.interpreterResolved`). */
 static inline bool usage_recording_on() {
     return atomic_load_explicit(&g_resolved_on, memory_order_acquire);
 }
@@ -851,7 +858,7 @@ private:
        });
     }
 
-    /** \brief Records `fn` as used (`record_used`), with usage recording on, and marks its process-wide cache entry
+    /** \brief Records `fn` as resolved (`record_used`), with usage recording on, and marks its process-wide cache entry
     recorded, so that later interpreters skip the call: a name recorded stays recorded. Returns `true`. */
     static bool note_used(name const & fn) {
         record_used(fn);
@@ -871,8 +878,8 @@ private:
     }
 
     /** \brief Return cached lookup result for given unmangled function name in the current binary. Every declaration
-    the interpreter resolves, a hit in either cache too, counts as used by the module being elaborated (`record_used`),
-    and through its digest everything that one calls. */
+    the interpreter resolves, a hit in either cache too, is recorded as resolved (`record_used`), for the sealed-reads
+    check; resolving runs no code, so it asks no question: entering the code does (`note_code`). */
     const symbol_cache_entry& lookup_symbol(name const & fn) {
         auto e = m_symbol_cache.find(fn);
         if (e != m_symbol_cache.end()) {
@@ -931,8 +938,10 @@ private:
         return d.get().value();
     }
 
-    /** \brief Evaluate nullary function ("constant"). */
+    /** \brief Evaluate nullary function ("constant"). Each path reads `fn`'s code or the value its initializer computed
+    from it, so each records `code fn` (`note_code`). */
     value load(name const & fn, type t) {
+        note_code(fn);
         auto cached_entry = m_constant_cache.find(fn);
         if (cached_entry != m_constant_cache.end()) {
             auto cached = cached_entry->second;
@@ -1001,6 +1010,7 @@ private:
     }
 
     value call(name const & fn, array_ref<arg> const & args) {
+        note_code(fn);
         size_t old_size = m_arg_stack.size();
         value r;
         const symbol_cache_entry& e = lookup_symbol(fn);
@@ -1051,9 +1061,10 @@ private:
         return r;
     }
 
-    // closure stub
+    // closure stub: runs the declaration the closure was made from, with no lookup, so it records `code` itself
     object * stub_m(object ** args) {
         decl d(args[2]);
+        note_code(decl_fun_id(d));
         size_t old_size = m_arg_stack.size();
         for (size_t i = 0; i < decl_params(d).size(); i++) {
             m_arg_stack.push_back(args[3 + i]);
@@ -1132,8 +1143,10 @@ public:
     /** A variant of `call` designed for external uses.
      *  * takes (owned) `object *`s instead of `arg`s.
      *  * supports under- and over-application.
-     *  * supports "calling" (evaluating) nullary constants. */
+     *  * supports "calling" (evaluating) nullary constants.
+     *  Records `code fn`: a closure it makes over native code runs where the interpreter does not see it. */
     object * call_boxed(name const & fn, unsigned n, object ** args) {
+        note_code(fn);
         const symbol_cache_entry& e = lookup_symbol(fn);
         unsigned arity = decl_params(e.m_decl).size();
         object * r;
@@ -1219,10 +1232,11 @@ public:
     }
 };
 
-extern "C" object * lean_decl_get_sorry_dep(object * env, object * n);
+extern "C" object * lean_decl_get_sorry_dep_run(object * env, object * n);
 
+/** \brief `fn`'s `sorryDep?` before the interpreter runs it (`Lean.IR.getSorryDepRun`, which records `code fn`). */
 optional<name> get_sorry_dep(elab_environment const & env, name const & n) {
-    return option_ref<name>(lean_decl_get_sorry_dep(env.to_obj_arg(), n.to_obj_arg())).get();
+    return option_ref<name>(lean_decl_get_sorry_dep_run(env.to_obj_arg(), n.to_obj_arg())).get();
 }
 
 object * run_boxed(elab_environment const & env, options const & opts, name const & fn, unsigned n, object **args) {

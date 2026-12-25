@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # LINUX-2693 (ruling c554ea81): a reader past the seal (`Lean.sealedDataReaders`) that a compile only finds by name,
 # reading its declaration, is no sealed read; one the compile runs is, whatever path runs it, as the IR interpreter
-# records every declaration it resolves (`recordUsedName`, `src/library/ir_interpreter.cpp`).
+# records every declaration it resolves (`recordInterpResolved`, `src/library/ir_interpreter.cpp`).
 #
 # keep     a module B runs machcsl's axiom-route walk (AxiomRouteGate.lean.in, copied unchanged) from a `MetaM` root
 #          at compile time, which looks up the declarations of toolchain readers by name. An edit of B's import A that
