@@ -263,6 +263,7 @@ public def usageKeepCurrent (g? : Option Nat) : JobM Bool := do
 Reads the remote mapping of `inputHash` for `target` from the shared remote cache that
 `LAKE_REMOTE_CACHE` names, if any, and stores it as the local mapping: over an existing local
 mapping only with `replace` (one that could not be used, e.g., because its artifacts were pruned).
+Returns the mapping just validated, even when another writer wins the local mapping file.
 A mapping that does not name this input, target and source hash (`srcHash?`, for a module), or
 whose artifacts could not be cache files, is refused. Every failure but a missing mapping is
 recorded (see `recordRemoteReadFailure`), and each is a miss. The read is bounded
@@ -320,7 +321,7 @@ public def readRemoteOutputs?
       (overwrite := replace) (usageKeep? := mapping.usageKeep?)
     if let .error e ← act.toBaseIO then
       error s!"could not write remote mapping to local cache: {e}"
-    cache.readOutputs? pkg.cacheScope inputHash
+    return some <| Cache.remoteOutput mapping.data service.name? (.ofString scope) mapping.log mapping.sha256
   catch e =>
     let msg ← recordRemoteReadFailure (← takeLogFrom e) "remote cache read failed"
     -- Cache failures remain verbose so --wfail and --iofail builds still compile locally.

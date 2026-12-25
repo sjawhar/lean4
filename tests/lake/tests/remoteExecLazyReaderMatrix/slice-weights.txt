@@ -1,0 +1,123 @@
+# <start group> <estimated CI seconds at a head without the shared cache's restore (#28)> <with its `rc` and F14 cells,
+# where they run (#41)>. A group's seconds: its cells' seconds in the pool runs of the 12-slice split that CI ran,
+# lbp-l22-laketests-full-20261221t070410z-45f37a (#28) and lbp-l22-laketests-full-20261221t070410z-1fc793 (#41), one
+# cell at a time, without the `rel` cells, which CI does not run; each times its slice's ratio of CI's time of that
+# slice (jobs 156666124926 and 156666186164), less the slice's fixed costs and starts, to those pool seconds; F14's
+# cells times 1.25, their cost with T.A in the mock shared cache alone (runs
+# lbp-l22-laketests-full-20261221t112836z-d90067 against lbp-l22-laketests-full-20261221t103309z-8fa0a0); plus 4.4 s
+# for the group's start and 0.7 s for its `rc` reference, CI's own (#41 slices s6 and s11); F14's `absent` groups
+# weigh the mean of the trace states' groups that they replace. A group of `rel` cells alone weighs 1, so that the
+# groups spread over the slices where a reference Lake runs them. `chain.F14.c0.native.cross`, added after those runs,
+# weighs its one cell's 3 s on CI, where `setup-file-nobuild:F14:c0:native` made the same restore of other bytes at
+# 8c6f9a55 (job 156984333646), plus the start and `rc` reference above.
+mchain.F0.c0 13 21
+mchain.F1.c0 11 21
+mchain.F2.c0 12 20
+mchain.F3.c0 50 109
+mchain.F4.c0 19 34
+mchain.F5.c0 19 29
+mchain.F7.c0 9 20
+mchain.F8.c0 12 21
+mchain.F9.c0 48 98
+mchain.F10.c0 14 21
+mchain.F11.c0 16 26
+mchain.F12.c0 13 26
+mchain.F13.c0.missing 11 19
+mchain.F13.c0.stale 12 20
+mchain.F13.c0.nrec 12 21
+mchain.F13.c0.native 11 21
+mchain.F14.c0.absent 1 13
+mchain.F14.c0.native 1 16
+mchain.F16.c0.rel.lost.lac-u.pac-u 1 1
+mchain.F16.c0.rel.present.lac-u.pac-u 1 1
+mchain.F16.c0.rst.lost.lac-u.pac-u 16 30
+mchain.F16.c0.rst.present.lac-u.pac-u 16 27
+mchain.F16.c0.rel.lost.lac-u.pac-t 1 1
+mchain.F16.c0.rel.present.lac-u.pac-t 1 1
+mchain.F16.c0.rst.lost.lac-u.pac-t 18 32
+mchain.F16.c0.rst.present.lac-u.pac-t 14 24
+mchain.F16.c0.rel.lost.lac-u.pac-f 1 1
+mchain.F16.c0.rel.present.lac-u.pac-f 1 1
+mchain.F16.c0.rst.lost.lac-u.pac-f 19 28
+mchain.F16.c0.rst.present.lac-u.pac-f 12 25
+mchain.F16.c0.rel.lost.lac-t.pac-u 1 1
+mchain.F16.c0.rel.present.lac-t.pac-u 1 1
+mchain.F16.c0.rst.lost.lac-t.pac-u 17 32
+mchain.F16.c0.rst.present.lac-t.pac-u 15 24
+mchain.F16.c0.rel.lost.lac-t.pac-t 1 1
+mchain.F16.c0.rel.present.lac-t.pac-t 1 1
+mchain.F16.c0.rst.lost.lac-t.pac-t 18 33
+mchain.F16.c0.rst.present.lac-t.pac-t 13 20
+mchain.F16.c0.rel.lost.lac-t.pac-f 1 1
+mchain.F16.c0.rel.present.lac-t.pac-f 1 1
+mchain.F16.c0.rst.lost.lac-t.pac-f 17 31
+mchain.F16.c0.rst.present.lac-t.pac-f 15 26
+mchain.F16.c0.rel.lost.lac-f.pac-u 1 1
+mchain.F16.c0.rel.present.lac-f.pac-u 1 1
+mchain.F16.c0.rst.lost.lac-f.pac-u 16 33
+mchain.F16.c0.rst.present.lac-f.pac-u 15 27
+mchain.F16.c0.rel.lost.lac-f.pac-t 1 1
+mchain.F16.c0.rel.present.lac-f.pac-t 1 1
+mchain.F16.c0.rst.lost.lac-f.pac-t 20 29
+mchain.F16.c0.rst.present.lac-f.pac-t 14 22
+mchain.F16.c0.rel.lost.lac-f.pac-f 1 1
+mchain.F16.c0.rel.present.lac-f.pac-f 1 1
+mchain.F16.c0.rst.lost.lac-f.pac-f 16 33
+mchain.F16.c0.rst.present.lac-f.pac-f 13 27
+chain.F0.c0 20 32
+chain.F1.c0 16 40
+chain.F2.c0 25 35
+chain.F3.c0 141 269
+chain.F4.c0 34 61
+chain.F5.c0 21 44
+chain.F7.c0 17 32
+chain.F8.c0 16 31
+chain.F9.c0 68 139
+chain.F10.c0 19 30
+chain.F11.c0 27 56
+chain.F12.c0 37 59
+chain.F13.c0.missing 22 32
+chain.F13.c0.stale 19 38
+chain.F13.c0.nrec 21 33
+chain.F13.c0.native 14 43
+chain.F14.c0.absent 1 25
+chain.F14.c0.native 1 31
+chain.F14.c0.native.cross 1 8
+chain.F16.c0.rel.lost.lac-u.pac-u 1 1
+chain.F16.c0.rel.present.lac-u.pac-u 1 1
+chain.F16.c0.rst.lost.lac-u.pac-u 25 39
+chain.F16.c0.rst.present.lac-u.pac-u 21 34
+chain.F16.c0.rel.lost.lac-u.pac-t 1 1
+chain.F16.c0.rel.present.lac-u.pac-t 1 1
+chain.F16.c0.rst.lost.lac-u.pac-t 23 44
+chain.F16.c0.rst.present.lac-u.pac-t 19 36
+chain.F16.c0.rel.lost.lac-u.pac-f 1 1
+chain.F16.c0.rel.present.lac-u.pac-f 1 1
+chain.F16.c0.rst.lost.lac-u.pac-f 26 48
+chain.F16.c0.rst.present.lac-u.pac-f 17 36
+chain.F16.c0.rel.lost.lac-t.pac-u 1 1
+chain.F16.c0.rel.present.lac-t.pac-u 1 1
+chain.F16.c0.rst.lost.lac-t.pac-u 25 45
+chain.F16.c0.rst.present.lac-t.pac-u 20 35
+chain.F16.c0.rel.lost.lac-t.pac-t 1 1
+chain.F16.c0.rel.present.lac-t.pac-t 1 1
+chain.F16.c0.rst.lost.lac-t.pac-t 24 51
+chain.F16.c0.rst.present.lac-t.pac-t 18 36
+chain.F16.c0.rel.lost.lac-t.pac-f 1 1
+chain.F16.c0.rel.present.lac-t.pac-f 1 1
+chain.F16.c0.rst.lost.lac-t.pac-f 21 46
+chain.F16.c0.rst.present.lac-t.pac-f 17 40
+chain.F16.c0.rel.lost.lac-f.pac-u 1 1
+chain.F16.c0.rel.present.lac-f.pac-u 1 1
+chain.F16.c0.rst.lost.lac-f.pac-u 25 47
+chain.F16.c0.rst.present.lac-f.pac-u 16 35
+chain.F16.c0.rel.lost.lac-f.pac-t 1 1
+chain.F16.c0.rel.present.lac-f.pac-t 1 1
+chain.F16.c0.rst.lost.lac-f.pac-t 22 41
+chain.F16.c0.rst.present.lac-f.pac-t 20 35
+chain.F16.c0.rel.lost.lac-f.pac-f 1 1
+chain.F16.c0.rel.present.lac-f.pac-f 1 1
+chain.F16.c0.rst.lost.lac-f.pac-f 21 51
+chain.F16.c0.rst.present.lac-f.pac-f 19 33
+chain.F2.c0.cfile 6 9
+chain.F11.c0.cache 6 8
