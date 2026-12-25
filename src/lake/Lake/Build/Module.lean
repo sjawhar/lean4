@@ -3019,6 +3019,17 @@ def usageAdmission : JobM (Option (FilePath × String)) := do
   | .ok _ => return none
   | .error e => return some e
 
+/-- Seeds the store's memo with the store's toolchain index (`Lake.Usage.ToolchainIndex.load`), once per build, when the
+first decision or self-check needs the memo; every other caller waits for that load. A build whose every module is
+trace-current decides nothing, so it loads no index: only the admission (`usageAdmission`), which every reuse route
+asks, trace-current replays included, runs before any replay. -/
+def ensureToolchainIndex : JobM Unit := do
+  let usage := (← getBuildContext).usage
+  let sysroot ← getLeanSysroot
+  usage.toolchainIndex.atomically (m := BaseIO) do
+    if (← get).isNone then
+      set (some (← Lake.Usage.ToolchainIndex.load usage.store.root sysroot usage.manifest usage.store.memo))
+
 /--
 The saved trace of `mod`, `saved`, as the build's reuse routes may take it (C4): none when the toolchain is not
 admitted (`usageAdmission`), so that nothing replays; none when the question trace stored beside its outputs has no
@@ -3271,6 +3282,7 @@ def Module.usageDecision (mod : Module) (presetup : ModulePreSetup) :
     (spec?, Lake.Usage.Verdict.compile reason, ({
       module := mod.name, identity := spec?.map Lake.Usage.compileIdentity, verdict := some "compile"
       rule := some reason.rule} : Lake.Usage.DecisionRecord))
+  ensureToolchainIndex
   let setup ← mkModuleSetup mod presetup
   let spec ← match ← mod.usageSpec presetup setup with
     | .ok spec => pure spec
@@ -3368,6 +3380,7 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
     | .error e =>
       logWarning s!"{mod.name}: its compile wrote a question trace that does not decode ({e}), so it gets no store entry"
       return
+  ensureToolchainIndex
   match ← Lake.Usage.SelfCheck.run (← usageAdmitted) spec store trace with
   | .error reason =>
     if let some record := Lake.Usage.SelfCheck.closureRecord? spec reason then appendDecision record

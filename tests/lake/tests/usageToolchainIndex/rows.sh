@@ -590,9 +590,13 @@ row_concurrent_one() {
   built c1-b || return 0
   saved=$(cat "$W/c1-a.out" "$W/c1-b.out" | grep -cF "toolchain index: saved" || true)
   [ "$saved" = 1 ] || fail "$saved of the two builds saved, not 1"
+  # A build that found everything trace-current (it waited for the other's build lock) decides nothing and loads no
+  # index (`Lake.ensureToolchainIndex`): it reports no index line, and compiles nothing
   for b in c1-a c1-b; do
     if ! grep -qF "toolchain index: saved" "$W/$b.out" && ! grep -qE "toolchain index: (mapped|.* has not settled)" "$W/$b.out"; then
-      fail "$b neither saved nor used the saved index: $(grep -F 'toolchain index' "$W/$b.out")"
+      if grep -qF "toolchain index" "$W/$b.out" || grep -qF "Compiling " "$W/$b.out"; then
+        fail "$b neither saved nor used the saved index, though it decided: $(grep -F 'toolchain index' "$W/$b.out")"
+      fi
     fi
   done
   p1=$(the_pointer "$tci") || return 0
@@ -854,7 +858,8 @@ row_cost() {
     for i in 1 2 3; do
       has "$name-edit$i" "toolchain index: mapped"
       hasnt "$name-edit$i" "toolchain index: saved"
-      has "$name-noop$i" "toolchain index: mapped"
+      # a no-change build decides nothing, so it loads no index (`Lake.ensureToolchainIndex`)
+      hasnt "$name-noop$i" "toolchain index:"
     done
     [ "$(cat "$W/$name.noop")" -le 2000 ] || fail "$fx: a warm no-op build took $(cat "$W/$name.noop") ms, over 2000"
     rm -rf "$(tci_of "$W/$name/cache")"
