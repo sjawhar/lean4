@@ -253,6 +253,8 @@ for edit in unused used; do (
   remote_build "race-seed-$edit" "$shared/first" T.M
   by_path_d "$shared"
   usepack_part "$shared/first/$OUT/M.usepack" k > "$W/race-$edit.key"
+  test_cmd cp "$shared/first/$OUT/M.trace" "$W/race-$edit.trace"
+  test_cmd cp "$shared/first/$OUT/M.olean" "$W/race-$edit.olean"
   printf 'def otherE : Nat := 1\n' >> "$shared/first/T/E.lean"
   printf 'def otherPause : Nat := 1\n' >> "$shared/first/T/Slow.lean"
   barrier="$W/race-$edit.input"
@@ -274,21 +276,24 @@ for edit in unused used; do (
   status=0
   wait "$pid" || status=$?
   trap - EXIT
+  test_exp "$status" = 1
+  match_text 'D.lean: source file was modified during the build' "$W/race-$edit.out"
+  no_match_pat '^T\.M$' <(run_targets "race-$edit")
+  test_cmd cmp "$W/race-$edit.trace" "$shared/first/$OUT/M.trace"
+  test_cmd cmp "$W/race-$edit.olean" "$shared/first/$OUT/M.olean"
+
   if [ "$edit" = unused ]; then
-    test_exp "$status" = 0
-    # Each request that takes D goes twice: by D's lost digests, then with D by path (`by_path_d`)
-    test_cmd_eq $'T.E\nT.E\nT.Slow\nT.Slow' run_targets race-unused
-    test_cmd_eq 'kept T.M' remote_results race-unused kept
+    remote_build race-unused-retry "$shared/first" T.M
+    match_text 'kept T.M' <(remote_results race-unused-retry kept)
     usepack_part "$shared/first/$OUT/M.usepack" k > "$W/race-unused-after.key"
     test_cmd cmp "$W/race-unused.key" "$W/race-unused-after.key"
   else
+    status=0
+    remote_build race-used-retry "$shared/first" T.M || status=$?
     test_exp "$status" = 1
-    # Each request that takes D goes twice: by D's lost digests, then with D by path (`by_path_d`)
-    test_cmd_eq $'T.E\nT.E\nT.Slow\nT.Slow\nT.M\nT.M' run_targets race-used
-    match_text 'T/M.lean' "$W/race-used.out"
-    assert_no_keep race-used
-    test_exp ! -e "$shared/first/$OUT/M.olean"
-    assert_no_records "$shared/first/$OUT/M"
+    match_text 'T/M.lean' "$W/race-used-retry.out"
+    no_match_text 'source file was modified during the build' "$W/race-used-retry.out"
+    assert_no_keep race-used-retry
   fi
 ); done
 

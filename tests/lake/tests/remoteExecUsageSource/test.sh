@@ -7,24 +7,26 @@ source ../common.sh
 source ../remoteExec/usage-cutoff.sh
 source ../remoteExec/usage-source.sh
 
-# Hold B's run before the fake reads its inputs and again before Lake
-# receives the answer. The bytes and mtime are back in place by the second release.
+# Hold B before or after source verification, then again before Lake receives the answer.
+# The original bytes and mtime are restored before the second release.
 barrier_race() (
-  local label=$1 tree=$2 barrier="$W/$1.barrier" pid
+  local label=$1 tree=$2 barrier="$W/$1.barrier" pid status=0
   shift 2
+  FAKE_INPUT_BARRIER_AFTER_BLOBS="${SOURCE_RACE_AFTER_CHECK:-0}" \
   FAKE_INPUT_BARRIER="$barrier" FAKE_INPUT_BARRIER_TARGET=T.B \
     FAKE_ANSWER_BARRIER="$barrier" FAKE_ANSWER_BARRIER_TARGET=T.B \
     remote_build "$label" "$tree" "$@" &
   pid=$!
   trap 'touch "$barrier.go" "$barrier.answer"; wait "$pid" || true' EXIT
-  await_marker "$pid" "$label" test -e "$barrier.ready"
+  await_marker "$pid" "$label" test -e "$barrier.ready" || exit 2
   cp "$tree/B.rewritten" "$tree/T/B.lean"
   touch "$barrier.go"
-  await_marker "$pid" "$label" test -e "$barrier.ran"
+  await_marker "$pid" "$label" test -e "$barrier.${SOURCE_RACE_ANSWER_MARK:-ran}" || exit 2
   cp -p "$tree/B.first" "$tree/T/B.lean"
   touch "$barrier.answer"
-  wait "$pid"
+  wait "$pid" || status=$?
   trap - EXIT
+  exit "$status"
 )
 
 # Report the source form of each run of the target, including requests the fake refused. An inline source carries
@@ -95,15 +97,38 @@ compare_fresh_b() {
   test_cmd cmp "$tree/$OUT/B.olean" "$reference/$OUT/B.olean"
 }
 
-# With the cutoff off, the fake compiles the replacement it reads by path.
+# The daemon reads the replacement before verifying the expected source and rejects it.
 (
-  echo 'cutoff off, compare the raced build with the release Lake'
+  echo 'cutoff off, reject a rewrite before source verification'
+  export LAKE_USAGE_CUTOFF=0 LAKE_CACHE_DIR="$W/cutoff-reject.cache" FAKE_CAS="$W/cutoff-reject.cas"
+  tree="$W/cutoff-reject"
+  make_source_race "$tree"
+  status=0
+  SOURCE_RACE_ANSWER_MARK=rejected barrier_race cutoff-reject "$tree" T.B:elabArts || status=$?
+  test_exp "$status" = 1
+  test_exp -e "$W/cutoff-reject.barrier.rejected"
+  test_exp ! -e "$W/cutoff-reject.barrier.ran"
+  test_cmd_eq path source_forms cutoff-reject T.B "$tree"
+  check_preserved_source "$tree"
+  match_text 'T/B.lean: source file was modified during the build' "$W/cutoff-reject.out"
+  no_match_text '"src/T/B.lean"' "$W/cutoff-reject.requests.actions"
+  test_exp ! -e "$tree/$OUT/B.olean"
+  test_exp ! -e "$tree/$OUT/B.trace"
+  check_lines cutoff-reject --modules T.A,T.B \
+    --expect 'T.A:result=executed' --expect 'T.B:result=error,code=source-changed'
+)
+
+# The daemon keeps the verified bytes across an edit made before staging.
+(
+  echo 'cutoff off, keep the verified source across a rewrite'
   export LAKE_USAGE_CUTOFF=0 LAKE_CACHE_DIR="$W/cutoff-off.cache" FAKE_CAS="$W/cutoff-off.cas"
   tree="$W/cutoff-off"
   make_source_race "$tree"
-  barrier_race cutoff-off "$tree" T.B:elabArts
+  SOURCE_RACE_AFTER_CHECK=1 barrier_race cutoff-off "$tree" T.B:elabArts
   test_cmd_eq path source_forms cutoff-off T.B "$tree"
-  match_text 'compiled rewritten B' "$W/cutoff-off.out"
+  check_preserved_source "$tree"
+  match_text 'B-eval-marker a=1' "$W/cutoff-off.out"
+  no_match_text 'compiled rewritten B' "$W/cutoff-off.out"
   if [ -z "${C_SOURCE_REFERENCE_LAKE:-}" ]; then
     echo 'REFERENCE NOT RUN: the comparison of the cutoff-off race requires C_SOURCE_REFERENCE_LAKE (release Lake)'
   else
@@ -111,8 +136,13 @@ compare_fresh_b() {
     release="$W/cutoff-off-release"
     make_source_race "$release"
     LAKE="$C_SOURCE_REFERENCE_LAKE" LAKE_CACHE_DIR="$release.cache" FAKE_CAS="$release.cas" \
-      barrier_race cutoff-off-release "$release" T.B:elabArts
+      remote_build cutoff-off-release "$release" T.B:elabArts
     test_cmd_eq path source_forms cutoff-off-release T.B "$release"
+    old_race="$W/cutoff-off-release-race"
+    make_source_race "$old_race"
+    LAKE="$C_SOURCE_REFERENCE_LAKE" LAKE_CACHE_DIR="$old_race.cache" FAKE_CAS="$old_race.cas" \
+      barrier_race cutoff-off-release-race "$old_race" T.B:elabArts
+    match_text 'compiled rewritten B' "$W/cutoff-off-release-race.out"
     check_lines cutoff-off --modules T.A,T.B --expect '*:result=executed,action=digest,outputs=digests' \
       --same-as "$W/cutoff-off-release.jsonl:action,outputs"
     for mod in A B; do
@@ -149,11 +179,16 @@ compare_fresh_b() {
   export LAKE_CACHE_DIR="$W/race-before-request.cache" FAKE_CAS="$W/race-before-request.cas"
   tree="$W/race-before-request"
   make_import_race "$tree" -p
-  remote_build race-before-request "$tree" T.B:elabArts
-  assert_no_source_key "$tree/$OUT/B"
-  test_exp ! -e "$tree/$OUT/B.trace"
-  match_text 'compiled rewritten B' "$W/race-before-request.out"
+  status=0
+  remote_build race-before-request "$tree" T.B:elabArts || status=$?
+  test_exp "$status" = 1
+  match_text 'T/B.lean: source file was modified during the build' "$W/race-before-request.out"
+  no_match_text 'compiled rewritten B' "$W/race-before-request.out"
   test_exp ! -e "$tree/armed"
+  test_exp ! -e "$tree/$OUT/B.olean"
+  test_exp ! -e "$tree/$OUT/B.trace"
+  assert_no_source_key "$tree/$OUT/B"
+  cp -p "$tree/B.first" "$tree/T/B.lean"
   check_preserved_source "$tree"
   "$PYTHON" - "$LAKE_CACHE_DIR" "$tree/$OUT/A.trace" <<'PY'
 import json, sys
@@ -168,7 +203,7 @@ assert index == [trace['localHash']], ('only A may have an index entry', index)
 PY
   recompile_after_edit race-before-request-edit "$tree"
   compare_fresh_b "$tree" race-before-request-edit
-  test_cmd_eq path source_forms race-before-request T.B "$tree"
+  test_cmd_eq '' source_forms race-before-request T.B "$tree"
 )
 
 # An executable B and a plain A each go inline, B with `executable: true`, and each has the action of its
