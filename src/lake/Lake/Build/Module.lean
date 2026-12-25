@@ -3096,6 +3096,17 @@ public def Module.explain (mod : Module) : FetchM (Job (Lake.Usage.Verdict × La
     return (verdict, record)
 
 /--
+What `lake build` would decide `mod` from now (`Module.usageDecision`), whatever its Lake trace says: the COMPILE.json of
+its compile (`Module.usageSpec`), or why the build can make none, and the build's toolchain admission
+(`usageAdmitted`). The module's imports are built first, and nothing of the module is written. `lake usage replay
+decide` decides it against another build's store.
+-/
+public def Module.replaySpec (mod : Module) :
+    FetchM (Job (Except String Lake.Usage.CompileSpec × Except (FilePath × String) Lake.Usage.Admission)) := do
+  (← mod.presetup.fetch).mapM fun presetup => do
+    return (← mod.usageSpec presetup (← mkModuleSetup mod presetup), ← usageAdmitted)
+
+/--
 Compiles `mod` again into the directory `dir` (`lake usage audit sample`), with the setup, arguments and environment
 of the compile `lake build` runs, the question trace and contribution record flags included (the contribution writer
 writes digests into the `.olean` parts), writing nothing of the module's own: every output part goes to `dir`. Gives
