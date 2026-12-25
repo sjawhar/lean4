@@ -236,7 +236,9 @@ lake_in "$w5" "$LAKE_CACHE_DIR" usage control disable --reason r && rc=0 || rc=$
 ## The store identity (C4): a generation means something only inside one store's control lineage.
 
 # A keep made under store A at generation 0 is accepted under A and refused under store B, whose control is also at
-# generation 0: under B the kept modules go to the decision, and with none of B's entries they compile.
+# generation 0. B holds a copy of A's entries and blobs (all a restore and a decision read) with a control of its own,
+# so only the store identity tells the keeps apart: under B the kept modules go to the decision, which keeps them from
+# the copied entries.
 w8=$work/w8
 tree "$w8"
 export LAKE_CACHE_DIR=$work/w8-a.cache
@@ -247,6 +249,9 @@ kept s2 B C D
 build s3 "$w8" || fail "s3: the build failed"
 [ "$(count s3 keep)" = 0 ] && [ "$(count s3 compile)" = 0 ] && ok "s3: under store A, the keeps replay" ||
   fail "s3 under store A decided: $(cat "$work/s3.dec")"
+mkdir -p "$work/w8-b.cache"
+cp -r "$work/w8-a.cache/usage" "$work/w8-b.cache/usage"
+rm "$work/w8-b.cache/usage/v1/ctl/cutoff"
 lake_in "$w8" "$work/w8-b.cache" usage control init --json || fail "store B's init: $(cat "$work/last.out")"
 id_a=$(field "$(cat "$work/w8-a.cache/usage/v1/ctl/cutoff")" store)
 id_b=$(field "$(cat "$work/last.out")" store)
@@ -255,7 +260,10 @@ if [ "$id_a" != "$id_b" ] && [ "$(field "$(cat "$work/last.out")" generation)" =
 else fail "the two stores: A $id_a, B $(cat "$work/last.out")"; fi
 export LAKE_CACHE_DIR=$work/w8-b.cache
 build s4 "$w8" || fail "s4: the build failed"
-for m in B C D; do compiled s4 $m no-entry; done
+for m in B C D; do
+  [ "$(usage_decision "$work/s4.dec" $m verdict)" = keep ] && ok "s4: $m went to the decision under store B (kept)" ||
+    fail "s4: $m went to no decision under store B: $(grep "\"module\":\"$m\"" "$work/s4.dec")"
+done
 
 # A control without a store identity keeps nothing: the decision refuses it before any entry (`store-unreadable`).
 w9=$work/w9
