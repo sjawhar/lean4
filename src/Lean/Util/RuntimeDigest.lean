@@ -19,13 +19,14 @@ before any plugin loads; another program that links Lean measures nothing.
 
 namespace Lean.ModuleUsage
 
-/-- The runtime digest measured at startup (32 bytes), or the first mapping that matched no file at its path (or why
-none was measured). -/
+/-- The runtime digest measured at startup (32 bytes), or why none was: the first mapping that matched no file at its
+path, or whose file changed less than 2 s before the process started or since, or what could not be read. -/
 @[extern "lean_runtime_digest_get"]
 opaque runtimeDigestOrUnmatched : IO (Except String ByteArray)
 
-/-- The runtime digest measured at startup (32 bytes); `none` when a mapping could not be matched to its file, which
-makes the compile uncacheable (`uncacheable:runtime`). -/
+/-- The runtime digest measured at startup (32 bytes); `none` when a mapping could not be matched to its file, or its
+file changed less than 2 s before the process started or since, which makes the compile uncacheable
+(`uncacheable:runtime`). -/
 def runtimeDigest? : IO (Option ByteArray) :=
   return (← runtimeDigestOrUnmatched).toOption
 
@@ -75,9 +76,11 @@ opaque runtimeDigestNanos : IO Nat
 /--
 Every executable file mapped into this process (`/proc/self/maps`), each with the stamp of a descriptor opened by its
 path and proved to be the mapped object: it has the mapping's device and inode, or, where it does not (on overlayfs the
-kernel names a mapping by the underlying file), a one-page mapping of the descriptor is named by the kernel as the first
-is. The stamp is 64 bytes, eight little-endian 64-bit words in the order of `FileStamp`'s fields. An error names the
-first mapping that no file at its path is (deleted, replaced, or bound over), or why none could be read. The proved
+kernel can name a mapping by the underlying file), a one-page mapping of the descriptor is named by the kernel as the
+first is; and its file's status-change time lies more than 2 s before this process started, since on overlayfs the
+identity alone proves the same name, not the same bytes (a copy-up keeps the overlay's inode number). The stamp is 64
+bytes, eight little-endian 64-bit words in the order of `FileStamp`'s fields. An error names the first mapping that
+fails (deleted, replaced, bound over, copied up, written or renamed since), or why none could be read. The proved
 descriptors stay open, by index, for `mappedCodeSha256`, until the next call. Linux only.
 -/
 @[extern "lean_runtime_mapped_code"]

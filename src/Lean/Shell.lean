@@ -416,7 +416,7 @@ def ShellOptions.process (opts : ShellOptions)
         throw ModuleUsage.runtimeMismatchExitCode
     | .error e =>
       liftIO <| ModuleUsage.writeRuntimeRefusal arg none
-      eprint s!"error: no runtime digest ({e} matches no file at its path), so not the required runtime {arg}\n"
+      eprint s!"error: no runtime digest ({e}), so not the required runtime {arg}\n"
       throw ModuleUsage.runtimeMismatchExitCode
     return opts
   | '5' => -- `--qcontrib-readback=list`
@@ -536,7 +536,7 @@ def ShellOptions.process (opts : ShellOptions)
       IO.println (Toolchain.hex d)
       throw 0
     | .error e =>
-      eprint s!"error: no runtime digest: {e} matches no file at its path\n"
+      eprint s!"error: no runtime digest: {e}\n"
       throw 1
   | 'k' => -- `--usage-slices`
     IO.println (← liftIO ModuleUsage.usageSlicesJson)

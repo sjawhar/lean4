@@ -45,8 +45,11 @@ Released under Apache 2.0 license as described in the file LICENSE.
 `<path>\t<SHA-256 of the file's bytes, 64 lowercase hex digits>\n` per file mapped into the `lean` process at startup,
 before any plugin loads, that lies outside the toolchain directory (the dynamic loader, the host's shared libraries,
 mapped data such as the locale archive), sorted by path. Each file is read through a descriptor opened by its path whose
-file is the mapping's (`open_matched`); a mapping that matches no file at its path leaves the process with no digest.
-Every startup hashes again: no cache could tell a file rewritten in place from the one hashed.
+file is the mapping's (`open_matched`), and whose status-change time lies more than 2 s before the process started (the
+start time in `/proc/self/stat` on the boot time in `/proc/stat`): on overlayfs a mapping can be named by the overlay's
+inode, which keeps its number when the file is copied up, so the identity alone proves the same name, not the same bytes.
+A mapping that fails either leaves the process with no digest. Every startup hashes again: no cache could tell a file
+rewritten in place from the one hashed.
 
 Every object mapped after startup (by a load, `lean_runtime_after_load`, or found by the end-of-compile sweep,
 `lean_runtime_sweep`), inside the toolchain or not, is bound by its exact bytes as a read-record row (`loadedObjects`),
@@ -167,11 +170,63 @@ bool under(std::string const & dir, std::string const & path) {
     return path.size() > dir.size() && path.compare(0, dir.size(), dir) == 0 && path[dir.size()] == '/';
 }
 
-/* A file opened by its path for a mapping, with its `fstat`; `fd` is -1 when it is not the mapped object. */
+/* A file opened by its path for a mapping, with its `fstat`; `fd` is -1 when it is not the mapped object, with
+`changed` set when it is the object the kernel names but its status-change time is too late (`open_matched`). */
 struct opened {
     int fd = -1;
+    bool changed = false;
     struct stat st;
 };
+
+/* How long before a process's start a file's status-change time must lie for the file to count as unchanged since
+(`open_matched`): the start time is read in clock ticks on a boot time in whole seconds. */
+constexpr long long start_margin_ns = 2000000000LL;
+
+/* The realtime clock, in nanoseconds, when this process started: its start in clock ticks after boot (`/proc/self/stat`,
+field 22) on the boot time (`/proc/stat`, `btime`); 0 when either cannot be read. */
+long long process_start_ns() {
+    long long ticks = -1, btime = -1;
+    if (FILE * f = fopen("/proc/self/stat", "re")) {
+        char buf[4096];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        // the command name in parentheses can hold spaces: the fields after it start past its last `)`
+        if (char * p = strrchr(buf, ')')) {
+            // field 3 is the first after `) `; the start time is field 22
+            p++;
+            for (int field = 3; field <= 22 && *p; field++) {
+                while (*p == ' ') p++;
+                if (field == 22) ticks = strtoll(p, nullptr, 10);
+                while (*p && *p != ' ') p++;
+            }
+        }
+    }
+    if (FILE * f = fopen("/proc/stat", "re")) {
+        char * line = nullptr;
+        size_t cap = 0;
+        while (getline(&line, &cap, f) > 0)
+            if (strncmp(line, "btime ", 6) == 0) btime = strtoll(line + 6, nullptr, 10);
+        free(line);
+        fclose(f);
+    }
+    long hz = sysconf(_SC_CLK_TCK);
+    if (ticks < 0 || btime <= 0 || hz <= 0) return 0;
+    return btime * 1000000000LL + ticks * (1000000000LL / hz);
+}
+
+/* The status-change time of `st` in nanoseconds of the realtime clock. */
+long long ctime_ns(struct stat const & st) {
+    return static_cast<long long>(st.st_ctim.tv_sec) * 1000000000LL + st.st_ctim.tv_nsec;
+}
+
+/* Why `open_matched` kept no descriptor for the mapping `m`: no file at its path is the mapped object, or it is, and its
+file changed too late. */
+std::string unmatched_why(mapping const & m, opened const & o) {
+    if (o.changed)
+        return m.path + ": its file changed less than 2 s before this process started, or since";
+    return m.path + ": no file at its path is the mapped object";
+}
 
 /* The (device, inode) that `/proc/self/maps` gives the mapping starting at each address of `starts`, (0, 0) for none. */
 bool identities_at(std::vector<ull> const & starts, std::vector<std::pair<ull, ull>> & out) {
@@ -196,11 +251,17 @@ bool identities_at(std::vector<ull> const & starts, std::vector<std::pair<ull, u
 
 /*
 Opens each mapping's file by its path, keeping the descriptor only if its file is the mapped object. The kernel names a
-mapping by the device and inode of the file it maps; on overlayfs, as in most containers, those are the underlying
+mapping by the device and inode of the file it maps; on overlayfs, as in most containers, those can be the underlying
 file's, which `fstat` through the overlay does not give. So a file whose `fstat` gives other ones is mapped once more,
 one page, and is the mapped object only if the kernel names that mapping as it names the first.
+
+That proves the same name, not the same bytes: where the kernel names a mapping by the overlay's inode, which keeps its
+number when overlayfs copies the file up, the copy at the path passes both tests while the process still maps the lower
+file. So with a `cutoff` (nanoseconds of the realtime clock, not 0), a file also counts only if its status-change time
+lies before it: a copy-up, a write in place or a rename after the cutoff sets a later one. A file past it gets no
+descriptor and is marked `changed`.
 */
-std::vector<opened> open_matched(std::vector<mapping> const & ms) {
+std::vector<opened> open_matched(std::vector<mapping> const & ms, long long cutoff = 0) {
     static char const deleted[] = " (deleted)";
     size_t dl = sizeof(deleted) - 1;
     size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
@@ -214,6 +275,11 @@ std::vector<opened> open_matched(std::vector<mapping> const & ms) {
         if (fd == -1) continue;
         if (fstat(fd, &out[i].st) != 0 || !S_ISREG(out[i].st.st_mode)) {
             close(fd);
+            continue;
+        }
+        if (cutoff != 0 && ctime_ns(out[i].st) >= cutoff) {
+            close(fd);
+            out[i].changed = true;
             continue;
         }
         out[i].fd = fd;
@@ -799,7 +865,13 @@ extern "C" LEAN_EXPORT void lean_runtime_digest_startup() {
     s.toolchain = toolchain_dir();
     std::vector<mapping> maps;
     if (!read_maps(maps)) {
-        s.unmatched = "/proc/self/maps";
+        s.unmatched = "/proc/self/maps cannot be read";
+        return;
+    }
+    // A file the process mapped at startup counts only if it has not changed since shortly before the process started
+    long long started = process_start_ns();
+    if (started == 0) {
+        s.unmatched = "this process's start time cannot be read (/proc/self/stat, /proc/stat)";
         return;
     }
     std::vector<mapping> outside;
@@ -808,25 +880,25 @@ extern "C" LEAN_EXPORT void lean_runtime_digest_startup() {
         if (!under(s.toolchain, m.path)) outside.push_back(m);
     }
     for (dso const & d : loaded_dsos()) s.objects.insert(std::make_pair(d.name, d.addr));
-    std::vector<opened> files = open_matched(outside);
+    std::vector<opened> files = open_matched(outside, started - start_margin_ns);
     std::vector<std::pair<std::string, std::string>> lines;
     for (size_t i = 0; i < outside.size(); i++) {
         mapping const & m = outside[i];
         int fd = files[i].fd;
         if (fd == -1) {
-            if (s.unmatched.empty()) s.unmatched = m.path;
+            if (s.unmatched.empty()) s.unmatched = unmatched_why(m, files[i]);
             continue;
         }
         std::string sha = sha256_hex(fd);
         close(fd);
         if (sha.empty()) {
-            if (s.unmatched.empty()) s.unmatched = m.path;
+            if (s.unmatched.empty()) s.unmatched = m.path + ": its bytes cannot be read";
             continue;
         }
         s.startup.emplace_back(m.path, stamp_of(files[i].st));
         lines.emplace_back(m.path, sha);
     }
-    if (s.toolchain.empty() && s.unmatched.empty()) s.unmatched = "/proc/self/exe";
+    if (s.toolchain.empty() && s.unmatched.empty()) s.unmatched = "/proc/self/exe: the toolchain directory cannot be found";
     std::sort(lines.begin(), lines.end());
     std::string text = "lean-runtime-digest 1\n";
     for (auto const & l : lines) text += l.first + "\t" + l.second + "\n";
@@ -914,8 +986,9 @@ extern "C" LEAN_EXPORT obj_res lean_runtime_digest_nanos(obj_arg) {
 `Lean.ModuleUsage.mappedCode : IO (Except String (Array (String × ByteArray)))`: every executable file mapped into this
 process (`/proc/self/maps`), each with the stamp (`stamp_bytes`) of a descriptor opened by its path and proved to be the
 mapped object (`open_matched`: the same device and inode, or a one-page mapping of the descriptor that the kernel names
-as it names the first); or the first mapping no file at its path is (a deleted file, a file replaced or bound over, or
-one that cannot be read). The descriptors stay open, by the returned index, for `mappedCodeSha256`, until the next call.
+as it names the first), whose file's status-change time lies more than 2 s before this process started; or the first
+mapping that fails (a deleted file, a file replaced or bound over, one copied up, written or renamed since, or one that
+cannot be read). The descriptors stay open, by the returned index, for `mappedCodeSha256`, until the next call.
 */
 extern "C" LEAN_EXPORT obj_res lean_runtime_mapped_code(obj_arg) {
 #if defined(__linux__)
@@ -925,12 +998,15 @@ extern "C" LEAN_EXPORT obj_res lean_runtime_mapped_code(obj_arg) {
     held.clear();
     std::vector<mapping> maps;
     if (!read_exec_maps(maps)) return io_result_mk_ok(mk_except_err(mk_string("/proc/self/maps cannot be read")));
-    std::vector<opened> files = open_matched(maps);
+    long long started = process_start_ns();
+    if (started == 0)
+        return io_result_mk_ok(mk_except_err(mk_string("this process's start time cannot be read (/proc/self/stat, /proc/stat)")));
+    std::vector<opened> files = open_matched(maps, started - start_margin_ns);
     for (size_t i = 0; i < maps.size(); i++) {
         if (files[i].fd != -1) continue;
         for (opened const & o : files)
             if (o.fd != -1) close(o.fd);
-        return io_result_mk_ok(mk_except_err(mk_string(maps[i].path + ": no file at its path is the mapped object")));
+        return io_result_mk_ok(mk_except_err(mk_string(unmatched_why(maps[i], files[i]))));
     }
     object * arr = array_mk_empty();
     for (size_t i = 0; i < maps.size(); i++) {
