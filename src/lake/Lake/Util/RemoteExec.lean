@@ -32,6 +32,10 @@ public structure Error where
   codeText : String := code.toString
   message : String
   missing : Array Digest := #[]
+  /-- The worker's Execute response reported an action deadline. -/
+  executionTimedOut : Bool := false
+  /-- The result included stream digests but Reclient could not confirm complete CAS delivery. -/
+  outputVerdictUnknown : Bool := false
   /-- Verified files already published from the beginning of a failed materialization request. -/
   materialized : Nat := 0
   action? : Option String := none
@@ -130,8 +134,15 @@ def run (proxy : Reclient) (action : ReclientAction) : IO (Except Error RunResul
       let message := if log.message.isEmpty then r.output.stderr else log.message
       some (if r.missing.isEmpty then errorCode message else .unavailable, message)
   if let some (code, message) := failure? then
+    let streamBytes := (log.stdoutDigest?.map (·.size)).getD 0 +
+      (log.stderrDigest?.map (·.size)).getD 0
+    -- Hash actions have no output files. The SDK counts successful CAS reads, excluding
+    -- server messages and any inline stream bytes that arrived alongside their digests.
     return .error {
       code, message, missing := r.missing
+      executionTimedOut := log.status == "TIMEOUT" && !log.cached
+      outputVerdictUnknown := log.status == "REMOTE_ERROR" && !log.action.isEmpty &&
+        log.logicalBytesDownloaded < streamBytes
       action? := if log.action.isEmpty then none else some log.action
       stdoutDigest? := log.stdoutDigest?
       stderrDigest? := log.stderrDigest?

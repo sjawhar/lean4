@@ -263,7 +263,7 @@ compiler.postponeCompile = true
 			if row.result == "executed" {
 				skip = "1"
 			}
-			lazyCoreRun(t, c, root, []string{"LAKE_REMOTE_EXEC_LAZY=1", "LAKE_REMOTE_EXEC_LOG=" + log,
+			out := lazyCoreRun(t, c, root, []string{"LAKE_REMOTE_EXEC_LAZY=1", "LAKE_REMOTE_EXEC_LOG=" + log,
 				"LAKE_REMOTE_EXEC_SKIP_CACHE=" + skip}, append([]string{"build"}, targets...)...)
 			rows := nativeRouteLog(t, log)
 			if len(rows) != len(mods) {
@@ -396,6 +396,10 @@ compiler.postponeCompile = true
 				}
 			}
 			if row.name == "cached-again" {
+				if !strings.Contains(out, "other actions: 0 cached, 0 executed, 0 local") ||
+					slices.ContainsFunc(nativeRouteLogRows(t, log), func(row nativeRouteRow) bool { return row.Kind == "hash" }) {
+					t.Fatalf("cache hits must not count as hash executions or write hash rows:\n%s", out)
+				}
 				wire.mu.Lock()
 				traffic := slices.Clone(wire.requests[wireStart:])
 				wire.mu.Unlock()
@@ -1003,6 +1007,10 @@ func TestLazyAndEagerBuildsReplayTheSameCachedCompileFailure(t *testing.T) {
 			if strings.HasPrefix(line, "Recorded compile times of ") {
 				continue
 			}
+			if strings.HasPrefix(line, "lake: remote:") {
+				// Compare the module counts here. The held hash actions have their own accounting test.
+				line, _, _ = strings.Cut(line, "; other actions:")
+			}
 			line = duration.ReplaceAllString(progress.ReplaceAllString(line, ""), "")
 			if len(current.Notes) == 0 || job.MatchString(line) {
 				current.Notes = append(current.Notes, line)
@@ -1016,6 +1024,9 @@ func TestLazyAndEagerBuildsReplayTheSameCachedCompileFailure(t *testing.T) {
 		for _, line := range strings.Split(strings.TrimSpace(string(integrityRead(t, log))), "\n") {
 			var r result
 			integrityOK(t, json.Unmarshal([]byte(line), &r))
+			if r.Kind == "hash" {
+				continue
+			}
 			if _, ok := current.Rows[r.Target]; ok {
 				t.Fatalf("duplicate build verdict for %s", r.Target)
 			}

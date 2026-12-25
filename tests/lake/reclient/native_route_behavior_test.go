@@ -244,16 +244,30 @@ type nativeRouteRow struct {
 	ExitCode                   *int
 }
 
+func nativeRouteLogRows(t *testing.T, logfile string) []nativeRouteRow {
+	t.Helper()
+	var rows []nativeRouteRow
+	for _, line := range strings.Split(strings.TrimSpace(string(nativeRouteRead(t, logfile))), "\n") {
+		var row nativeRouteRow
+		if err := json.Unmarshal([]byte(line), &row); err != nil || row.Target == "" {
+			t.Fatalf("invalid log row %q: %v", line, err)
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
 func nativeRouteLog(t *testing.T, logfile string) map[string]nativeRouteRow {
 	t.Helper()
 	rows := map[string]nativeRouteRow{}
-	for _, line := range strings.Split(strings.TrimSpace(string(nativeRouteRead(t, logfile))), "\n") {
-		var row nativeRouteRow
-		if err := json.Unmarshal([]byte(line), &row); err != nil {
-			t.Fatalf("invalid log row %q: %v", line, err)
+	for _, row := range nativeRouteLogRows(t, logfile) {
+		// The same target may need another hash action after a proof or retry.
+		// Only jobs have exactly one terminal row per target.
+		if row.Kind == "hash" {
+			continue
 		}
-		if _, exists := rows[row.Target]; exists || row.Target == "" {
-			t.Fatalf("duplicate or missing target in %s", line)
+		if _, exists := rows[row.Target]; exists {
+			t.Fatalf("duplicate job target %q in %s", row.Target, logfile)
 		}
 		rows[row.Target] = row
 	}

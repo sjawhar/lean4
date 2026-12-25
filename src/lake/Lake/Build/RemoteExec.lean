@@ -327,7 +327,7 @@ public def recordUnavailableFailure : JobM Unit := do
 /-- One line of `LAKE_REMOTE_EXEC_LOG` but its `kind`, `target` and times (see `appendRemoteLog`). -/
 public structure RemoteOutcome where
   /-- `cached`, `executed`, `local-cache`, `stamp`, `kept`, `local`, `toolchain-mismatch`, `bucket`,
-  `import-failed`, `timeout` or `error`. -/
+  `import-failed`, `timeout`, `unknown` or `error`. -/
   result : String
   action? : Option String := none
   outputs? : Option (Array (String × RemoteExec.Digest)) := none
@@ -345,7 +345,7 @@ public def error (code : String) : RemoteOutcome := {result := "error", code? :=
 /-- The line `o` as an `error` with the code `code`, with `o`'s other fields. -/
 public def asError (o : RemoteOutcome) (code : String) : RemoteOutcome := {o with result := "error", code? := code}
 
-/-- A compiler exit is reported as executed or cached, with its original exit code. -/
+/-- A worker result is reported as executed or cached, with its original exit code. -/
 public def ofRun (r : RemoteExec.RunResult) (outputs : Array (String × RemoteExec.Digest)) :
     RemoteOutcome where
   result := if r.cached then "cached" else "executed"
@@ -608,7 +608,7 @@ public def recordRemoteLocal : JobM Unit := do
 public def recordRemoteKept : JobM Unit := do
   (← getRemoteStats).modify (·.addKept)
 
-/-- Records one result of the service for a C object or a shared library. -/
+/-- Counts a service result in the build summary's `other actions` total. -/
 public def recordRemoteNative (cached : Bool) : JobM Unit := do
   (← getRemoteStats).modify (·.addOther cached)
 
@@ -1370,15 +1370,39 @@ def decodeHeldHashes (target : String) (rels : Array String) (result : RemoteExe
     hashes := hashes.push (Hash.ofHashable n.toUInt64)
   return hashes
 
+def recordHeldHashExecution (s : RemoteSession) (target : String) (start : RemoteLogStart)
+    (answer : Except RemoteExec.Error RemoteExec.RunResult) : JobM Unit := do
+  let outcome? : Option RemoteOutcome := match answer with
+    | .ok result => if result.cached then none else some (.ofRun result #[])
+    | .error e =>
+      if e.executionTimedOut then some (.ofError e)
+      else if e.outputVerdictUnknown then some {
+        result := "unknown", action? := e.action?,
+        stdoutDigest? := e.stdoutDigest?, stderrDigest? := e.stderrDigest? }
+      else none
+  let some outcome := outcome? | return
+  if outcome.result == "unknown" then
+    (← (·.remoteStats) <$> getBuildContext).modify (·.addUnknownHash)
+  else
+    recordRemoteNative false
+  if let some log := s.cfg.log? then
+    let target := s!"{target}:hashes"
+    if let .error e ← (appendRemoteLog log "hash" target start outcome).toBaseIO then
+      error (remoteLineAppendFailure target e)
+
 def NativeAction.heldOutput (act : NativeAction) (s : RemoteSession)
     (output : RemoteExec.RecordOutput) : JobM (Except PromotionError Artifact) := do
+  let start ← RemoteLogStart.now
   let epoch ← remoteEpoch
-  match ← runAction s epoch (heldHashRequest s act.target #[(act.rel, act.file, output)])
-      #[output.digest] (noteOutage := false) with
+  let answer ← runAction s epoch (heldHashRequest s act.target #[(act.rel, act.file, output)])
+    #[output.digest] (noteOutage := false)
+  recordHeldHashExecution s act.target start answer
+  match answer with
   | .error e => return .error (.ofError e epoch s!"hashing {act.target} on the build service failed: {e.message}")
-  | .ok result => return (decodeHeldHashes act.target #[act.rel] result).map fun hashes =>
-    {descr := artifactWithExt hashes[0]! act.kind.cacheExt, path := act.file, mtime := 0,
-      held? := some output}
+  | .ok result =>
+    return (decodeHeldHashes act.target #[act.rel] result).map fun hashes =>
+      {descr := artifactWithExt hashes[0]! act.kind.cacheExt, path := act.file, mtime := 0,
+        held? := some output}
 
 -- Keep a private name for a lost input before checking its digest. Cache reclamation
 -- can unlink the original path, but not the new link or copy.
@@ -1889,6 +1913,7 @@ public def hashHeldFiles [MonadJobK m] (s : RemoteSession) (target : String)
     (files : Array (String × FilePath × RemoteExec.RecordOutput)) (skipCacheLookup := false) (rerunLost := true) :
     m (Except PromotionError (Option (Array Hash))) := ofJobK do
   if files.isEmpty then return .ok (some #[])
+  let start ← RemoteLogStart.now
   let rels := files.map (·.1)
   let params := heldHashRequest s target files
   let byDigest := files.map fun (_, file, o) => (o.digest, file)
@@ -1899,6 +1924,7 @@ public def hashHeldFiles [MonadJobK m] (s : RemoteSession) (target : String)
       match ← runRetryingLost (m := JobK _) s (fun _ => pure (.ok (params, byDigest))) (noteOutage := false) with
       | .ok (_, answer) => pure answer
       | .error e => return .error e
+  recordHeldHashExecution s target start answer
   let bad (detail : String) := s!"hashing {target} on the build service failed: {detail}"
   let result ← match answer with
     | .ok result => pure result

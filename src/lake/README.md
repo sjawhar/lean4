@@ -632,7 +632,7 @@ if configured.
 | `LAKE_REMOTE_EXEC_FALLBACK` | `fail` (default) or `wait` for an unavailable service. Neither runs a local compile. |
 | `LAKE_REMOTE_EXEC_RECLIENT_LOG_DIR` | Directory for each build's reclient logs. When set, Lake also logs the wrapper path and SHA-256 for each launch and the size of each fetched file. |
 | `LEAN_REMOTE_CLIENT_LABEL` | Optional per-action caller label in Remote Execution request metadata. It does not affect action keys. |
-| `LAKE_REMOTE_EXEC_LOG` | A file. Lake appends one JSON line to it for each module of the build, and for each C object and shared library of a native action (see [Native Code on the Service](#native-code-on-the-service)). A shared library that stays on this machine, and a C object or shared library whose input failed, write no line (see [The Log](#the-log)). |
+| `LAKE_REMOTE_EXEC_LOG` | File to append the module, native job, and worker hash action records to (see [The Log](#the-log)). |
 
 Set `LAKE_REMOTE_CACHE` to opt in to shared artifact bucket reads, with or without service mode.
 Service mode does not queue writes to that bucket.
@@ -769,7 +769,9 @@ A verified compiler revision mismatch fails targets that need the service with `
 
 ### The Log
 
-Lake appends a JSON line to `LAKE_REMOTE_EXEC_LOG` for each module and for C objects and shared libraries of native actions. The line includes `target`, `result`, `action`, `outputs` and `exitCode`. The separate reclient action log records execution and download details.
+Lake appends a JSON line to `LAKE_REMOTE_EXEC_LOG` for each module and for C objects and shared libraries of native actions. A shared library that stays on the caller and a native job whose input failed have no row. The line includes `target`, `result`, `action`, `outputs` and `exitCode`. The separate reclient action log records execution and download details.
+
+Held-output hash rows have `kind` set to `hash` and a target ending in `:hashes`. An execution has result `executed` or `timeout`. A target can appear more than once if Lake runs more than one hash action for it. A hash cache answer adds no row. If a stream-fetch error loses the original cache status or execution result, the row says `unknown`.
 
 To test this route, set `RECLIENT_REPROXY_SHA256` to the release's expected reproxy SHA-256
 and run `tests/lake/reclient/run.sh COMPILE_FIXTURE RECLIENT_BIN` from the repository root.
@@ -837,9 +839,11 @@ lake: remote: <state>; <c> cached (<m> from manifest), <e> executed, <l> local; 
 lake: usage cutoff: <on|off>, keep <on|off>; <e> executed, <c> cached, <l> local, <k> kept
 ```
 
-The first counts are for Lean modules; the other actions are C objects and shared libraries. Cache or stamp replays that send no action do not increase the service's `cached` or `executed` counts. The `from manifest` and `local` fields remain in the summary format; there is no local fallback.
+The first counts are for Lean modules. Other actions include C objects, shared libraries, and executions of held-output hash actions, including those that reach the worker deadline. Cache or stamp replays that send no action do not increase the service's `cached` or `executed` counts. The `from manifest` and `local` fields remain in the summary format.
 
 The second line repeats the Lean module counts and adds the number of `kept` module jobs. Its two flags report `LAKE_USAGE_CUTOFF` and `LAKE_USAGE_CUTOFF_KEEP`. The first line's format is unchanged.
+
+If the client loses hash outcomes while fetching their streams, Lake adds `lake: unknown hash actions: <n>`. Those actions add zero to the cached and executed counts.
 
 `lake: retries: <r>` counts job restarts of service actions after unavailability, not individual request retries, promotions or missing-input recovery. A build with no job restart prints `lake: retries: 0`.
 
