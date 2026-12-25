@@ -822,8 +822,10 @@ graph. Lake builds take the same fields from Lake's own module graph, the one th
 
 `.qtrace` 2, `.qcontrib` 1, COMPILE.json 2, ENTRY 1, DECISION 1, store layout `usage/v1`. A reader refuses any other
 version, and the decision then compiles the module with the rule `version`: a trace written before `searchFree` was
-(version 1) is refused so. Lake's cache mapping names the trace stored with the outputs (`qts`, its SHA-256 in the
-store), and a mapping that names none is not restored. The other formats the decision reads:
+(version 1) is refused so. Lake's cache mapping names the trace stored with the outputs (`qts`, its SHA-256), and a
+mapping that names none is not restored. The trace itself travels with the outputs, as the cache artifact `qt` and in
+the module's archive, so that a restore into a usage store that never held it (another machine, another Lake cache)
+takes it, and only if it has the SHA-256 that `qts` names. The other formats the decision reads:
 
 | Format | Version | Reader that refuses another |
 | --- | --- | --- |

@@ -40,10 +40,15 @@ public structure ModuleOutputDescrs where
   contribSha256? : Option String := none
   /--
   The SHA-256 (hex) of the module's question trace (`<module>.qtrace`, `Lean.ModuleUsage.Trace`) as the compile or keep
-  that made these outputs wrote it, whose blob the usage store holds: a restore of these outputs reuses them only if
-  that trace has `searchFree` (`Lake.Usage.searchFreeRefusal?`). None in an entry that stores no trace.
+  that made these outputs wrote it: a restore of these outputs reuses them only if that trace has `searchFree`
+  (`Lake.Usage.searchFreeRefusal?`). None in an entry that stores no trace.
   -/
   qtraceSha256? : Option String := none
+  /--
+  The module's question trace (`<module>.qtrace`) itself: cached, restored and archived with the other outputs, so that
+  a restore on a machine whose usage store never held it has the trace that `qtraceSha256?` names.
+  -/
+  qtrace? : Option ArtifactDescr := none
 
 public def ModuleOutputDescrs.oleanParts (self : ModuleOutputDescrs) : Array ArtifactDescr := Id.run do
   let mut descrs := #[self.olean]
@@ -76,6 +81,8 @@ public protected def ModuleOutputDescrs.toJson (self : ModuleOutputDescrs) : Jso
     obj := obj.insert "qcs" contrib
   if let some qtrace := self.qtraceSha256? then
     obj := obj.insert "qts" qtrace
+  if let some qtrace := self.qtrace? then
+    obj := obj.insert "qt" qtrace
   return obj
 
 public instance : ToJson ModuleOutputDescrs := ⟨ModuleOutputDescrs.toJson⟩
@@ -100,6 +107,7 @@ public protected def ModuleOutputDescrs.fromJson? (val : Json) : Except String M
     qcontrib? := ← obj.get? "qc"
     contribSha256? := ← obj.get? "qcs"
     qtraceSha256? := ← obj.get? "qts"
+    qtrace? := ← obj.get? "qt"
   }
 
 public instance : FromJson ModuleOutputDescrs := ⟨ModuleOutputDescrs.fromJson?⟩
@@ -129,6 +137,8 @@ public structure ModuleOutputArtifacts where
   contribSha256? : Option String := none
   /-- The SHA-256 of the module's question trace (`ModuleOutputDescrs.qtraceSha256?`). -/
   qtraceSha256? : Option String := none
+  /-- The module's question trace (`ModuleOutputDescrs.qtrace?`). -/
+  qtrace? : Option Artifact := none
 
 /-- Content hashes of the artifacts. -/
 public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleOutputDescrs where
@@ -146,6 +156,7 @@ public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleO
   qcontrib? := arts.qcontrib?.map (·.descr)
   contribSha256? := arts.contribSha256?
   qtraceSha256? := arts.qtraceSha256?
+  qtrace? := arts.qtrace?.map (·.descr)
 
 /--
 Whether Lake was to save any of the artifacts in its local cache but did not (see
@@ -156,4 +167,5 @@ public def ModuleOutputArtifacts.cacheSkipped (arts : ModuleOutputArtifacts) : B
   arts.oleanPrivate?.any (·.cacheSkipped) || arts.ilean.cacheSkipped ||
   arts.irSig?.any (·.cacheSkipped) || arts.ir?.any (·.cacheSkipped) ||
   arts.c?.any (·.cacheSkipped) || arts.bc?.any (·.cacheSkipped) ||
-  arts.ltar?.any (·.cacheSkipped) || arts.reads?.any (·.cacheSkipped) || arts.qcontrib?.any (·.cacheSkipped)
+  arts.ltar?.any (·.cacheSkipped) || arts.reads?.any (·.cacheSkipped) || arts.qcontrib?.any (·.cacheSkipped) ||
+  arts.qtrace?.any (·.cacheSkipped)
