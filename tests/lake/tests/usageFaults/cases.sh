@@ -1061,15 +1061,14 @@ uj_csimp_check() { uf_expect T.B compile question; }
 ## Import binding, the seal, the store and the control generation.
 
 # Import binding. `ib_contrib`: A changes and is built alone, and state 0's `A.qcontrib` is planted beside the fresh
-# `A.olean`: every importer compiles with `binding`. `ib_irsig`: the same with a stale `A.ir.sig` beside the fresh
-# `A.olean` of a `module` file that X imports with `public meta import`, so that X's compile and B's (through X) load
-# A's IR parts and bind them; their setups hand them (`ib_handed`). A module importer without `meta` or `import all`
-# loads A's `.olean` alone, so its decision binds no `.ir.sig`; and under `compiler.postponeCompile` A's record binds no
-# IR part (its compile writes the record before `leanir` writes the IR), so a compile handed A's IR refuses `binding`
-# with no plant. `ib_edit`: one name of an answer section of `A.qcontrib` is changed, its output binding
-# intact, and J joins. Twins: no plant (`ib_none`, `ib_irsig_twin`), or the edited record is of a module outside B's
-# closure (`ib_edit_twin`). A plant of `A.qcontrib` is an output A's trace names (`uf_plant_output`), so that A's replay
-# keeps it and only the importers' decisions can refuse it.
+# `A.olean`: every importer compiles with `binding`. `ib_irsig`: on the `pc_*` fixture (A under
+# `compiler.postponeCompile`, whose `.ir.sig` `leanir` writes; `lean` writes a non-postponed module's `.ir.sig` as an
+# empty placeholder, Environment.lean:3113, so no edit changes it), A changes, is built alone, and state 0's `A.ir.sig`
+# is planted beside the fresh `.olean`: X, `public meta import`ing A, is handed it, and its IR record binds the fresh
+# one, so X compiles with `binding` on the `ir.sig` part. `ib_edit`: one name of an answer section of `A.qcontrib` is
+# changed, its output binding intact, and J joins. Twins: no plant (`ib_none`, `ib_irsig_twin`), or the edited record
+# is of a module outside B's closure (`ib_edit_twin`). A plant of `A.qcontrib` is an output A's trace names
+# (`uf_plant_output`), so that A's replay keeps it and only the importers' decisions can refuse it.
 ib_binding() { local m; for m in "$@"; do uf_expect "$m" compile binding; uf_expect_field "$m" provider T.A; done; }
 ib_contrib_s0() { jr_files "$jr_b_plain"; }
 ib_contrib_s1() {
@@ -1091,29 +1090,18 @@ ib_handed() {
     else uf_fail "PREMISE $m's setup hands A.ir.sig: not in $f"; fi
   done
 }
-ib_m_files() {
-  uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["T"]' '[[lean_lib]]' 'name = "T"'
-  mkdir -p T; uf_w T/A.lean 'module' 'public def aa : Nat := 1'
-  uf_w T/X.lean 'module' 'public meta import T.A' 'public def x0 : Nat := 0'
-  uf_w T/B.lean 'module' 'import T.X' 'public def b0 : Nat := x0'
-  uf_w T.lean 'module' 'import T.B'
-}
-ib_irsig_s0() { ib_m_files; }
+ib_irsig_s0() { pc_files; pc_a 2; }
 ib_irsig_s1() {
-  ib_handed T.X T.B
+  ib_handed T.X
   uf_save lib/lean/T/A.ir.sig
-  uf_w T/A.lean 'module' 'public def aa : Nat := 1' 'public def aFn (n : Nat) : Nat := n + 1'
-  uf_lake 1a T.A || uf_fail "the build of T.A alone fails"
-  uf_plant_saved lib/lean/T/A.ir.sig rs
+  pc_a 1; uf_lake 1a T.A || uf_fail "the build of T.A alone fails"
+  uf_plant_saved lib/lean/T/A.ir.sig
+  vw_touch
 }
-ib_irsig_check() { ib_binding T.X T.B; }
-ib_irsig_twin_s0() { ib_m_files; }
-ib_irsig_twin_s1() {
-  ib_handed T.X T.B
-  uf_w T/A.lean 'module' 'public def aa : Nat := 1' 'public def aFn (n : Nat) : Nat := n + 1'
-  uf_lake 1a T.A || uf_fail "the build of T.A alone fails"
-}
-ib_irsig_twin_check() { uf_expect T.X keep; uf_expect T.B keep; }
+ib_irsig_check() { ib_binding T.X; pc_detail T.X 'A\.ir\.sig is not the ir\.sig its record binds'; }
+ib_irsig_twin_s0() { ib_irsig_s0; }
+ib_irsig_twin_s1() { ib_handed T.X; pc_a 1; uf_lake 1a T.A || uf_fail "the build of T.A alone fails"; vw_touch; }
+ib_irsig_twin_check() { uf_expect T.X compile question '(@ir( |$)|^extra T\.A$|aVal)'; }
 ib_edit_s0() { jr_files "$jr_b_plain"; }
 ib_edit_s1() { uf_edit_contrib T/A myQ myZ; jr_join 'def jPlain : Nat := 1'; }
 ib_edit_check() { ib_binding T.X T.B T.C; }
