@@ -1746,6 +1746,12 @@ as they would for a record of other bytes. Returns `cached` with the record that
 It puts back the module's question trace the same way, from the store's blob of the SHA-256 the outputs recorded
 (`ModuleOutputDescrs.qtraceSha256?`, `Module.storeQTrace`). Without one the trace beside the outputs is removed, so that
 no trace of other outputs speaks for these and the next build's saved-trace route reuses nothing (`usableTrace`).
+
+No record of another compile stays beside the restored outputs, whether or not the build directory held this input's
+outputs before: a read record the outputs do not carry (`ModuleOutputDescrs.reads?`) is removed, so that the module's
+read record is not known and the next build restores nothing by it; a contribution record they neither carry nor
+record is removed, so that importers' decisions give `binding`; and the command times (`.qtimes`, read only by
+measurements, which no cache carries) are removed, since the restored outputs ran no command in this build.
 -/
 def Module.restoreContrib (mod : Module) (cached : ModuleOutputArtifacts) : JobM ModuleOutputArtifacts := do
   match cached.qtraceSha256? >>= Sha256.ofHex? with
@@ -1754,8 +1760,12 @@ def Module.restoreContrib (mod : Module) (cached : ModuleOutputArtifacts) : JobM
     unless (← mod.qtraceFile.pathExists) && (← (sha256File mod.qtraceFile).toBaseIO).toOption == some sha do
       if let .error _ ← ((← getBuildContext).usage.store.restore sha mod.qtraceFile).toBaseIO then
         removeFileIfExists mod.qtraceFile
+  removeFileIfExists mod.qtimesFile
+  if cached.reads?.isNone then removeOutputFile mod.readsFile
   let qcontrib? ← cached.qcontrib?.mapM (restoreArtifact mod.qcontribFile ·)
-  let some sha := cached.contribSha256? >>= Sha256.ofHex? | return {cached with qcontrib?}
+  let some sha := cached.contribSha256? >>= Sha256.ofHex? | do
+    if qcontrib?.isNone then removeOutputFile mod.qcontribFile
+    return {cached with qcontrib?}
   let holds : JobM Bool := do return (← (sha256File mod.qcontribFile).toBaseIO).toOption == some sha
   if ← holds then return {cached with qcontrib?}
   removeOutputFile mod.qcontribFile
