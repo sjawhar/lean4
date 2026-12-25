@@ -625,10 +625,14 @@ public def auditIngestCli (sel : StoreSelection) (args : CliArgs) (commit? : Opt
     | .ok names => unless names.contains name do
         return ← notComparable s!"the store's index of {identity} does not name entry {name}"
     | .error e => return ← notComparable s!"the store's index of {identity}: {e}"
-    let d12 := partsDiffering auditedParts f1 f2
-    let dk := partsDiffering auditedParts entry.outputs f1
+    -- only the parts a fresh compile lists (`null`: it did not make it) are compared; a part neither lists, such as the
+    -- IR record of a module that postpones code generation, can be neither confirmed nor cleared
+    let made := auditedParts.filter fun p => f1.any (·.1 == p) || f2.any (·.1 == p)
+    let d12 := partsDiffering made f1 f2
+    let dk := partsDiffering made entry.outputs f1
     let outcome : CleanOutcome :=
-      if !d12.isEmpty then .nondeterministic d12 else if !dk.isEmpty then .confirmed dk else .same
+      if made.isEmpty then .notComparable "its fresh compiles list no part"
+      else if !d12.isEmpty then .nondeterministic d12 else if !dk.isEmpty then .confirmed dk else .same
     return {module := n, source, outcome}
   let counts ← printAudit json ms
   if counts.differ > 0 then

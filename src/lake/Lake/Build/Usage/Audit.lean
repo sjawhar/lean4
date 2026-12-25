@@ -347,17 +347,26 @@ public def compareClean (kept : CompileParts) (clean? : Option CompileParts) (am
       if ci != ki then .error s!"identity {ci} here, {ki} in {source}" else .ok (partsDiffering among kept.parts c.parts)
     | _, _ => .error "its compile identity is not known"
 
-/-- The outcome of a kept module whose clean compile differs on `differs`, given two more fresh compiles of it. -/
+/--
+The outcome of a kept module whose clean compile differs on `differs`, given two more fresh compiles of it. Only the
+parts of `among` that a fresh compile lists are compared: a part that the fresh path does not make (in Lake mode, the IR
+record `ir.qcontrib` of a module that postpones code generation, which its code-generation job writes, not its compile)
+can be neither confirmed nor cleared, so a mismatch on such parts alone is not comparable, never a disable.
+-/
 public def confirmMismatch (kept : CompileParts) (differs : Array String) (f1 f2 : CompileParts) (among : Array String) :
     CleanOutcome :=
   if f1.identity != kept.identity || f2.identity != kept.identity then
     .notComparable "a fresh compile is of another identity"
   else
-    let d12 := partsDiffering among f1.parts f2.parts
-    if !d12.isEmpty then .nondeterministic d12
+    let made := among.filter fun p => f1.parts.any (·.1 == p) || f2.parts.any (·.1 == p)
+    if !differs.any made.contains then
+      .notComparable s!"its fresh compiles do not make {", ".intercalate differs.toList}"
     else
-      let dk := partsDiffering among kept.parts f1.parts
-      if dk.isEmpty then .nondeterministic differs else .confirmed dk
+      let d12 := partsDiffering made f1.parts f2.parts
+      if !d12.isEmpty then .nondeterministic d12
+      else
+        let dk := partsDiffering made kept.parts f1.parts
+        if dk.isEmpty then .nondeterministic differs else .confirmed dk
 
 /--
 The clean audit's comparison (task 4.6): each kept module (`kept`, with the name of the manifest that says so) against
