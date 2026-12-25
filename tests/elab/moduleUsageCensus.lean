@@ -1300,6 +1300,8 @@ def rawAccessors : List (Name × String) := [
     Environment.lean; user code in the exporter still records"),
   (`Lean.Environment.getImportedKernelDuplicatesRaw, "every imported duplicate kernel name with its declarers, private \
     to Environment.lean, for the usage writer"),
+  (`Lean.Environment.importedPublicModuleDataRaw, "the exported part's data of each import-all module file, private \
+    to Environment.lean, for the usage writer"),
   (`Lean.PersistentEnvExtension.getStateRaw, "raw persistent state before K6 recording, private to Environment.lean"),
   (`Lean.ScopedEnvExtension.getStateRaw, "raw scoped state, private to ScopedEnvExtension.lean"),
   (`Lean.PersistentEnvExtension.getModuleEntriesRaw, "raw module entries, private to Environment.lean"),
@@ -1531,6 +1533,9 @@ def siteGroups : List (SiteClass × String × List Name) := [
   (.usageInternal, "Environment.lean getImportedKernelDuplicatesRaw is private to that file; only the trace writer \
       (writeTrace) opens it, to answer closureLoads with every duplicate's declarers", [
     `Lean.Environment.getImportedKernelDuplicatesRaw]),
+  (.usageInternal, "Environment.lean importedPublicModuleDataRaw is private to that file; only the trace writer \
+      (traceOf) opens it, to answer a publicConst read of an import-all toolchain module file from its exported part", [
+    `Lean.Environment.importedPublicModuleDataRaw]),
   (.usageInternal, "raw metadata snapshots after output and complete cross-table export probes", [
     `Lean.declMetaEntriesRaw, `Lean.declMetaExportedEntries,
     `Lean.getRegularInitAttrModIdxsRaw, `Lean.ModuleUsage.ownHeaderDigest]),

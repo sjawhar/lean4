@@ -610,6 +610,8 @@ def unrecordedSeeds : List (Name × Name × String) := [
     "an imported module's IR entries, Environment.lean:2437"),
   (`Lean.Environment, `Lean.Environment.getImportedKernelDuplicatesRaw,
     "the imported kernel constants several modules declare, Environment.lean:2231"),
+  (`Lean.Environment, `Lean.Environment.importedPublicModuleDataRaw,
+    "the exported part's data of each import-all module file (publicModuleDataExt), Environment.lean:2431-2442"),
   (`Lean.Environment, `Lean.EnvironmentHeader.modulesRaw,
     "the closure's modules with their effective imports, with no noteModuleList (a private field: `modules` and \
     `importOf` record), Environment.lean:261"),
@@ -672,6 +674,9 @@ def stateExplained : List (Name × Name × String) := [
     reuses (searchFree), a search load fails the compile, so compile-time code that reads it sees some #[] in every \
     compile whose result is reused"),
   (`Lean.Environment, `Lean.kernelDeclarersExt, "an extension: code reads it through the extension API, whose \
+    accessors record (EnvExtension.getState, Environment.lean:2127-2130; PersistentEnvExtension.getState, \
+    :2545-2548; getModuleEntries, :2450-2453); its raw accessors are members of S"),
+  (`Lean.Environment, `Lean.publicModuleDataExt, "an extension: code reads it through the extension API, whose \
     accessors record (EnvExtension.getState, Environment.lean:2127-2130; PersistentEnvExtension.getState, \
     :2545-2548; getModuleEntries, :2450-2453); its raw accessors are members of S"),
   (`Lean.ExtraModUses, `Lean.extraModUses, "an extension: code reads it through the extension API, whose accessors \
