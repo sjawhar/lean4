@@ -28,7 +28,7 @@ match_pat '^kept T\.B$' <(remote_results control-edit)
 
 # held
 seeded held
-LAKE_REMOTE_EXEC_LAZY=1 remote_build held-edit "$W/held" T.B
+LAKE_REMOTE_EXEC_LAZY=1 remote_build held-edit "$W/held" -v T.B
 test_exp ! -e "$W/held/$OUT/A.olean"
 match_pat '^trace: Compiling T\.B: binding: .*/T/A\.olean' "$W/held-edit.out"
 no_match_pat '^kept T\.B$' <(remote_results held-edit)
