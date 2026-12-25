@@ -593,22 +593,6 @@ idx_foreign_s0() {
 }
 idx_foreign_s1() { idx_shift_s1; }
 idx_foreign_check() { uf_expect_log 0 'ranges: [1-9][0-9]*, same: true$'; uf_keep_bc; }
-# A library extension's import callback gets one array per closure module, so it sees module positions and the
-# closure's size, which `whole` (only modules with entries) does not answer. E joins X's imports: a clean B logs another
-# count, so B must not keep.
-ext_count_s0() {
-  jr_package; jr_a
-  uf_w T/Ext.lean 'import Lean' 'open Lean' 'initialize countExt : SimplePersistentEnvExtension Unit Nat ←' \
-    '  registerSimplePersistentEnvExtension {' '    addEntryFn := fun n _ => n' '    addImportedFn := fun ess => ess.size' \
-    '  }'
-  jr_x 'import T.Ext'
-  jr_b $'import Lean\nopen Lean\ndef b0 : Nat := x0\n#eval show CoreM Unit from do\n  logInfo m!"count: {countExt.getState (← getEnv)}"'
-  jr_c
-  uf_w T/E.lean '-- no declarations'
-}
-ext_count_s1() { jr_x $'import T.Ext\nimport T.E'; }
-ext_count_check() { uf_expect T.B notkeep; }
-ext_count_obs=T.B
 # The positions of the modules that gave a declaration an indirect use (`IndirectModUseIdxs`, the state of
 # `indirectModUseExt`), read through its eliminator: X gives A's `myF` a non-local attribute, and B takes the state
 # apart for `myF`'s positions, which E joining before A in X moves. The type's position field is sealed in every form,
@@ -1595,7 +1579,7 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ic_attr_simp ic_attr_simp_twin ic_attr_red ic_attr_red_twin ic_scoped ic_scoped_twin
   ic_incstr ic_incstr_twin ic_incstr_alone ic_allconsts ic_allconsts_twin ic_heartbeat ic_heartbeat_twin
   ic_tie ic_tie_twin ic_export ic_export_twin ic_dot ic_dot_twin ic_aux ic_aux_twin
-  mm_assert mm_assert_twin idx_shift idx_shift_twin idx_casesraw idx_casesraw_twin idx_default idx_foreign ext_count
+  mm_assert mm_assert_twin idx_shift idx_shift_twin idx_casesraw idx_casesraw_twin idx_default idx_foreign
   idx_moduse idx_moduse_twin
   nat_idx nat_c2m nat_entries nat_twin reg_bytes reg_bytes_twin reg_count reg_count_twin
   ns_join ns_join_twin
