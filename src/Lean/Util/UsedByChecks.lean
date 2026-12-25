@@ -457,10 +457,6 @@ private def foundNamesNative : BaseIO (Array Name) := pure #[]
 private def foundAllNative : BaseIO Bool := pure false
 @[inline] def foundAll : BaseIO Bool :=
   if Internal.isStage0 () then pure false else foundAllNative
-@[extern "lean_usage_read_decls"]
-private def usageReadDeclsNative : BaseIO (Array (Name × Name)) := pure #[]
-@[inline] def usageReadDecls : BaseIO (Array (Name × Name)) :=
-  if Internal.isStage0 () then pure #[] else usageReadDeclsNative
 @[extern "lean_usage_read_modules"]
 private def usageReadModulesNative : BaseIO (Array (Name × Name)) := pure #[]
 @[inline] def usageReadModules : BaseIO (Array (Name × Name)) :=
