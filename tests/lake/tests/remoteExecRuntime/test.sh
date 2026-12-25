@@ -702,21 +702,24 @@ if want nolauncher; then (
   unused_edit "$tree"
   LAKE_REMOTE_EXEC_LAUNCHER=/opt/reclient/lean_messages.py remote_build nl-old-edit "$tree" -v T.C
   test_cmd usage_kept "$(decisions nl-old-edit)" T.B
-  # (b): the launcher beside this Lake, with no override
-  beside="$(dirname "$(realpath "$(command -v "$LAKE")")")/lake-launch"
-  test_exp ! -e "$beside"
-  cp "$W/reclient/lake-launch" "$beside"
+  # (b): the launcher beside Lake, with no override. Lake runs from a copy of the toolchain in a temp dir (its `lake` and
+  # `lean` copied, the rest linked), so that no launcher is ever put beside the real lake
+  real=$(realpath "$(command -v "$LAKE")")
+  bindir=$(dirname "$real")
+  tc=$(mktemp -d "$W/nl-toolchain.XXXXXX")
+  for e in "$(dirname "$bindir")"/*; do [ "${e##*/}" = bin ] || ln -s "$e" "$tc/"; done
+  mkdir "$tc/bin"
+  for e in "$bindir"/*; do ln -s "$e" "$tc/bin/"; done
+  for x in lake lean; do rm "$tc/bin/$x"; cp "$(realpath "$bindir/$x")" "$tc/bin/$x"; done
+  cp "$W/reclient/lake-launch" "$tc/bin/lake-launch"
   printf '\ndef again : Nat := 0\n' >> "$tree/T/A.lean"
-  status=0
-  FAKE_LAUNCHER_DEFAULT=1 remote_build nl-default "$tree" T.C || status=$?
-  rm -f "$beside"
-  test_exp "$status" = 0
+  LAKE="$tc/bin/lake" FAKE_LAUNCHER_DEFAULT=1 remote_build nl-default "$tree" T.C
   test_cmd check_actions nl-default "$R1" "$W/reclient/lake-launch"
   # With no override and no launcher beside Lake, the build names the file it looked for
+  rm "$tc/bin/lake-launch"
   printf '\ndef again2 : Nat := 0\n' >> "$tree/T/A.lean"
-  FAKE_LAUNCHER_DEFAULT=1 remote_status 1 nl-nodefault "$tree" T.C
-  match_text "no launcher file at" "$W/nl-nodefault.out"
-  match_text "/lake-launch (the route-lake overlay ships bin/lake-launch beside Lake" "$W/nl-nodefault.out"
+  LAKE="$tc/bin/lake" FAKE_LAUNCHER_DEFAULT=1 remote_status 1 nl-nodefault "$tree" T.C
+  match_text "no launcher file at $tc/bin/lake-launch" "$W/nl-nodefault.out"
   # (c)
   LAKE_REMOTE_EXEC_STATIC_LAUNCHER="$W/no-such-launcher" remote_status 1 nl-fail "$tree" T.A
   match_text "Lake's static launcher, and there is no launcher file at $W/no-such-launcher" "$W/nl-fail.out"
