@@ -147,9 +147,13 @@ private builtin_initialize usageTablesRef : IO.Ref (Array UsageTable) ← IO.mkR
 /-- The keyed attribute tables `init` built in this process. -/
 def usageTables : IO (Array UsageTable) := usageTablesRef.get
 
-/-- This module's mark (`ToolchainMark`), minted while the toolchain initializes, which `init` passes for the tables it
-registers, a library's included: `init` builds their import callback, indexer and readers itself. -/
-private builtin_initialize keyedDeclsMark : Option ToolchainMark ← mintToolchainMark
+/-- Mints this module's toolchain mark (`toolchainMark`), once, while the toolchain initializes. Named, so that the
+sealed-data census and `Lean.sealedDataReaders` list it by a stable name (LINUX-2693). -/
+private def mintMark : IO (Option ToolchainMark) := mintToolchainMark
+
+/-- This module's toolchain mark (`ToolchainMark`), minted while the toolchain initializes: `init` builds the import
+callback, the indexer and the readers of every table it registers, a library's included, so it passes it. -/
+@[builtin_init mintMark] private opaque toolchainMark : Option ToolchainMark
 
 /-- The answer to a `keyed` question of `table` and `key` in `env` (C1 row 28), from the import index of the table of
 `tables` (`usageTables`) of that name: the imported modules with entries under the key, in import order, each with its
@@ -177,7 +181,7 @@ protected unsafe def init {γ} (df : Def γ) (attrDeclName : Name := by exact de
   let tableRef ← IO.mkRef ({} : Table γ)
   -- the import callback evaluates each entry's declaration, which `find?` and the interpreter record, and reads nothing
   -- else (`recordedImport`)
-  let ext : Extension γ ← registerScopedEnvExtensionWithPolicy (mark? := keyedDeclsMark)
+  let ext : Extension γ ← registerScopedEnvExtensionWithPolicy (mark? := toolchainMark)
       (usagePolicy := { «scoped» := true, recordedImport := true }) {
     name         := attrDeclName
     mkInitial    := return mkStateOfTable (← tableRef.get)
@@ -189,7 +193,7 @@ protected unsafe def init {γ} (df : Def γ) (attrDeclName : Name := by exact de
     addEntry     := fun s e => s.insert e
     toOLeanEntry := (·.toOLeanEntry)
   }
-  ext.registerImportIndexer (mark? := keyedDeclsMark) fun s mod e => s.index mod e
+  ext.registerImportIndexer (mark? := toolchainMark) fun s mod e => s.index mod e
   usageTablesRef.modify (·.push {
     name := attrDeclName
     imported := fun env key => (ext.getStateRaw env).imported.findD key #[]

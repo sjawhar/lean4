@@ -921,7 +921,9 @@ end ConstMap
 /--
 The private definitions through which code gets import data without a record (V2 requires a record for every read code
 makes of an import), each `(module, name)`: the census's set S (`tests/elab/sealedDataCensus.lean`), which equals this
-list. Constructors and theorems are not members: a constructor builds a value and reads none, and a theorem has no code.
+list. Theorems are not members, having no code; nor are constructors, which build a value and read none, except where
+building a value bypasses a validated boundary: the mark's (`ToolchainMark.mk`) and the parser entries'
+(`Lean.Parser.ParserExtension.Entry.parser` and `OLeanEntry.parser`, which only `addParserEntry` may build).
 A compile whose terms or interpreted code name one of them, or that runs one (the IR interpreter records each
 declaration it resolves, `evalConst`'s included), writes it in its usage record (`sealedReads`), and Lake keeps neither
 that module nor any importer of it. A reader the compile only finds by name, reading its declaration, is no sealed read.
@@ -1032,6 +1034,8 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Environment, `Lean.setImportedIREntries),
   (`Lean.Environment, `Lean.setImportedIREntries.unsafe_impl_2),
   (`Lean.ExtraModUses, `Lean.indirectModUseIdxs),
+  (`Lean.KeyedDeclsAttribute, `Lean.KeyedDeclsAttribute.mintMark),
+  (`Lean.KeyedDeclsAttribute, `Lean.KeyedDeclsAttribute.toolchainMark),
   (`Lean.LabelAttribute, `Lean.mintMark),
   (`Lean.LabelAttribute, `Lean.toolchainMark),
   (`Lean.Meta.Sym.Simp.Theorems, `Lean.Meta.Sym.Simp.mintMark),
@@ -1040,6 +1044,10 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Meta.Tactic.Grind.Extension, `Lean.Meta.Grind.toolchainMark),
   (`Lean.Meta.Tactic.Simp.SimpTheorems, `Lean.Meta.mintMark),
   (`Lean.Meta.Tactic.Simp.SimpTheorems, `Lean.Meta.toolchainMark),
+  (`Lean.Parser.Extension, `Lean.Parser.ParserExtension.Entry.parser),
+  (`Lean.Parser.Extension, `Lean.Parser.ParserExtension.Entry.toOLeanEntry),
+  (`Lean.Parser.Extension, `Lean.Parser.ParserExtension.OLeanEntry.parser),
+  (`Lean.Parser.Extension, `Lean.Parser.ParserExtension.OLeanEntry.toEntry),
   (`Lean.ParserCompiler.Attribute, `Lean.ParserCompiler.mintMark),
   (`Lean.ParserCompiler.Attribute, `Lean.ParserCompiler.toolchainMark),
   (`Lean.ScopedEnvExtension, `Lean.ScopedEnvExtension.getStateRaw),
@@ -1308,6 +1316,10 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Environment_0__Lean_setImportedIREntries_unsafe__impl__2___boxed",
   "l___private_Lean_ExtraModUses_0__Lean_indirectModUseIdxs",
   "l___private_Lean_ExtraModUses_0__Lean_indirectModUseIdxs___boxed",
+  "l___private_Lean_KeyedDeclsAttribute_0__Lean_KeyedDeclsAttribute_mintMark",
+  "l___private_Lean_KeyedDeclsAttribute_0__Lean_KeyedDeclsAttribute_mintMark___boxed",
+  "l___private_Lean_KeyedDeclsAttribute_0__Lean_KeyedDeclsAttribute_toolchainMark",
+  "l___private_Lean_KeyedDeclsAttribute_0__Lean_KeyedDeclsAttribute_toolchainMark___boxed",
   "l___private_Lean_LabelAttribute_0__Lean_mintMark",
   "l___private_Lean_LabelAttribute_0__Lean_mintMark___boxed",
   "l___private_Lean_LabelAttribute_0__Lean_toolchainMark",
@@ -1324,6 +1336,9 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Meta_Tactic_Simp_SimpTheorems_0__Lean_Meta_mintMark___boxed",
   "l___private_Lean_Meta_Tactic_Simp_SimpTheorems_0__Lean_Meta_toolchainMark",
   "l___private_Lean_Meta_Tactic_Simp_SimpTheorems_0__Lean_Meta_toolchainMark___boxed",
+  "l___private_Lean_Parser_Extension_0__Lean_Parser_ParserExtension_Entry_toOLeanEntry",
+  "l___private_Lean_Parser_Extension_0__Lean_Parser_ParserExtension_OLeanEntry_toEntry",
+  "l___private_Lean_Parser_Extension_0__Lean_Parser_ParserExtension_OLeanEntry_toEntry___boxed",
   "l___private_Lean_ParserCompiler_Attribute_0__Lean_ParserCompiler_mintMark",
   "l___private_Lean_ParserCompiler_Attribute_0__Lean_ParserCompiler_mintMark___boxed",
   "l___private_Lean_ParserCompiler_Attribute_0__Lean_ParserCompiler_toolchainMark",

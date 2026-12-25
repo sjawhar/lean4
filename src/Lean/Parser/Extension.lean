@@ -12,6 +12,8 @@ public import Lean.Util.ModuleUsage.Kinds.Parser
 import all Lean.ScopedEnvExtension  -- for `ScopedEnvExtension.getStateRaw`: the parser's reads record precise questions
 import Lean.BuiltinDocAttr
 import Lean.Util.UsedByChecks
+import Lean.Compiler.MetaAttr
+import Lean.ErrorExplanation
 
 public section
 
@@ -25,7 +27,19 @@ builtin_initialize builtinTokenTable : IO.Ref TokenTable ← IO.mkRef {}
 /- Global table with all SyntaxNodeKind's -/
 builtin_initialize builtinSyntaxNodeKindSetRef : IO.Ref SyntaxNodeKindSet ← IO.mkRef {}
 
-def registerBuiltinNodeKind (k : SyntaxNodeKind) : IO Unit :=
+/--
+Refuses a write of the process-wide builtin parser tables (tokens, node kinds, categories, builtin parsers) made after
+the toolchain initialized: by a module's initializer, a precompiled library's or a plugin's (`mintToolchainMark` gives
+`none`). The builtin tables are a function of `bin/lean`, which every compile identity binds (C3); no module's export
+carries such a write. Reads no usage-recording state, so a compile gives the same outcome with recording on or off.
+-/
+private def checkBuiltinWrite (route : Name) : IO Unit := do
+  unless (← mintToolchainMark).isSome do
+    throw <| IO.userError s!"error(lean.builtinParserFromModule): `{route}` writes the builtin parser tables, which only \
+      the toolchain's own initialization may do; use the non-builtin attribute or command instead"
+
+def registerBuiltinNodeKind (k : SyntaxNodeKind) : IO Unit := do
+  checkBuiltinWrite ``registerBuiltinNodeKind
   builtinSyntaxNodeKindSetRef.modify fun s => s.insert k
 
 builtin_initialize
@@ -54,6 +68,7 @@ private def addParserCategoryCore (categories : ParserCategories) (catName : Nam
 /-- All builtin parser categories are Pratt's parsers -/
 
 private def addBuiltinParserCategory (catName declName : Name) (behavior : LeadingIdentBehavior) : IO Unit := do
+  checkBuiltinWrite ``registerBuiltinParserAttribute
   let categories ← builtinParserCategoriesRef.get
   let categories ← IO.ofExcept $ addParserCategoryCore categories catName { declName, behavior }
   builtinParserCategoriesRef.set categories
@@ -76,21 +91,40 @@ inductive OLeanEntry where
   | token     (val : Token) : OLeanEntry
   | kind      (val : SyntaxNodeKind) : OLeanEntry
   | category  (catName : Name) (declName : Name) (behavior : LeadingIdentBehavior)
-  | parser    (catName : Name) (declName : Name) (prio : Nat) : OLeanEntry
+  /-- Private, and in the sealed set (`Lean.sealedDataReaders`): only `Entry.toOLeanEntry` exports a parser entry, which
+  `addParserEntry` made. -/
+  | private parser (catName : Name) (declName : Name) (prio : Nat) : OLeanEntry
   deriving Inhabited
 
 inductive Entry where
   | token     (val : Token) : Entry
   | kind      (val : SyntaxNodeKind) : Entry
   | category  (catName : Name) (declName : Name) (behavior : LeadingIdentBehavior)
-  | parser    (catName : Name) (declName : Name) (leading : Bool) (p : Parser) (prio : Nat) : Entry
+  /-- Private, and in the sealed set (`Lean.sealedDataReaders`): `addParserEntry` is the only producer of a parser
+  entry, and the import (`OLeanEntry.toEntry`) rebuilds the provider's exports. -/
+  | private parser (catName : Name) (declName : Name) (leading : Bool) (p : Parser) (prio : Nat) : Entry
   deriving Inhabited
 
-def Entry.toOLeanEntry : Entry → OLeanEntry
+/-- The exported form of an entry. Private, and in the sealed set (`Lean.sealedDataReaders`): it builds an
+`OLeanEntry.parser`. -/
+private def Entry.toOLeanEntry : Entry → OLeanEntry
   | token v             => OLeanEntry.token v
   | kind v              => OLeanEntry.kind v
   | category c d b      => OLeanEntry.category c d b
   | parser c d _ _ prio => OLeanEntry.parser c d prio
+
+/-- Why `env` refuses parser entry `e` when it goes into `env` (`addParserEntry` and every other insertion route,
+through the extension's insertion check): its declaration is not in `env`, or, in a `module` file, is not marked
+`meta`, so that an importer, which evaluates every imported parser entry, could not run it (`recordedImport`).
+Nothing for the other entries, which name no declaration to run. -/
+def entryRefusal? (env : Environment) : Entry → Option String
+  | .parser catName declName .. =>
+    if !env.contains declName then
+      some s!"parser `{declName}` of category `{catName}` is not a declaration of the environment it goes into"
+    else if env.header.isModule && !isMarkedMeta env declName then
+      some s!"parser `{declName}` of category `{catName}` is not marked `meta` in a `module` file"
+    else Option.none
+  | _ => Option.none
 
 /--
 What the imports alone give the parser tables, which the usage writer answers the `token`, `grammar` and `category`
@@ -215,6 +249,7 @@ def addParserTokens (tokenTable : TokenTable) (info : ParserInfo) : Except Strin
   newTokens.foldlM addTokenConfig tokenTable
 
 private def updateBuiltinTokens (info : ParserInfo) (declName : Name) : IO Unit := do
+  checkBuiltinWrite ``updateBuiltinTokens
   let tokenTable ← builtinTokenTable.swap {}
   match addParserTokens tokenTable info with
   | Except.ok tokenTable => builtinTokenTable.set tokenTable
@@ -418,6 +453,9 @@ builtin_initialize parserExtension : ParserExtension ← do
     ofOLeanEntry    := ParserExtension.OLeanEntry.toEntry
   }
   ext.registerImportIndexer fun s mod e => { s with imported := s.imported.add mod e }
+  -- every insertion route checks a parser entry against the environment it goes into (`entryRefusal?`)
+  ext.ext.registerEntryCheck fun env e => match e with
+    | .global b | .scoped _ b => ParserExtension.entryRefusal? env b
   return ext
 
 /-- The parser table's state in effect, read without the record of a whole read that `getState` makes: each reader
@@ -490,6 +528,7 @@ def evalInsideQuot (declName : Name) : Parser → Parser := withFn fun f c s =>
     f c s
 
 def addBuiltinParser (catName : Name) (declName : Name) (leading : Bool) (p : Parser) (prio : Nat) : IO Unit := do
+  checkBuiltinWrite ``addBuiltinParser
   let p := evalInsideQuot declName p
   let categories ← builtinParserCategoriesRef.get
   let categories ← IO.ofExcept $ addParser categories catName declName leading p prio
@@ -680,8 +719,35 @@ def registerBuiltinParserAttribute (attrName declName : Name)
     applicationTime := AttributeApplicationTime.afterCompilation
   }
 
+/-- Throws the named error of a parser declaration that `env`, the environment its entry goes into, refuses
+(`ParserExtension.entryRefusal?`): one it does not hold (`lean.parserDeclUnknown`), or, in a `module` file, one not
+marked `meta` (`lean.parserDeclNotMeta`). -/
+private def checkParserDecl (catName declName : Name) : AttrM Unit := do
+  let env ← getEnv
+  unless env.contains declName do
+    throwNamedError lean.parserDeclUnknown m!"Cannot add parser `{.ofConstName declName}` to category `{catName}`: \
+      it is not a declaration of this environment"
+  if env.header.isModule && !isMarkedMeta env declName then
+    throwNamedError lean.parserDeclNotMeta m!"Cannot add parser `{.ofConstName declName}` to category `{catName}`: \
+      it must be marked as `meta`"
+
+/--
+Adds parser `p` of declaration `declName` to category `catName` with priority `prio`, through `kind` (global, scoped or
+local): the only producer of a parser entry. It checks the declaration against the environment the entry goes into
+(`lean.parserDeclUnknown`, `lean.parserDeclNotMeta`), since every importer evaluates the entry, and that the category
+takes the parser.
+-/
+def addParserEntry (catName declName : Name) (leading : Bool) (p : Parser) (prio : Nat) (kind : AttributeKind) :
+    AttrM Unit := do
+  checkParserDecl catName declName
+  match addParser (parserStateRaw (← getEnv)).categories catName declName leading p prio with
+  | Except.error ex => throwError ex
+  | Except.ok _     => parserExtension.add (ParserExtension.Entry.parser catName declName leading p prio) kind
+
 private def ParserAttribute.add (_attrName : Name) (catName : Name) (declName : Name) (stx : Syntax) (attrKind : AttributeKind) : AttrM Unit := do
   let prio ← Attribute.Builtin.getPrio stx
+  -- before the declaration is evaluated, which a non-`meta` one in a `module` file would fail without naming why
+  checkParserDecl catName declName
   let env ← getEnv
   let categories := (parserStateRaw env).categories
   let p ← mkParserOfConstant categories declName
@@ -696,10 +762,7 @@ private def ParserAttribute.add (_attrName : Name) (catName : Name) (declName : 
       | ex => throw ex
   let kinds := parser.info.collectKinds {}
   kinds.forM fun kind _ => modifyEnv fun env => addSyntaxNodeKind env kind
-  let entry := ParserExtension.Entry.parser catName declName leading parser prio
-  match addParser categories catName declName leading parser prio with
-  | Except.error ex => throwError ex
-  | Except.ok _     => parserExtension.add entry attrKind
+  addParserEntry catName declName leading parser prio attrKind
   runParserAttributeHooks catName declName (builtin := false)
 
 def mkParserAttributeImpl (attrName catName : Name) (ref : Name := by exact decl_name%) : AttributeImpl where

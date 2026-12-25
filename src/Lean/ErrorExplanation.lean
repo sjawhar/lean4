@@ -101,6 +101,14 @@ https://github.com/leanprover/reference-manual/blob/main/Manual/ErrorExplanation
 -/
 
 /-- -/
+register_error_explanation lean.builtinParserFromModule {
+  summary := "A builtin parser table was written after the toolchain initialized, by a module's or a plugin's \
+    initializer."
+  sinceVersion := "4.36.0"
+}
+
+
+/-- -/
 register_error_explanation lean.ctorResultingTypeMismatch {
   summary := "Resulting type of constructor was not the inductive type being declared."
   sinceVersion := "4.22.0"
@@ -152,6 +160,18 @@ register_error_explanation lean.invalidDottedIdent {
 register_error_explanation lean.invalidField {
   summary := "Generalized field notation used in a potentially ambiguous way."
   sinceVersion := "4.22.0"
+}
+
+/-- -/
+register_error_explanation lean.parserDeclNotMeta {
+  summary := "A parser added to a syntax category in a `module` file is not marked `meta`."
+  sinceVersion := "4.36.0"
+}
+
+/-- -/
+register_error_explanation lean.parserDeclUnknown {
+  summary := "A parser added to a syntax category is not a declaration of the environment it is added to."
+  sinceVersion := "4.36.0"
 }
 
 /-- -/
