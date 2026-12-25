@@ -432,25 +432,40 @@ def mkDecisionSink? : BaseIO (Option DecisionSink) := do
 /-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, its memo
 seeded with the store's toolchain index (`Lake.Usage.ToolchainIndex.load`), the control it holds now, the directory
 beside the store where the toolchain's verification goes when the toolchain's own directory is not writable, and the
-toolchain's admission now, with its pin (`Lean.Toolchain.admitPinned`; none for a toolchain without `compilerDigest`). -/
+toolchain's admission now, with its pin (`Lean.Toolchain.admitPinned`; none for a toolchain without `compilerDigest`),
+and the manifest that admission read (`.error` without one), the build's one read of it. -/
 def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
   let store ← Lake.Usage.Store.local (usageStoreCache ws.lakeEnv ws.lakeCache) ws.root.dir
-  let toolchainIndex ← Lake.Usage.ToolchainIndex.load store.root ws.lakeEnv.lean.sysroot store.memo
   let control ← match ← store.control.toBaseIO with
     | .ok c => pure c
     | .error e => pure (.error (toString e))
   let verifiedFallback := ws.lakeCache.dir / "usage" / "toolchain-verified"
   let lean := ws.lakeEnv.lean
+  -- The manifest's stamp across the admission's read of it, which the read checks' cache of its files takes
+  let manifestFile := lean.sysroot / Lean.Toolchain.manifestFile
+  let before ← Lean.Toolchain.stampOf manifestFile
   let start ← if lean.compilerDigest.isEmpty then pure none else
     match ← (Lean.Toolchain.admitPinned lean.sysroot verifiedFallback outputProc).toBaseIO with
     | .ok r => pure (some r)
     | .error e => pure (some (.error (lean.sysroot, toString e)))
+  -- The build's one read of the manifest is its admission's: the toolchain traces, the stored index's key, the
+  -- toolchain facts (`usageToolchain`) and the read checks' listed files take it; a failed admission, or none, gives
+  -- `.error`, and each of them its fallback
+  let manifest : Except String Lean.Toolchain.Manifest := match start with
+    | some (.ok pin) => .ok pin.manifest
+    | some (.error (_, e)) => .error e
+    | none => .error "the toolchain has no compiler digest, so no admission read its manifest"
+  if let (.ok m, some stamp) := (manifest, before) then
+    if (← Lean.Toolchain.stampOf manifestFile) == some stamp then
+      discard <| (primeListedFiles lean.sysroot stamp m).toBaseIO
+  -- The stored index's key needs the admitted manifest
+  let toolchainIndex ← Lake.Usage.ToolchainIndex.load store.root lean.sysroot manifest store.memo
   return {
     store, control, start, toolchain := ← Std.Mutex.new none, verifiedFallback
     contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[], pending := ← Std.Mutex.new #[]
     storeUnwritable := ← Std.Mutex.new none, checkFailed := ← Std.Mutex.new none
     stopCheckpoints := ← IO.mkRef false, checkpointWarnings := ← Std.Mutex.new #[], runtimes := ← Std.Mutex.new {}
-    checkpointNow := ← IO.mkRef (pure ()), toolchainIndex
+    checkpointNow := ← IO.mkRef (pure ()), toolchainIndex, manifest
   }
 
 def mkBuildContext
@@ -459,7 +474,6 @@ def mkBuildContext
 : BaseIO BuildContext := do
   -- The build's one admission (`UsageContext.start`): its manifest is the one the toolchain traces read
   let usage ← mkUsageContext ws
-  let admitted? := usage.start.bind fun s => s.toOption.map (·.manifest)
   return {
     opaqueWs := ws
     toBuildConfig := {cfg with
@@ -488,7 +502,7 @@ def mkBuildContext
     remoteStats := ← IO.mkRef {}
     leanTrace := .ofHash (pureHash ws.lakeEnv.toolchainStamp)
       s!"Lean {Lean.versionStringCore}, compiler {ws.lakeEnv.toolchainStamp}"
-    toolchainTraces := ← toolchainTraces ws.lakeEnv.lean admitted?
+    toolchainTraces := ← toolchainTraces ws.lakeEnv.lean usage.manifest
     cancelTk?
     leanIncludeDirs := ← ws.packages.mapM fun pkg => do
       unless pkg.bootstrap do
@@ -723,8 +737,9 @@ def finalizeBuild
     print! mctx.out s!"lake: retries: {stats.retried}\n"
   reportResult cfg mctx.out result
   writeStamps
-  -- The toolchain index of a build whose toolchain changed during it (`settleBuild` retracted its results) is not saved
-  if retracted?.isNone then
+  -- One save per build, after its last checkpoint: none for a build whose toolchain changed during it (`settleBuild`
+  -- retracted its results), nor for one whose toolchain was not admitted at its start, whose memo served no reuse
+  if bctx.usage.start matches some (.ok _) && retracted?.isNone then
     writeToolchainIndex bctx mctx.logger
   -- The stats of the cache entries the build saved, read at rest now that their tick has passed
   storePendingEntryStats

@@ -103,11 +103,11 @@ the real paths of the bundle's files (`ToolchainTraces.bundle`), which a native 
 output (`Lake.Internal.nativeReuse`). A bundle file that is a symbolic link (a toolchain copy made of links) counts by
 the file it names: admission hashes a listed file's bytes through any link, so that file is bound as a plain one is. A
 toolchain without `compilerDigest` has the githash as its stamp: then each trace is nil. A toolchain whose manifest
-cannot be read or names another digest: each trace is its githash, which every commit moves. Neither has a bundle. With
-`admitted? = some m`, the manifest is `m`, the one the build's admission read once and checked (`UsageContext.start`,
-PC14 r11), and is not read again.
+cannot be read or names another digest: each trace is its githash, which every commit moves. Neither has a bundle.
+`manifest` is the one the build's admission read once and checked (`UsageContext.manifest`, `UsageContext.start`, PC14
+r11), and is not read again: a failed admission, or none, gives `.error`, and then each trace is its githash.
 -/
-public def toolchainTraces (lean : LeanInstall) (admitted? : Option Lean.Toolchain.Manifest := none) :
+public def toolchainTraces (lean : LeanInstall) (manifest : Except String Lean.Toolchain.Manifest) :
     BaseIO ToolchainTraces := do
   if lean.compilerDigest.isEmpty then
     return {
@@ -125,14 +125,8 @@ public def toolchainTraces (lean : LeanInstall) (admitted? : Option Lean.Toolcha
     leanir := fallback "toolchain leanir files"
     bundle := #[]
   }
-  let manifest? ← match admitted? with
-    | some m => pure (some m)
-    | none => do
-      match ← (Lean.Toolchain.readManifest lean.sysroot).toBaseIO with
-      | .ok (.ok m) => pure (some m)
-      | _ => pure none
-  match manifest? with
-  | some m =>
+  match manifest with
+  | .ok m =>
     unless m.digest == lean.compilerDigest do return fallbacks
     let mut modules := Hash.nil
     let mut compile := Hash.nil
@@ -159,7 +153,7 @@ public def toolchainTraces (lean : LeanInstall) (admitted? : Option Lean.Toolcha
       leanir := .ofHash leanir "toolchain files of leanir"
       bundle
     }
-  | none => return fallbacks
+  | .error _ => return fallbacks
 
 /--
 `info` with `t`, the trace of the toolchain's modules outside the compiler, in the trace of every level its imports are
