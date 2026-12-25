@@ -1882,6 +1882,13 @@ structure ImportReadPolicy where
   or `dbgTrace` there is a bug in that extension, which a kept module need not reproduce. That holds only for the
   toolchain's code: a registration whose callback is its registrant's own does not keep this flag (`ToolchainMark`). -/
   pureImport : Option Bool := none
+  /-- Whether the extension's import callback builds only the extension's own state from its entries, makes every read
+  of other imported data through a recording reader (so each asks its question at question precision), and fails only
+  for an entry its provider's own compile could not have written: the parser table and the keyed attribute tables,
+  whose callbacks evaluate each entry's declaration (`find?` and the interpreter record those reads) and look up its
+  category through the recording `getCategory`. Like `pureImport`, it spares the import its record of a read of the
+  extension's imported entries (`finalizePersistentExtensions`). Honoured only with the toolchain's mark. -/
+  recordedImport : Bool := false
   /-- Whether the extension's `replay?` function, which a realization (`Environment.realizeConst`) or
   `Environment.replayConsts` runs to carry entries from one environment branch to another, ignores the extension's
   imported data: its state holds none (its import callback ignores its entries), or the function reads only the new
@@ -1892,7 +1899,8 @@ structure ImportReadPolicy where
 
 /--
 The toolchain's mark on a registration whose relaxed read-policy flags (`declKeyed`, `namespaceKeyed`,
-`stateImports := false`, `moduleEntries := false`, `pureImport`, `pureReplay`, and `exportStateImports := false`) vouch
+`stateImports := false`, `moduleEntries := false`, `pureImport`, `recordedImport`, `pureReplay`, and
+`exportStateImports := false`) vouch
 only for functions the toolchain's own code builds: the import callback, the exporter, the entry key and the replay. A
 registration keeps its relaxed flags only when it is made while the toolchain itself initializes, or through a helper
 that builds all of those functions itself and passes the mark it minted then (`mark?` of
@@ -3204,7 +3212,7 @@ where
       -- needs none: the closure digest covers it for every reader.
       let cbEnv := if usageReadsEnabled () &&
           !(importReadMetadata? extDescr.toEnvExtension.idx).any fun m =>
-            m.usagePolicy.pureImport == some true || !m.usagePolicy.moduleEntries then
+            m.usagePolicy.pureImport == some true || m.usagePolicy.recordedImport || !m.usagePolicy.moduleEntries then
         -- usage selector: loaded
         noteUsageState extDescr.toEnvExtension.idx extDescr.name usageStateWrapper env else env
       let newState ← extDescr.addImportedFn s.importedEntriesRaw { env := cbEnv, opts := opts }

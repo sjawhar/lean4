@@ -8,6 +8,8 @@ module
 prelude
 public import Lean.Parser.Basic
 public import Lean.ScopedEnvExtension
+public import Lean.Util.ModuleUsage.Kinds.Parser
+import all Lean.ScopedEnvExtension  -- for `ScopedEnvExtension.getStateRaw`: the parser's reads record precise questions
 import Lean.BuiltinDocAttr
 
 public section
@@ -54,6 +56,18 @@ private def addBuiltinParserCategory (catName declName : Name) (behavior : Leadi
   let categories ← builtinParserCategoriesRef.get
   let categories ← IO.ofExcept $ addParserCategoryCore categories catName { declName, behavior }
   builtinParserCategoriesRef.set categories
+
+/-- The tag of a leading-identifier behaviour in a `category` item (`ModuleUsage.Answer.categoryItem`). -/
+def LeadingIdentBehavior.usageTag : LeadingIdentBehavior → UInt8
+  | .default => 0 | .symbol => 1 | .both => 2
+
+/-- The keys under which the Pratt tables index a parser (`addLeadingParser`, `addTrailingParserAux`): its first tokens
+as names, each once, in the order the tables insert them; `none` for a parser the tables keep unindexed
+(`leadingParsers`, `trailingParsers`). -/
+def ParserInfo.tableKeys? (info : ParserInfo) : Option (List Name) :=
+  match info.firstTokens with
+  | .tokens tks | .optTokens tks => some (tks.map Name.mkSimple).eraseDups
+  | _ => Option.none
 
 namespace ParserExtension
 

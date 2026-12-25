@@ -5,7 +5,9 @@ Released under Apache 2.0 license as described in the file LICENSE.
 module
 prelude
 public import Lean.Util.ModuleUsage.Trace
+public import Lean.Util.ModuleUsage.Kinds.Parser
 public import Lean.Setup
+import Init.While
 public section
 
 /-!
@@ -26,7 +28,10 @@ and `sig` digests), `namespaces` (name, visibility), `entries` (extension, decla
 (class, digest), `code` (name, digest), `spec` (two words, digest), `whole` (extension, digest), `tables` (a digest),
 `inits` (declaration, initializer, their digests, and `meta` as `Enc.bool`), `header` (a digest); and `byCommand`, per
 command that set any key, its index and its rows (section tag, view tag, names, words, `Enc.opt` of the new value's
-digest, `none` for a removal), in order of index and of row.
+digest, `none` for a removal), in order of index and of row. Then, to the record's end, the S5 sections that hold rows,
+each its tag (`Enc.u8`, its kind's C1 tag) and its rows (`Enc.varray`), tags strictly increasing: 25 `tokens` (token
+as a name), 26 `grammar` (category, key, role as `Enc.uvar`, digest), 27 `category` (category, digest), 28 `keyed`
+(table, key, digest). A reader refuses a section tag it does not know, naming it.
 -/
 
 namespace Lean.ModuleUsage
@@ -46,17 +51,33 @@ structure ConstRow where
 /-- A section of a contribution record, as a `byCommand` row names it. -/
 inductive Section where
   | consts | namespaces | entries | scopedEntries | modEntries | index | instances | code | spec | whole | tables
-  | inits | header
+  | inits | header | tokens | grammar | category | keyed
   deriving BEq, Hashable, Inhabited, Repr
 
 def Section.tag : Section → UInt8
   | .consts => 1 | .namespaces => 2 | .entries => 3 | .scopedEntries => 4 | .modEntries => 5 | .index => 6
   | .instances => 7 | .code => 8 | .spec => 9 | .whole => 10 | .tables => 11 | .inits => 12 | .header => 13
+  | .tokens => 25 | .grammar => 26 | .category => 27 | .keyed => 28
 
 def Section.ofTag? : UInt8 → Option Section
   | 1 => some .consts | 2 => some .namespaces | 3 => some .entries | 4 => some .scopedEntries
   | 5 => some .modEntries | 6 => some .index | 7 => some .instances | 8 => some .code | 9 => some .spec
-  | 10 => some .whole | 11 => some .tables | 12 => some .inits | 13 => some .header | _ => none
+  | 10 => some .whole | 11 => some .tables | 12 => some .inits | 13 => some .header | 25 => some .tokens
+  | 26 => some .grammar | 27 => some .category | 28 => some .keyed | _ => Option.none
+
+/-- Why a `byCommand` row of a parser-table section (25 to 28) is no row C2 allows, if it is not: its view (no `ir`
+rows), its key's name count, its words, or its role; nothing for a row of any other section. -/
+def parserDeltaMalformed? (s : Section) (v : View) (names : Nat) (words : Array UInt64) : Option String :=
+  let shape : Option (Nat × Nat) := match s with
+    | .tokens | .category => some (1, 0) | .grammar => some (2, 1) | .keyed => some (2, 0) | _ => Option.none
+  match shape with
+  | Option.none => Option.none
+  | some (n, w) =>
+    if v == .ir then some s!"a section {s.tag} row of view ir"
+    else if names != n then some s!"a section {s.tag} row has {names} names, not {n}"
+    else if words.size != w then some s!"a section {s.tag} row has {words.size} words, not {w}"
+    else if s == .grammar && words[0]! > 2 then some s!"a grammar row has role {words[0]!}, not 0, 1 or 2"
+    else Option.none
 
 /-- A key a command set in one section and view, with the new value's digest, `none` when the command removed it (C1
 R4: the local part of an answer is a fold of these). -/
@@ -132,6 +153,14 @@ structure Contrib where
   /-- The digest of the module's header. -/
   header : Array (View × Digest) := #[]
   byCommand : Array CommandDelta := #[]
+  /-- The module's exported global tokens (C1 row 25), each as `Name.mkSimple`. -/
+  tokens : Array (View × Name) := #[]
+  /-- Per (category, key, role): the module's `grammar` item (C1 row 26). -/
+  grammar : Array (View × Name × Name × GrammarRole × Digest) := #[]
+  /-- Per category the module declares: its `category` item (C1 row 27). -/
+  categories : Array (View × Name × Digest) := #[]
+  /-- Per (keyed table, key): the module's `keyed` item (C1 row 28). -/
+  keyed : Array (View × Name × Name × Digest) := #[]
   deriving BEq, Inhabited
 
 def Contrib.version : Nat := 1
@@ -153,7 +182,11 @@ def Contrib.sectionNames (c : Contrib) : Array Name :=
   let ns := ns ++ c.modEntries.map (·.2.1) ++ c.index.map (·.2.1) ++ c.instances.map (·.2.1) ++ c.code.map (·.2.1) ++
     c.whole.map (·.2.1)
   let ns := c.inits.foldl (fun acc (_, n, f, _) => acc.push n |>.push f) ns
-  c.byCommand.foldl (fun acc d => d.rows.foldl (fun acc r => acc ++ r.names) acc) ns
+  let ns := c.byCommand.foldl (fun acc d => d.rows.foldl (fun acc r => acc ++ r.names) acc) ns
+  let ns := ns ++ c.tokens.map (·.2)
+  let ns := c.grammar.foldl (fun acc (_, x, y, _) => acc.push x |>.push y) ns
+  let ns := ns ++ c.categories.map (·.2.1)
+  c.keyed.foldl (fun acc (_, x, y, _) => acc.push x |>.push y) ns
 
 /-- The bytes `moduleDigest` covers for view `v`: that view's rows of every section, in the sections' order, names as
 `Enc.name`. Not `byCommand`, whose command indices move with every command added before them in any view, and which no
@@ -174,7 +207,11 @@ def Contrib.viewBytes (c : Contrib) (v : View) : ByteArray :=
     |>.varray (rows c.whole (·.1)) (fun e (_, x, d) => e.name x |>.digest d)
     |>.varray (rows c.tables (·.1)) (fun e (_, d) => e.digest d)
     |>.varray (rows c.inits (·.1)) (fun e (_, n, f, dn, df, m) => e.name n |>.name f |>.digest dn |>.digest df |>.bool m)
-    |>.varray (rows c.header (·.1)) (fun e (_, d) => e.digest d)).buf
+    |>.varray (rows c.header (·.1)) (fun e (_, d) => e.digest d)
+    |>.varray (rows c.tokens (·.1)) (fun e (_, t) => e.name t)
+    |>.varray (rows c.grammar (·.1)) (fun e (_, x, y, r, d) => e.name x |>.name y |>.u8 r |>.digest d)
+    |>.varray (rows c.categories (·.1)) (fun e (_, x, d) => e.name x |>.digest d)
+    |>.varray (rows c.keyed (·.1)) (fun e (_, x, y, d) => e.name x |>.name y |>.digest d)).buf
 
 /-- Every digest of view `v`'s rows, in `viewBytes`'s order. -/
 def Contrib.viewDigests (c : Contrib) (v : View) : Array Digest := Id.run do
@@ -191,6 +228,9 @@ def Contrib.viewDigests (c : Contrib) (v : View) : Array Digest := Id.run do
   for (w, d) in c.tables do if w == v then ds := ds.push d
   for (w, _, _, dn, df, _) in c.inits do if w == v then ds := ds.push dn |>.push df
   for (w, d) in c.header do if w == v then ds := ds.push d
+  for (w, _, _, _, d) in c.grammar do if w == v then ds := ds.push d
+  for (w, _, d) in c.categories do if w == v then ds := ds.push d
+  for (w, _, _, d) in c.keyed do if w == v then ds := ds.push d
   return ds
 
 /-- View `v`'s `moduleDigest`: the digest of its rows (`viewBytes`), or the unvouched marker when any of its rows'
@@ -242,6 +282,12 @@ def Contrib.encode (c : Contrib) : ByteArray :=
     |>.varray c.header (fun e (v, d) => e.u8 v.tag |>.digest d)
     |>.varray c.byCommand fun e d => e.uvar d.idx |>.varray d.rows fun e r =>
       e.u8 r.sec.tag |>.u8 r.view.tag |>.varray r.names nid |>.varray r.words Enc.u64 |>.opt r.value Enc.digest
+  let sec {α : Type} (e : Enc) (s : Section) (rows : Array α) (f : Enc → α → Enc) : Enc :=
+    if rows.isEmpty then e else (e.u8 s.tag).varray rows f
+  let e := sec e .tokens c.tokens fun e (v, t) => nid (e.u8 v.tag) t
+  let e := sec e .grammar c.grammar fun e (v, x, y, r, d) => (nid (nid (e.u8 v.tag) x) y).uvar r.toNat |>.digest d
+  let e := sec e .category c.categories fun e (v, x, d) => (nid (e.u8 v.tag) x).digest d
+  let e := sec e .keyed c.keyed fun e (v, x, y, d) => (nid (nid (e.u8 v.tag) x) y).digest d
   e.buf
 
 /-- Reads `count` rows with `row`, refusing a row that does not come after the one before it by `cmp`; `what` names
@@ -359,10 +405,54 @@ private def Contrib.decodeM : Dec Contrib := do
       let n ← Dec.uvar
       let mut ns := #[]
       for _ in [0:n] do ns := ns.push (← nid)
-      return (s, v, ns, ← Dec.words, ← Dec.optDigest)
+      let words ← Dec.words
+      if let some why := parserDeltaMalformed? s v ns.size words then throw s!"command {idx}'s delta: {why}"
+      return (s, v, ns, words, ← Dec.optDigest)
     if rows.isEmpty then throw s!"command {idx} has an empty delta"
     byCommand := byCommand.push
       { idx, rows := rows.map fun (sec, view, ns, words, value) => { sec, view, names := ns.map nm, words, value } }
+  -- the S5 sections, each tag once and in increasing order, to the record's end
+  let pv : Dec View := do
+    let v ← vw
+    if v == .ir then throw "a parser-table row of view ir"
+    return v
+  let mut tokens : Array (View × Nat) := #[]
+  let mut grammar : Array (View × Nat × Nat × GrammarRole × Digest) := #[]
+  let mut categories : Array (View × Nat × Digest) := #[]
+  let mut keyed : Array (View × Nat × Nat × Digest) := #[]
+  let mut last : UInt8 := 14
+  while (← get) < (← read).size do
+    let t ← Dec.u8
+    unless t > last do throw s!"the .qcontrib section {t} comes after section {last}"
+    last := t
+    match Section.ofTag? t with
+    | some .tokens =>
+      tokens ← Dec.sortedRows "tokens"
+        (fun (a b : View × Nat) => (compare a.1.tag b.1.tag).then (compare a.2 b.2)) do return (← pv, ← nid)
+      if tokens.isEmpty then throw "the tokens section holds no row"
+    | some .grammar =>
+      grammar ← Dec.sortedRows "grammar"
+        (fun (a b : View × Nat × Nat × GrammarRole × Digest) => (compare a.1.tag b.1.tag).then <|
+          (compare a.2.1 b.2.1).then <| (compare a.2.2.1 b.2.2.1).then (compare a.2.2.2.1 b.2.2.2.1)) do
+        let v ← pv
+        let x ← nid
+        let y ← nid
+        let r ← Dec.uvar
+        unless r ≤ 2 do throw s!"a grammar row has role {r}, not 0, 1 or 2"
+        return (v, x, y, r.toUInt8, ← Dec.digest)
+      if grammar.isEmpty then throw "the grammar section holds no row"
+    | some .category =>
+      categories ← Dec.sortedRows "category"
+        (fun (a b : View × Nat × Digest) => (compare a.1.tag b.1.tag).then (compare a.2.1 b.2.1)) do
+        return (← pv, ← nid, ← Dec.digest)
+      if categories.isEmpty then throw "the category section holds no row"
+    | some .keyed =>
+      keyed ← Dec.sortedRows "keyed"
+        (fun (a b : View × Nat × Nat × Digest) =>
+          (compare a.1.tag b.1.tag).then <| (compare a.2.1 b.2.1).then (compare a.2.2.1 b.2.2.1)) do
+        return (← pv, ← nid, ← nid, ← Dec.digest)
+      if keyed.isEmpty then throw "the keyed section holds no row"
+    | _ => throw s!"unknown .qcontrib section {t}"
   Dec.done
   let c : Contrib := {
     module, imports, outputs, moduleDigest := views, sealedReaders
@@ -380,7 +470,11 @@ private def Contrib.decodeM : Dec Contrib := do
     code := code.map fun (v, x, d) => (v, nm x, d),
     whole := whole.map fun (v, x, d) => (v, nm x, d),
     inits := inits.map fun (v, n, f, dn, df, m) => (v, nm n, nm f, dn, df, m),
-    spec, tables, header, byCommand }
+    spec, tables, header, byCommand
+    tokens := tokens.map fun (v, t) => (v, nm t)
+    grammar := grammar.map fun (v, x, y, r, d) => (v, nm x, nm y, r, d)
+    categories := categories.map fun (v, x, d) => (v, nm x, d)
+    keyed := keyed.map fun (v, x, y, d) => (v, nm x, nm y, d) }
   checkNamesUsed names c.sectionNames
   for (v, d) in views do
     unless c.viewDigest v == d do throw s!"the moduleDigest of view {v.label} is not its rows' digest"
@@ -421,6 +515,11 @@ def Contrib.items (c : Contrib) (v : View) (isExported : Bool) : Array (Question
   for (w, x, d) in c.code do if w == v then out := out.push ({ kind := .code, names := #[x] }, d)
   for (w, ws, d) in c.spec do if w == v then out := out.push ({ kind := .spec, words := ws }, d)
   for (w, x, d) in c.whole do if w == v then out := out.push ({ kind := .whole, names := #[x] }, d)
+  for (w, t) in c.tokens do if w == v then out := out.push ({ kind := .token, names := #[t] }, Answer.tokenRow)
+  for (w, x, y, r, d) in c.grammar do
+    if w == v then out := out.push ({ kind := .grammar, names := #[x, y], words := #[r.toUInt64] }, d)
+  for (w, x, d) in c.categories do if w == v then out := out.push ({ kind := .category, names := #[x] }, d)
+  for (w, x, y, d) in c.keyed do if w == v then out := out.push ({ kind := .keyed, names := #[x, y] }, d)
   let withDigests := consts.filter (·.semantic != .absent)
   unless withDigests.isEmpty do
     out := out.push ({ kind := .allConsts },
@@ -480,6 +579,10 @@ def Contrib.dumpLines (c : Contrib) : Array String := Id.run do
   for d in c.byCommand do
     for r in d.rows do
       out := out.push s!"command {d.idx} sets [{r.view.label}] section {r.sec.tag} {r.names} {r.words}: {r.value.elim "removed" (·.hex)}"
+  for (v, t) in c.tokens do out := out.push s!"token [{v.label}] {repr (tokenKey { kind := .token, names := #[t] })}"
+  for (v, x, y, r, d) in c.grammar do out := out.push s!"grammar [{v.label}] {x} {y} {r}: {d.hex}"
+  for (v, x, d) in c.categories do out := out.push s!"category [{v.label}] {x}: {d.hex}"
+  for (v, x, y, d) in c.keyed do out := out.push s!"keyed [{v.label}] {x} {y}: {d.hex}"
   return out
 
 end Lean.ModuleUsage

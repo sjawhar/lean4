@@ -100,18 +100,32 @@ def ScopedEntries.insert (scopedEntries : ScopedEntries β) (ns : Name) (b : β)
   | none    => { map := scopedEntries.map.insert ns <| ({} : PArray β).push b }
   | some bs => { map := scopedEntries.map.insert ns <| bs.push b }
 
+/-- The import indexers of scoped extensions, by extension name (`ScopedEnvExtension.registerImportIndexer`). -/
+private builtin_initialize importIndexersRef : IO.Ref (NameMap NonScalar) ← IO.mkRef {}
+
+private unsafe def importIndexerUnsafe {β σ : Type} (name : Name) : IO (Option (σ → Nat → β → σ)) :=
+  return ((← importIndexersRef.get).find? name).map unsafeCast
+
+@[implemented_by importIndexerUnsafe]
+private opaque importIndexer {β σ : Type} (name : Name) : IO (Option (σ → Nat → β → σ))
+
 def addImportedFn (descr : Descr α β σ) (as : Array (Array (Entry α))) : ImportM (StateStack α β σ) := do
   let mut s ← descr.mkInitial
   let mut scopedEntries : ScopedEntries β := {}
+  -- what each module gave, beside the tables, for the usage writer's answers: built only while reads are recorded
+  let indexer? ← if usageReadsEnabled () then importIndexer (β := β) (σ := σ) descr.name else pure Option.none
+  let mut mod := 0
   for a in as do
     for e in a do
       match e with
       | Entry.global a =>
         let b ← descr.ofOLeanEntry s a
         s := descr.addEntry s b
+        if let some f := indexer? then s := f s mod b
       | Entry.scoped ns a =>
         let b ← descr.ofOLeanEntry s a
         scopedEntries := scopedEntries.insert ns b
+    mod := mod + 1
   s := descr.finalizeImport s
   return { stateStack := [ { state := s } ], scopedEntries := scopedEntries }
 
@@ -331,7 +345,9 @@ def ScopedEnvExtension.getState [Inhabited σ] (ext : ScopedEnvExtension α β �
 
 A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
 readers, which `import all` this file, may call it: `getReducibilityStatusCore`'s scoped half (`ReducibilityAttrs.lean`),
-`Meta.isInstanceCore`, `Meta.getInstancePriority?`, `Meta.getInstanceAttrKind?` and `Meta.SynthInstance.getInstances`.
+`Meta.isInstanceCore`, `Meta.getInstancePriority?`, `Meta.getInstanceAttrKind?`, `Meta.SynthInstance.getInstances`,
+and the parser's and the keyed attributes' readers (`Parser/Extension.lean`, `KeyedDeclsAttribute.lean`), which record
+the `token`, `grammar`, `category` and `keyed` questions they ask.
 -/
 private def ScopedEnvExtension.getStateRaw [Inhabited σ] (ext : ScopedEnvExtension α β σ)
     (env : Environment) (asyncMode := ext.ext.toEnvExtension.asyncMode)
@@ -339,6 +355,27 @@ private def ScopedEnvExtension.getStateRaw [Inhabited σ] (ext : ScopedEnvExtens
   match ext.ext.getStateRaw (asyncMode := asyncMode) (genRecorded := genRecorded) env |>.stateStack with
   | top :: _ => top.state
   | _ => unreachable!
+
+/-- The global entries the current module added to `ext`, in the order it added them, as its `.olean` exports them (a
+scoped extension's `exportEntry?` exports every entry it is given): the rows of its contribution record. Records
+nothing: only the usage writers call it. -/
+private def ScopedEnvExtension.ownGlobalEntriesRaw [Inhabited σ] (ext : ScopedEnvExtension α β σ) (env : Environment) :
+    Array α :=
+  (ext.ext.getStateRaw (asyncMode := .mainOnly) env).newEntries.toArray.reverse.filterMap fun
+    | .global a => some a
+    | .scoped .. => Option.none
+
+/--
+Registers `f` as the import indexer of `ext`: the import calls it after adding each global entry of an imported module,
+with the module's index, while reads are recorded (`addImportedFn`), so that the extension's state keeps what each
+module gave beside its tables, which the usage writer answers questions from. Only the toolchain registers one: with
+the toolchain's mark (`ToolchainMark`), or while the toolchain initializes.
+-/
+def ScopedEnvExtension.registerImportIndexer (ext : ScopedEnvExtension α β σ) (f : σ → Nat → β → σ)
+    (mark? : Option ToolchainMark := Option.none) : IO Unit := do
+  unless mark?.isSome || (← mintToolchainMark).isSome do
+    throw <| IO.userError s!"the import indexer of `{ext.ext.name}` is the toolchain's to register"
+  importIndexersRef.modify (·.insert ext.ext.name (unsafe unsafeCast f))
 
 @[noinline]
 def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env : Environment)

@@ -71,17 +71,26 @@ el_prio_s1() { jr_join 'import T.A' 'open Lean Elab Term in' 'elab_rules : term 
 el_prio_check() { uf_expect T.B compile question; }
 el_prio_obs=T.B
 
-# J adds a delaborator for applications of `myQ`, a constant that B and C never print: kept.
-dl_print_s0() { jr_files "$jr_b_plain"; }
+# J adds a delaborator for applications of `myQ`, a constant that B and C never print: kept. `A` imports `Lean` in both
+# states, so J's `Lean` adds no module to B's closure.
+dl_print_s0() {
+  jr_package; uf_w T/A.lean 'import Lean' 'def myF (n : Nat) : Nat := n' 'def myQ (n : Nat) : Nat := n'
+  jr_x ''; jr_b "$jr_b_plain"; jr_c
+}
 dl_print_s1() {
   jr_join 'import Lean' 'import T.A' 'open Lean PrettyPrinter Delaborator in' \
     '@[delab app.myQ] def delabMyQ : Delab := `(42)'
 }
 dl_print_check() { uf_keep_bc; }
 
-# J declares a syntax category that B and C never name: kept.
+# J declares a syntax category that B and C never name. s5c-keep: `declare_syntax_cat` also registers an attribute,
+# and every compile reads the attribute table whole (`whole Lean.attributeExtension`), which slice S5c's callback and
+# reader policy makes precise; until then B and C compile on that question.
 cat_new_s0() { jr_files "$jr_b_plain"; }
 cat_new_s1() { jr_join 'declare_syntax_cat zzcat'; }
-cat_new_check() { uf_keep_bc; }
+cat_new_check() {
+  uf_expect T.B compile question '^whole Lean\.attributeExtension'
+  uf_expect T.C compile question '^whole Lean\.attributeExtension'
+}
 
 s5b_cases="pr_prio_join pr_prio_edit pr_unused tk_split tk_twin mc_used mc_other el_prio dl_print cat_new"

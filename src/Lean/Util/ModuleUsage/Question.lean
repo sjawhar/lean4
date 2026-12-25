@@ -22,22 +22,24 @@ write, so a tag never changes meaning. -/
 inductive QKind where
   | const | resolve | ns | entry | scope | modEntries | header | index | inst | code | spec | whole | allConsts
   | allResolved | tables | inits | extra | closureLoads | module | modules | moduleIdx | moduleOrder | toolchainInfo
-  | modulesUnder
+  | modulesUnder | token | grammar | category | keyed
   deriving BEq, Hashable, Inhabited, Repr
 
 /-- Every kind, in tag order. -/
 def QKind.all : Array QKind := #[.const, .resolve, .ns, .entry, .scope, .modEntries, .header, .index, .inst, .code,
   .spec, .whole, .allConsts, .allResolved, .tables, .inits, .extra, .closureLoads, .module, .modules, .moduleIdx,
-  .moduleOrder, .toolchainInfo, .modulesUnder]
+  .moduleOrder, .toolchainInfo, .modulesUnder, .token, .grammar, .category, .keyed]
 
 def QKind.tag : QKind → UInt8
   | .const => 1 | .resolve => 2 | .ns => 3 | .entry => 4 | .scope => 5 | .modEntries => 6 | .header => 7
   | .index => 8 | .inst => 9 | .code => 10 | .spec => 11 | .whole => 12 | .allConsts => 13 | .allResolved => 14
   | .tables => 15 | .inits => 16 | .extra => 17 | .closureLoads => 18 | .module => 19 | .modules => 20
-  | .moduleIdx => 21 | .moduleOrder => 22 | .toolchainInfo => 23 | .modulesUnder => 24
+  | .moduleIdx => 21 | .moduleOrder => 22 | .toolchainInfo => 23 | .modulesUnder => 24 | .token => 25
+  | .grammar => 26 | .category => 27 | .keyed => 28
 
+/-- The kind of tag `t`, or nothing for a tag no kind has. -/
 def QKind.ofTag? (t : UInt8) : Option QKind :=
-  if 1 ≤ t && t ≤ 24 then QKind.all[(t - 1).toNat]? else none
+  QKind.all.find? (·.tag == t)
 
 /-- The name C1 gives the kind, as `lake explain` prints it. -/
 def QKind.label : QKind → String
@@ -46,13 +48,15 @@ def QKind.label : QKind → String
   | .spec => "spec" | .whole => "whole" | .allConsts => "allConsts" | .allResolved => "allResolved"
   | .tables => "tables" | .inits => "inits" | .extra => "extra" | .closureLoads => "closureLoads"
   | .module => "module" | .modules => "modules" | .moduleIdx => "moduleIdx" | .moduleOrder => "moduleOrder"
-  | .toolchainInfo => "toolchainInfo" | .modulesUnder => "modulesUnder"
+  | .toolchainInfo => "toolchainInfo" | .modulesUnder => "modulesUnder" | .token => "token" | .grammar => "grammar"
+  | .category => "category" | .keyed => "keyed"
 
-/-- How many names a key of this kind holds. Only `index` (any number) and `spec` (two) keys also hold words. -/
+/-- How many names a key of this kind holds. Only `index` (any number), `spec` (two) and `grammar` (one, its role)
+keys also hold words. -/
 def QKind.keyNames : QKind → Nat
   | .const | .resolve | .ns | .header | .index | .inst | .code | .whole | .extra | .module | .moduleIdx
-  | .modulesUnder => 1
-  | .entry | .scope | .modEntries | .moduleOrder => 2
+  | .modulesUnder | .token | .category => 1
+  | .entry | .scope | .modEntries | .moduleOrder | .grammar | .keyed => 2
   | .spec | .allConsts | .allResolved | .tables | .inits | .closureLoads | .modules | .toolchainInfo => 0
 
 /-- What a `const` question asks of a constant (`semantic`, `exact`, `value`, `sig`), a `modulesUnder` question of
@@ -195,7 +199,11 @@ def Question.malformed? (q : Question) : Option String :=
     some s!"a {q.kind.label} question has {q.names.size} names, not {q.kind.keyNames}"
   else if q.kind == .spec && q.words.size != 2 then
     some s!"a spec question has {q.words.size} words, not 2"
-  else if q.kind != .index && q.kind != .spec && !q.words.isEmpty then
+  else if q.kind == .grammar && q.words.size != 1 then
+    some s!"a grammar question has {q.words.size} words, not 1"
+  else if q.kind == .grammar && q.words[0]! > 2 then
+    some s!"a grammar question has role {q.words[0]!}, not 0, 1 or 2"
+  else if q.kind != .index && q.kind != .spec && q.kind != .grammar && !q.words.isEmpty then
     some s!"a {q.kind.label} question has words"
   else if !q.kind.fields.contains q.field then
     some s!"a {q.kind.label} question has field {if q.field == .none then "none" else q.field.label}"
@@ -286,6 +294,10 @@ def ordered (rows : Array (Name × Digest)) : Digest :=
 /-- The answer of the first contributor in import order, the one Lean's environment uses when several declare one
 name (`mergeModuleTreesLazy` keeps the first); `Digest.absent` when there is none. -/
 def first (rows : Array (Name × Digest)) : Digest := rows[0]?.elim .absent (·.2)
+
+/-- A set answer: present when any contributor holds the key, whichever and in whatever order (a `grammar` question
+of role 2, whether a category or the node kind table lists a name); `Digest.absent` when none does. -/
+def member (rows : Array (Name × Digest)) : Digest := if rows.isEmpty then .absent else tagged "member" id
 
 /-- C1 row 18: per kernel name that two or more closure modules declare, every declarer with its exact digest, in
 import order; the names in `Name.quickLt` order; `Digest.absent` when no name has two declarers. -/
@@ -384,8 +396,9 @@ def QKind.fromItems : QKind → Bool
 with an item under `q`'s key, with that item, in the importer's import order, toolchain modules included. -/
 def Question.combine (q : Question) (rows : Array (Name × Digest)) : Digest :=
   match q.kind with
-  | .const | .resolve | .code | .modEntries | .header | .extra => Answer.first rows
+  | .const | .resolve | .code | .modEntries | .header | .extra | .category => Answer.first rows
   | .ns => Answer.strongestVisibility rows
+  | .grammar => if q.words[0]? == some 2 then Answer.member rows else Answer.ordered rows
   | _ => Answer.ordered rows
 
 /-- The answer to `q` from `closure`, the closure's modules in the importer's import order, for the kinds the closure
