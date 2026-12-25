@@ -555,7 +555,6 @@ private def localPart (final env : Environment) (q : Question)
     let some x := exts.find? n | return none
     let some key := x.ext.entryKey? | return none
     let k := q.names[1]!
-    if let some group := ownEntriesByKey? x.ext env k then return ownEntriesDigest? group
     let xs := exportedState x.ext env
     let cached := (← index.get)[n]?.bind fun (xs', gs) => if sameState xs xs' then some gs else none
     let groups ← match cached with
