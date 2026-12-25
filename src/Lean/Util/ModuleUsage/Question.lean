@@ -68,9 +68,8 @@ def Field.tag : Field → UInt8
   | .none => 0 | .semantic => 1 | .exact => 2 | .value => 3 | .sig => 4 | .anyRuntimeIR => 5 | .list => 6
   | .importAll => 7 | .providers => 9
 
-/-- The field of tag `t`, or nothing for a tag no field has. (`Option.none` in full: inside `Field`'s namespace a bare
-`none` is `Field.none`, which the `Option` coercion turns into `some .none`, so an unknown tag would decode as field
-`none`, failing open.) -/
+/-- The field a tag names, `Option.none` for an unknown tag: spelled out, as a bare `none` here names `Field.none` and
+would read an unknown tag as the default field instead of refusing it. -/
 def Field.ofTag? : UInt8 → Option Field
   | 0 => some .none | 1 => some .semantic | 2 => some .exact | 3 => some .value | 4 => some .sig
   | 5 => some .anyRuntimeIR | 6 => some .list | 7 => some .importAll | 9 => some .providers | _ => Option.none

@@ -250,5 +250,5 @@ def noteProviders : IO Unit :=
     | .ok d => IO.println s!"{k.label} providers: accepted, round-trips: {d == t && d.encode == t.encode}"
     | .error e => IO.println s!"{k.label} providers: {e}"
   withUsageCommand 7 noteProviders
-  let rows := (← attributedReads).filter (·.cmd == 7)
-  IO.println s!"read kinds of command 7: {rows.map fun r => s!"{r.kind} {r.a} {r.b}"}"
+  let rows := (← attributedReads).filter fun r => r.cmd == 7 && r.kind == 24
+  IO.println s!"kind-24 reads of command 7: {rows.map fun r => s!"{r.kind} {r.a} {r.b}"}"
