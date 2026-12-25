@@ -541,17 +541,22 @@ run_cmd modifyEnv fun env => attributeExtension.addEntry env
 "##
   let _ ← compile dir "ForgePlain" "import Forge\ndef forgePlain : Nat := 1\n"
   let forgeAttr ← runLean dir "ForgeAttr" r##"import Forge
+import Cat
 open Lean
 @[simp] theorem forgeAttr : (1 : Nat) = 1 := rfl
 #eval show CoreM Unit from do
-  match getAttributeImpl (← getEnv) `zzForged with
+  let env ← getEnv
+  -- the attributes that are there stay found: a builtin one, and an imported one built beside the forged entry
+  unless isAttribute env `simp && isAttribute env `zzcat_parser && (getAttributeImpl env `zzcat_parser).toBool do
+    throwError "an attribute that is there looks absent"
+  match getAttributeImpl env `zzForged with
   | .ok _ => throwError "the forged attribute was built"
   | .error e => logInfo m!"miss: {e}"
 "##
   require (forgeAttr.exitCode == 0 &&
       (forgeAttr.stdout ++ forgeAttr.stderr).contains "Unknown attribute implementation builder `zzNoBuilder`")
-    s!"a forged imported attribute entry stops the import, or a miss does not name its builder error:\n\
-      {forgeAttr.stdout}\n{forgeAttr.stderr}"
+    s!"a forged imported attribute entry stops the import, hides an attribute that is there, or a miss does not \
+      name its builder error:\n{forgeAttr.stdout}\n{forgeAttr.stderr}"
   let _ ← compile dir "C" r##"import B
 open Lean
 run_cmd do
