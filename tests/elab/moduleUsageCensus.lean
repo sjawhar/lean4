@@ -1435,6 +1435,10 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Environment.findTask, `Lean.Environment.findImportedRaw?, `Lean.Environment.moduleDeclares]),
   (.recordsK2, "presence/provider checks record resolution without kernel content", [
     `Lean.Environment.getModuleHandleFor?, `Lean.Environment.getKernelDeclarersIfOther?]),
+  (.recordsK2, "const2ModIdx (Environment.lean:1333-1338), r25's map of numbers, reads const2ModHandle, which records \
+      every name's resolution (noteAllResolved), and records the closure's module list (noteModuleList), which decides \
+      each number", [
+    `Lean.Environment.const2ModIdx]),
   (.recordsK4, "records the lookup of the declaration's entries in every closure module (noteUsageDeclProviders), a \
       miss too, before it reads indirectModUseIdxs: its `entry` question, field `providers`, answers with every closure \
       module that gives the declaration a non-local attribute, from those modules' `entries` rows", [

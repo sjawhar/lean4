@@ -2713,7 +2713,7 @@ array (`noteUsageModule`) whatever the registration's read policy says: `ImportR
 whether `ModuleData.entries`, which records more beside it, needs that record. The contribution record answers a read
 of one of the usage writers' own tables with the unvouched marker, as no module row describes them.
 -/
-@[noinline]
+@[noinline, nospecialize]
 def getModuleEntries {α β σ : Type} [Inhabited σ] {μ : Type} [ModuleRef μ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : μ) (level := OLeanLevel.exported) : Array α :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else
@@ -2726,7 +2726,7 @@ def getModuleEntries {α β σ : Type} [Inhabited σ] {μ : Type} [ModuleRef μ]
 
 /-- The interpreter's entries of `ext` that imported module `m` exports (`getModuleIREntriesRaw`), recording a read of
 `m`'s IR array (`noteUsageModuleIR`). -/
-@[noinline]
+@[noinline, nospecialize]
 def getModuleIREntries {α β σ : Type} [Inhabited σ] {μ : Type} [ModuleRef μ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : μ) : Array α :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else
