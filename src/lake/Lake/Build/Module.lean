@@ -3030,7 +3030,9 @@ than the one this build read, or this build could not read the control, so that 
 -/
 def usableTrace (mod : Module) (saved : SavedTrace) : JobM SavedTrace := do
   if (← usageAdmission).isSome then return .missing
-  if saved matches .ok _ then
+  -- SPIKE: a module of a package other than the root package writes no question trace; its saved trace is Lake's own,
+  -- as on r24
+  if (saved matches .ok _) && mod.pkg.keyName == (← getRootPackage).keyName then
     if let some why ← mod.savedTraceRefusal? then
       logVerbose s!"{mod.name}: its outputs are not reused by their saved trace: {why}"
       return .missing
