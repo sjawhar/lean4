@@ -92,7 +92,7 @@ creates nothing (`updateControl` does).
 -/
 public def readControlAt (s : Store) : IO (Except String (Control × String)) := do
   if let some sh := s.shared? then
-    return (← sh.readControl).mapError (s!"{sh.root}/ctl/cutoff: {·}")
+    return ← sh.readControl
   match ← (IO.FS.readBinFile s.ctlPath).toBaseIO with
   | .error (.noFileOrDirectory ..) => return .ok ({}, "0")
   | .error e => return .error s!"{s.ctlPath}: {e}"
@@ -109,7 +109,7 @@ exclusive lock of `ctl/cutoff.lock`, which every write here holds.
 -/
 public def writeControlIf (s : Store) (c : Control) (token : String) : IO (Except String Bool) := do
   if let some sh := s.shared? then
-    return (← sh.setControl c token).mapError (s!"{sh.root}/ctl/cutoff: {·}")
+    return ← sh.setControl c token
   let write : IO Bool := do
     createParentDirs s.ctlPath
     let h ← IO.FS.Handle.mk (s.ctlPath.addExtension "lock") .append
@@ -133,7 +133,7 @@ public def writeControlIf (s : Store) (c : Control) (token : String) : IO (Excep
 `Store.createLocalControl`): `false`, writing nothing, when one is there. -/
 def createControl (s : Store) (c : Control) : IO (Except String Bool) := do
   if let some sh := s.shared? then
-    return (← sh.setControl c "0").mapError (s!"{sh.root}/ctl/cutoff: {·}")
+    return ← sh.setControl c "0"
   match ← (s.createLocalControl c).toBaseIO with
   | .ok created =>
     s.memo.control.atomically (set (none : Option (Except String Control)))

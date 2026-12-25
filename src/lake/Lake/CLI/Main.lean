@@ -1368,7 +1368,7 @@ protected def usage : CliM PUnit := do
       exit <| ← Lake.Usage.auditSampleCli ws (mkBuildConfig opts) opts.usage json
     | "clean" =>
       let sel ← usageStoreSelection opts
-      let lakeMode? ← if opts.usage.cleanManifest?.isSome then pure none else do
+      let lakeMode? : Option Lake.Usage.CleanLakeMode ← if opts.usage.cleanManifest?.isSome then pure none else do
         let ws ← loadWorkspace (← mkLoadConfig opts)
         pure (some ({ws, cfg := mkBuildConfig opts, lake := ← IO.appPath} : Lake.Usage.CleanLakeMode))
       exit <| ← Lake.Usage.auditCleanCli sel opts.usage opts.usageStore.commit? json lakeMode?
