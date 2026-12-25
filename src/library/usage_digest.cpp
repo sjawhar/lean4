@@ -1886,9 +1886,9 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_instance(b_obj_arg cls, obj_arg x
 }
 
 namespace {
-/* The attributed kinds of the parser and keyed-table reads (`Lean.noteUsageToken` and the next three), which take their
-question kinds' C1 tags, so that slices adding kinds never pick one number twice. */
-constexpr uint8_t read_token = 25, read_grammar = 26, read_category = 27, read_keyed = 28;
+/* The attributed kinds of the parser and keyed-table reads (`Lean.noteUsageToken` and the next three), from
+LINUX-2693's list of native read kinds (S5b holds 38-41). */
+constexpr uint8_t read_token = 38, read_grammar = 39, read_category = 40, read_keyed = 41;
 struct token_keys {
     std::unordered_set<std::string> keys;
     void clear() { keys.clear(); }

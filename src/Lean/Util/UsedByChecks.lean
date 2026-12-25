@@ -490,9 +490,9 @@ that command. `kind` names the recorder (`src/library/usage_digest.cpp`, `attrib
 `noteToolchainInfo`, 17 `noteModulesUnderAnyRuntimeIR` (the prefix), 18 `noteFoundIn` through the public base's view,
 19 `noteFoundIn` through the private base's view and `noteFoundPrivate`, 20 `noteFoundProvider`, 21 `noteResolvedIn`
 (and the lookup of 18) through the public base's view, 22 `noteResolvedIn` (and the lookup of 19) through the private
-base's view, 23 `noteImportAllModules`; the kinds of question kinds added later take their C1 tag: 25 `noteUsageToken`
-(the key as one string component), 26 `noteUsageGrammar` (`a` the category, `b` the table key with the role as a last
-numeric component), 27 `noteUsageCategory`, 28 `noteUsageKeyed` (table, key). An absent key is `Name.anonymous`. -/
+base's view, 23 `noteImportAllModules`, 38 `noteUsageToken` (the key as one string component), 39 `noteUsageGrammar`
+(`a` the category, `b` the table key with the role as a last numeric component), 40 `noteUsageCategory`, 41
+`noteUsageKeyed` (table, key). An absent key is `Name.anonymous`. -/
 structure AttributedRead where
   cmd : UInt64
   kind : UInt8
