@@ -12,6 +12,7 @@ import Lake.Config.Monad
 import Lake.Build.Facets
 import Lake.Build.Infos
 import Lake.Build.Module
+import Lake.Build.RemoteExec
 import Lake.Build.Job.Monad
 public import Lake.Build.Job.Register
 import Lake.Util.IO
@@ -47,6 +48,7 @@ public structure BuildSpec where
 @[inline] public protected def BuildSpec.fetch (self : BuildSpec) : FetchM (Job (BuildData self.info.key)) := do
   maybeRegisterJob self.info.key.toSimpleString (← self.info.fetch)
 
+/-- A file facet names one held output. A module target is not a local reader. -/
 def BuildInfo.moduleOutputFile? : BuildInfo → Option (Module × String × Bool)
   | .facet (.packageModule ..) Module.facetKind data facetName => do
     let (ext, fromIR) ←
@@ -62,18 +64,34 @@ def BuildInfo.moduleOutputFile? : BuildInfo → Option (Module × String × Bool
     return (ofFamily data, ext, fromIR)
   | _ => none
 
+def BuildInfo.nativeOutputFile? : BuildInfo → Option FilePath
+  | .facet (.packageModule ..) Module.facetKind data facetName =>
+    let mod : Module := ofFamily data
+    if facetName == Module.dynlibFacet then some mod.dynlibFile
+    else if facetName == Module.coExportFacet || facetName == Module.oExportFacet then some mod.coExportFile
+    else if facetName == Module.coNoExportFacet || facetName == Module.oNoExportFacet then some mod.coNoExportFile
+    else none
+  | .facet _ LeanLib.facetKind data facetName =>
+    if facetName == LeanLib.sharedFacet then some (ofFamily data : LeanLib).sharedLibFile else none
+  | _ => none
+
 def BuildSpec.fetchForCli (self : BuildSpec) : FetchM (Job (BuildData self.info.key)) := do
   let job ← self.info.fetch
   unless (← getLakeEnv).remoteExec?.any (·.lazy) do return job
-  -- The archive job supplies `.ltar` itself. For service files, fetch only at the CLI boundary.
-  let some (mod, ext, fromIR) := self.info.moduleOutputFile? | return job
-  let artsJob ← if fromIR then mod.irArts.fetch else mod.elabArts.fetch
   have : OptDataKind (BuildData self.info.key) := job.kind
-  let reader ← job.mapM fun data => do
-    let arts ← artsJob.await
-    mod.restoreRecordedOutput arts ext
-    mod.fetchOutputs #[ext] (arts? := some arts)
-    return data
+  let reader ← if let some (mod, ext, fromIR) := self.info.moduleOutputFile? then do
+      let artsJob ← if fromIR then mod.irArts.fetch else mod.elabArts.fetch
+      job.mapM fun data => do
+        let arts ← artsJob.await
+        mod.restoreRecordedOutput arts ext
+        mod.fetchOutputs #[ext] (arts? := some arts)
+        return data
+    else if let some file := self.info.nativeOutputFile? then
+      job.mapM fun data => do
+        fetchNativeFiles #[file]
+        return data
+    else
+      return job
   -- The source job's registration does not report failures of this continuation.
   return {reader with caption := ""}
 
