@@ -261,7 +261,7 @@ printf 'def nx := 0\ndef nx2 := 0\n' > Test/NX.lean
 newdec
 lake_out build -v Test.IA Test.NB
 match_text "Built Test.IA" produced.out
-compiled Test.IA uncacheable
+compiled Test.IA uncacheable:sealed
 kept Test.NB
 # a module of a `precompileModules` library is never kept either (`ineligible`, C5 step 2): PP compiles again when its
 # import PY gains an unused constant (it would in any case, since PY's shared library is in its trace, so the case
