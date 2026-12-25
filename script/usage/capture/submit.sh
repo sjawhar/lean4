@@ -17,7 +17,8 @@
 #                         github: always the GitHub tarball, stored under a name of its own
 #   --exts 'EXT ...'      the record extensions to collect (default: every record kind, old and new)
 #   --env K=V             a variable of every build (repeat it; default LAKE_USAGE_CUTOFF=true)
-#   --cpu N --memory NGi --scratch NGi --deadline SECONDS --class default|spot  the pod's size and class
+#   --cpu N --memory NGi --scratch NGi --deadline SECONDS --class default|spot  the pod's size and class; a CPU count
+#                         other than 60 makes the corpus CORPUS.cN
 #   --kernel-facts        each build installs the KernelFacts package of its commit's kernel-input digest and builds
 #                         KernelFacts offline (README.md, "KernelFacts without the build service"); the corpus is
 #                         CORPUS.kf. Refused when no producer Job (kernel_facts_submit.sh) made the package
@@ -174,6 +175,8 @@ done
 [ "$phases" = base,head ] || corpus=$corpus.h$phases
 [ -z "$profile" ] || corpus=$corpus.r$(printf '%s' "$profile" | sha256sum | cut -c1-8)
 [ -z "$edit" ] || corpus=$corpus.e$(printf '%s' "$edit" | sha256sum | cut -c1-8)
+# the pod's size changes every time figure: two captures of one tree on other CPU counts must not share a prefix
+[ "$cpu" = 60 ] || corpus=$corpus.c$cpu
 
 # The compatibility overlay: the range's commits in order, each with its mode and its diff under in/. The first submit
 # of a range stores its diffs and in/overlay/BASE-TIP.json from CAPTURE_MACHCSL_REPO; later ones read that JSON.
