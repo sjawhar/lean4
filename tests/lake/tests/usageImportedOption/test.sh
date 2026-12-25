@@ -54,18 +54,22 @@ w Mixed/T.lean 'import Mod.M' 'set_option regopt.mod false in' 'def Mixed.t : Na
 mkdir -p "$here/work/batteries" "$here/work/mid/Mid" "$here/work/ws/W"
 cp -r "$here/batteries/Batteries" "$here/batteries/Batteries.lean" "$here/work/batteries/"
 printf '%s\n' 'name = "batteries"' '[[lean_lib]]' 'name = "Batteries"' > "$here/work/batteries/lakefile.toml"
+# Each library has its root module, as Batteries, Iris and MachCSLMeta do: a precompiled importer loads its imports'
+# libraries as plugins by their roots' initializers (764f1d7a: initializer not found 'initialize_mid_Mid' without one)
 printf '%s\n' 'name = "mid"' '[[require]]' 'name = "batteries"' 'path = "../batteries"' \
-  '[[lean_lib]]' 'name = "Mid"' 'globs = ["Mid.+"]' > "$here/work/mid/lakefile.toml"
+  '[[lean_lib]]' 'name = "Mid"' > "$here/work/mid/lakefile.toml"
 printf '%s\n' 'import Batteries.Linter.UnreachableTactic' 'def Mid.use : Nat := 1' > "$here/work/mid/Mid/Use.lean"
 printf '%s\n' 'module' 'public import Batteries.Linter.UnreachableTactic' 'public def Mid.useM : Nat := 1' \
   > "$here/work/mid/Mid/UseM.lean"
+printf '%s\n' 'import Mid.Use' 'import Mid.UseM' > "$here/work/mid/Mid.lean"
 printf '%s\n' 'name = "ws"' '[[require]]' 'name = "mid"' 'path = "../mid"' \
   '[[require]]' 'name = "batteries"' 'path = "../batteries"' \
   '[[lean_lib]]' 'name = "W"' 'globs = ["W.+"]' \
-  '[[lean_lib]]' 'name = "WP"' 'globs = ["WP.+"]' 'precompileModules = true' > "$here/work/ws/lakefile.toml"
+  '[[lean_lib]]' 'name = "WP"' 'precompileModules = true' > "$here/work/ws/lakefile.toml"
 mkdir -p "$here/work/ws/WP"
 printf '%s\n' 'import Mid.Use' 'def WP.viaMid : Nat := Mid.use + 1' > "$here/work/ws/WP/ViaMid.lean"
 printf '%s\n' 'import Lean' 'def WP.alone : Nat := 4' > "$here/work/ws/WP/Alone.lean"
+printf '%s\n' 'import WP.ViaMid' 'import WP.Alone' > "$here/work/ws/WP.lean"
 printf '%s\n' 'import WP.ViaMid' 'set_option linter.unreachableTactic false in' 'def W.tp : Nat := 3' \
   > "$here/work/ws/W/TP.lean"
 printf '%s\n' 'import WP.Alone' 'import Mid.Use' 'set_option linter.unreachableTactic false in' 'def W.tq : Nat := 3' \
