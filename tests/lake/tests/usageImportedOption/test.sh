@@ -7,7 +7,9 @@
 # transitively; and J5's shape across packages: Batteries 4453b52d's own `Batteries/Tactic/Unreachable.lean` and
 # `Batteries/Linter/UnreachableTactic.lean` (copied verbatim under `batteries/`) in a path package `batteries`, a
 # package `mid` that requires it, and a workspace that requires both, whose plain file sets
-# `linter.unreachableTactic` and reaches the registrar only through `mid`, by a plain or a `module` file of `mid`.
+# `linter.unreachableTactic` and reaches the registrar only through `mid`, by a plain or a `module` file of `mid`; and,
+# as MachCSLMeta is, a library of the workspace with `precompileModules` loaded beside it, whose module imports the
+# registrar (through `mid`) or does not.
 source ../common.sh
 here=$(pwd)
 rm -rf work
@@ -59,7 +61,15 @@ printf '%s\n' 'module' 'public import Batteries.Linter.UnreachableTactic' 'publi
   > "$here/work/mid/Mid/UseM.lean"
 printf '%s\n' 'name = "ws"' '[[require]]' 'name = "mid"' 'path = "../mid"' \
   '[[require]]' 'name = "batteries"' 'path = "../batteries"' \
-  '[[lean_lib]]' 'name = "W"' 'globs = ["W.+"]' > "$here/work/ws/lakefile.toml"
+  '[[lean_lib]]' 'name = "W"' 'globs = ["W.+"]' \
+  '[[lean_lib]]' 'name = "WP"' 'globs = ["WP.+"]' 'precompileModules = true' > "$here/work/ws/lakefile.toml"
+mkdir -p "$here/work/ws/WP"
+printf '%s\n' 'import Mid.Use' 'def WP.viaMid : Nat := Mid.use + 1' > "$here/work/ws/WP/ViaMid.lean"
+printf '%s\n' 'import Lean' 'def WP.alone : Nat := 4' > "$here/work/ws/WP/Alone.lean"
+printf '%s\n' 'import WP.ViaMid' 'set_option linter.unreachableTactic false in' 'def W.tp : Nat := 3' \
+  > "$here/work/ws/W/TP.lean"
+printf '%s\n' 'import WP.Alone' 'import Mid.Use' 'set_option linter.unreachableTactic false in' 'def W.tq : Nat := 3' \
+  > "$here/work/ws/W/TQ.lean"
 printf '%s\n' 'import Mid.Use' 'set_option linter.unreachableTactic false in' 'def W.t : Nat := 3' \
   > "$here/work/ws/W/T.lean"
 printf '%s\n' 'import Mid.UseM' 'set_option linter.unreachableTactic false in' 'def W.tm : Nat := 3' \
@@ -90,9 +100,11 @@ case_ plain_of_module_direct Mixed.B
 case_ plain_of_module_transitive Mixed.T
 case_ packages_plain_mid W.T "$here/work/ws"
 case_ packages_module_mid W.TM "$here/work/ws"
+case_ precompiled_via_mid W.TP "$here/work/ws"
+case_ precompiled_beside W.TQ "$here/work/ws"
 
 if [ $fails -gt 0 ]; then
-  echo "FAILURE: $fails of 12 cases fail"
+  echo "FAILURE: $fails of 14 cases fail"
   exit 1
 fi
 echo "every importer knows the option its import registers"
