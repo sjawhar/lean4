@@ -137,14 +137,13 @@ private partial def resolvePrivateName (env : Environment) (opts : Options) (dec
   -- the current module's private names cannot come from imports
   if containsDeclOrReserved env (mkPrivateName env declName) (localOnly := true) then
     return mkPrivateName env declName
-  -- Under the module system, we assume there are at most a few `import all`s and we can just test
-  -- them one by one. A name that cannot come from imports cannot be another module's private name.
+  -- Under the module system, only modules imported with `import all` give access to their private names, and a name
+  -- that cannot come from imports cannot be another module's private name. Only the modules that declare the private
+  -- name or one under a prefix of it are tried: no other one has the name or reserves it.
   guard <| env.header.isModule && !localOnly
-  env.header.importAllModules.findSome? fun i => do
-    let n := mkPrivateNameCore i.module declName
-    -- only module `i` itself can declare its private names, so consult only its own tree instead
-    -- of walking (and caching a miss in) the merged imported view
-    guard <| env.moduleDeclares i.module n || isReservedName env n
+  (env.privateDeclarers declName).findSome? fun (m, declaresIt) => do
+    let n := mkPrivateNameCore m declName
+    guard <| declaresIt || isReservedName env n
     return n
 
 /-- Check whether `ns ++ id` is a valid namespace name and/or there are aliases names `ns ++ id`. -/

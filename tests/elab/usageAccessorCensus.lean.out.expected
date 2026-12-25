@@ -42,8 +42,8 @@ Lean/Environment.lean
   noteFoundAll [provider]
   noteResolved [provider]
   noteAllResolved [provider]
-  noteFoundProvider [provider]
-  noteModuleMember [closure]
+  notePrivateIn [provider]
+  notePrivate [provider]
   noteModuleMember [closure]
   noteUsageState [loaded]
   noteUsageState [loaded]
@@ -84,7 +84,7 @@ Init/Meta/Defs.lean
 files read: over 1000: true, call sites: 65
 unannotated: 0
 selectors the writer does not ask: 0
-registered slices: []
+registered slices: ["S5f"]
 slice registry issues: 0
 control: a registration whose recorder sites are absent is an issue: true
 control: an unregistered slice's recorder with call sites is an issue: true

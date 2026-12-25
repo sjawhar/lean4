@@ -309,13 +309,16 @@ def allowed : List (Name × String) := [
   (`Lean.ImportedConsts.findConstCached?, "calls findEntryCached? (ConstTrie.lean:498-499), whose native records lean_usage_record_found before the lookup, const_cache.cpp:514-515"),
   (`Lean.Environment.findImportedRaw?, "calls findEntryCached? (Environment.lean:2245-2246), whose native records lean_usage_record_found before the lookup, const_cache.cpp:514-515"),
   (`Lean.Kernel.Environment.getModuleIdxFor?, "records noteResolved around modIdxCached?, Environment.lean:377-378"),
+  (`Lean.Environment.privateDeclarers, "records notePrivate of the name whose privateKeys it asks each `import all` \
+    module's own tree for, whether a tree has one or not (Environment.lean): the `private` question's answer names \
+    the modules that hold one and which, so a module that starts or stops declaring one changes it. Tests: \
+    usageCutoffModules T48 (missed, then declared) and T48b (declared, then missed), usageFaults s5f pv_* and \
+    s2 pr_*"),
+  (`Lean.Environment.privateNamesIn, "records notePrivateIn of the module and suffix whose own private names it lists \
+    (Environment.lean), and noteResolved of each name it lists (getModuleIdxFor?): the `privateIn` question's \
+    answer is those names. Tests: usageFaults s5f op_*"),
   -- public natives over a sealed type (check 4)
   (`Lean.ImportedConsts.dropCache, "native (ConstTrie.lean:397-398): empties the root's cache field in place and returns Unit, reading nothing, const_cache.cpp:605-611"),
-  (`Lean.Environment.moduleDeclares, "records noteFound of the name it asks one module's tree for, whether the tree has \
-    it or not (Environment.lean): the usage writer looks every found name up in the resolver (`State.usedNodes`), so \
-    a missed name reaches `.resolved` too, and a module that starts or stops declaring it fails the resolved check. \
-    Tests: usageCutoffModules T48 (missed, then declared) and T48b (declared, then missed); removal control \
-    module-declares-unrecorded"),
   -- builders and transformers: they read nothing out of the seal
   (`Lean.SealedData.mk, "seals a value, ConstTrie.lean:259-260"),
   (`Lean.finalizeImport, "the loader: seals the loaded module data (`moduleDataSealed := .mk moduleData`), Environment.lean:3503"),
