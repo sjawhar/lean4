@@ -4,6 +4,7 @@ command 0: open Lean Elab Command
   const A.four exact
   resolve A.four @privateConst
   modEntries _private.Lean.Compiler.ModPkgExt.0.Lean.modPkgExt A
+  module A
 command 1: def b1 : Nat := A.one
   const A.four exact
   const A.one._unsafe_rec exact
