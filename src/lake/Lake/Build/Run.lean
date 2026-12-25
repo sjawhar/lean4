@@ -691,6 +691,41 @@ def Workspace.startBuild
   let compute := Job.async build (caption := caption)
   compute.run.run'.run bctx |>.run nilTrace
 
+/--
+Trims the build's local usage store (`Lake.Usage.Store.trim`) at the build's end, at most once per
+`LAKE_USAGE_TRIM_INTERVAL` seconds (an hour, from the time `trim.last` was written), under a lock that no build waits
+for (`trim.lock`, taken with `tryLock`): a build that finds it held, or a trim done less than that ago, skips. The
+policy is `LAKE_USAGE_TRIM_AGE` and `LAKE_USAGE_TRIM_HELD_AGE` (seconds; `Lake.Usage.TrimPolicy`). A failure fails no
+build: it is logged at the verbose level, as what the trim removed is.
+-/
+def trimUsageStore (bctx : BuildContext) (logger : MonadLog BaseIO) : BaseIO Unit := do
+  let store := bctx.usage.store
+  let envNat (name : String) (dflt : Nat) : BaseIO Nat := return ((← IO.getEnv name).bind String.toNat?).getD dflt
+  let interval ← envNat "LAKE_USAGE_TRIM_INTERVAL" 3600
+  let policy : Lake.Usage.TrimPolicy :=
+    {age := ← envNat "LAKE_USAGE_TRIM_AGE" 86400, heldAge := ← envNat "LAKE_USAGE_TRIM_HELD_AGE" 604800}
+  let run : IO Unit := do
+    unless ← (store.root / "idx").isDir do return
+    let lock ← IO.FS.Handle.mk (store.root / "trim.lock") .append
+    unless ← lock.tryLock do return
+    try
+      -- The clock is the file system's: the modification time of a file written now
+      let probe := store.root / s!"trim.now.tmp.{← IO.Process.getPID}"
+      IO.FS.writeFile probe ""
+      let now := (← probe.metadata).modified
+      IO.FS.removeFile probe
+      let last := store.root / "trim.last"
+      if let .ok m ← last.metadata.toBaseIO then
+        if (now.sec - m.modified.sec).toNat < interval then return
+      IO.FS.writeFile last ""
+      let r ← store.trim now policy
+      logger.logEntry (.trace s!"usage store {store.root}: trimmed {r.entries} superseded entries and {r.blobs} blobs \
+        ({r.bytes} bytes)")
+    finally
+      lock.unlock
+  if let .error e ← run.toBaseIO then
+    logger.logEntry (.trace s!"usage store {store.root}: the trim failed: {e}")
+
 def finalizeBuild
   (cfg : BuildConfig) (bctx : BuildContext) (mctx : MonitorContext) (result : BuildResult α)
 : IO α := do
@@ -709,6 +744,8 @@ def finalizeBuild
   writeStamps
   -- The stats of the cache entries the build saved, read at rest now that their tick has passed
   storePendingEntryStats
+  -- What no build directory holds any more leaves the usage store, at most hourly (`trimUsageStore`)
+  trimUsageStore bctx mctx.logger
   if let some mt := bctx.moduleTimes? then
     -- The record only orders compiles, so failing to save it warns instead of failing the build.
     let saved ← (mt.save (logger := mctx.logger)
