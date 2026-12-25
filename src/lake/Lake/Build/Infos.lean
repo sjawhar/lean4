@@ -167,24 +167,33 @@ public def ModulePreSetup.withReads (self : ModulePreSetup) (reads : ModuleReads
 /--
 The trace of the Lean runtime that a module's key binds (C3; plan task 4.21): the runtime digest its compile identity
 uses (`runtime? = some hex`), or, where the runtime cannot be measured (`none`), `nonce`, a value no other Lake process
-has, so that no saved trace, Lake cache entry or remote mapping matches the key and the module compiles.
+has, so that no saved trace, Lake cache entry or remote mapping matches the key and the module compiles. A compile on
+the build service also binds the SHA-256 of the launcher it runs through (`launcher?`), as its identity does
+(`CompileSpec.launcher?`): whatever the identity binds, the key binds, so neither a saved trace nor a Lake cache entry
+made through one launcher is reused through another. It is one node of the trace, with or without the launcher.
 -/
-public def ModulePreSetup.runtimeKeyTrace (runtime? : Option String) (nonce : String) : BuildTrace :=
+public def ModulePreSetup.runtimeKeyTrace (runtime? : Option String) (nonce : String)
+    (launcher? : Option String := none) : BuildTrace :=
+  let launched (key caption : String) : BuildTrace := match launcher? with
+    | some l => .ofHash (pureHash s!"{key} launcher {l}") s!"{caption}, launcher {l}"
+    | none => .ofHash (pureHash key) caption
   match runtime? with
-  | some d => .ofHash (pureHash d) s!"Lean runtime {d}"
-  | none => .ofHash (pureHash s!"unmeasured {nonce}") "Lean runtime (unmeasured)"
+  | some d => launched d s!"Lean runtime {d}"
+  | none => launched s!"unmeasured {nonce}" "Lean runtime (unmeasured)"
 
 /--
 **The interface of the module's key to the runtime (plan task 4.21).** The module's input hash (`trace`, and its Lake
 cache key) is a function of the Lean runtime digest that its compile identity uses: this gives the pre-setup with its key
-computed again for the runtime digest `runtime?` (hex; `none` when it cannot be measured). `traceNoReads` and
-`localNoReads` become the runtime-free traces with `runtimeKeyTrace runtime?` mixed in, and `trace` and `localTrace`
-those with the read record's trace. `Module.recFetchPreSetup` computes the key with it for the local runtime; a caller
-that settles on another runtime after the route is chosen (a fallback from the service's pinned runtime to a local
-compile) calls it again before any restore or publication, and sets the job's trace to the result's `trace`.
+computed again for the runtime digest `runtime?` (hex; `none` when it cannot be measured) and, for a compile on the
+build service, the launcher's SHA-256 `launcher?`. `traceNoReads` and `localNoReads` become the runtime-free traces
+with `runtimeKeyTrace runtime? nonce launcher?` mixed in, and `trace` and `localTrace` those with the read record's
+trace. `Module.recFetchPreSetup` computes the key with it for the local runtime; a caller that settles on another
+runtime after the route is chosen (the service's pinned runtime and launcher, `Module.fetchRemote`) calls it again
+before any restore or publication, and sets the job's trace to the result's `trace`.
 -/
-public def ModulePreSetup.withRuntime (self : ModulePreSetup) (runtime? : Option String) : ModulePreSetup :=
-  let r := runtimeKeyTrace runtime? self.runtimeNonce
+public def ModulePreSetup.withRuntime (self : ModulePreSetup) (runtime? : Option String)
+    (launcher? : Option String := none) : ModulePreSetup :=
+  let r := runtimeKeyTrace runtime? self.runtimeNonce launcher?
   let self := {self with traceNoReads := self.traceNoRuntime.mix r, localNoReads := self.localNoRuntime.mix r, runtime?}
   let (trace, localTrace) := self.tracesWith self.readsTrace?
   {self with trace, localTrace}

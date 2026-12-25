@@ -4999,7 +4999,8 @@ outputs and records, and the new ones are written: a kill at any point leaves no
 -/
 def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt) (setup? : Option ModuleSetup)
-    (lock : IO.Ref (Option IO.FS.Handle)) (pin? : Option RuntimePin := none) (skipCache := false) :
+    (lock : IO.Ref (Option IO.FS.Handle)) (pin? : Option RuntimePin := none) (skipCache := false)
+    (unrecorded := false) :
     JobK ρ RemoteBuild := do
   let pos ← getLogPos
   outcome.set (.error "request")
@@ -5119,8 +5120,12 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     reads.save mod.readsFile
     let presetup := presetup.withReads reads (← reads.trace? (← usageReadRoots))
     let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s record held checked
+    -- An unrecorded compile (one past the runtime bound, made without the pin: `Module.fetchRemote`) gives this build
+    -- its outputs only: no store entry, no saved trace, no Lake cache entry and no publication (`untraced`)
+    let arts := (arts.cacheIfKnown reads)
+    let arts := if unrecorded then {arts with untraced := true} else arts
     let arts ← mod.noteServiceRecords inputs.spec? reads ((← getLog).takeFrom pos)
-      (files.map fun (_, file, o) => (o.digest, file)) (arts.cacheIfKnown reads)
+      (files.map fun (_, file, o) => (o.digest, file)) arts
     let arts ← if arts.untraced && !held.isEmpty then do
         unless ← mod.fetchRecordedOutputs? record (held.toArray.map (·.1)) arts.descrs (some arts) do
           error s!"{mod.name}: the build service did not supply its untraced outputs"
@@ -5309,9 +5314,28 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       | .error (.failed why) | .error (.runtime why) => return .error why
   let mut stale? : Option Nat := none
   let mut built? : Option RemoteBuild := none
+  let mut refused := false
   let repin ← IO.mkRef false
-  for i in [0:runtimeProbeAttempts] do
-    let last := i + 1 == runtimeProbeAttempts
+  -- One build action of the module on the service, with the key `presetup` makes and the runtime `pin?` required; an
+  -- unrecorded one (`unrecorded`) gives this build its outputs only
+  let build (presetup : ModulePreSetup) (pin? : Option RuntimePin) (repin? : Option (IO.Ref Bool)) (skipCache : Bool)
+      (unrecorded : Bool) : JobK ρ (Option RemoteBuild) := do
+    let depTrace ← getTrace
+    retryWhileUnavailable s line.outcome (repin? := repin?) fun attempt => do
+      let lock ← IO.mkRef (none : Option IO.FS.Handle)
+      try
+        let b ← Internal.buildActionK depTrace mod.traceFile
+          (mod.buildRemote presetup s line.outcome attempt none lock (pin? := pin?) (skipCache := skipCache)
+            (unrecorded := unrecorded))
+          (localHash? := some presetup.localTrace.hash)
+          (remote? := (some ·.record)) (finalTrace := (·.depTrace)) (saveTrace := fun b => !b.arts.untraced)
+        if b.arts.untraced then return b
+        let arts ← mod.cacheRemoteOutputs presetup b.depTrace.hash b.arts b.record
+        return {b with arts}
+      finally
+        if let some h ← lock.swap none then discard <| h.unlock.toBaseIO
+  let mut presetup := presetup
+  for _ in [0:runtimeProbeAttempts] do
     let mut pin? : Option RuntimePin := none
     if inUse then
       match ← pinThrough stale? with
@@ -5321,6 +5345,12 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         -- Neither fallback of the reclient route (`wait`, `fail`) compiles here
         line.outcome.set (.error "runtime")
         error s!"{mod.name}: the build pinned no runtime of the build service's workers: {e}"
+    -- The module's key under this pin and its launcher, as the compile's identity binds them (the key `fetchService`
+    -- made under the first pin, made again after a pin moved)
+    if let some pin := pin? then
+      presetup := presetup.withRuntime (some pin.runtime.hex) (some pin.launcher.sha256.hex)
+      setTrace (s.mixTimeout presetup.trace)
+    let depTrace ← getTrace
     -- The decision runs before the request (`Module.decideModule`): a kept module sends none
     unless noBuild do
       match ← mod.decideModule presetup depTrace pin? with
@@ -5341,19 +5371,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     else if !(← useService s line.outcome) then
       return none
     repin.set false
-    let b? ← retryWhileUnavailable s line.outcome (repin? := if last then none else some repin) fun attempt => do
-      let lock ← IO.mkRef (none : Option IO.FS.Handle)
-      try
-        let b ← Internal.buildActionK depTrace mod.traceFile
-          (mod.buildRemote presetup s line.outcome attempt none lock (pin? := pin?) (skipCache := stale?.isSome))
-          (localHash? := some presetup.localTrace.hash)
-          (remote? := (some ·.record)) (finalTrace := (·.depTrace)) (saveTrace := fun b => !b.arts.untraced)
-        if b.arts.untraced then return b
-        let arts ← mod.cacheRemoteOutputs presetup b.depTrace.hash b.arts b.record
-        return {b with arts}
-      finally
-        if let some h ← lock.swap none then discard <| h.unlock.toBaseIO
-    if let some b := b? then
+    if let some b ← build presetup pin? (some repin) stale?.isSome false then
       built? := some b
       break
     unless (← repin.get) do return none
@@ -5361,6 +5379,15 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     -- the module, which has not finished, is decided again under the new pin
     let some stalePin := pin? | return none
     stale? := some stalePin.epoch
+    refused := true
+  -- A refusal may cost reuse, never a build: still refused after the bound, the module compiles once more without the
+  -- runtime pin, past the action cache, and the build uses its outputs but records none of them (no store entry, no
+  -- saved trace, no Lake cache entry, no `-o` entry: `buildRemote`'s `unrecorded`). That compile's own exit is final
+  if built?.isNone && refused then
+    logInfo s!"{mod.name}: no worker of the build service ran its compile under the pinned runtime in \
+      {runtimeProbeAttempts} attempts, so it compiles once without the runtime pin, and nothing of that compile is \
+      recorded (no store entry, no Lake cache entry, no publication): it can be neither kept nor restored"
+    built? ← build presetup none none true true
   let some b := built?
     | return none
   line.outcome.set b.outcome
@@ -6009,6 +6036,17 @@ where
     -- compiles here, where the fallback allows it (`localUnadmitted`)
     match ← usageAdmission with
     | none =>
+      -- The key a compile on the service is made under: the build's pinned runtime and its launcher
+      -- (`Module.pinnedRuntime`), as the compile's identity binds them, so that no saved trace or Lake cache entry made
+      -- under another runtime or through another launcher is replayed or restored. A build that pins none keeps the
+      -- local key, under which no service compile was made, and `Module.fetchRemote` refuses or waits as its fallback
+      -- says
+      let presetup ← match ← mod.pinnedRuntime s with
+        | .ok pin =>
+          let keyed := presetup.withRuntime (some pin.runtime.hex) (some pin.launcher.sha256.hex)
+          setTrace (s.mixTimeout keyed.trace)
+          pure keyed
+        | .error _ => pure presetup
       let stamps ← usesOutputsStamp
       if stamps then
         -- A replay that fails did not bring the outputs into the tree
