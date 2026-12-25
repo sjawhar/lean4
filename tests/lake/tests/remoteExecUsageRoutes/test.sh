@@ -52,9 +52,10 @@ same() {
   for p in qtrace qcontrib; do test_cmd cmp "$W/$1.$3.$p" "$W/$2.$3.$p"; done
 }
 
-# routes
+# routes (each tree with a usage store of its own: the service build would keep both modules from the local build's
+# entries and compile nothing)
 make_routes "$W/local"
-(cd "$W/local" && test_run build T.B)
+(cd "$W/local" && LAKE_CACHE_DIR="$W/local-cache" test_run build T.B)
 make_routes "$W/service"
 remote_build service "$W/service" T.B
 test_cmd_eq $'executed T.A\nexecuted T.B' remote_results service
