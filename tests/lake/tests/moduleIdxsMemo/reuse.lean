@@ -1,8 +1,15 @@
-import Lean.Environment
+import Lean
 
 open Lean
 
-open private EnvironmentHeader.moduleIdxsOf from Lean.Environment
+open Lean.Elab.Term in
+/-- The private constant `n` of module `m` (as `tests/elab/sealedDataCensus.lean` names one). -/
+elab "priv% " m:ident n:ident : term =>
+  elabTerm (mkIdent (mkPrivateNameCore m.getId.eraseMacroScopes n.getId.eraseMacroScopes)) none
+
+/-- `EnvironmentHeader.moduleIdxsOf`, private to `Lean.Environment`. -/
+def moduleIdxsOf (names : Array Name) : Array ModuleIdx :=
+  (priv% Lean.Environment Lean.EnvironmentHeader.moduleIdxsOf) names
 
 unsafe def addrImpl (a : @& Array Name) : USize := ptrAddrUnsafe a
 
@@ -35,7 +42,7 @@ def main (args : List String) : IO UInt32 := do
     if a == prev then reusePrev := reusePrev + 1
     seen := seen.insert a
     prev := a
-    let idxs := EnvironmentHeader.moduleIdxsOf names
+    let idxs := moduleIdxsOf names
     unless idxs.size == names.size && (idxs.zip names).all (fun (h, n) => h.module == n) do
       if bad < 3 then
         IO.println s!"round {k}: the handles name {idxs[0]?.map (·.module)}, the names start with {names[0]?}"
