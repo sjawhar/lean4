@@ -125,19 +125,24 @@ arrays, whose readers record them. `addEntryFn` and `exportEntriesFn` are the re
 module adds an entry or writes its data, never at the import. Not inlined and not specialized: its body names this
 module's toolchain mark (`toolchainMark`), which a copy in other code would name too.
 -/
-@[noinline, nospecialize]
-def registerLocalStateExtension {α σ : Type} [Inhabited σ] (addEntryFn : σ → α → σ)
-    (exportEntriesFn : σ → Array α) (initial : σ) (name : Name := by exact decl_name%)
-    (asyncMode : EnvExtension.AsyncMode := .mainOnly) : IO (PersistentEnvExtension α α σ) :=
+private unsafe def registerLocalStateExtensionLog {α σ : Type} [Inhabited σ] (addEntryFn : σ → α → σ)
+    (_exportEntriesFn : σ → Array α) (initial : σ) (name : Name) (asyncMode : EnvExtension.AsyncMode) :
+    IO (PersistentEnvExtension α α σ) := do
+  let log ← IO.mkRef (#[] : Array α)
   registerPersistentEnvExtensionWithPolicy (mark? := toolchainMark)
       (usagePolicy := { stateImports := false, pureImport := some true }) {
     name            := name
     asyncMode       := asyncMode
     mkInitial       := pure initial
     addImportedFn   := fun _ => pure initial
-    addEntryFn      := addEntryFn
-    exportEntriesFn := exportEntriesFn
+    addEntryFn      := fun s a => unsafeBaseIO (log.modify (·.push a) *> pure (addEntryFn s a))
+    exportEntriesFn := fun _ => unsafeBaseIO log.get
   }
+
+@[implemented_by registerLocalStateExtensionLog]
+opaque registerLocalStateExtension {α σ : Type} [Inhabited σ] (addEntryFn : σ → α → σ)
+    (exportEntriesFn : σ → Array α) (initial : σ) (name : Name := by exact decl_name%)
+    (asyncMode : EnvExtension.AsyncMode := .mainOnly) : IO (PersistentEnvExtension α α σ)
 
 namespace SimplePersistentEnvExtension
 
