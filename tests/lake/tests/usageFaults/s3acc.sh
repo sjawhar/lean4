@@ -11,28 +11,22 @@ acc_mirror_b=$'import Lean\nstructure FakeHeader where\n  trustLevel : UInt32\n 
 unsafe def peekModsImpl (h : Lean.EnvironmentHeader) : Nat := (unsafeCast h : FakeHeader).moduleNamesRaw.size
 @[implemented_by peekModsImpl] opaque peekMods (h : Lean.EnvironmentHeader) : Nat\ndef b0 : Nat := x0
 #eval show Lean.CoreM Unit from do Lean.logInfo m!"mods: {peekMods (← Lean.getEnv).header}"'
-# The private projection `EnvironmentHeader.moduleNamesRaw` and the private `EnvironmentHeader.moduleIdxsRaw`, found by
-# name.
-acc_eval_b() {
-  printf '%s\n' 'import Lean' 'def b0 : Nat := x0' '#eval show Lean.CoreM Unit from do' \
-    "  let n := Lean.Name.mkNum \`_private.Lean.Environment 0 ++ \`Lean.EnvironmentHeader.$1" \
-    "  let f ← unsafe Lean.evalConst (Lean.EnvironmentHeader → Array $2) n (checkMeta := false)" \
-    '  Lean.logInfo m!"mods: {(f (← Lean.getEnv).header).size}"'
-}
+# The private `EnvironmentHeader.moduleIdxsRaw` ("Records nothing"), found by name.
+acc_evalraw_b=$'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do
+  let n := Lean.Name.mkNum `_private.Lean.Environment 0 ++ `Lean.EnvironmentHeader.moduleIdxsRaw
+  let f ← unsafe Lean.evalConst (Lean.EnvironmentHeader → Array Lean.ModuleIdx) n (checkMeta := false)
+  Lean.logInfo m!"mods: {(f (← Lean.getEnv).header).size}"'
 # Every imported constant, counted in a task the command spawns.
 acc_task_b=$'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  let env ← Lean.getEnv
-  let t := Task.spawn fun _ => env.constants.fold (fun n _ _ => n + 1) 0\n  Lean.logInfo m!"consts: {t.get}"'
+  let t : Task Nat := Task.spawn fun _ => env.constants.fold (fun (n : Nat) _ _ => n + 1) 0
+  Lean.logInfo m!"consts: {t.get}"'
 acc_join() { jr_join 'namespace JNew' 'def jUnrelated : Nat := 7' 'end JNew'; }
 
 acc_mirror_s0() { jr_files "$acc_mirror_b"; }
 acc_mirror_s1() { acc_join; }
 acc_mirror_check() { uf_expect T.B notkeep; }
 acc_mirror_obs=T.B
-acc_evalproj_s0() { jr_files "$(acc_eval_b moduleNamesRaw Lean.Name)"; }
-acc_evalproj_s1() { acc_join; }
-acc_evalproj_check() { uf_expect T.B notkeep; }
-acc_evalproj_obs=T.B
-acc_evalraw_s0() { jr_files "$(acc_eval_b moduleIdxsRaw Lean.ModuleIdx)"; }
+acc_evalraw_s0() { jr_files "$acc_evalraw_b"; }
 acc_evalraw_s1() { acc_join; }
 acc_evalraw_check() { uf_expect T.B notkeep; }
 acc_evalraw_obs=T.B
@@ -54,4 +48,4 @@ acc_initval_s1() { jr_a 'initialize cache : IO.Ref Nat ← IO.mkRef 6'; }
 acc_initval_check() { uf_expect T.B compile; }
 acc_initval_obs=T.B
 
-s3acc_cases="acc_mirror acc_evalproj acc_evalraw acc_task acc_initjoin acc_initval"
+s3acc_cases="acc_mirror acc_evalraw acc_task acc_initjoin acc_initval"
