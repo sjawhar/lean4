@@ -580,6 +580,35 @@ idx_moduse_twin_s0() {
 idx_moduse_twin_s1() { idx_moduse_x 'import T.E'; }
 idx_moduse_twin_check() { uf_keep_bc; }
 
+# Positions as numbers (`ModuleIdx`, r25's `Nat`; LINUX-2693): library code gets a module's position as a number and
+# uses it as one, and E joining before A in X moves it. `nat_idx`: B prints `getModuleIdx?`'s number for A, which
+# records A's position (`moduleIdx`). `nat_c2m`: B prints `const2ModIdx`'s number for `myF`, which records the
+# closure's order (`modules`). `nat_entries`: B scans literal positions for X's indirect use of `myF`
+# (`getIndirectModUses`), each read recording the closure's order. B must compile on each. Twin: B prints whether A is
+# imported, and keeps.
+nat_b() {
+  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  let env ← Lean.getEnv\n  Lean.logInfo m!"nat: {'"$1"'}"'
+  uf_w T/E.lean '-- no declarations'
+  idx_moduse_x
+}
+nat_idx_s0() { nat_b 'repr (env.getModuleIdx? `T.A |>.map fun i => (i : Nat))'; }
+nat_idx_s1() { idx_moduse_x 'import T.E'; }
+nat_idx_check() { uf_expect T.B compile question '^(moduleIdx T\.A|modules)( |$)'; }
+nat_idx_obs=T.B
+nat_c2m_s0() { nat_b 'repr (env.const2ModIdx[`myF]?.map fun i => (i : Nat))'; }
+nat_c2m_s1() { idx_moduse_x 'import T.E'; }
+nat_c2m_check() { uf_expect T.B compile question '^(modules|moduleIdx T\.A)( |$)'; }
+nat_c2m_obs=T.B
+nat_entries_s0() {
+  nat_b 'repr ((List.range 4000).filter fun p => (Lean.getIndirectModUses env p).any (·.declName == `myF))'
+}
+nat_entries_s1() { idx_moduse_x 'import T.E'; }
+nat_entries_check() { uf_expect T.B compile question '^modules( |$)'; }
+nat_entries_obs=T.B
+nat_twin_s0() { nat_b 'repr (env.getModuleIdx? `T.A).isSome'; }
+nat_twin_s1() { idx_moduse_x 'import T.E'; }
+nat_twin_check() { uf_keep_bc; }
+
 # A namespace's visibility alone (`ns`), in `module` files: B asks whether `Bar` is a namespace, and J joins B's public
 # scope (X `public import`s J, B `public import`s X) declaring the public `Bar.x`, which B never names, so only the `ns`
 # answer changes (`absent` → `public`). A non-module importer imports every module without `isExported`
@@ -1493,6 +1522,7 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ic_incstr ic_incstr_twin ic_incstr_alone ic_allconsts ic_allconsts_twin ic_heartbeat ic_heartbeat_twin
   ic_tie ic_tie_twin ic_export ic_export_twin ic_dot ic_dot_twin ic_aux ic_aux_twin
   mm_assert mm_assert_twin idx_shift idx_shift_twin idx_casesraw idx_casesraw_twin idx_moduse idx_moduse_twin
+  nat_idx nat_c2m nat_entries nat_twin
   ns_join ns_join_twin
   ro_order ro_none
   mu_lean_join mu_lean_join_twin pr_join pr_join_twin pr_leave pr_leave_twin
