@@ -1412,7 +1412,7 @@ pc_forged_pair_s1() {
   if out=$(uf_tool edit-contrib "$r" .lake/build/lib/lean/T/A.olean aFn aFx "$UF_OUT.saved/forged.ir.qcontrib") &&
       cp "$UF_OUT.saved/forged.ir.qcontrib" "$r"; then
     uf_planted lib/lean/T/A.ir.qcontrib
-    sha256sum "$r" | cut -d' ' -f1 > "$r.sha256"
+    printf '%s' "$(sha256sum "$r" | cut -d' ' -f1)" > "$r.sha256"
     echo "PLANT the forged IR record and its digest beside it: $out"
   else
     uf_fail "plant: $out"

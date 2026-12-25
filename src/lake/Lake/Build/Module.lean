@@ -4788,7 +4788,7 @@ compile's record, which binds no IR part, and a compile handed its IR refuses `b
 -/
 def Module.noteIRContrib (mod : Module) : JobM Unit := do
   let sha? ← if ← mod.irContribShaFile.pathExists then
-      pure (Sha256.ofHex? (← IO.FS.readFile mod.irContribShaFile).trim)
+      pure (Sha256.ofHex? (← IO.FS.readFile mod.irContribShaFile))
     else pure none
   ((← getBuildContext).usage.irContribs.atomically
     (modify fun m => match sha? with | some s => m.insert mod.name s | none => m.erase mod.name) : BaseIO Unit)
