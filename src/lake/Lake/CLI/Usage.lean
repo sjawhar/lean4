@@ -301,8 +301,8 @@ public def auditSampleCli (ws : Workspace) (sel : StoreSelection) (args : CliArg
             ({counts.stale} stale, {counts.notComparable} not comparable)"
         | _, _ => counts.line
     return code
-  let none' : SampleCounts := {kept := 0, sampled := 0, same := 0, confirmed := 0, nondeterministic := 0,
-    notComparable := 0, interrupted := 0}
+  let none' : SampleCounts :=
+    {kept := 0, sampled := 0, same := 0, confirmed := 0, nondeterministic := 0, notComparable := 0, interrupted := 0}
   -- the control of the yield: a lock this process holds must show in /proc/locks, else it could not yield to a build
   unless ← lockVisible (ws.root.lakeDir / "audit" / "probe.lock") do
     return ← finish none' [("detail", .str "this process cannot see a build's lock (/proc/locks does not list a lock \

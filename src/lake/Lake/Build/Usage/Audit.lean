@@ -916,8 +916,8 @@ public def auditSampled (store : Store) (picks : Array SamplePick) (dir : FilePa
   let mut out := #[]
   for p in picks do
     if out.any (·.outcome matches .interrupted _) then
-      out := out.push {module := p.module, outcome := .interrupted "the audit stopped before it", keep? := none,
-        digests := #[]}
+      out := out.push
+        {module := p.module, outcome := .interrupted "the audit stopped before it", keep? := none, digests := #[]}
     else
       out := out.push (← auditPick store p (dir / p.module.toString) yield?)
   return out
