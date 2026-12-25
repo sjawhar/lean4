@@ -38,7 +38,7 @@ func startCachePolicyCase(t *testing.T, options ...grpc.ServerOption) *cachePoli
 	if c.lake == "" || c.lean == "" || c.tools == "" || fixture == "" {
 		t.Fatal("set LAKE_BIN, LEAN_BIN, RECLIENT_BIN and FIXTURE")
 	}
-	c.launcher = filepath.Join(fixture, "w", "tools", "lean_messages.py")
+	c.launcher = testLauncher(t)
 	worker := t.TempDir()
 	c.fake = startRecorder(t, "lean", options...)
 	c.fake.handler = func(req *repb.ExecuteRequest) (*repb.ExecuteResponse, error) {
@@ -53,7 +53,7 @@ func startCachePolicyCase(t *testing.T, options ...grpc.ServerOption) *cachePoli
 		if c.probeUnavailable.Load() && len(p.Arguments) == 2 && p.Arguments[1] == "--githash" {
 			return &repb.ExecuteResponse{Status: status.New(codes.DeadlineExceeded, "worker probe unavailable").Proto()}, nil
 		}
-		if len(p.Arguments) > 1 && p.Arguments[1] == "tools/lean_messages.py" {
+		if isLeanCompile(p.Arguments) {
 			c.compiles.Add(1)
 		}
 		return c.fake.runCompiler(t.Context(), worker, c.lean, req, c.workerEnv...)
@@ -71,7 +71,7 @@ func (c *cachePolicyCase) run(t *testing.T, root string, service bool, extra []s
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "LEAN_SYSROOT="+filepath.Dir(filepath.Dir(c.lean)), "GOMAXPROCS=2",
 		"LAKE_REMOTE_EXEC="+endpoint, "LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:"+strings.Repeat("0", 64),
-		"LAKE_REMOTE_EXEC_LAUNCHER="+c.launcher, "LAKE_REMOTE_EXEC_RECLIENT_DIR="+c.tools,
+		"LAKE_REMOTE_EXEC_STATIC_LAUNCHER="+c.launcher, "LAKE_REMOTE_EXEC_RECLIENT_DIR="+c.tools,
 		"LAKE_REMOTE_EXEC_LAZY=0", "LAKE_CACHE_DIR="+c.cache, "LAKE_ARTIFACT_CACHE=1", "LAKE_RESTORE_ARTIFACTS=1")
 	cmd.Env = append(cmd.Env, extra...)
 	out, err := cmd.CombinedOutput()

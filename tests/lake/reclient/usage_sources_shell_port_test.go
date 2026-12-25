@@ -31,7 +31,7 @@ func usageSourceBuild(t *testing.T, c *cachePolicyCase, root string, service boo
 func usageSourceCalls(calls []nativeRouteCall) []nativeRouteCall {
 	var out []nativeRouteCall
 	for _, call := range calls {
-		if args := call.command.GetArguments(); len(args) > 1 && args[1] == "tools/lean_messages.py" {
+		if isLeanCompile(call.command.GetArguments()) {
 			out = append(out, call)
 		}
 	}

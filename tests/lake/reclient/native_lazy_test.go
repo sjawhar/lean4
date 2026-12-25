@@ -52,7 +52,7 @@ func TestNativeOutputsStayOnServiceUntilRead(t *testing.T) {
 		cmd.Env = append(os.Environ(), "LEAN_SYSROOT="+filepath.Dir(filepath.Dir(lean)),
 			"LAKE_REMOTE_EXEC=grpc://"+fake.address, "LAKE_REMOTE_EXEC_LAZY=1",
 			"LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:"+strings.Repeat("0", 64), "LAKE_REMOTE_EXEC_RECLIENT_DIR="+tools,
-			"LAKE_REMOTE_EXEC_LAUNCHER="+filepath.Join(fixture, "w", "tools", "lean_messages.py"),
+			"LAKE_REMOTE_EXEC_STATIC_LAUNCHER="+testLauncher(t),
 			"LAKE_REMOTE_EXEC_PATH="+os.Getenv("PATH"), "LAKE_CACHE_DIR="+cache, "LAKE_ARTIFACT_CACHE=1",
 			"LAKE_RESTORE_ARTIFACTS=1", "GOMAXPROCS=2")
 		if out, err := cmd.CombinedOutput(); err != nil {

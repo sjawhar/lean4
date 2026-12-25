@@ -35,7 +35,7 @@ func shellReaderCommand(c *cachePolicyCase, t *testing.T, root, stdin string, en
 func shellReaderEnv(c *cachePolicyCase, env []string) []string {
 	return append(append(os.Environ(), "LEAN_SYSROOT="+filepath.Dir(filepath.Dir(c.lean)), "GOMAXPROCS=2",
 		"LAKE_REMOTE_EXEC=grpc://"+c.fake.address, "LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:"+strings.Repeat("0", 64),
-		"LAKE_REMOTE_EXEC_LAUNCHER="+c.launcher, "LAKE_REMOTE_EXEC_RECLIENT_DIR="+c.tools,
+		"LAKE_REMOTE_EXEC_STATIC_LAUNCHER="+c.launcher, "LAKE_REMOTE_EXEC_RECLIENT_DIR="+c.tools,
 		"LAKE_REMOTE_EXEC_LAZY=1", "LAKE_REMOTE_EXEC_FALLBACK=fail",
 		"LAKE_ARTIFACT_CACHE=1", "LAKE_RESTORE_ARTIFACTS=1", "LAKE_NO_BUILD_LOCK=0", "LEAN_PATH=", "LEAN_SRC_PATH="), env...)
 }
@@ -1688,8 +1688,7 @@ func TestLazyReaderPackMatchesEagerArchive(t *testing.T) {
 
 func shellReaderCompileCalls(calls []nativeRouteCall) []nativeRouteCall {
 	return slices.DeleteFunc(calls, func(call nativeRouteCall) bool {
-		args := call.command.GetArguments()
-		return len(args) < 2 || args[1] != "tools/lean_messages.py"
+		return !isLeanCompile(call.command.GetArguments())
 	})
 }
 

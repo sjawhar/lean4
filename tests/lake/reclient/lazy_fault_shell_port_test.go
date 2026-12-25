@@ -58,7 +58,7 @@ func lazyFaultBuild(t *testing.T, c *cachePolicyCase, root string, env []string,
 func lazyFaultModuleCalls(calls []nativeRouteCall) []nativeRouteCall {
 	var modules []nativeRouteCall
 	for _, call := range calls {
-		if args := call.command.GetArguments(); len(args) > 1 && args[1] == "tools/lean_messages.py" {
+		if isLeanCompile(call.command.GetArguments()) {
 			modules = append(modules, call)
 		}
 	}
@@ -1133,7 +1133,7 @@ func TestLazyReaderOutageFailsOrWaitsWithoutCompiling(t *testing.T) {
 			cmd.Env = append(os.Environ(), flags...)
 			cmd.Env = append(cmd.Env, "LEAN_SYSROOT="+filepath.Dir(filepath.Dir(c.lean)), "GOMAXPROCS=2",
 				"LAKE_REMOTE_EXEC=grpc://"+c.fake.address, "LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:"+strings.Repeat("0", 64),
-				"LAKE_REMOTE_EXEC_LAUNCHER="+c.launcher, "LAKE_REMOTE_EXEC_RECLIENT_DIR="+c.tools,
+				"LAKE_REMOTE_EXEC_STATIC_LAUNCHER="+c.launcher, "LAKE_REMOTE_EXEC_RECLIENT_DIR="+c.tools,
 				"LAKE_REMOTE_EXEC_INSTANCE=lean", "LAKE_REMOTE_EXEC_FALLBACK="+policy, "LAKE_CACHE_DIR="+c.cache)
 			var output bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &output, &output

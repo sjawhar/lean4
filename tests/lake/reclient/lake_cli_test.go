@@ -226,7 +226,7 @@ func TestPlainLakeFixture(t *testing.T) {
 				t.Fatalf("need two fixture compiles, got %d", len(profile.Actions))
 			}
 			src := filepath.Join(fixture, "w")
-			launcher := filepath.Join(src, "tools", "lean_messages.py")
+			launcher := testLauncher(t)
 			launcherBytes := integrityRead(t, launcher)
 			sourceDir, remoteSysroot := "", ""
 			sources := make(map[string]string, len(profile.Actions))
@@ -306,8 +306,18 @@ func TestPlainLakeFixture(t *testing.T) {
 				}
 				args := command.GetArguments()
 				if (len(args) == 2 && args[1] == "--githash") ||
-					(len(args) > 3 && args[1] == "--run" && args[2] == "lakehash.lean") {
+					(len(args) > 3 && args[1] == "--run" && args[2] == "lakehash.lean") || isRuntimeProbe(args) {
+					if isRuntimeProbe(args) {
+						staged, err := archivePromotionInputs(&cachePolicyCase{fake: fake}, action.GetInputRootDigest(),
+							command.GetWorkingDirectory())
+						if err != nil || staged[launcherRel] != digest.NewFromBlob(launcherBytes) {
+							return nil, fmt.Errorf("runtime probe does not stage the launcher's bytes at %s: %v", launcherRel, err)
+						}
+					}
 					return fake.runCompiler(t.Context(), worker, lean, req)
+				}
+				if !isLeanCompile(args) {
+					return nil, fmt.Errorf("unrecognized Lake action: %v", args)
 				}
 				name := ""
 				for mod, rel := range sources {
@@ -331,7 +341,7 @@ func TestPlainLakeFixture(t *testing.T) {
 				wantFiles := map[string][]byte{
 					"src/" + modulePath + ".lean": sourceBytes[name],
 					sources[name]:               sourceBytes[name],
-					"tools/lean_messages.py":    launcherBytes,
+					launcherRel:                 launcherBytes,
 				}
 				if name == consumer {
 					wantFiles[plainFixtureInput] = []byte(plainFixturePayload)
@@ -410,7 +420,7 @@ path = %q
 			env := append(os.Environ(), "LEAN_SYSROOT="+prefix, "LAKE_REMOTE_EXEC_LAZY=1",
 				"LAKE_REMOTE_EXEC=grpc://"+fake.address, "LAKE_REMOTE_EXEC_SYSROOT="+remoteSysroot,
 				"LAKE_REMOTE_EXEC_FALLBACK=fail", "LAKE_REMOTE_EXEC_TOOLCHAIN="+profile.Platform["toolchain"],
-				"LAKE_REMOTE_EXEC_RECLIENT_DIR="+tools, "LAKE_REMOTE_EXEC_LAUNCHER="+launcher,
+				"LAKE_REMOTE_EXEC_RECLIENT_DIR="+tools, "LAKE_REMOTE_EXEC_STATIC_LAUNCHER="+launcher,
 				"GOMAXPROCS=4", "LEAN_NUM_THREADS=4", "LAKE_REMOTE_EXEC_RECLIENT_LOG_DIR="+filepath.Join(work, "logs"),
 				"LAKE_CACHE_DIR="+filepath.Join(work, "shared"), "LAKE_ARTIFACT_CACHE=1", "LAKE_RESTORE_ARTIFACTS=1")
 			run := func(tree string, args ...string) error {

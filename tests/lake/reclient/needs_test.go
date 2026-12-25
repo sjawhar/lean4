@@ -59,7 +59,7 @@ needs = ["tool", "parts"]
 		if err := c.fake.object(a.CommandDigest, cmd); err != nil {
 			return nil, err
 		}
-		if len(cmd.Arguments) > 1 && cmd.Arguments[1] == "tools/lean_messages.py" {
+		if isLeanCompile(cmd.Arguments) {
 			if !containsProperty(cmd.Platform, "memory", "large") || !containsProperty(a.Platform, "memory", "large") {
 				return nil, fmt.Errorf("missing large worker platform: %v / %v", a.Platform, cmd.Platform)
 			}
