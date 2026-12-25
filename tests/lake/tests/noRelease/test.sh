@@ -82,7 +82,9 @@ echo "# TEST: Automatic cloud release unpacking"
 mkdir -p .lake/packages/dep/.lake/build
 test_out "packing" -d .lake/packages/dep pack
 test_exp -f .lake/packages/dep/.lake/release.tgz
-echo 4225503363911572621 > .lake/packages/dep/.lake/release.tgz.trace
+# A trace of the archive that counts with no build record: a restore's commit (PC14 r9, `traceCommitted`). A bare hash
+# trace (the oldest format) carries no commit, so Lake would fetch the release again
+echo '{"depHash":"4225503363911572621","commit":{"restored":true}}' > .lake/packages/dep/.lake/release.tgz.trace
 rm -rf .lake/packages/dep/.lake/build
 test_out "tar" build dep:release -v
 test_exp -d .lake/packages/dep/.lake/build

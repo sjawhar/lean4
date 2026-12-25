@@ -123,6 +123,9 @@ kill_promote() {
   # is edited, so that its build sends a request (which promotes T.A) instead of restoring the first tree's T.B
   if [ "$c" = kill-restored ]; then
     LAKE_CACHE_DIR="$W/$c-local.cache" local_a "$T" "$c-a" || { result "$c" "INVALID: the local build of T.A failed"; return; }
+    # Its build record, without which T.A's trace does not count with the shared cache (PC14 r9): T.A would then be
+    # restored from the first tree's local entry before any promotion
+    mkdir -p "$LAKE_CACHE_DIR/builds" && cp "$W/$c-local.cache/builds/"* "$LAKE_CACHE_DIR/builds/"
     printf '\ndef b3 : Nat := 3\n' >> "$T/T/B.lean"
   else
     local_a "$T" "$c-a" || { cat "$W/$c-a.out"; result "$c" "INVALID: the local build of T.A failed"; return; }

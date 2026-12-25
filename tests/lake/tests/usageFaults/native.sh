@@ -24,7 +24,7 @@ package pc
 
 target pc1.o pkg : FilePath := do
   let srcJob ← inputTextFile <| pkg.dir / "c" / "pc1.c"
-  buildO (pkg.buildDir / "c" / "pc1.o") srcJob #["-I", (← getLeanIncludeDir).toString] #["-fPIC"] "cc" getLeanTrace
+  buildO (pkg.buildDir / "c" / "pc1.o") srcJob #["-I", (← getLeanIncludeDir).toString] #["-fPIC"] (← getLeanCc) getLeanTrace
 
 target libpc1 pkg : FilePath := do
   buildStaticLib (pkg.staticLibDir / nameToStaticLib "pc1") #[← pc1.o.fetch]

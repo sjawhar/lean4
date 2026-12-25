@@ -232,10 +232,10 @@ row_D4() (
 )
 
 # D5: Nat0.Tac's module library is built here while the service does not answer (`shared` `local`). Once it
-# answers, Nat0.Tac's object, up to date with no service record, is built on the service by its own job, which first
-# promotes Nat0.Tac for its C file, and the library, whose input changed, is built there too: Nat0.Tac's compile, its
-# object and the library run on the service, before Nat0.Use's run; Nat0.Use's request names the library's digest,
-# and the library's file holds the service's bytes
+# answers, Nat0.Tac's object, which a local build made under its local key (no service record), is built on the service
+# by its own job, which first promotes Nat0.Tac for its C file, and the library, whose input changed, is built there
+# too: Nat0.Tac's compile, its object and the library run on the service, before Nat0.Use's run; Nat0.Use's request
+# names the library's digest, and the library's file holds the service's bytes
 row_D5() (
   local lib
   enter D5 native; logs D5-local
@@ -528,9 +528,12 @@ row_D15() (
 
 # D16: an import's file whose output its service record lacks goes by path, in the same action: with the `olean`
 # output taken out of the record in Rx.A's trace, Rx.B, built again from the same source, takes Rx.A's `.olean` by
-# path, and its action has the key that it had with the digest, so the fake answers from its action cache
+# path, and its action has the key that it had with the digest, so the fake answers from its action cache. The row
+# checks the request, so the decision is off for the tree's store (`ctl/cutoff`, C4): with it on, Rx.B is kept from its
+# first compile's entry and sends no request
 row_D16() (
   enter D16; logs D16-first
+  usage_cutoff_off
   test_run build Rx.B
   test_cmd_eq digest sent Rx.B Rx/A.olean
   "$PYTHON" -c 'import json, sys

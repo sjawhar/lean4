@@ -15,6 +15,7 @@ public import Lean.Data.PersistentHashMap
 public import Lake.Build.RemoteStats
 public import Lake.Build.StampStore
 public import Lake.Build.Usage.Store
+public import Lean.Util.ToolchainDigest
 
 open System
 namespace Lake
@@ -179,25 +180,83 @@ public structure UsageToolchain where
   runtimeDigest : Option Sha256
 
 /--
+A write that leaves the workspace, which the build makes only after a check of the toolchain against its build-start
+pin passes and its commit record covers the result (`Lake.publishAfterAdmission`, `Lake.commitCheckpoint`): `publish`
+writes it, and `abort` undoes what the build did toward it (e.g., marks a remote cache claim `failed`) when a check
+fails and `publish` never runs.
+-/
+public structure PendingPublication where
+  /-- What it writes, for a warning when the write fails. -/
+  what : String
+  publish : IO Unit
+  abort : IO Unit := pure ()
+
+/--
+A Lean runtime that the build's keys bind (`Lake.localRuntimeDigest`): the `lean` and compile environment it was
+measured for, and the digest (hex) its first measurement in the build gave, `none` when it could not be measured.
+-/
+public structure RuntimePin where
+  lean : FilePath
+  env : Array (String × String)
+  digest? : Option String
+
+/--
+`lean --runtime-digest` run with `env` and nothing inherited: the runtime digest (hex), `none` when it cannot be
+measured: `lean` refuses to measure a runtime with a mapping that matches no file at its path (a deleted file or a
+`memfd`, src/runtime/runtime_digest.cpp `open_matched` and `lean_runtime_digest_startup`) and exits with an error.
+-/
+public def measureRuntime (lean : FilePath) (env : Array (String × String)) : BaseIO (Option String) := do
+  let out? ← (IO.Process.output {
+    cmd := lean.toString, args := #["--runtime-digest"], env := env.map (fun (n, v) => (n, some v))
+    inheritEnv := false}).toBaseIO
+  let .ok out := out? | return none
+  let d := out.stdout.trimAscii.copy
+  let hex (c : Char) := c.isDigit || ('a' ≤ c && c ≤ 'f')
+  if out.exitCode == 0 && d.length == 64 && d.all hex then return some d else return none
+
+/--
 What a build's decisions share (`Lake.Usage.decide`): the local store, which holds the build's memo; the control
-generation the build read (`Lake.Usage.Control`), or why it could not; the toolchain's admission, checked once before any
-module reuses outputs (`Lean.Toolchain.admitVerifying`: `none` when admitted, else the first file whose stamp differs),
-and the directory its verification falls back to when the toolchain's own is not writable; the toolchain facts
-(`UsageToolchain`, made on first use); the SHA-256 of each module's `.qcontrib` as the job that made or kept its outputs
-recorded it; and the entries of the build's compiles, which the build writes at its end, after it admits the toolchain
-again.
+generation the build read (`Lake.Usage.Control`), or why it could not; the toolchain's admission when the build started,
+with what it pinned (`start`), and the directory its verification falls back to when the toolchain's own is not
+writable; the toolchain facts (`UsageToolchain`, made on first use); the SHA-256 of each module's `.qcontrib` as the job
+that made or kept its outputs recorded it; and what the build publishes outside the workspace, which it writes once a
+check of the toolchain against the pin passes and its commit record covers it (`Lake.commitCheckpoint`): the entries
+of its compiles, and the queue of its other publications (Lake cache mappings, remote cache queue lines).
 -/
 public structure UsageContext where
   store : Lake.Usage.Store
   control : Except String Lake.Usage.Control
-  admission : Std.Mutex (Option (Option (FilePath × String)))
+  /-- The toolchain's admission when the build started (`Lean.Toolchain.admitPinned`), with its pin, against which
+  every later check of the build compares (`Lean.Toolchain.admitAgainst`); else the first file that differs, with why.
+  `none` for a toolchain without `compilerDigest`, which has no admission. -/
+  start : Option (Except (FilePath × String) Lean.Toolchain.Pin)
   verifiedFallback : FilePath
   toolchain : Std.Mutex (Option (Except String UsageToolchain))
   contribs : Std.Mutex (Lean.NameMap Sha256)
   entries : Std.Mutex (Array Lake.Usage.Entry)
+  /-- The build's publications outside the workspace but its store entries, in the order the build made them
+  (`Lake.publishAfterAdmission`); a checkpoint takes those queued before it (`Lake.commitCheckpoint`). -/
+  pending : Std.Mutex (Array PendingPublication)
   /-- The first failure to write the store (its path and why), after which the build writes no entry; reported once, at
-  the build's end (`writeUsageEntries`). A lost entry loses keeps, never soundness. -/
+  the build's end (`Lake.settleBuild`). A lost entry loses keeps, never soundness. -/
   storeUnwritable : Std.Mutex (Option String)
+  /-- The first check of the toolchain against `start` that failed during the build, with why; then no later
+  checkpoint commits, and the build fails at its end (`Lake.settleBuild`). Checkpoints hold it while they run, so they
+  run one at a time. -/
+  checkFailed : Std.Mutex (Option String)
+  /-- Set when the build's jobs have ended: the checkpoint timer (`Lake.startCheckpoints`) then stops. -/
+  stopCheckpoints : IO.Ref Bool
+  /-- The warnings of the checkpoints that the timer ran, which the build logs at its end (`Lake.settleBuild`). -/
+  checkpointWarnings : Std.Mutex (Array String)
+  /--
+  The Lean runtimes the build's keys bind, by `lean` and compile environment (`Lake.localRuntimeDigest`): the first
+  measurement in the build is its pin. Every check of the build measures each again (`Lake.commitCheckpoint`): a
+  change fails the check, and the segment does not commit, as a toolchain replacement does (plan task 4.21).
+  -/
+  runtimes : Std.Mutex (Std.HashMap String RuntimePin)
+  /-- The build's checkpoint (`Lake.commitCheckpoint`), which an input lock's release runs when another Lake process
+  waits on the lock (`Lake.InputLock.releasePublishing`); nothing before the build starts its checkpoints. -/
+  checkpointNow : IO.Ref (BaseIO Unit)
 
 /-- The traces of the toolchain's files that its stamp (`BuildContext.leanTrace`) does not cover
 (`Lake.toolchainTraces`). -/
@@ -211,6 +270,14 @@ public structure ToolchainTraces where
   /-- The files that a native link with Lean's flags can read (`Lake.nativeLinkFile`): those of `nativeCompile`, and
   the libraries of `lib/lean` that the flags name. Every such link's trace holds it. -/
   nativeLink : BuildTrace
+  /-- The files of `leanir` outside the compiler's identity (`Lake.leanirFile`): `bin/leanir`, the `LeanIR` modules'
+  parts and library, and the toolchain's shared libraries it loads. The trace of every module whose code generation is
+  postponed holds it, and so does the trace of that code generation (`Lake.leanirTrace`). -/
+  leanir : BuildTrace
+  /-- The real paths of the files of the toolchain's native-tool bundle (`Lake.nativeCompileFile`), which admission
+  verified against the manifest: a native step reuses its output only when every tool it runs is one of them
+  (`Lake.Internal.nativeReuse`). Empty for a toolchain without a readable manifest. -/
+  bundle : Array String
 
 /-- A Lake context with a build configuration and additional build data. -/
 public structure BuildContext extends BuildConfig, Context where

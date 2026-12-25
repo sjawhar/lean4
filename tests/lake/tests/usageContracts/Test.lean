@@ -69,7 +69,8 @@ def main : IO UInt32 := do
     "\"module\":\"Demo.C\"") (CompileSpec.fromJson? · *> pure ())
   refused failures "COMPILE.json with a source size spelled with a leading zero" (edit compile ":120\"" ":0120\"")
     (CompileSpec.fromJson? · *> pure ())
-  refused failures "ENTRY.json of version 2" (edit entry "\"v\":1," "\"v\":2,") (Entry.fromJson? · *> pure ())
+  refused failures "ENTRY.json of version 1, which a Lake before the build commit wrote" (edit entry "\"v\":2,"
+    "\"v\":1,") (Entry.fromJson? · *> pure ())
   refused failures "ENTRY.json without the output `log`" (edit entry "\"log\":null," "") (Entry.fromJson? · *> pure ())
   refused failures "ENTRY.json of an unknown writer" (edit entry "\"writer\":\"lake\"" "\"writer\":\"make\"")
     (Entry.fromJson? · *> pure ())
@@ -88,6 +89,25 @@ def main : IO UInt32 := do
   check failures (base.contribDigests.find? `Init == Sha256.ofHex? ("".pushn '9' 64))
     "COMPILE.json's contrib_digests names the toolchain module's record by the manifest's digest"
   let id0 := compileIdentity base
+  -- A compile with no launcher (a local compile) keeps the identity it had before `launcher?` existed: `identity.golden`
+  -- holds the golden COMPILE.json's identity as the code before the field computed it
+  IO.println s!"identity of the golden COMPILE.json: {id0.hex}"
+  match (← (IO.FS.readFile "identity.golden").toBaseIO) with
+  | .ok g =>
+    let g := g.trimAscii.copy
+    check failures (id0.hex == g) s!"a compile with no launcher keeps the identity it had before the field ({g})"
+  | .error e => check failures false s!"UNKNOWN: identity.golden cannot be read: {e}"
+  check failures ((identityJson base).getObjVal? "launcher").toOption.isNone
+    "the identity of a compile with no launcher has no `launcher` key"
+  -- A service compile's COMPILE.json names its launcher, in key order, and prints back byte for byte; a `null` one is
+  -- refused (a local compile has no key)
+  let withLauncherText := edit compile "\"lean_flags\":" ("\"launcher\":\"" ++ "".pushn '3' 64 ++ "\",\"lean_flags\":")
+  roundTrip failures "COMPILE.json with a launcher" withLauncherText fun j => do
+    let c ← CompileSpec.fromJson? j
+    unless c.launcher?.isSome do throw "no launcher read"
+    return canonicalJson (← c.toJson)
+  refused failures "COMPILE.json with a null launcher" (edit compile "\"lean_flags\":" "\"launcher\":null,\"lean_flags\":")
+    (CompileSpec.fromJson? · *> pure ())
   let sha (c : Char) := sha256Bytes s!"{c}".toUTF8
   let otherArts : NameMap ImportArtifacts := {}
   let otherArts := otherArts.insert `Demo.A (.ofArrays #[#["/elsewhere/Demo/A.olean"]])
@@ -142,9 +162,13 @@ def main : IO UInt32 := do
       plugins := base.plugins.map fun p => {p with initFn? := some "initialize_Other"}}),
     ("the initializer lean derives, when the library's file name changes", {base with
       plugins := base.plugins.map fun p => {p with path := "/w/libQ.so", initFn? := none}}),
-    ("the source name's spelling alone", {base with sourceName := "Demo/B.lean"})]
+    ("the source name's spelling alone", {base with sourceName := "Demo/B.lean"}),
+    ("a launcher, which only a service compile has", {base with launcher? := some (sha '3')})]
   for (what, c) in differ do
     check failures (compileIdentity c != id0) s!"the identity changes when {what} changes"
+  check failures (compileIdentity {base with launcher? := some (sha '3')} !=
+      compileIdentity {base with launcher? := some (sha '2')})
+    "the identity changes when the launcher's bytes change"
   let fs ← failures.get
   if fs.isEmpty then
     IO.println "usageContracts: all checks passed"

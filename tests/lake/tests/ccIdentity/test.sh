@@ -55,17 +55,23 @@ plain=($(input_hashes))
 echo "plain: ${plain[*]}"
 test_exp ${#plain[@]} = 3
 
+# The fake compilers are outside the toolchain's native-tool bundle, so no build reuses their objects
+# (`Lake.Internal.nativeReuse`): `--no-build` fails, and each build compiles. The input hashes its traces record are
+# what the rows below compare.
+with_cc plain test_status 3 build "${TARGETS[@]}" --no-build
+
 # The same compiler in another process, and a copy of it at another path (whose `--version`
-# and tools name that path), give the same input hashes, so nothing is rebuilt
-with_cc plain test_run build "${TARGETS[@]}" --no-build
-with_cc plain2 test_run build "${TARGETS[@]}" --no-build
+# and tools name that path), give the same input hashes
+with_cc plain test_run build "${TARGETS[@]}"
+again=($(input_hashes))
+test_exp "${again[*]}" = "${plain[*]}"
+with_cc plain2 test_run build "${TARGETS[@]}"
 plain2=($(input_hashes))
 echo "plain2: ${plain2[*]}"
 test_exp "${plain2[*]}" = "${plain[*]}"
 
 # A compiler that differs only in its predefined macros (`__AVX2__`) gives different
-# input hashes, so every object is rebuilt
-with_cc avx2 test_status 3 build "${TARGETS[@]}" --no-build
+# input hashes
 with_cc avx2 test_run build "${TARGETS[@]}"
 avx2=($(input_hashes))
 echo "avx2: ${avx2[*]}"
@@ -73,12 +79,13 @@ for i in 0 1 2; do
   test_exp "${avx2[$i]}" != "${plain[$i]}"
 done
 
-# That build asked the compiler for `--version` and its two tools once, and for its
-# predefined macros once for each set of arguments without `-D`: the module's (with and
-# without `-DLEAN_EXPORTING`) and `ffi.o`'s
+# That build asked the compiler for `--version` once, for the commands it runs (`-###`, which
+# name its two tools) once for each set of arguments (the module's, with and without
+# `-DLEAN_EXPORTING`, and `ffi.o`'s), and for its predefined macros once for each set of
+# arguments without `-D`: the module's and `ffi.o`'s
 test_cmd cat .lake/cc/calls
 test_exp "$(grep -c -e '--version' .lake/cc/calls)" = 1
-test_exp "$(grep -c -e '-print-prog-name' .lake/cc/calls)" = 2
+test_exp "$(grep -c -e '-###' .lake/cc/calls)" = 3
 test_exp "$(grep -c -e '-dM' .lake/cc/calls)" = 2
 
 # Another assembler gives different input hashes
@@ -86,9 +93,15 @@ with_cc plain test_run build "${TARGETS[@]}"
 plain3=($(input_hashes))
 test_exp "${plain3[*]}" = "${plain[*]}"
 echo other-as > .lake/cc/plain/tools/as
-with_cc plain test_status 3 build "${TARGETS[@]}" --no-build
+with_cc plain test_run build "${TARGETS[@]}"
+otheras=($(input_hashes))
+for i in 0 1 2; do
+  test_exp "${otheras[$i]}" != "${plain[$i]}"
+done
 echo as > .lake/cc/plain/tools/as
-with_cc plain test_run build "${TARGETS[@]}" --no-build
+with_cc plain test_run build "${TARGETS[@]}"
+plain4=($(input_hashes))
+test_exp "${plain4[*]}" = "${plain[*]}"
 
 # A weak argument is part of the trace like any other: a weak `-D` changes the input hash, and so
 # does a weak argument that changes the target
@@ -101,8 +114,11 @@ if [ "$(uname -m)" = x86_64 ]; then
 else
   weak_target=-ffast-math
 fi
-with_cc plain test_status 3 build "${TARGETS[@]}" -R -KweakLeancArgs=-DBAR --no-build
-with_cc plain test_status 3 build "${TARGETS[@]}" -R -KweakLeancArgs=$weak_target --no-build
+with_cc plain test_run build "${TARGETS[@]}" -R -KweakLeancArgs=-DBAR
+bar=($(input_hashes))
+for i in 0 1; do
+  test_exp "${bar[$i]}" != "${plain[$i]}"
+done
 with_cc plain test_run build "${TARGETS[@]}" -R -KweakLeancArgs=$weak_target
 weak=($(input_hashes))
 echo "weak $weak_target: ${weak[*]}"

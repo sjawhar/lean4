@@ -90,6 +90,16 @@ public def cancelIfBuildCanceled : JobM Unit := do
       Job.cancelJob
 
 /--
+Queues a write that leaves the workspace (a Lake cache mapping, a remote cache queue line) until the build's next
+checkpoint whose check of the toolchain against its start pin passes (`UsageContext.pending`, `Lake.commitCheckpoint`):
+that checkpoint writes the build's commit record before it, so no build sees a result of this one before its commit.
+`abort` runs instead of `publish` when a check fails (e.g., to mark a claim `failed`), or at the end of a build whose
+toolchain was not admitted at its start.
+-/
+public def publishAfterAdmission (what : String) (publish : IO Unit) (abort : IO Unit := pure ()) : JobM Unit := do
+  (← getBuildContext).usage.pending.atomically (m := BaseIO) (modify (·.push {what, publish, abort}))
+
+/--
 The read status after a read of the shared remote cache that was sent at `sentAt` and ended at
 `now` (both `IO.monoMsNow`), from what its sends saw (`meter`, see `ReadBroker.Meter`) and whether
 it `failed`, and what to log if the read stopped or resumed the reads (see `noteRemoteRead`). A
@@ -322,14 +332,16 @@ public def readRemoteOutputs?
 Appends outputs that this Lake process just compiled, or just kept from the usage store with the keep's control
 generation `usageKeep?` (C4), to the write-back queue of the shared remote cache (`Cache.appendPushQueue`), which
 `lake cache push` uploads, if the queue is on (see `Env.remoteCacheQueueService?`), with the generation of the input's
-claim (`claimGeneration?`) if the build held it. Call it only where this process ran the compiler or linker that
-produced `data` (see `JobState.built`), or where its decision kept them and it checked each part against the store
-entry's digest: never for outputs that were replayed, unpacked, fetched or restored otherwise. Returns whether the
-outputs were queued.
+claim (`claimGeneration?`) if the build held it. The line is appended by the build's next checkpoint whose check passes
+(`publishAfterAdmission`); `abort` runs when it does not, or when the line cannot be appended. Call it only where this
+process ran the compiler or linker that produced `data` (see `JobState.built`), or where its decision kept them and it
+checked each part against the store entry's digest: never for outputs that were replayed, unpacked, fetched or restored
+otherwise. Returns whether the outputs are queued for the build's end.
 -/
 public def queueRemotePush
   (pkg : Package) (inputHash : Hash) (target : String) (srcHash? : Option Hash)
   (data : Json) (log : Log) (claimGeneration? : Option String := none) (usageKeep? : Option Nat := none)
+  (abort : IO Unit := pure ())
 : JobM Bool := do
   let ws ← getWorkspace
   let some service := ws.lakeEnv.remoteCacheQueueService?
@@ -340,8 +352,11 @@ public def queueRemotePush
     -- As in the local mapping, verbose entries (which name the tree's paths) are not kept
     log := log.filter (·.level ≥ .info)
   }
-  if let .error e ← (ws.lakeCache.appendPushQueue entry).toBaseIO then
-    logWarning s!"could not queue the outputs of `{target}` for the remote cache: {e}"
-    return false
+  let cache := ws.lakeCache
+  publishAfterAdmission s!"the remote cache queue line of `{target}`" (abort := abort) do
+    try cache.appendPushQueue entry
+    catch e =>
+      abort
+      throw e
   return true
 

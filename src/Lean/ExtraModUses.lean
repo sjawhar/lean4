@@ -37,10 +37,15 @@ public def IndirectModUseIdxs.empty : IndirectModUseIdxs := ⟨{}⟩
 public instance : Inhabited IndirectModUseIdxs := ⟨.empty⟩
 
 /-- Keyed by declaration (`declName`), so that each module's contribution record lists its entries per declaration,
-from which Lake answers the question `indirectExtraModUses` records: every closure module that gives the name one. -/
+from which Lake answers the question `indirectExtraModUses` records: every closure module that gives the name one. Its
+keyed reader (`PersistentEnvExtension.privateEntriesOf?`) gives a declaration's local entries in the order the default
+exporter writes them (the local-entry list, oldest first), so that the usage writer reads one declaration's entries
+without exporting the others. -/
 public builtin_initialize indirectModUseExt : SimplePersistentEnvExtension IndirectModUse IndirectModUseIdxs ←
   registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { declKeyed := true })
-      (entryKey? := some (·.declName)) {
+      (entryKey? := some (·.declName))
+      (privateEntriesOf? := some fun _ ((entries, _) : List IndirectModUse × IndirectModUseIdxs) k =>
+        entries.foldr (init := #[]) fun e es => if e.declName == k then es.push e else es) {
     addEntryFn s _ := s
     addImportedFn es := Id.run do
       let mut s : Std.HashMap Name (Array Nat) := {}

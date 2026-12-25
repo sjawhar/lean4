@@ -24,18 +24,21 @@ test_out "Built Test.B:irArts" build Test.B:c -v
 test_run build Test.C:c
 
 # A build hands an import only the parts its importer's trace keys: of a plain `import`, the public `.olean` to
-# `lean` and the `.olean` and `.ir.sig` to `leanir`, never the `.ir` or `.olean.server` (`ImportArtsFor`)
-no_match_text 'A.ir"' .lake/build/ir/Test/B.setup.json
-no_match_text 'A.ir.sig"' .lake/build/ir/Test/B.setup.json
-no_match_text 'A.olean.server"' .lake/build/ir/Test/B.setup.json
-match_text 'A.ir.sig"' .lake/build/ir/Test/B.irsetup.json
-no_match_text 'A.ir"' .lake/build/ir/Test/B.irsetup.json
+# `lean` and the `.olean` and `.ir.sig` to `leanir`, never the `.ir` or `.olean.server` (`ImportArtsFor`). Each grep
+# names the part's path in the workspace's build directory: a setup also lists the toolchain's parts, whose relative
+# paths can end the same way (`Init/Grind/PP.ir` ends in `P.ir`)
+WS_LIB=.lake/build/lib/lean
+no_match_text "$WS_LIB/Test/A.ir\"" .lake/build/ir/Test/B.setup.json
+no_match_text "$WS_LIB/Test/A.ir.sig\"" .lake/build/ir/Test/B.setup.json
+no_match_text "$WS_LIB/Test/A.olean.server\"" .lake/build/ir/Test/B.setup.json
+match_text "$WS_LIB/Test/A.ir.sig\"" .lake/build/ir/Test/B.irsetup.json
+no_match_text "$WS_LIB/Test/A.ir\"" .lake/build/ir/Test/B.irsetup.json
 
 # The server allows `#eval` on a plainly imported definition, so its setup hands the import's IR
 echo "# TEST: server eval across a plain import"
 echo '$' lake setup-file Eval.lean
 "$LAKE" setup-file Eval.lean > eval.setup.json
-match_text 'A.ir"' eval.setup.json
+match_text "$WS_LIB/Test/A.ir\"" eval.setup.json
 test_cmd_eq 42 lean --setup eval.setup.json -DElab.inServer=true Eval.lean
 
 # The generated code links and runs
@@ -55,14 +58,14 @@ test_exp -f .lake/build/ir/Plain/P.c
 
 # A postponed module can import a non-postponed one from the same package
 test_out "Built Test.UsesPlain:irArts" build Test.UsesPlain:c -v
-match_text 'P.ir.sig"' .lake/build/ir/Test/UsesPlain.irsetup.json
-no_match_text 'P.ir"' .lake/build/ir/Test/UsesPlain.irsetup.json
+match_text "$WS_LIB/Plain/P.ir.sig\"" .lake/build/ir/Test/UsesPlain.irsetup.json
+no_match_text "$WS_LIB/Plain/P.ir\"" .lake/build/ir/Test/UsesPlain.irsetup.json
 # and from a package that does not postpone at all
 test_out "Built Test.UsesDep:irArts" build Test.UsesDep:c -v
 test_exp -f dep/.lake/build/ir/Dep.setup.json
 no_match_text "compiler.postponeCompile" dep/.lake/build/ir/Dep.setup.json
-match_text 'Dep.ir.sig"' .lake/build/ir/Test/UsesDep.irsetup.json
-no_match_text 'Dep.ir"' .lake/build/ir/Test/UsesDep.irsetup.json
+match_text "dep/$WS_LIB/Dep.ir.sig\"" .lake/build/ir/Test/UsesDep.irsetup.json
+no_match_text "dep/$WS_LIB/Dep.ir\"" .lake/build/ir/Test/UsesDep.irsetup.json
 
 # The reverse direction needs `import all`: a module that generates code during its own
 # elaboration reads its imports' IR from their `.olean`s, and a postponed module writes none

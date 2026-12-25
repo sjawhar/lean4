@@ -397,6 +397,14 @@ private def Closure.ownIn? (c : Closure) (i : Nat) (v : View) : Option OwnData :
 /-- An answer and the details of any `io` flag it needs (a view the compile's environment does not hold). -/
 private abbrev Answered := Digest × Array String
 
+/-- Module `i`'s provides (kernel and compiled names) in view `v`, if the compile's environment holds that view of
+them: the loaded view's, and a `module` file's exported view, whose provides its private part carries again for an
+importer that loads that part. -/
+private def Closure.providesIn? (c : Closure) (i : Nat) (v : View) : Option (Array Name × Array Name) :=
+  if v == c.loaded i then some (importedOwnProvides c.env (c.idx i))
+  else if v == .exported && c.loaded i == .private then importedExportedProvides? c.env (c.idx i)
+  else none
+
 private def Closure.constAnswer (c : Closure) (n : Name) (s : Selector) (f : Field) : Answered := Id.run do
   let mut rows := #[]
   let mut io := #[]
@@ -417,19 +425,17 @@ private def Closure.constAnswer (c : Closure) (n : Name) (s : Selector) (f : Fie
     if v == .ir then continue
     let some (digestAt, exactAt) := c.digestsIn? i v
       | io := io.push s!"no digests:{c.name i}:{v.label}"; continue
+    -- a view answers only for the names it lists, as the module's record's rows do (`constRows` over its provides): a
+    -- compiled name the importer resolves to a `module` file through its IR part alone (a helper that is not
+    -- LCNF-public, such as `Array.empty._redArg`) is no row of its exported view, whose owner would otherwise stand in
+    -- for it; `traceOf` asks the module's IR array instead (`irArrayQuestions`)
+    let some (kernel, extra) := c.providesIn? i v | io := io.push s!"no provides:{c.name i}:{v.label}"; continue
+    if kindsIn kernel extra n == 0 then continue
     let some (sem, exact) := constItem digestAt exactAt n | continue
     let item := match f with | .semantic | .value => sem | .exact => exact | _ => Digest.absent
     -- R2: a field the module holds no digest of gives no item (`Contrib.items`)
     unless item == .absent do rows := rows.push (c.name i, item)
   return (Answer.first rows, io)
-
-/-- Module `i`'s provides (kernel and compiled names) in view `v`, if the compile's environment holds that view of
-them: the loaded view's, and a `module` file's exported view, whose provides its private part carries again for an
-importer that loads that part. -/
-private def Closure.providesIn? (c : Closure) (i : Nat) (v : View) : Option (Array Name × Array Name) :=
-  if v == c.loaded i then some (importedOwnProvides c.env (c.idx i))
-  else if v == .exported && c.loaded i == .private then importedExportedProvides? c.env (c.idx i)
-  else none
 
 /-- `resolve` of `n` through selector `s`: each declarer that serves `s` (R6) with its kinds in that view (the `io`
 flag names a declarer whose view the compile's environment lacks). -/
@@ -450,18 +456,25 @@ private def Closure.resolveAnswer (c : Closure) (n : Name) (s : Selector) : Answ
     if k != 0 then rows := rows.push (c.name i, Answer.resolve (c.name i) k)
   return (Answer.first rows, io)
 
-/-- For each `const` or `resolve` question of `questions` and each workspace declarer of its name that the question's
-selector reads through the `ir` view (an import with no data, loaded for its IR alone: `constAnswer` and
-`resolveAnswer` give it no item), the `modEntries` question of that module's IR declarations (`IR.declMapExt`) through
-`ir`, the array the interpreter read, with the attributions `byQuestion` gives the question that needs it. -/
+/-- For each `const` or `resolve` question of `questions` and each workspace declarer of its name whose IR the
+compile reads for it, the `modEntries` question of that module's IR declarations (`IR.declMapExt`) through `ir`, the
+array the interpreter read, with the attributions `byQuestion` gives the question that needs it: an import with no
+data, which the question's selector reads through the `ir` view (loaded for its IR alone), and a `module` file whose
+served view does not list the name, which the importer resolves through the module's IR part (a compiled helper that
+is not LCNF-public, such as `Array.empty._redArg`). `constAnswer` and `resolveAnswer` give neither an item, as the
+module's record does, so the IR array carries the dependency on the compiled declaration. -/
 private def Closure.irArrayQuestions (c : Closure) (questions : Array Question)
     (byQuestion : Std.HashMap Question (Array Attribution × Array PrecisionClass)) :
     Array (Question × Array Attribution) := Id.run do
   let mut out := #[]
   for q in questions do
     unless q.kind == .const || q.kind == .resolve do continue
-    for i in c.declarers q.names[0]! do
-      if c.own[i]!.isNone && c.view? q.selector i == some .ir then
+    let n := q.names[0]!
+    for i in c.declarers n do
+      unless c.own[i]!.isNone do continue
+      let some v := c.view? q.selector i | continue
+      let unlisted := (c.providesIn? i v).any fun (kernel, extra) => kindsIn kernel extra n == 0
+      if v == .ir || (c.entries[i]!.hasIR && unlisted) then
         out := out.push ({ kind := .modEntries, names := #[IR.declMapExt.name, c.name i], selector := .ir },
           (byQuestion.getD q (#[], #[])).1)
   return out

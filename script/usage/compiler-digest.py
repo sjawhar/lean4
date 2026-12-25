@@ -64,7 +64,9 @@ STAMP_LEN = 40
 OLEAN_MAGIC = b"olean"
 OLEAN_STAMP_OFFSET = 40
 OLEAN_HEADER_SIZE = 88
-TOP_DIRS = ("bin", "lib", "include", "share")
+# `libexec`: the programs a bundled C compiler runs in turn (a `gcc`'s `cc1`, `collect2`, `lto1`), which Lake's native
+# traces bind by these lines (`Lake.nativeCompileFile`)
+TOP_DIRS = ("bin", "lib", "libexec", "include", "share")
 # `install(DIRECTORY lib/ ... PATTERN ... EXCLUDE)` in src/CMakeLists.txt, which match a file's or directory's name
 LIB_EXCLUDED = re.compile(r"^(temp|.*\.(export|hash|trace|rsp|filelist|usage))$")
 CORE_OUTPUT = re.compile(r"^lib/lean/(Init|Std|Lean)(/[^/]+)*\.(olean|olean\.server|olean\.private|ir|ir\.sig)$")

@@ -9,8 +9,15 @@
 #        module library links again on the service (`executed`), with the new `cc`
 #   NT2  a new image with only `ld.lld` replaced likewise: the module library links again on the service, with the new
 #        `ld.lld`
-# Each row first checks that the service's compile and link ran the image's `cc` and `ld.lld`, so that a replacement of
-# either is a replacement of what the actions run.
+#   NT3  the fallback `local` (`NativeAction.fetch`): while the service does not answer, Nt's object and module library
+#        build here with the tests' compiler (the toolchain's bundled clang, `LEAN_CC`), under the trace of a build
+#        outside service mode, not the service's key, and the next such build reuses them (`local-cache`). A local
+#        compiler outside the bundle (`LEAN_CC`, a wrapper of this machine's `cc`) builds them here on every build,
+#        and the log names why (`Lake.Internal.nativeReuse`). Then, with the service answering, both run on the service
+#        (`executed`), and each file's trace has the service's record: no file of the local builds replays under the
+#        service's key
+# Each of NT1 and NT2 first checks that the service's compile and link ran the image's `cc` and `ld.lld`, so that a
+# replacement of either is a replacement of what the actions run.
 
 export LAKE_REMOTE_EXEC=grpc://fake:1
 unset LAKE_REMOTE_EXEC_TIMEOUT LAKE_REMOTE_EXEC_FALLBACK LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS
@@ -80,4 +87,49 @@ row_NT2() (
   test_exp -s "$GW/ld.log"
 )
 
-run_rows NT1 NT2
+# local_tools: the local driver of NT3 outside the bundle, in $GW/NT3.local, a wrapper of this machine's `cc` that logs
+# to $GW/lcc.log
+local_tools() {
+  local d="$GW/NT3.local"
+  mkdir -p "$d"
+  printf '#!/bin/sh\necho "$*" >> "%s/lcc.log"\nexec "%s" "$@"\n' "$GW" "$CC_REAL" > "$d/cc"
+  chmod +x "$d/cc"
+}
+
+# has_record FILE...: each native file's trace has a service record
+has_record() {
+  "$PYTHON" -c 'import json, sys
+bad = [f for f in sys.argv[1:] if not json.load(open(f + ".trace")).get("remote")]
+print("no service record:", bad) if bad else None
+sys.exit(1 if bad else 0)' "$@"
+}
+
+row_NT3() (
+  local obj=.lake/build/ir/Nt/A.c.o.export lib
+  nt_enter NT3
+  image one one
+  logs NT3a
+  FAKE_UNREACHABLE=1 test_run build Nt
+  expect_native "$GW/NT3a.jsonl" Nt.A:c.o.export=local Nt.A:dynlib=local
+  logs NT3b
+  FAKE_UNREACHABLE=1 test_run build Nt
+  expect_native "$GW/NT3b.jsonl" Nt.A:c.o.export=local-cache Nt.A:dynlib=local-cache
+  rm -f "$GW/lcc.log"
+  local_tools
+  logs NT3c
+  LEAN_CC="$GW/NT3.local/cc" FAKE_UNREACHABLE=1 test_run build Nt
+  expect_native "$GW/NT3c.jsonl" Nt.A:c.o.export=local Nt.A:dynlib=local
+  test_exp -s "$GW/lcc.log"
+  logs NT3d
+  LEAN_CC="$GW/NT3.local/cc" FAKE_UNREACHABLE=1 lake_out build -v Nt
+  expect_native "$GW/NT3d.jsonl" Nt.A:c.o.export=local Nt.A:dynlib=local
+  test_cmd grep -q "always built: '$GW/NT3.local/cc' is outside the toolchain's native-tool bundle" produced.out
+  logs NT3e
+  test_run build Nt
+  expect_native "$GW/NT3e.jsonl" Nt.A:c.o.export=executed Nt.A:dynlib=executed
+  lib=$(find .lake/build/lib -name '*Nt_A.so' -print -quit)
+  test_exp -n "$lib"
+  test_cmd has_record "$obj" "$lib"
+)
+
+run_rows NT1 NT2 NT3

@@ -8,13 +8,48 @@
 # - a toolchain file read by compile-time code (`Lake.ModuleReads.checks`, made on the trace route by
 #   `ModuleReads.trace?`): when the file it read changes, the module that read it builds again, and the one that
 #   imports only the compiler's modules does not;
-# - the native compiler and linker (`ToolchainTraces.nativeCompile`, `nativeLink`, and `Lake.addLinkerTrace`): the copy
-#   bundles a C compiler and a linker, as a release does (`bin/clang`, `bin/ld.lld`; here scripts that run this
-#   machine's `cc`, which looks for the programs it runs beside itself as Clang does, and `ld.lld`), and the library
-#   Tn is precompiled and linked with `-fuse-ld=lld`. Only `bin/clang` replaced (other bytes, the same path and
-#   behaviour): Tn.A's object compiles and its module library links again. Only `bin/ld.lld` replaced likewise: the
-#   library links again. Only `include/lean/lean.h` changed: the object compiles again. A C compiler outside the
-#   toolchain (`LEAN_CC`) whose `ld.lld` beside it is replaced: the library links again.
+# - the native-tool bundle (`ToolchainTraces.nativeCompile`, `nativeLink`, `Lake.addCcTrace`, `Lake.addLinkerTrace`,
+#   `Lake.addArchiverTrace`): the toolchain bundles LLVM's clang, ld.lld and llvm-ar as real files (CMake's
+#   `LEAN_LLVM_BUNDLE_ROOT`, with which the fast loop and CI build it), and `bin/clang.cfg` makes the bundled clang link
+#   with the bundled ld.lld. The library Tn is precompiled and the executable tnexe imports it, the native steps of a
+#   machcsl-shaped workspace (`precompileModules`, `lean_exe`); a build with nothing changed reuses every output. Only
+#   `bin/clang` grown (bytes after the program: other
+#   bytes, the same behaviour): Tn.A's object compiles and its module library links again. Only `bin/ld.lld` grown: the
+#   library links again. Only `bin/llvm-ar` grown: the static library is archived again (the bundle's digest is in every
+#   native trace, so each change also compiles the objects again). Only `include/lean/lean.h`
+#   changed: the object compiles again. Only a program of `libexec/` changed, which no `-###` output names (a `gcc`'s
+#   `lto1`, which `lto-wrapper` runs): the object compiles again;
+# - the effective arguments of what the driver runs (`Lake.normalizeProbeArgs`): the library Tc links with the bundled
+#   clang and a configuration file (`--config=`), whose text changes only a linker flag (`-z noexecstack` to
+#   `-z execstack`): the library links again, and its objects do not compile again. A copy of the workspace at another
+#   path, built with another temporary directory, has the same compiler and linker identities in its traces. A
+#   library's `moreLeancArgs` flag (`-fbracket-depth=500`, as machcsl's model sets) unchanged replays, and changed
+#   compiles the objects again;
+# - a tool outside the bundle (`Lake.Internal.nativeReuse`): a C compiler outside the toolchain (`LEAN_CC`), a wrapper
+#   that runs its child, never reuses an output, and the log names why; with only the child changed, the object
+#   compiles and the library links again. An archiver outside the toolchain (`LEAN_AR`) likewise;
+# - a driver whose file Lake cannot tell (`cc` by its bare name with no `PATH`, which the spawn still finds in the
+#   default search path, as a bare name on Windows): the build fails, though the driver's version text and the programs
+#   it runs can be read;
+# - a package named `lean4` with `bootstrap` gets nothing special: with the wrapper outside the bundle and
+#   `LAKE_LEAN_TOOLCHAIN_BUILD=1` (which no Lake reads), its objects build again on a build with nothing changed, the
+#   reason named, and when only the wrapper's child changed in a way the identity does not show, the library holds the
+#   bytes that child built;
+# - `leanir` (`Lake.leanirTrace`): Tl.P's code generation is postponed (`compiler.postponeCompile`), so `leanir` writes
+#   its IR and C file; the twin Tw.Q's is not. Only `bin/leanir` replaced (the same program with bytes after it): Tl.P's
+#   code is generated again, and Tw.Q replays by its trace. Only a part of the `LeanIR` modules changed
+#   (`lib/lean/LeanIR.olean`, which no compile here imports): the same.
+# - the build's commit against the toolchain it pinned when it started (PC14 r9-r11): a build of the precompiled
+#   library Th (Th.A, Th.H, which imports Th.A, and Th.C, which imports Th.H), held at a compile (`hold_eval`) while the
+#   test changes the toolchain, fails naming the file, and leaves nothing reusable: with the toolchain put back and
+#   verified again, the next build compiles and links again. The changes: `bin/ld.lld` replaced by a rename (other
+#   bytes) after the build started and before the link (`ldswap`); `bin/lean` replaced so before Th.C compiles
+#   (`leanswap`); a consistent replacement, a Lake file with its manifest line and the toolchain verified again
+#   (`consistent`, which a check against a `.verified` file written since would pass); `bin/ld.lld` written in place
+#   (`inplace`); `bin/clang` a link whose target is replaced (`linktarget`). A helper beside the bundled clang
+#   (`bin/clang-helper`, unlisted) run as `LEAN_CC` never reuses (`helper`). Across a checkpoint (`checkpoint`): the
+#   build is held at Th.H until its first checkpoint commits Th.A, then `include/lean/lean.h` is replaced: the build
+#   fails, and the next build replays Th.A (committed) and compiles Th.H, whose result finished after that checkpoint.
 # A build with nothing changed builds nothing (the control).
 source ../common.sh
 
@@ -75,71 +110,385 @@ build readchanged
 match_pat 'Built Tt\.ReadsLake' readchanged.out
 no_match_pat 'Built Tt\.Core' readchanged.out
 
-# The native rows: a workspace whose library Tn is precompiled, so that Tn.B's compile loads Tn.A's module library
+# The native rows. The toolchain must bundle LLVM's tools as real files, and its clang must link with its ld.lld
 cd "$TEST_DIR"
-mkdir -p work/nws/Tn
-printf 'name = "tn"\n\n[[lean_lib]]\nname = "Tn"\nglobs = ["Tn.+"]\nprecompileModules = true\n' > work/nws/lakefile.toml
-printf 'moreLinkArgs = ["-fuse-ld=lld"]\n' >> work/nws/lakefile.toml
-printf 'def Tn.a : Nat := 1\n' > work/nws/Tn/A.lean
-printf 'import Tn.A\n\ndef Tn.b : Nat := Tn.a + 1\n' > work/nws/Tn/B.lean
-LLD=$(command -v ld.lld) || { echo "FAILURE: UNKNOWN: no ld.lld on PATH"; exit 1; }
-CC=$(command -v cc)
-LOGS=$PWD/work/logs; mkdir -p "$LOGS"
-# driver DIR VERSION: the text of a C compiler driver in DIR, which logs its arguments and runs this machine's `cc`
-# looking for programs in DIR first (`-B`); VERSION only changes its bytes
-driver() {
-  printf '#!/bin/sh\n# %s\necho "$*" >> "%s/%s.cc.log"\nexec "%s" -B"${0%%/*}/" "$@"\n' \
-    "$2" "$LOGS" "$(basename "$1")" "$CC"
+for t in clang ld.lld llvm-ar; do
+  if [ ! -f "$TC/bin/$t" ] || [ -L "$ROOT/bin/$t" ]; then
+    echo "FAILURE: UNKNOWN: the toolchain bundles no bin/$t as a file (configure with -DLEAN_LLVM_BUNDLE_ROOT)"
+    exit 1
+  fi
+done
+"$TC/bin/clang" -### -x c /dev/null -o "$PWD/work/probe.out" 2> work/probe.txt || true
+grep -qF "$(realpath "$TC")/bin/ld.lld\"" work/probe.txt ||
+  { echo "FAILURE: UNKNOWN: the bundled clang links with no bundled ld.lld"; cat work/probe.txt; exit 1; }
+LOGS=$PWD/work/logs; mkdir -p "$LOGS" work/tmp2
+# grown REL: the toolchain's program REL with bytes after it, set with its manifest line: other bytes, the same behaviour
+grown() {
+  cp "$TC/$1" "$LOGS/grown"
+  printf 'bytes after the program' >> "$LOGS/grown"
+  python3 "$SETFILE" --exec "$TC" "$1" "@$LOGS/grown"
 }
-# linker DIR VERSION: the text of an `ld.lld` in DIR, which logs that it ran and runs this machine's `ld.lld`
-linker() {
-  printf '#!/bin/sh\n# %s\necho run >> "%s/%s.ld.log"\nexec "%s" "$@"\n' "$2" "$LOGS" "$(basename "$1")" "$LLD"
+# lib DIR NAME [MORE] [PKG] [PKGMORE]: a workspace in work/DIR (package PKG, default DIR, its header ending in PKGMORE)
+# whose library NAME is precompiled, its lakefile ending in MORE: NAME.A, and NAME.B, whose compile loads NAME.A's
+# module library
+lib() {
+  rm -rf "work/$1"; mkdir -p "work/$1/$2"
+  printf 'name = "%s"\n%s\n[[lean_lib]]\nname = "%s"\nglobs = ["%s.+"]\nprecompileModules = true\n%b' \
+    "${4:-$1}" "${5:-}" "$2" "$2" "${3:-}" > "work/$1/lakefile.toml"
+  printf 'def %s.a : Nat := 1\n' "$2" > "work/$1/$2/A.lean"
+  printf 'import %s.A\n\ndef %s.b : Nat := %s.a + 1\n' "$2" "$2" "$2" > "work/$1/$2/B.lean"
 }
-python3 "$SETFILE" --exec "$TC" bin/clang "$(driver "$TC/bin" one)"
-python3 "$SETFILE" --exec "$TC" bin/ld.lld "$(linker "$TC/bin" one)"
-"$TC/bin/lean" --verify-toolchain
+# ids DIR: the C compiler's and the linker's identities in the trace files of workspace DIR, as (caption, hash) lines
+ids() {
+  python3 - "$1" <<'EOF'
+import json, os, sys
+out = set()
+def walk(inputs):
+    for caption, val in inputs:
+        if isinstance(val, list):
+            walk(val)
+        elif caption.startswith(("C compiler:", "linker:")):
+            out.add(f"{caption}\t{val}")
+for d, _, fs in os.walk(os.path.join(sys.argv[1], ".lake")):
+    for f in fs:
+        if f.endswith(".trace"):
+            try:
+                walk(json.load(open(os.path.join(d, f))).get("inputs", []))
+            except (ValueError, AttributeError, TypeError):
+                pass
+print("\n".join(sorted(out)))
+EOF
+}
+# Tn, a precompiled library, and tnexe, an executable that imports it: the native steps a machcsl-shaped workspace runs
+# (`precompileModules` and `lean_exe`)
+EXE='\n[[lean_exe]]\nname = "tnexe"\nroot = "TnMain"\n'
+lib nws Tn "$EXE"
+printf 'import Tn.B\n\ndef main : IO Unit := IO.println Tn.b\n' > work/nws/TnMain.lean
 cd work/nws
-# nbuild NAME [ENV...]: builds Tn with the copy's Lake, its output in NAME.out; with no `LEAN_CC` of the test's
-# environment, so that the copy's own compiler builds it unless ENV names one
+# out NAME CMD...: runs CMD with its output in NAME.out, prints that output, and returns CMD's status
+out() {
+  local name=$1 rc=0; shift
+  "$@" > "$name.out" 2>&1 || rc=$?
+  cat "$name.out"
+  return $rc
+}
+# nbuild NAME [ENV...]: builds Tn, its static library and tnexe with the copy's Lake and its own tools (no `LEAN_CC`
+# or `LEAN_AR` of the test's environment, unless ENV names one), its output in NAME.out
 nbuild() {
   local name=$1; shift
-  env -u LEAN_CC "$@" "$TC/bin/lake" build -v Tn > "$name.out" 2>&1
-  cat "$name.out"
+  out "$name" env -u LEAN_CC -u LEAN_AR "$@" "$TC/bin/lake" build -v Tn Tn:static tnexe
 }
 nbuild native1
 match_pat 'Built Tn\.A:c\.o' native1.out
 match_pat 'Built Tn\.A:dynlib' native1.out
-# The bundled compiler compiled the object, and the bundled linker linked the library
-test_cmd grep -qE -- '(^| )-c( |$)' "$LOGS/bin.cc.log"
-test_exp -s "$LOGS/bin.ld.log"
-nbuild native2
-no_match_pat 'Built Tn\.' native2.out
+match_pat 'Built Tn:static' native1.out
+match_pat 'Built tnexe' native1.out
+no_match_pat 'always built' native1.out
 
-python3 "$SETFILE" --exec "$TC" bin/clang "$(driver "$TC/bin" two)"
+# The same workspace at another path, built with another temporary directory, has the same identities: only the
+# probe's temporary and working-directory paths differ in the driver's `-###` output, which Lake normalizes
+cd "$TEST_DIR"
+lib nws2 Tn "$EXE" nws
+cp work/nws/TnMain.lean work/nws2/
+(cd work/nws2 && env -u LEAN_CC -u LEAN_AR TMPDIR="$TEST_DIR/work/tmp2" "$TC/bin/lake" build -v Tn Tn:static tnexe) \
+  > work/nws2.out 2>&1 || { cat work/nws2.out; echo "FAILURE: the copy's build failed"; exit 1; }
+ids work/nws > work/ids1.txt
+ids work/nws2 > work/ids2.txt
+cat work/ids1.txt
+test_exp -s work/ids1.txt
+test_cmd grep -q '^linker:' work/ids1.txt
+test_cmd diff work/ids1.txt work/ids2.txt
+cd work/nws
+
+nbuild native2
+no_match_pat 'Built Tn|Built tnexe' native2.out
+grown bin/clang
 nbuild nativecc
 match_pat 'Built Tn\.A:c\.o' nativecc.out
 match_pat 'Built Tn\.A:dynlib' nativecc.out
-
-: > "$LOGS/bin.ld.log"
-python3 "$SETFILE" --exec "$TC" bin/ld.lld "$(linker "$TC/bin" two)"
+grown bin/ld.lld
 nbuild nativeld
 match_pat 'Built Tn\.A:dynlib' nativeld.out
-test_exp -s "$LOGS/bin.ld.log"
-
+match_pat 'Built Tn\.A:c\.o' nativeld.out
+grown bin/llvm-ar
+nbuild nativear
+match_pat 'Built Tn:static' nativear.out
+match_pat 'Built Tn\.A:c\.o' nativear.out
 cp "$TC/include/lean/lean.h" "$LOGS/lean.h"
 printf '/* a change of the header alone */\n' >> "$LOGS/lean.h"
 python3 "$SETFILE" "$TC" include/lean/lean.h "@$LOGS/lean.h"
 nbuild nativeheader
 match_pat 'Built Tn\.A:c\.o' nativeheader.out
+# A program of the bundle that no `-###` output names: the bundle's digest holds it
+LTO1=libexec/gcc/x86_64-linux-gnu/15/lto1
+mkdir -p "$TC/${LTO1%/*}"
+printf '#!/bin/sh\n# one\n' > "$LOGS/lto1"
+python3 "$SETFILE" --exec "$TC" "$LTO1" "@$LOGS/lto1"
+nbuild lto1a
+nbuild lto1b
+no_match_pat 'Built Tn' lto1b.out
+printf '#!/bin/sh\n# two\n' > "$LOGS/lto1"
+python3 "$SETFILE" --exec "$TC" "$LTO1" "@$LOGS/lto1"
+nbuild lto1
+match_pat 'Built Tn\.A:c\.o' lto1.out
+"$TC/bin/lean" --verify-toolchain
 
-# A C compiler outside the toolchain, whose linker the toolchain's files do not hold
+# Effective arguments: a configuration file of the bundled clang whose text changes only a linker flag (the symbol
+# hash table's style: `-z execstack` would make the module library one that glibc refuses to load)
+CFG=$LOGS/link.cfg
+printf -- '-fuse-ld=lld -Wl,--hash-style=gnu\n' > "$CFG"
+cd "$TEST_DIR"
+lib cws Tc "moreLinkArgs = [\"--config=$CFG\"]\n"
+cd work/cws
+cbuild() { out "$1" env -u LEAN_CC -u LEAN_AR "$TC/bin/lake" build -v Tc; }
+cbuild cfg1
+match_pat 'Built Tc\.A:dynlib' cfg1.out
+cbuild cfg2
+no_match_pat 'Built Tc' cfg2.out
+printf -- '-fuse-ld=lld -Wl,--hash-style=both\n' > "$CFG"
+cbuild cfgflag
+match_pat 'Built Tc\.A:dynlib' cfgflag.out
+no_match_pat 'Built Tc\.A:c\.o' cfgflag.out
+# A library's `moreLeancArgs` (machcsl's model sets `-fbracket-depth=500`) reach the arguments the compile's `-###`
+# output binds: an unchanged flag replays, a changed one compiles the objects again
+cd "$TEST_DIR"
+lib mws Tm 'moreLeancArgs = ["-fbracket-depth=500"]\n'
+cd work/mws
+mbuild() { out "$1" env -u LEAN_CC -u LEAN_AR "$TC/bin/lake" build -v Tm; }
+mbuild leanc1
+match_pat 'Built Tm\.A:c\.o' leanc1.out
+mbuild leanc2
+no_match_pat 'Built Tm' leanc2.out
+sed -i 's/-fbracket-depth=500/-fbracket-depth=600/' lakefile.toml
+mbuild leancflag
+match_pat 'Built Tm\.A:c\.o' leancflag.out
+
+# A C compiler outside the toolchain: a wrapper that runs its child, a script that runs this machine's `cc`
+CC=$(command -v cc)
 CDRV=$LOGS/cdrv; mkdir -p "$CDRV"
-driver "$CDRV" one > "$CDRV/cc"; linker "$CDRV" one > "$CDRV/ld.lld"; chmod +x "$CDRV/cc" "$CDRV/ld.lld"
+printf '#!/bin/sh\nexec "%s/child" "$@"\n' "$CDRV" > "$CDRV/cc"; chmod +x "$CDRV/cc"
+# child VERSION [APPEND]: the wrapper's child, VERSION only changing its bytes; with APPEND, the child adds a byte to
+# each object it writes, which no `-###` output shows
+child() {
+  { printf '#!/bin/sh\n# %s\n"%s" "$@" || exit $?\n' "$1" "$CC"
+    [ -z "${2:-}" ] ||
+      printf 'o=; p=; for a; do [ "$p" = -o ] && o=$a; p=$a; done\ncase "$o" in *.o|*.o.*) printf X >> "$o";; esac\n'
+  } > "$CDRV/child"
+  chmod +x "$CDRV/child"
+}
+child one
+cd "$TEST_DIR/work/nws"
 nbuild custom1 LEAN_CC="$CDRV/cc"
-match_pat 'Built Tn\.A:dynlib' custom1.out
-test_exp -s "$LOGS/cdrv.ld.log"
+match_pat 'Built Tn\.A:c\.o' custom1.out
+match_pat "always built: '$CDRV/cc' is outside the toolchain's native-tool bundle" custom1.out
 nbuild custom2 LEAN_CC="$CDRV/cc"
-no_match_pat 'Built Tn\.' custom2.out
-linker "$CDRV" two > "$CDRV/ld.lld"
-nbuild customld LEAN_CC="$CDRV/cc"
-match_pat 'Built Tn\.A:dynlib' customld.out
+match_pat 'Built Tn\.A:c\.o' custom2.out
+match_pat 'Built Tn\.A:dynlib' custom2.out
+child two
+nbuild customchild LEAN_CC="$CDRV/cc"
+match_pat 'Built Tn\.A:c\.o' customchild.out
+match_pat 'Built Tn\.A:dynlib' customchild.out
+# An archiver outside the toolchain: a script that runs this machine's `ar`
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v ar)" > "$LOGS/ar"; chmod +x "$LOGS/ar"
+nbuild customar1 LEAN_AR="$LOGS/ar"
+nbuild customar2 LEAN_AR="$LOGS/ar"
+match_pat 'Built Tn:static' customar2.out
+match_pat "always built: '$LOGS/ar' is outside the toolchain's native-tool bundle" customar2.out
+
+# A driver whose file Lake cannot tell: `cc` by its bare name with no `PATH` (the spawn searches the default path)
+env -u PATH -u LEAN_AR LEAN_CC=cc "$TC/bin/lake" build -v Tn > unresolved.out 2>&1 && rc=0 || rc=$?
+cat unresolved.out
+test_exp "$rc" != 0
+match_pat "cannot tell which file the driver 'cc' runs" unresolved.out
+
+# A package named `lean4` with `bootstrap`, whose headers are in its build directory, as Lean's own stage build is
+cd "$TEST_DIR"
+child one
+# boot DIR NAME [ENV...]: builds the static library Tb of the bootstrap package NAME in work/DIR with the wrapper, its
+# output in work/DIR.out, and prints the library's SHA-256
+boot() {
+  local dir=$1 name=$2; shift 2
+  [ -d "work/$dir" ] || lib "$dir" Tb "" "$name" 'bootstrap = true'
+  mkdir -p "work/$dir/.lake/build/include"
+  cp -r "$TC/include/lean" "work/$dir/.lake/build/include/"
+  (cd "work/$dir" && env -u LEAN_AR LEAN_CC="$CDRV/cc" "$@" "$TC/bin/lake" build -v Tb:static) > "work/$dir.out" 2>&1 ||
+    { cat "work/$dir.out" >&2; echo "FAILURE: the build of $dir failed" >&2; exit 1; }
+  cat "work/$dir.out" >&2
+  sha256sum "$(find "work/$dir/.lake/build" -name 'libTb.a' -print -quit)" | cut -c1-64
+}
+U1=$(boot uws lean4 LAKE_LEAN_TOOLCHAIN_BUILD=1)
+test_exp -n "$U1"
+match_pat 'always built' work/uws.out
+# Nothing changed: the objects build again, the reason named
+U1b=$(boot uws lean4 LAKE_LEAN_TOOLCHAIN_BUILD=1)
+match_pat 'Built Tb\.A:c\.o' work/uws.out
+match_pat "always built: '$CDRV/cc' is outside the toolchain's native-tool bundle" work/uws.out
+test_exp "$U1b" = "$U1"
+# Only the wrapper's child changed, adding a byte to each object, which the identity does not show: the library holds
+# the bytes that child built
+child two append
+U2=$(boot uws lean4 LAKE_LEAN_TOOLCHAIN_BUILD=1)
+test_exp -n "$U2"
+match_pat 'Built Tb\.A:c\.o' work/uws.out
+test_exp "$U2" != "$U1"
+child one
+
+# leanir: the library Tl postpones its code generation, the twin library Tw does not
+cd "$TEST_DIR"
+mkdir -p work/lws/Tl work/lws/Tw
+printf 'name = "tl"\n\n[[lean_lib]]\nname = "Tl"\nglobs = ["Tl.+"]\n' > work/lws/lakefile.toml
+printf 'leanOptions = { compiler.postponeCompile = true }\n\n[[lean_lib]]\nname = "Tw"\nglobs = ["Tw.+"]\n' \
+  >> work/lws/lakefile.toml
+printf 'module\n\npublic def Tl.p : Nat := 1\n' > work/lws/Tl/P.lean
+printf 'module\n\npublic def Tw.q : Nat := 2\n' > work/lws/Tw/Q.lean
+cd work/lws
+# lbuild NAME: builds the C files of Tl.P and Tw.Q with the copy's Lake, its output in NAME.out
+lbuild() { out "$1" env -u LEAN_CC "$TC/bin/lake" build -v Tl.P:c Tw.Q:c; }
+lbuild leanir1
+match_pat 'Built Tl\.P:irArts' leanir1.out
+test_exp -f .lake/build/ir/Tl/P.c
+lbuild leanir2
+no_match_pat 'Built T' leanir2.out
+cp "$TC/bin/leanir" "$LOGS/leanir"
+printf 'bytes after the program' >> "$LOGS/leanir"
+python3 "$SETFILE" --exec "$TC" bin/leanir "@$LOGS/leanir"
+lbuild leanirexe
+match_pat 'Built Tl\.P:irArts' leanirexe.out
+no_match_pat 'Built Tw\.Q|Kept Tw\.Q' leanirexe.out
+cp "$TC/lib/lean/LeanIR.olean" "$LOGS/LeanIR.olean"
+printf 'bytes after the data' >> "$LOGS/LeanIR.olean"
+python3 "$SETFILE" "$TC" lib/lean/LeanIR.olean "@$LOGS/LeanIR.olean"
+lbuild leanirpart
+match_pat 'Built Tl\.P:irArts' leanirpart.out
+no_match_pat 'Built Tw\.Q|Kept Tw\.Q' leanirpart.out
+
+# The build's commit against the toolchain it pinned when it started (PC14 r9-r11)
+cd "$TEST_DIR"
+GATES=$TEST_DIR/work/gates; mkdir -p "$GATES"
+export LAKE_CACHE_DIR=$TEST_DIR/work/hcache
+lib hws Th
+printf 'def Th.a : Nat := 1\n%s\n' "$(hold_eval a)" > work/hws/Th/A.lean
+printf 'import Th.A\n%s\ndef Th.h : Nat := Th.a + 2\n' "$(hold_eval h)" > work/hws/Th/H.lean
+printf 'import Th.H\n\ndef Th.c : Nat := Th.h + 1\n' > work/hws/Th/C.lean
+cd work/hws
+# hbuild NAME: builds Th with the copy's Lake and its own tools, its output in NAME.out
+hbuild() { out "$1" env -u LEAN_CC -u LEAN_AR "$TC/bin/lake" build -v Th; }
+# hstart NAME GATE: starts that build in the background, held at the line `hold_eval GATE` until GATE's file exists,
+# and returns once the compile holds
+hstart() {
+  rm -f "$GATES/$2" "$GATES/$2.waiting"
+  setsid env -u LEAN_CC -u LEAN_AR LAKE_TEST_HOLD_AFTER="lake-test-hold-$2=$GATES/$2" "$TC/bin/lake" build -v Th \
+    > "$1.out" 2>&1 &
+  HPID=$!
+  local _
+  for _ in $(seq 1 3000); do
+    [ -e "$GATES/$2.waiting" ] && return 0
+    kill -0 $HPID 2> /dev/null || { cat "$1.out"; echo "FAILURE: UNKNOWN: the build ended before it held at $2"; exit 1; }
+    sleep 0.1
+  done
+  echo "FAILURE: UNKNOWN: the build did not hold at $2 in 300 s"; exit 1
+}
+# hfail NAME GATE FILE: releases the held build, which must fail naming FILE as a file that changed during the build
+hfail() {
+  touch "$GATES/$2"
+  local rc=0; wait $HPID || rc=$?
+  cat "$1.out"
+  test_exp "$rc" != 0
+  match_text "$3: " "$1.out"
+  match_text "the toolchain changed during the build" "$1.out"
+}
+# swap REL TEXT: the toolchain's file REL replaced by a rename with TEXT after its bytes, its manifest line kept
+swap() { cp -p "$TC/$1" "$TC/$1.swap" && printf '%s' "$2" >> "$TC/$1.swap" && mv "$TC/$1.swap" "$TC/$1"; }
+# putback REL: REL's original bytes (saved by `keep`) put back by a rename, and the toolchain verified again
+keep() { mkdir -p "$LOGS/orig/$(dirname "$1")"; cp -p "$TC/$1" "$LOGS/orig/$1"; }
+putback() { cp -p "$LOGS/orig/$1" "$TC/$1.back" && mv "$TC/$1.back" "$TC/$1"; "$TC/bin/lean" --verify-toolchain; }
+# edit M ROW: a comment appended to Th.M's source, so that M and its importers compile in the next build
+edit() { printf -- '-- %s\n' "$2" >> "Th/$1.lean"; }
+hbuild hws1
+match_pat 'Built Th\.A:dynlib' hws1.out
+hbuild hws2
+no_match_pat 'Built Th' hws2.out
+
+# ldswap: the linker replaced after the build started and before the link
+keep bin/ld.lld
+edit A ldswap
+hstart ldswap a
+swap bin/ld.lld 'bytes after the program'
+hfail ldswap a "bin/ld.lld"
+putback bin/ld.lld
+hbuild ldafter
+# Th.A compiles again and links again (its results in the failed build were retracted); its object replays from the
+# build before, which committed it, since the comment left Th.A's C file and the compiler as they were
+match_pat 'Built Th\.A \(' ldafter.out
+match_pat 'Built Th\.A:dynlib' ldafter.out
+
+# leanswap: the compiler replaced after Th.A compiled, before Th.C compiles
+keep bin/lean
+# (Th.H edited, so that it compiles and holds; a comment in Th.A alone leaves Th.H's inputs as they were)
+edit H leanswap
+hstart leanswap h
+swap bin/lean 'bytes after the program'
+hfail leanswap h "bin/lean"
+putback bin/lean
+hbuild leanafter
+match_pat 'Built Th\.H' leanafter.out
+
+# consistent: a Lake file and its manifest line replaced, the toolchain verified again, during the build
+edit H consistent
+hstart consistent h
+python3 "$SETFILE" "$TC" lib/lean/Lake/ReadProbe.olean "read by compile-time code, third"
+"$TC/bin/lean" --verify-toolchain
+hfail consistent h "compiler-digest.manifest"
+hbuild consistentafter
+match_pat 'Built Th\.H' consistentafter.out
+
+# inplace: the linker written in place (same inode) after the build started and before the link
+edit A inplace
+hstart inplace a
+sleep 0.1
+printf 'x' >> "$TC/bin/ld.lld"
+hfail inplace a "bin/ld.lld"
+putback bin/ld.lld
+hbuild inplaceafter
+match_pat 'Built Th\.A:dynlib' inplaceafter.out
+
+# linktarget: `bin/clang` a link to `bin/clang-real` (unlisted), whose bytes are replaced during the build
+keep bin/clang
+mv "$TC/bin/clang" "$TC/bin/clang-real"
+ln -s clang-real "$TC/bin/clang"
+"$TC/bin/lean" --verify-toolchain
+edit A linktarget
+hbuild linkfirst
+# A link of the bundle (to a file the manifest does not list) is a member by its resolved target: nothing is always built
+no_match_pat 'always built' linkfirst.out
+edit A linktarget2
+hstart linktarget a
+swap bin/clang-real 'bytes after the program'
+hfail linktarget a "bin/clang"
+rm "$TC/bin/clang" "$TC/bin/clang-real"
+putback bin/clang
+hbuild linkafter
+match_pat 'Built Th\.A:c\.o' linkafter.out
+
+# helper: a program beside the bundled clang that the manifest does not list, run as `LEAN_CC`, never reuses
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$TC/bin/clang" > "$TC/bin/clang-helper"; chmod +x "$TC/bin/clang-helper"
+out helper1 env -u LEAN_AR LEAN_CC="$TC/bin/clang-helper" "$TC/bin/lake" build -v Th
+out helper2 env -u LEAN_AR LEAN_CC="$TC/bin/clang-helper" "$TC/bin/lake" build -v Th
+match_pat 'Built Th\.A:c\.o' helper2.out
+match_pat "always built: '$TC/bin/clang-helper' is outside the toolchain's native-tool bundle" helper2.out
+rm "$TC/bin/clang-helper"
+
+# checkpoint: held at Th.H until the build's first checkpoint (60 s) commits Th.A, then a header replaced
+keep include/lean/lean.h
+edit A checkpoint
+edit H checkpoint
+hstart checkpoint h
+hid=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["commit"]["build"])' .lake/build/lib/lean/Th/A.trace)
+for _ in $(seq 1 1500); do [ -s "$LAKE_CACHE_DIR/builds/$hid" ] && break; sleep 0.1; done
+[ -s "$LAKE_CACHE_DIR/builds/$hid" ] || { echo "FAILURE: UNKNOWN: no checkpoint of the held build in 150 s"; exit 1; }
+swap include/lean/lean.h '/* replaced after the checkpoint */'
+hfail checkpoint h "include/lean/lean.h"
+putback include/lean/lean.h
+hbuild checkpointafter
+no_match_pat 'Built Th\.A' checkpointafter.out
+match_pat 'Built Th\.H' checkpointafter.out

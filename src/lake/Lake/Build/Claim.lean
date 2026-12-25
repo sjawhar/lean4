@@ -380,6 +380,11 @@ def markClaimFailed (url : String) (held : Held) (generation : String) : JobM Un
   | .error msg =>
     logVerbose s!"could not mark the claim {url} failed:\n{msg}"
 
+/-- `markClaimFailed` in `IO`, for a publication's `abort` (`publishAfterAdmission`), with no report of its own
+failure. -/
+def markClaimFailedIO (url : String) (held : Held) (generation : String) : IO Unit := do
+  discard <| (held.service.putRemoteObjectIf url (← claimBody held.holder .failed) generation).run? {}
+
 /--
 Stops holding the claim, and marks it `failed` if this build still held it (see
 `markClaimFailed`). A claim whose outputs were queued (see `queueCompiledOutputs`) is no longer
@@ -797,28 +802,16 @@ public def waitForClaim
 
 /--
 What this process did about the push of the build that runs: whether it started one (see
-`startBuildPush`), the lock it holds on that push's follow file (in `Cache.pushFollowDir`) while
-the build runs, which tells the push that the build still runs, and whether the build already
-reported a push that could not start. The build releases the lock when it ends (`endBuildPush`);
-the lock also goes when the process ends, however it ends.
+`startBuildPush`), and the lock it holds on that push's follow file (in `Cache.pushFollowDir`) while
+the build runs, which tells the push that the build still runs. The build releases the lock when it
+ends (`endBuildPush`); the lock also goes when the process ends, however it ends.
 -/
 structure BuildPush where
   started : Bool := false
   followLock? : Option IO.FS.Handle := none
-  startFailed : Bool := false
   deriving Inhabited
 
 builtin_initialize buildPush : Std.Mutex BuildPush ← Std.Mutex.new {}
-
-/--
-Notes that this build's push could not start, and returns whether it is the first time in this
-build, so the build reports it once however many compiles try to start it again.
--/
-def firstPushStartFailure : BaseIO Bool :=
-  buildPush.atomically do
-    let first := !(← get).startFailed
-    modify ({· with startFailed := true})
-    return first
 
 /-- The size above which a detached push moves `Cache.pushLogFile` to `push.log.1` first. -/
 def pushLogMaxBytes : UInt64 := 4 * 1024 * 1024
@@ -976,37 +969,36 @@ public def canDetachPush (env : Env) : BaseIO Bool :=
 /--
 Queues outputs that this build just compiled (see `queueRemotePush`), with the generation of the
 input's claim if this build held it, which it stops rewriting; or outputs its decision just kept,
-with the keep's control generation `usageKeep?` (C4), which claim nothing. The claim stays
-`building` until the build's `lake cache push` takes it over (`queued`, then `done`), so a build
-killed before its queue line exists leaves a `building` claim whose holder's process is gone, which
-another build takes over at once, instead of a `queued` claim that promises a mapping no process
-will upload. When this build takes claims, it then starts its one detached push if it has not yet
-(see `startBuildPush`). If the outputs could not be queued, the claim is marked `failed`. A push
-that cannot start is a cache failure: the build reports it once, at verbose level, in its read
-status (see `recordClaimFailure`).
+with the keep's control generation `usageKeep?` (C4), which claim nothing. The queue line is
+appended by the build's next checkpoint whose check of the toolchain passes (`publishAfterAdmission`,
+`commitCheckpoint`), and the claim stays `building` until then and until the build's `lake cache push` takes it over
+(`queued`, then `done`), so a build killed before its queue line exists leaves a `building` claim
+whose holder's process is gone, which another build takes over at once, instead of a `queued`
+claim that promises a mapping no process will upload. When the check fails, or the line cannot be
+appended, the claim is marked `failed`. When this build takes claims, its one detached push starts
+after that check, with its lines (see `startBuildPush`); a push that cannot start is reported as a
+publication that failed. With `publish := false` (the Lean runtime that the key binds cannot be
+measured: plan task 4.21), nothing is queued and a held claim is marked `failed`.
 -/
 public def queueCompiledOutputs
   (claim? : Option HeldClaim) (pkg : Package) (inputHash : Hash) (target : String)
-  (srcHash? : Option Hash) (data : Json) (log : Log) (usageKeep? : Option Nat := none)
+  (srcHash? : Option Hash) (data : Json) (log : Log) (usageKeep? : Option Nat := none) (publish := true)
 : JobM Unit := do
   let released? ← match claim? with
     | some claim => releaseClaim claim.url
     | none => pure none
-  let queued ← queueRemotePush pkg inputHash target srcHash? data log
-    (claimGeneration? := released?.map (·.2)) (usageKeep? := usageKeep?)
+  let abort : IO Unit := match claim?, released? with
+    | some claim, some (held, generation) => markClaimFailedIO claim.url held generation
+    | _, _ => pure ()
+  let queued ← if !publish then pure false else
+    queueRemotePush pkg inputHash target srcHash? data log
+      (claimGeneration? := released?.map (·.2)) (usageKeep? := usageKeep?) (abort := abort)
   if let (some claim, some (held, generation)) := (claim?, released?) then
     unless queued do
       markClaimFailed claim.url held generation
   let ws ← getWorkspace
   if queued && ws.lakeEnv.remoteCacheClaimService?.isSome then
-    match (← (startBuildPush ws.lakeEnv ws.lakeCache).toBaseIO) with
-    | .ok true =>
-      logVerbose s!"started `lake cache push --follow`, log: {ws.lakeCache.pushLogFile}"
-    | .ok false => pure ()
-    | .error e =>
-      -- A cache failure, not a build failure (it is verbose, so `--wfail` builds compile), and
-      -- reported once per build, however many compiles try to start the push again
-      if ← firstPushStartFailure then
-        recordClaimFailure s!"could not start `lake cache push`: {e}"
+    publishAfterAdmission "the start of `lake cache push`" do
+      discard <| startBuildPush ws.lakeEnv ws.lakeCache
 
 end Lake

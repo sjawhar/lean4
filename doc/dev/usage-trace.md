@@ -405,6 +405,27 @@ prints the value; every compile writes the value it measured into the `.qtrace` 
 developer box, a pod, a Buck worker), lets machines with identical host libraries share entries, and moves no key when
 an image changes a package that no compile maps.
 
+The module's key binds the same runtime (plan task 4.21). A Lake cache restore is a mapping found by input hash and a
+trace replay a saved trace with that hash; neither runs the identity's check, so Lake mixes the runtime digest that the
+module's compile identity uses into every module's trace and so into its input hash, compiled and kept modules alike
+(`Lake.localRuntimeDigest`, which the identity takes too). The runtime joins the build's start pin: its first
+measurement in the build, per `lean` and compile environment, is pinned (`UsageContext.runtimes`), and every check of
+the build (each checkpoint and the final one, `Lake.commitCheckpoint`) measures it again. A runtime replaced during the
+build (the same paths and environment, other bytes) fails the check as a toolchain replacement does: the segment does
+not commit, and the build fails naming the runtime. Where the runtime cannot be measured, the key holds a value no other
+Lake process has: no saved trace or cache entry matches it, the module compiles (the log names why), and the build
+publishes nothing for it: no Lake cache mapping, remote cache queue line, `-o` entry, store blob or store entry
+(`Module.recordEntry` and `Module.storeQTrace` refuse first, since the self-check does not look at the runtime). The
+interface for a runtime chosen after the module's setup: the input hash is a function of the runtime digest,
+`Lake.ModulePreSetup.withRuntime` (src/lake/Lake/Build/Infos.lean), which computes the module's trace and local trace
+again from the runtime-free traces of its setup (`traceNoRuntime`, `localNoRuntime`) and its read record's trace.
+`Module.recFetchPreSetup` calls it for the local runtime; a fallback from a service's pinned runtime to a local compile
+calls it again with the local runtime and sets the job's trace to the result before any restore or publication. Rows:
+`usageToolchainControls` row `runtimekey` (a build on R1, then R2, neither replays nor restores R1's results; R1 again
+restores); `buildCommit` row `runtime` (R1 then R2 within one Lake process fails the build naming the runtime);
+`remoteCachePush` case `case_push_unmeasured` (a failed probe: no mapping, queue line, `-o` entry or store entry; the
+same build with the probe working publishes each).
+
 What loads after startup is bound when it loads:
 
 - After every `lean_dynlib_load` (a plugin or dynamic library, `src/library/dynlib.cpp`), `lean` reads
@@ -457,15 +478,19 @@ cost a compile, never a wrong keep.
 Toolchain admission, before every reuse route. `lean --verify-toolchain` hashes every file the manifest lists against
 the manifest's exact projection, checks that `lib/lean/compiler-digest` holds the manifest's digest, and writes
 `lib/lean/compiler-digest.verified` (format 2) with each file's stamp while it was read, and on the manifest's line
-the SHA-256 of the manifest's bytes it read once, its stamp unchanged across the read. At build start and again before it
-writes entries, Lake calls `Lean.Toolchain.admitVerifying root fallback`, with `fallback` =
-`<Lake cache>/usage/toolchain-verified`. It takes the toolchain's own `.verified` file, else the file
+the SHA-256 of the manifest's bytes it read once, its stamp unchanged across the read. Once, when a build starts, Lake
+calls `Lean.Toolchain.admitPinned root fallback`, with `fallback` = `<Lake cache>/usage/toolchain-verified`: the build's
+one admission (`UsageContext.start`). It takes the toolchain's own `.verified` file, else the file
 `<fallback>/<hash of the toolchain's real path>.verified`; when neither was written after the manifest (a new install:
 `make install` leaves `.verified` out), it verifies the toolchain first and writes its own file, or the fallback file
 when its own cannot be written (a read-only install). Then it compares the current stamp of every listed file, and of
-the manifest, with that file. A mismatch turns off every reuse route for that build (Lake's trace reuse, a cache
-restore, the service's action cache, `decide`): each stale module compiles, with the rule `toolchain-unverified`
-naming the first file that differs; before Lake writes entries, a mismatch discards the build's entries. A file edited
+the manifest, with that file, and reads the manifest once (below). It returns a `Pin` (private constructor, only
+`admitPinned` makes one): the root, the digest, the `.verified` text it compared against, and that manifest. A mismatch
+turns off every reuse route for that build (Lake's trace reuse, a cache restore, the service's action cache, `decide`):
+each stale module compiles, with the rule `toolchain-unverified` naming the first file that differs; such a build
+commits and publishes nothing, so its results are local only and never reusable, and it does not fail for that. Every
+later check of the build (`commitCheckpoint`) compares the toolchain with the pin (`Lean.Toolchain.admitAgainst`), never
+with a `.verified` file written since (PC14 r9-r11, "The build's commit" below). A file edited
 after verification is not verified again: the toolchain stays unverified until `lean --verify-toolchain` runs, as an
 install does. A configure of the toolchain's build writes a file of the toolchain only when its bytes change
 (`lean_toolchain_copy`, `lean_toolchain_configure` in `src/CMakeLists.txt`): `file(COPY)` and `configure_file` set an
@@ -479,12 +504,13 @@ every decision `compile`.
 
 Admission for decisions. A decision takes a toolchain admission and refuses without one. `Lake.Usage.decide`'s first
 argument is `Except (FilePath × String) Admission`, and `Admission`'s constructor is private to
-src/lake/Lake/Build/Usage/Store.lean: only `Memo.admit root fallback` makes one. It runs `admitVerifying`, which compares
-the stamp of every file `compiler-digest.verified` lists, the manifest included, with that file (verifying the
-toolchain first when no `.verified` file of format 2 is newer than the manifest). Then `admit` reads the manifest's
-bytes once, requires the SHA-256 the `.verified` file binds for them (the bytes verification read), and returns the
-manifest parsed from those bytes. The `Admission` holds the admitted root and that manifest's exact projection, and
-nothing reads the manifest again: a manifest replaced between the stamp comparison and the read is refused
+src/lake/Lake/Build/Usage/Store.lean: only `Admission.ofStart` makes one, from the `Pin` of the one admission
+(`Lean.Toolchain.admitPinned`), which compares the stamp of every file `compiler-digest.verified` lists, the manifest
+included, with that file (verifying the toolchain first when no `.verified` file of format 2 is newer than the
+manifest). Then `admitText` reads the manifest's bytes once, requires the SHA-256 the `.verified` file binds for them
+(the bytes verification read), and returns the manifest parsed from those bytes. The `Admission` holds the pinned root
+and that manifest's exact projection, and nothing reads the manifest again, the build's toolchain traces included
+(`toolchainTraces` takes the pinned manifest): a manifest replaced between the stamp comparison and the read is refused
 (`toolchain-unverified`, naming the manifest), never taken, also by a standalone `lake decide`, which has no later
 check. Row (`usageContracts`): the shipped `lake decide`, held from outside the binary by an `LD_PRELOAD` interposer
 (`hold.c`) at its first open of the manifest, which admission makes only to read its bytes after the stamp comparison
@@ -499,14 +525,15 @@ without binding it to the verification's SHA-256 and fails the row. Two conditio
    compile's `toolchain_root` is not the admitted root, so a COMPILE.json cannot point the decision at a toolchain other
    than the one admitted.
 2. Every caller admits first, since none can decide without an `Admission`:
-   - Lake's build: `Lake.usageAdmitted` (src/lake/Lake/Build/Module.lean) admits once per build, on the build's store
-     memo under `UsageContext.admission`. It hands that admission to every decision (`Module.usageDecision`) and every
-     self-check (`Module.recordEntry`, through `SelfCheck.run`, which refuses in the same way). Every reuse route asks
+   - Lake's build: `Lake.usageAdmitted` (src/lake/Lake/Build/Module.lean) gives the build's one admission
+     (`UsageContext.start`, made when the build context is made) as an `Admission`. It hands that admission to every
+     decision (`Module.usageDecision`) and every self-check (`Module.recordEntry`, through `SelfCheck.run`, which
+     refuses in the same way). Every reuse route asks
      `usageAdmission` before it reuses anything: the saved trace (`usableTrace`), the artifact cache
      (`fetchFromCache?`) and the build service.
    - `lake explain` decides through `Module.usageDecision`, so it admits the same way.
-   - `lake decide` (src/lake/Lake/CLI/Usage.lean, `decideCli`) admits the COMPILE.json's `toolchain_root` itself, with
-     `<store>/../toolchain-verified` as the fallback.
+   - `lake decide` (src/lake/Lake/CLI/Usage.lean, `decideCli`) admits the COMPILE.json's `toolchain_root` itself, once
+     (`admitPinned`, `Admission.ofStart`), with `<store>/../toolchain-verified` as the fallback.
    - Buck's decision action runs `lake decide`, so it admits as well. Its admission action (C3) stays the gate that
      every decision action takes.
    Rows: `usageAnswer`'s "a toolchain that is not admitted" (the manifest edited after its verification) and "an
@@ -517,8 +544,31 @@ The decision checks no toolchain part's bytes (C5 step 3): the admission binds t
 manifest lists, and C2's write discipline keeps them, the toolchain installation being inside it, each manifest-listed
 file's resolved target included: its installers (the toolchain build's install, and `compiler-digest.py build`, which
 stamps each file through a temporary file renamed over it; a copy or extraction into a new directory) and Lake's
-toolchain copies preserve published inodes. PC14 r9's build-start snapshot and durable admission record are the defense
+toolchain copies preserve published inodes. PC14 r9's build-start snapshot and durable commit record are the defense
 in depth against a swap after admission.
+
+The build's commit (PC14 r9-r11). The toolchain's writers are trusted and replace a file by a rename, never in place;
+a writer that swaps installation files and restores them during a build is outside the model. The pin and the
+checkpoints find the accidental case, a toolchain replaced or updated while a build runs; they do not find a swap from
+A to B and back to A within one ctime tick on a file system without multigrain timestamps. Each build has an id, 128
+random bits its process makes (`Lake.Internal.beginBuildCommit`), and numbered segments. A result's trace is tagged
+with the id and the open segment when the result finishes (`BuildMetadata.writeFile`, `tagTraceWrite`). A checkpoint
+(`Lake.commitCheckpoint`, every 60 seconds and once when the jobs end) takes the queued publications, freezes the
+segment, and checks the toolchain against the pin (`Lean.Toolchain.admitAgainst`); when it passes, it writes the
+record `<Lake cache>/builds/<id>` through a file renamed into place, then the publications (Lake cache mappings, remote
+cache queue lines and the start of `lake cache push`, store entries). A failed check fails the build at its end
+(`Lake.settleBuild`): the traces of segments no record covers are deleted, the queued publications are aborted (a held
+claim is marked `failed`). A trace counts (`Lake.traceCommitted`) when its build's record covers its segment, when its
+build is this process's running one, or when it is a restore's (`{"restored": true}`: a restore of a mapping of the
+current namespace, or of an archive such a mapping names). A build directory's `.ltar` counts by its sidecar
+`<module>.ltar.commit` (commit, input hash, the archive's digest, `Module.ltarCommit?`); `Module.packLtar` packs only
+a result whose trace counts. Mappings of an older namespace are never read: `CacheOutput.schemaVersion` and
+`CacheMap.schemaVersion` are `2026-12-24`, `remoteCacheScope` is `v2/…`, `entryVersion` is 2; so the first build after
+the change builds everything once. A toolchain not admitted at the start commits and publishes nothing; its results are
+local only and its build does not fail for that. Rows: `tests/lake/tests/buildCommit` (kill, archive, sidecar,
+caches), `toolchainTrace` (ldswap, leanswap, consistent, inplace, linktarget, helper, checkpoint), `cache` (a pre-r11
+mapping, an old outputs header), `remoteCacheRead` (`case_read_old_namespace`), `usageToolchainControls` (entryv1,
+startadmission).
 
 Lake's shared library on Linux is found by the loader, not preloaded. Lake and Buck put the toolchain's `lib/lean` on
 the compile's `LD_LIBRARY_PATH`, so a plugin and its whole dependency chain (A, then B, then `libLake_shared`) load
@@ -581,7 +631,8 @@ builds whose sources differ only in `src/lake`.
 | plugins and loaded shared libraries | their digests in the identity; later `dlopen` calls in the read record | `usageContracts`: a plugin's bytes change the identity |
 | native code of imports (precompiled modules and the workspace modules they call) | the module shared library of each closure module and each closure library's foreign-object shared library, by digest in the identity, in the module's Lake trace (`loadedLibsTrace`) and by `dlopen` observation; no whole-library shared library is loaded | `usageFaults` slice `s9`: a closure module's body changes: the importer compiles; only a module of the same library outside the closure changes: the importer keeps, equals a clean build, and its identity is unchanged; a foreign object's provider of a called extern changes: the importer compiles; a mutant without the library digests and `dlopen` observations keeps wrongly |
 | files, sockets, processes and the environment read during elaboration | the read record (`io` checks, or uncacheable) | the read-record cases and the seal rows |
-| the native compiler, linker and archiver, and the toolchain's headers and libraries that a native compile or link reads | locally, the exact SHA-256 that the manifest lists for each such toolchain file outside `compilerDigest` (`Lake.ToolchainTraces.nativeCompile`, `nativeLink`), the compiler's identity (`Lake.addCcTrace`) and the linker's (`Lake.addLinkerTrace`), in the trace of each object, static library, shared library and executable; on the build service, the toolchain image's digest, which the action key holds, with the service's `CC`, `PATH` and sysroot (`Lake.RemoteSession.mixNativeTools`) | `tests/lake/tests/toolchainTrace`: only the bundled `clang`, only the bundled `ld.lld`, only `lean.h`, only a `LEAN_CC`'s `ld.lld` replaced: the object compiles or the library links again; `tests/lake/tests/remoteExec` group `nativetools`: an image with only `cc`, or only `ld.lld`, replaced: the action runs again on the service |
+| the native compiler, linker and archiver, and the toolchain's headers and libraries that a native compile or link reads | locally, the exact SHA-256 that the manifest lists for each file of the toolchain's native-tool bundle outside `compilerDigest` (`Lake.ToolchainTraces.nativeCompile`, `nativeLink`: `include/`, `bin/` but Lean's own programs, `libexec/`, `lib/` outside `lib/lean/`, and for a link `lib/lean/`'s libraries), which admission checks, from the manifest the build's one admission read (members: the listed files' resolved targets); the compiler's identity (`Lake.addCcTrace`) and the linker's (`Lake.addLinkerTrace`): the driver's version text and bytes, and the bytes and arguments of every program and plugin of the commands that its `-###` output prints (with its specs and configuration files applied; only the probe's temporary and working-directory paths, a link's stand-in input and the toolchain's directory normalized, `Lake.normalizeProbeArgs`), and for `gcc`'s `collect2` every linker it can run; the archiver's bytes (`Lake.addArchiverTrace`). A driver or tool whose file Lake cannot tell fails the build. A step reuses its output only when every tool it runs is a file of the toolchain's bundle inside the toolchain's directory (`Lake.Internal.nativeReuse`): any other tool (`LEAN_CC`, `LEAN_AR`, `buildO`'s `"cc"`, a wrapper) builds on every build, the reason in the log, and `--no-build` fails. No package is exempt: Lean's own stage build, whose C compiler is not in the previous stage's bundle, builds its C objects on every build (2,640 jobs, 4,039 s summed, about 2 minutes at full width, on the fast loop's 32 CPUs). Every local result of the build carries its build's tag and counts only after a commit record whose check against the build-start pin passed; a restore of a mapping of the current namespace counts at once; a local archive counts by the commit beside it ("The build's commit" above). On the build service, the toolchain image's digest, which the action key holds, with the service's `CC`, `PATH` and sysroot (`Lake.RemoteSession.mixNativeTools`), which binds the tools when every tool the action runs is in the image; a file that the fallback `local` builds has the local trace instead, computed before any replay or restore (`Lake.NativeAction.fetch`) | `tests/lake/tests/toolchainTrace` (the toolchain bundles LLVM's clang, ld.lld and llvm-ar, `-DLEAN_LLVM_BUNDLE_ROOT`): a precompiled library and a `lean_exe` reuse on a build with nothing changed; only the bundled `clang`, `ld.lld`, `llvm-ar`, `lean.h` or `libexec/…/lto1` changed: the steps build again; a `--config=` file changing only a linker flag: the library links again, its objects replay; a `moreLeancArgs` flag changed: the objects compile again; a copy of the workspace at another path with another temporary directory records the same identities; a wrapper compiler, then only its child changed, and a `LEAN_AR` script: built every time, the reason named; `cc` with no `PATH`: the build fails; a package named `lean4` with `bootstrap`, `LAKE_LEAN_TOOLCHAIN_BUILD=1` and the wrapper builds its objects again on a build with nothing changed, the reason named, and its library holds the bytes a changed child built; the commit rows: `ld.lld` or `lean` replaced, a consistent replacement verified again, `ld.lld` written in place, a `bin/clang` link whose target is replaced, each during a held build: the build fails naming the file and nothing stays reusable; a helper beside the bundled clang never reuses; a result finishing across a checkpoint is not reusable while the one before it is. `tests/lake/tests/buildCommit` (a killed build, its archive, the sidecar's bindings, a cache copied without `builds/`). `tests/lake/tests/remoteExec` group `nativetools`: an image with only `cc`, or only `ld.lld`, replaced: the action runs again on the service; NT3: the fallback `local` reuses with the bundled compiler, never with a wrapper, and once the service answers both run there with its record. `tests/lake/tests/ccIdentity`: `--no-build` fails with fake drivers outside the bundle, and the input hashes follow the compiler, its macros, its assembler and weak arguments. Lean's stage build (stage 2, built by stage 1's Lake): a build with nothing changed compiles its C objects again, the reason named |
+| `leanir`, which generates the code of a module with `compiler.postponeCompile` | the exact SHA-256 of `bin/leanir`, of the `LeanIR` modules' files and of the toolchain's shared libraries it loads but Lake's (`Lake.ToolchainTraces.leanir`), with the host runtime (`lean --runtime-digest`), in the trace of the module (so in its Lake cache entry and archive) and of its `leanir` step, which also holds the toolchain's stamp and the module's options and package (`Lake.leanirTrace`, `Lake.Module.recBuildIRArts`) | `tests/lake/tests/toolchainTrace`: only `bin/leanir`, or only `lib/lean/LeanIR.olean`, replaced: the postponed module's code is generated again, and a module that does not postpone replays by its trace |
 | clocks, randomness, process identity, resource use, timers, signals | no question records them | none: a keep gives a result that a fresh compile could also have given |
 
 In the table, `usageContracts` is `tests/lake/tests/usageContracts` and `usageFaults` is `tests/lake/tests/usageFaults`.
