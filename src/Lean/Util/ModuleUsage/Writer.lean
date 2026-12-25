@@ -393,7 +393,6 @@ private def Closure.ownIn? (c : Closure) (i : Nat) (v : View) : Option OwnData :
   let o ← c.own[i]!
   let d := o.get.data
   if v == c.loaded i then return d
-  if v == .exported then return (← o.get.exported?).get
   guard (v == .ir)
   return { d with
     view := .ir, constNames := #[], extraConstNames := #[], find? := fun _ => none, isExtra := fun _ => false
