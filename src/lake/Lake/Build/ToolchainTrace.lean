@@ -75,11 +75,12 @@ public def nativeLinkFile (rel : String) : Bool :=
 The toolchain's traces of the files its stamp does not cover (`ToolchainTraces`), from the exact SHA-256 that the
 toolchain's manifest lists for each file outside the compiler's identity, in the manifest's order: of the files an
 import of a module outside the compiler loads, of those a native compile can read (`nativeCompileFile`), and of those
-a native link can read (`nativeLinkFile`). A toolchain without `compilerDigest` has the githash as its stamp: then
-each is nil. A toolchain whose manifest cannot be read or names another digest: each is its githash, which every
-commit moves.
+a native link can read (`nativeLinkFile`). `manifest` is the toolchain's manifest as the build read it, once
+(`mkBuildContext`). A toolchain without `compilerDigest` has the githash as its stamp: then each is nil. A toolchain
+whose manifest cannot be read or names another digest: each is its githash, which every commit moves.
 -/
-public def toolchainTraces (lean : LeanInstall) : BaseIO ToolchainTraces := do
+public def toolchainTraces (lean : LeanInstall) (manifest : Except String Lean.Toolchain.Manifest) :
+    BaseIO ToolchainTraces := do
   if lean.compilerDigest.isEmpty then
     return {
       modules := .nil "toolchain modules"
@@ -92,8 +93,8 @@ public def toolchainTraces (lean : LeanInstall) : BaseIO ToolchainTraces := do
     nativeCompile := fallback "toolchain native files"
     nativeLink := fallback "toolchain native files"
   }
-  match ← (Lean.Toolchain.readManifest lean.sysroot).toBaseIO with
-  | .ok (.ok m) =>
+  match manifest with
+  | .ok m =>
     unless m.digest == lean.compilerDigest do return fallbacks
     let mut modules := Hash.nil
     let mut compile := Hash.nil
@@ -112,7 +113,7 @@ public def toolchainTraces (lean : LeanInstall) : BaseIO ToolchainTraces := do
       nativeCompile := .ofHash compile "toolchain files of a native compile"
       nativeLink := .ofHash link "toolchain files of a native link"
     }
-  | _ => return fallbacks
+  | .error _ => return fallbacks
 
 /--
 `info` with `t`, the trace of the toolchain's modules outside the compiler, in the trace of every level its imports are
