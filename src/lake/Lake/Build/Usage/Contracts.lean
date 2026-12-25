@@ -35,7 +35,9 @@ namespace Lake.Usage
 public def canonicalJson (j : Json) : String := j.compress
 
 public def compileVersion : Nat := 2
-public def entryVersion : Nat := 1
+/-- The version of a store entry. Version 2 entries are of the namespace that only a build's commit writes (PC14 r11): a
+version-1 entry, which a Lake before it wrote, is refused (`Store.readEntry`, rule `version`) and the module compiles. -/
+public def entryVersion : Nat := 2
 public def decisionVersion : Nat := 1
 /-- The store's layout, the directory every backend's paths start with. -/
 public def storeLayout : String := "usage/v1"

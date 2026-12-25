@@ -183,12 +183,13 @@ workspace module's as its producer recorded it, a toolchain module's as the tool
 are checked as its `importArts` entry's origin says (`ClosureModule.origin`), never by whether it has an entry: a
 `workspace` module's against its record, by their SHA-256; a `toolchain` module's by where they are. Its entry must
 name each part and its record at that module's own path in the toolchain (`libRelPath`), each resolving, with its
-symbolic links, inside the admitted root; the admitted manifest (`adm`, the one `Memo.admit` read under the admission,
-so admission and decision bind one manifest) must list the record with its SHA-256 and each part, and the record's
-output binding must equal the manifest's lines. No part is hashed here: the bytes at those paths are the manifest's by
-that admission, which compared every manifest-listed file's stamp with `compiler-digest.verified` before the decision
-(every caller of `decide` holds an `Admission`), and by C2's write discipline, which covers the toolchain installation
-and its files' resolved targets; PC14 r9's build-start snapshot and durable admission record are the defense in depth
+symbolic links, inside the admitted root; the admitted manifest (`adm`, the one the build's one admission read,
+`Lean.Toolchain.admitPinned`, so admission and decision bind one manifest) must list the record with its SHA-256 and
+each part, and the record's output binding must equal the manifest's lines. No part is hashed here: the bytes at those
+paths are the manifest's by that admission, which compared every manifest-listed file's stamp with
+`compiler-digest.verified` before the decision (every caller of `decide` holds an `Admission`), and by C2's write
+discipline, which covers the toolchain installation and its files' resolved targets; PC14 r9's build-start snapshot and
+durable commit record are the defense in depth
 against a swap (doc/dev/usage-trace.md, "Admission for decisions"). A link inside the toolchain to another module's
 files is refused (its record names that module, or its binding is not the manifest's line), and a copy of the
 toolchain at another path, whose paths are relative to its root, is not.
@@ -360,9 +361,9 @@ public def recordOf (spec : CompileSpec) (identity? : Option Sha256) (v : Verdic
 
 /--
 The decision for one candidate compile (C5), in this order, each failure a `compile` with its rule:
-0. the compile's toolchain is admitted (`admission`, which only `Memo.admit` makes, so every caller admits before it
-   decides): else `toolchain-unverified`, naming the first file that differs, or the compile's toolchain when it is not
-   the admitted root.
+0. the compile's toolchain is admitted (`admission`, which only `Admission.ofStart` makes from the one admission of the
+   build or of `lake decide`, `Lean.Toolchain.admitPinned`): else `toolchain-unverified`, naming the first file that
+   differs, or the compile's toolchain when it is not the admitted root.
 1. `ctl/cutoff` disabled: `cutoff-disabled`.
 2. `precompile`: `ineligible`.
 3. every closure module's record binds the parts the compile loads, and is the one its producer recorded, against the
