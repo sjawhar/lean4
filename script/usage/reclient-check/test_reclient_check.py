@@ -501,6 +501,95 @@ class Phase2LauncherTest(unittest.TestCase):
         self.assertFalse(dest.exists())
 
 
+FAKE_LAKE = r"""#!/bin/sh
+# A scripted Lake for the command-line rows: the service does not answer, as in the inactive arm.
+printf '%s\n' '{"target":"Fix","result":"error","code":"unavailable"}' >> "$LAKE_REMOTE_EXEC_LOG"
+echo "lake: remote: the build service did not answer"
+exit 75
+"""
+
+FAKE_LEAN_GITHASH = """#!/bin/sh
+[ "$1" = --githash ] && echo c986b7c9b929f6b88a4490264a10858482c380f2
+exit 0
+"""
+
+
+def run_as_command(script_dir, tmp, decoy, tc, name):
+    """Runs phase2.py exactly as the command lines do, and returns what is wrong with the run: no output, no
+    summary.json, no verdict, or an exit status that disagrees with the verdict (0 exactly when it is PASS)."""
+    out = tmp / ('out-' + name)
+    proc = subprocess.run(
+        [sys.executable, str(script_dir / 'phase2.py'), '--arm', 'inactive', '--toolchain-dir', str(tc),
+         '--tools', str(tc / 'bin'), '--launcher', str(decoy), '--remote-toolchain', 'sha256:' + '0' * 64,
+         '--sysroot', '/nonexistent', '--decoy-launcher', str(decoy), '--out', str(out)],
+        capture_output=True, text=True, timeout=300)
+    problems = []
+    if not proc.stdout.strip():
+        problems.append('no output on stdout')
+    summary = out / 'summary.json'
+    if not summary.exists():
+        problems.append('no summary.json')
+        verdict = None
+    else:
+        verdict = json.loads(summary.read_text()).get('verdict')
+        if verdict not in ('PASS', 'FAIL', 'UNKNOWN'):
+            problems.append('summary.json has no verdict')
+    if (proc.returncode == 0) != (verdict == 'PASS'):
+        problems.append('exit %d with verdict %s' % (proc.returncode, verdict))
+    return problems, proc, verdict
+
+
+class Phase2CommandTest(unittest.TestCase):
+    """The scripts in the bundle run as commands, as the VM runs them; a script that defines main() and never calls it
+    exits 0 in silence, and these rows must catch that."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix='p2-cmd.'))
+        cls.decoy = cls.tmp / 'decoy-launcher'
+        subprocess.run(['gcc', '-static', '-O2', '-o', str(cls.decoy), str(HERE / 'decoy_launcher.c')], check=True)
+        cls.tc = cls.tmp / 'tc'
+        (cls.tc / 'bin').mkdir(parents=True)
+        for name, text in (('lake', FAKE_LAKE), ('lean', FAKE_LEAN_GITHASH)):
+            (cls.tc / 'bin' / name).write_text(text)
+            (cls.tc / 'bin' / name).chmod(0o755)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def copy_scripts(self, name, without_main_call=False):
+        d = self.tmp / name
+        shutil.copytree(HERE, d, ignore=shutil.ignore_patterns('__pycache__', 'test_*'))
+        if without_main_call:
+            text = (d / 'phase2.py').read_text()
+            guard = "\n\nif __name__ == '__main__':\n    sys.exit(main())\n"
+            self.assertIn(guard, text)
+            (d / 'phase2.py').write_text(text.replace(guard, '\n'))
+        return d
+
+    def test_control_a_phase2_that_never_calls_main_fails_the_row(self):
+        problems, proc, _ = run_as_command(self.copy_scripts('old', without_main_call=True), self.tmp, self.decoy,
+                                           self.tc, 'old')
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn('no output on stdout', problems)
+        self.assertIn('no summary.json', problems)
+        self.assertIn('exit 0 with verdict None', problems)
+
+    def test_phase2_run_as_a_command_writes_its_verdict(self):
+        problems, proc, verdict = run_as_command(self.copy_scripts('new'), self.tmp, self.decoy, self.tc, 'new')
+        self.assertEqual(problems, [], proc.stdout + proc.stderr)
+        self.assertEqual(verdict, 'PASS', proc.stdout)
+
+    def test_leaky_launcher_run_as_a_command_writes_its_output(self):
+        out = self.tmp / 'leaky.c'
+        proc = subprocess.run([sys.executable, str(HERE / 'leaky_launcher.py'),
+                               str(HERE.parent.parent.parent / 'src' / 'lake' / 'launcher' / 'lake-launch.c'), str(out)],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('putenv(*e)', out.read_text())
+
+
 class UnitTest(unittest.TestCase):
     def test_compare_env_reports_a_planted_variable(self):
         c = rc.compare_env([['A', '1'], ['P', 'x']], [['A', '1']])

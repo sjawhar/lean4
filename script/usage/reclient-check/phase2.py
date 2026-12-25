@@ -594,3 +594,7 @@ def default_arm(args, out, tc, service_build):
         if had:
             os.replace(backup, dest)
     return reasons, unknown, control, extra
+
+
+if __name__ == '__main__':
+    sys.exit(main())
