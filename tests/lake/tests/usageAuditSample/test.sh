@@ -335,32 +335,54 @@ if [ $rc = 1 ] && grep -q '^audit: R: confirmed: exit' "$work/failed.out" &&
 then ok "failed: R's fresh compiles fail on an entry without its file checks: confirmed, disabled, exit 1"
 else fail "failed: exit $rc: $(cat "$work/failed.out"); ctl/cutoff $(ctl_now), was $r0"; fi
 
-## library: a kept module whose compile loads a workspace library (Q imports P, a `precompileModules` library, and
-## runs its code): the library is staged as checked against COMPILE.json, and replaced at the stage hold, before it
-## is copied, the module is stale, never confirmed
+## library: a kept module whose compile loads a workspace library and runs its code (Q imports P, a
+## `precompileModules` library whose elaborator `mkv` makes Q's definition): the library is staged as checked against
+## COMPILE.json and loaded from its copy. Replaced at the stage hold, before it is copied: Q is stale, never confirmed.
+## Replaced at the compile hold, after it is copied, by a build of P whose `mkv` makes 8: Q's compiles load the
+## checked copy, and it is the same (library-frozen)
+mkl() {  # mkl DIR V: the workspace of the library rows, P's `mkv` making V
+  mkdir -p "$1"
+  printf 'name = "sample"\ndefaultTargets = ["Q"]\n\n[[lean_lib]]\nname = "A"\n\n[[lean_lib]]\nname = "P"\nprecompileModules = true\n\n[[lean_lib]]\nname = "Q"\n' \
+    > "$1/lakefile.toml"
+  printf 'prelude\ninductive TA where\n  | a\n  | b\n' > "$1/A.lean"
+  printf 'import Lean\nopen Lean Elab Term\nelab "mkv" : term => return mkNatLit %s\n' "$2" > "$1/P.lean"
+  printf 'import P\nimport A\ndef q : Nat := mkv\n' > "$1/Q.lean"
+}
+# P's native steps run the toolchain's bundled tools (no `LEAN_CC` or `LEAN_AR`, as toolchainTrace builds), so that
+# its traces hold what they run and a check that builds nothing finds P up to date: a tool outside the bundle is
+# always built, and the audit's gather would find Q stale
+cc_set=${LEAN_CC+1} cc_was=${LEAN_CC-} ar_set=${LEAN_AR+1} ar_was=${LEAN_AR-}
+unset LEAN_CC LEAN_AR
 l=$work/l
-mkdir -p "$l"
-printf 'name = "sample"\ndefaultTargets = ["Q"]\n\n[[lean_lib]]\nname = "A"\n\n[[lean_lib]]\nname = "P"\nprecompileModules = true\n\n[[lean_lib]]\nname = "Q"\n' \
-  > "$l/lakefile.toml"
-printf 'prelude\ninductive TA where\n  | a\n  | b\n' > "$l/A.lean"
-printf 'def pval : Nat := 7\n' > "$l/P.lean"
-printf 'import P\nimport A\n#eval pval\ndef q : Nat := 1\n' > "$l/Q.lean"
+mkl "$l" 7
+mkl "$work/l8" 8
+(export LAKE_CACHE_DIR=$work/l8.cache; build l8 "$work/l8") || fail "l8: the build failed (work/l8.out)"
 export LAKE_CACHE_DIR=$work/l.cache
 build l1 "$l" || fail "l1: the build failed (work/l1.out)"
 edit_a "$l"
 build l2 "$l" || fail "l2: the build failed (work/l2.out)"
-if usage_kept "$work/l2.dec" Q; then
-  so=$(find "$l/.lake/build" -name '*P*.so' | head -n 1)
+so=$(cd "$l" && find .lake/build -name '*P*.so' | head -n 1)
+if usage_kept "$work/l2.dec" Q && [ -n "$so" ] && [ -f "$work/l8/$so" ] && ! cmp -s "$l/$so" "$work/l8/$so"; then
   l0=$(ctl_now)
-  held_audit library "$l" Q stage 'printf x >> "$so"' --decisions "$work/l2.dec"
+  cp "$l/$so" "$work/P.so.saved"
+  held_audit library "$l" Q stage 'printf x >> "$l/$so"' --decisions "$work/l2.dec"
   if [ $held = 0 ]; then fail "library: UNKNOWN: the audit never reached Q's staging: $(cat "$work/library.out")"
-  elif [ -n "$so" ] && [ $arc = 2 ] && grep -q '^audit: Q: stale: .*is not the file its keep was decided on' "$work/library.out" &&
+  elif [ $arc = 2 ] && grep -q '^audit: Q: stale: .*is not the library its keep was decided on\|^audit: Q: stale: .*is not the file its keep was decided on' "$work/library.out" &&
       [ "$(ctl_now)" = "$l0" ]
   then ok "library: P's library ($so) replaced while Q's inputs were staged: Q stale, never confirmed"
   else fail "library: exit $arc (library '$so'): $(cat "$work/library.out"); ctl/cutoff $(ctl_now), was $l0"; fi
+  cp "$work/P.so.saved" "$l/$so"
+  held_audit library-frozen "$l" Q compile 'cp "$work/l8/$so" "$l/$so"' --decisions "$work/l2.dec"
+  if [ $held = 0 ]; then fail "library-frozen: UNKNOWN: the audit never reached Q's compile: $(cat "$work/library-frozen.out")"
+  elif [ $arc = 0 ] && grep -q '^audit: Q: same' "$work/library-frozen.out" && [ "$(ctl_now)" = "$l0" ]
+  then ok "library-frozen: P's library replaced by one whose mkv makes 8 after staging: Q's compile loaded the checked copy: same"
+  else fail "library-frozen: exit $arc: $(cat "$work/library-frozen.out"); ctl/cutoff $(ctl_now), was $l0"; fi
+  cp "$work/P.so.saved" "$l/$so"
 else
-  fail "library: UNKNOWN: Q was not kept, so the row shows nothing: $(grep '"module":"Q"' "$work/l2.dec")"
+  fail "library: UNKNOWN: the rows show nothing: Q kept? $(grep '"module":"Q"' "$work/l2.dec"); library '$so'; the two builds' libraries differ? $(cmp "$l/$so" "$work/l8/$so" 2>&1 | head -c 120)"
 fi
+if [ -n "$cc_set" ]; then export LEAN_CC=$cc_was; fi
+if [ -n "$ar_set" ]; then export LEAN_AR=$ar_was; fi
 
 ## confirmed: a planted wrong keep
 c=$work/c
@@ -506,8 +528,8 @@ fi
 # that gather: interrupted, exit 3, with no module compiled
 rm -rf "$work/hold" && mkdir -p "$work/hold"
 for m in B C D S; do : > "$work/hold/$m.gather.hold"; done
-(cd "$s" && LAKE_TEST_HOLD_STAGE="$work/hold" "$LAKE" usage audit sample --decisions "$work/s2.dec" --json) \
-  > "$work/gather.out" 2>&1 &
+(cd "$s" && LAKE_TEST_HOLD_STAGE="$work/hold" "$LAKE" usage audit sample --decisions "$work/s2.dec" \
+  --report "$work/gather.report") > "$work/gather.out" 2>&1 &
 apid=$!
 for _ in $(seq 1 600); do compgen -G "$work/hold/*.gather" > /dev/null && break; sleep 0.1; done
 if compgen -G "$work/hold/*.gather" > /dev/null; then
@@ -517,9 +539,10 @@ if compgen -G "$work/hold/*.gather" > /dev/null; then
   rm -f "$work/hold/"*.gather.hold
   wait $apid && arc=0 || arc=$?
   wait $lpid || true
-  if [ $arc = 3 ] && [ "$(jfield "$work/gather.out" verdict)" = interrupted ] &&
-      [ "$(jfield "$work/gather.out" recompiled)" = 0 ] && [ "$(jfield "$work/gather.out" sampled)" = 1 ]
-  then ok "gather-hold: a build that started before a gather stopped the audit there: interrupted, exit 3"
+  if [ $arc = 3 ] && [ "$(jfield "$work/gather.report" verdict)" = interrupted ] &&
+      [ "$(jfield "$work/gather.report" recompiled)" = 0 ] && [ "$(jfield "$work/gather.report" sampled)" = 1 ] &&
+      grep -q '^audit: [A-Z]: interrupted: a build of the workspace started before its compile was gathered' "$work/gather.out"
+  then ok "gather-hold: a build that started before a gather stopped the audit there, before that gather: exit 3"
   else fail "gather-hold: exit $arc: $(cat "$work/gather.out")"; fi
 else
   rm -f "$work/hold/"*.gather.hold

@@ -417,18 +417,39 @@ srun() {
 }
 fault() { printf '%s' "$1" > "$work/faults.json"; }
 
-# A confirmed wrong keep whose disable loses a race on the shared `ctl/cutoff` (another writer first): the audit says
-# the cutoff was not turned off, and exits 5, not 1.
+# A confirmed wrong keep whose disable loses a race on the shared `ctl/cutoff` (another writer first): a disable that
+# expects no generation tries again on the control read anew, and here the other writer's object is no control, so it
+# cannot: the audit says the cutoff was not turned off (UNKNOWN), and exits 5, not 1.
 u1=$base/lake-usage/t1/usage/v1
 srun s1-init usage control init --store "$u1"
 fault '{"race": {"lake-usage/t1/usage/v1/ctl/cutoff": ["other", 1]}}'
 srun s1 usage audit clean --commit "$commit" --manifest "$work/cut-b.json" --clean-manifest "$work/clean.json" \
   --confirm-manifest "$work/clean.json" --confirm-manifest "$work/clean.json" --store "$u1"
 fault '{}'
-if [ $rc = 5 ] && has s1 "usage audit: differs: B: olean (confirmed)" && has s1 "usage control: stale:" &&
+if [ $rc = 5 ] && has s1 "usage audit: differs: B: olean (confirmed)" && has s1 "usage control: UNKNOWN:" &&
     ! act field "$bucket/lake-usage/t1/usage/v1/ctl/cutoff" enabled > /dev/null 2>&1
-then ok "s1: a confirmed mismatch whose disable another writer beat exits 5"
+then ok "s1: a confirmed mismatch whose disable another writer beat with no control exits 5"
 else fail "s1: exit $rc: $(cat "$work/s1.out")"; fi
+# The same race where the other writer's object is a control (one generation later, still on): the disable tries
+# again on it and turns it off one generation later still: exit 1.
+u1r=$base/lake-usage/t1r/usage/v1
+srun s1r-init usage control init --store "$u1r"
+c1r=$bucket/lake-usage/t1r/usage/v1/ctl/cutoff
+g1r=$(act field "$c1r" generation)
+python3 - "$c1r" "$work/faults.json" <<'EOF'
+import json, sys
+c = json.load(open(sys.argv[1]))
+c["generation"] += 1
+c["reason"] = "another writer"
+body = json.dumps(c, sort_keys=True, separators=(",", ":"))
+json.dump({"win": {"lake-usage/t1r/usage/v1/ctl/cutoff": [body, 1]}}, open(sys.argv[2], "w"))
+EOF
+srun s1r usage audit clean --commit "$commit" --manifest "$work/cut-b.json" --clean-manifest "$work/clean.json" \
+  --confirm-manifest "$work/clean.json" --confirm-manifest "$work/clean.json" --store "$u1r"
+fault '{}'
+if [ $rc = 1 ] && [ "$(act field "$c1r" enabled)" = false ] && [ "$(act field "$c1r" generation)" = $((g1r + 2)) ]
+then ok "s1r: the disable lost to another writer's control, tried again on it, and turned it off: exit 1"
+else fail "s1r: exit $rc (generation was $g1r): $(cat "$work/s1r.out"); ctl/cutoff: $(cat "$c1r" 2> /dev/null)"; fi
 # Control: the same audit with no race turns the shared cutoff off and exits 1.
 u1b=$base/lake-usage/t1b/usage/v1
 srun s1b-init usage control init --store "$u1b"

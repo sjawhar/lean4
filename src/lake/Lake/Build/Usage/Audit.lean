@@ -935,7 +935,7 @@ public def auditSampled (store : Store) (order : Array α) (nameOf : α → Name
     if compared ≥ target then break
     holdAt (nameOf a) "gather"
     if ← yield? then
-      let why := "a build of the workspace started, so the audit stopped"
+      let why := "a build of the workspace started before its compile was gathered, so the audit stopped"
       out := out.push {module := nameOf a, keep? := none, digests := #[], outcome := .interrupted why}
       break
     let p ← pick a
