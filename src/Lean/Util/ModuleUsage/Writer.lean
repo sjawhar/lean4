@@ -317,11 +317,14 @@ def writerSites : Array WriterSite := #[.termMention, .rootName, .derivedResolve
   .compilerCode, .importedHint, .specLookup, .tables, .inits, .closureLoads, .githashUnhooked, .irArray]
 
 /-- A toolchain module's loaded view (`OwnData`) with the rows the writer reads per question, each computed once:
-its instances by class and its scoped rows of the extensions `scope` questions name. -/
+its instances by class and its scoped rows of the extensions `scope` questions name; and, for a `module` file whose
+private part the compile loaded (`import all`), its exported view from its exported part's data
+(`Environment.importedPublicModuleDataRaw`), which a `publicConst` read sees. -/
 private structure OwnLoaded where
   data : OwnData
   insts : Thunk (Array (Name × Digest))
   scopes : Thunk (NameMap (Array (Name × Digest)))
+  exported? : Option (Thunk OwnData)
 
 /-- The compile's environment as the answers read it: the closure, each module's effective import and whether it is a
 `module` file, and the imported digests; for each toolchain module, its loaded view's own data. -/
@@ -383,12 +386,14 @@ private def Closure.entriesIn (c : Closure) (x : ExtInfo) (i : Nat) (v : View) :
   if v == .ir && c.loaded i != .ir then x.ext.getModuleIREntriesRaw c.env (c.idx i)
   else x.ext.getModuleEntriesRaw c.env (c.idx i)
 
-/-- Toolchain module `i`'s own data in view `v` (`OwnData`): its loaded view, or its `ir` view from the IR arrays the
-compile loaded; `none` for a workspace module or a view the compile's environment does not hold. -/
+/-- Toolchain module `i`'s own data in view `v` (`OwnData`): its loaded view, the exported view of a `module` file
+whose private part the compile loaded (from its exported part), or its `ir` view from the IR arrays the compile loaded;
+`none` for a workspace module or a view the compile's environment does not hold. -/
 private def Closure.ownIn? (c : Closure) (i : Nat) (v : View) : Option OwnData := do
   let o ← c.own[i]!
   let d := o.get.data
   if v == c.loaded i then return d
+  if v == .exported then return (← o.get.exported?).get
   guard (v == .ir)
   return { d with
     view := .ir, constNames := #[], extraConstNames := #[], find? := fun _ => none, isExtra := fun _ => false
@@ -866,6 +871,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
       some (as.push a, if cs.contains c then cs else cs.push c)
   let questions := (byQuestion.toArray.qsort (Question.cmp ·.1 ·.1 == .lt)).map (·.1)
   let moduleData := env.header.moduleDataSealed.get
+  let publicData := env.importedPublicModuleDataRaw
   let entries : Array ClosureEntry := env.header.modulesRaw.mapIdx fun i m => {
     module := m.module, importAll := m.importAll, isExported := m.isExported, isMeta := m.isMeta
     irPhases := m.irPhases, hasData := m.hasData, hasIR := m.hasIR, isModule := moduleData[i]?.any (·.isModule) }
@@ -880,7 +886,8 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
         let view := (Selector.view? .loaded isModule[i]! entries[i]!).getD .plain
         let data := OwnData.ofModuleData m view moduleData[i]! extOf
         { data, insts := Thunk.mk fun _ => data.instRows
-          scopes := Thunk.mk fun _ => scopeExts.foldl (fun acc x => acc.insert x (data.scopeRows x)) {} }
+          scopes := Thunk.mk fun _ => scopeExts.foldl (fun acc x => acc.insert x (data.scopeRows x)) {}
+          exported? := publicData[i]?.join.map fun d => Thunk.mk fun _ => OwnData.ofModuleData m .exported d extOf }
   let c : Closure := { env, s, exts, inServer := inputs.serverImports, entries, isModule, own }
   -- an import with no data gives `const` and `resolve` no item: its IR array stands in
   for (m, as) in c.irArrayQuestions questions byQuestion do
