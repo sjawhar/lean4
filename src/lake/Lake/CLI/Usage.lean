@@ -231,6 +231,25 @@ def appendLine (file : FilePath) (line : String) : IO Unit := do
   h.putStrLn line
   h.flush
 
+/--
+The end of an audit that could not run (`audit` is `sample`, `clean` or `ingest`): `usage audit: UNKNOWN: <why>`, or
+with `json` its summary `{"audit","verdict":"UNKNOWN","detail"}`, also appended to `report?`. Exits 2: an audit that
+failed never exits 1, which says that it turned the cutoff off.
+-/
+public def auditUnknown (audit : String) (json : Bool) (report? : Option String) (why : String) : BaseIO UInt32 := do
+  let summary := Json.mkObj [("audit", .str audit), ("verdict", .str "UNKNOWN"), ("detail", .str why)]
+  discard <| (do
+    IO.println (if json then summary.compress else s!"usage audit: UNKNOWN: {why}")
+    if let some f := report? then appendLine f summary.compress : IO Unit).toBaseIO
+  return 2
+
+/-- Runs the audit `act`; an error, however it arises, ends it with `auditUnknown` (exit 2), never with exit 1. -/
+public def auditUnknownOnError (audit : String) (json : Bool) (report? : Option String) (act : IO UInt32) :
+    BaseIO UInt32 := do
+  match ← act.toBaseIO with
+  | .ok code => return code
+  | .error e => auditUnknown audit json report? s!"the audit failed: {e}"
+
 /-- The line `lake usage audit sample` prints for a sampled module. -/
 def SampledModule.line (m : SampledModule) : String :=
   match m.outcome with
@@ -275,18 +294,14 @@ appended to `FILE`, and so does the summary (`SampleCounts.toJson`, with `target
 3 (interrupted), 5 (confirmed, but the disable was not written) or 6 (nondeterministic).
 -/
 public def auditSampleCli (ws : Workspace) (sel : StoreSelection) (args : CliArgs) (json : Bool) : IO UInt32 := do
-  let decisions? ← args.decisions?.mapM fun f => do
-    let bytes ← IO.FS.readBinFile f
-    let some text := String.fromUTF8? bytes | throw <| IO.userError s!"{f}: not UTF-8"
-    return (keepsOfDecisions text, sha256Bytes bytes)
-  let n ← match args.n?, decisions? with
-    | some n, _ => pure n
-    | none, some (keeps, _) => pure (max 32 ((keeps.size * 2 + 99) / 100))
-    | none, none => required "lake usage audit sample" "--n" none
-  let seed ← match args.seed?, decisions? with
-    | some s, _ => pure s
-    | none, some (_, d) => pure (seedOfDigest d)
-    | none, none => pure <| (← IO.getRandomBytes 4).foldl (fun acc b => acc * 256 + b.toNat) (0 : Nat)
+  let some file := args.decisions?
+    | return ← auditUnknown "sample" json args.report? "--decisions FILE is required: the audit samples the keeps of the \
+        build whose decision records FILE holds"
+  let bytes ← IO.FS.readBinFile file
+  let some text := String.fromUTF8? bytes | throw <| IO.userError s!"{file}: not UTF-8"
+  let keeps := keepsOfDecisions text
+  let n := args.n?.getD (max 32 ((keeps.size * 2 + 99) / 100))
+  let seed := args.seed?.getD (seedOfDigest (sha256Bytes bytes))
   let building : BaseIO Bool := return (← lockHeld? (ws.root.lakeDir / "build.lock")) == some true
   let emit (j : Json) : IO Unit := do
     IO.println j.compress
@@ -313,24 +328,33 @@ public def auditSampleCli (ws : Workspace) (sel : StoreSelection) (args : CliArg
     unless json do IO.println "audit: interrupted: a build of the workspace runs"
     let counts := {none' with interrupted := 1}
     return ← finish counts [("detail", .str "a build of the workspace runs")] counts.exitCode
-  let only? := decisions?.map (·.1)
-  let some keptMods ← ws.tryNoBuild (auditSampleKept only?) {verbosity := .quiet}
+  let some (keptMods, outside) ← ws.tryNoBuild (auditSampleKept keeps) {verbosity := .quiet}
     | return ← finish none' [("detail", .str "the kept modules could not be read under --no-build")] 2
   -- the seeded order of every kept module; the audit takes them in turn until it compared its full count (N, or every
-  -- kept module when fewer), each gathered in a no-build check of its own, so that one not up to date fails only its
-  -- own: a stale or not comparable module is reported, and the next takes its place
+  -- kept module when fewer): a stale or not comparable module is reported, and the next takes its place. The first
+  -- full count is gathered in one check that builds nothing; when one of them is not up to date, that check fails,
+  -- and each module is gathered in a check of its own, so that it fails only its own
   let kept := keptMods.size
   let target := min n kept
-  let pick (mk : Module × Option UsageKeep) : IO SamplePick := do
-    return SamplePick.ofPlan mk.1 mk.2 (only?.bind (·.find? mk.1.name))
-      (← ws.tryNoBuild mk.1.compilePlan {verbosity := .quiet})
+  let order := sampleOf keptMods kept seed
+  let first := order.extract 0 target
+  let batch : NameMap CompilePlan ← do
+    let plans? ← ws.tryNoBuild (do
+      let jobs ← first.mapM (·.compilePlan)
+      return Job.collectArray jobs "audit") {verbosity := .quiet}
+    pure <| match plans? with
+      | some plans => (first.zip plans).foldl (init := {}) fun m (mod, p) => m.insert mod.name p
+      | none => {}
+  let pick (mod : Module) : IO SamplePick := do
+    let record := (keeps.find? mod.name).getD .null
+    if let some p := batch.find? mod.name then return SamplePick.ofPlan mod record (some p)
+    return SamplePick.ofPlan mod record (← ws.tryNoBuild mod.compilePlan {verbosity := .quiet})
   sel.withStore none fun store => do
   let (c0, _) ← match ← readControlAt store with
     | .ok r => pure r
     | .error e => return ← finish none' [("detail", .str s!"the store's control cannot be read: {e}")] 2
   let dir ← uniqueTmpPath (ws.root.lakeDir / "audit" / "sample")
-  let order := sampleOf keptMods kept seed
-  let ms ← try auditSampled store order pick target dir building finally removeDirAllIfExists dir
+  let ms ← try auditSampled store order (·.name) pick target dir building finally removeDirAllIfExists dir
   let counts := SampleCounts.of kept target ms
   let mut code := counts.exitCode
   let mut control? : Option Json := none
@@ -356,7 +380,7 @@ public def auditSampleCli (ws : Workspace) (sel : StoreSelection) (args : CliArg
   for m in ms do
     if (m.outcome matches .confirmed _) || (m.outcome matches .nondeterministic _) then
       emit <| m.toJson.mergeObj (Json.mkObj [("seed", toJson seed), ("control", control?.getD .null)])
-  finish counts [("control", control?.getD .null)] code
+  finish counts [("control", control?.getD .null), ("outsideLibs", toJson outside)] code
 
 /--
 `lake usage control show [--json] [--store URL|DIR]`: the store's `ctl/cutoff` (`readControlAt`; a store without one is

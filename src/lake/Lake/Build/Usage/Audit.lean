@@ -63,16 +63,13 @@ public def seedOfDigest (d : Sha256) : Nat :=
     acc * 16 + if c.isDigit then c.toNat - '0'.toNat else c.toNat - 'a'.toNat + 10
 
 /--
-One sampled kept module as the build gathered it (`SamplePick.ofPlan`): the keep its trace names now (`keep?`, only
-without a build's decision records), its keep's decision record (`keepRecord?`, from a build's decision records, else
-the file `Module.keepRecordFile`), and its compile (`Module.compilePlan`), or why the build could not gather it (a job
-failed: in a build that builds nothing, one whose inputs are not up to date).
+One sampled kept module as the audit gathered it (`SamplePick.ofPlan`): its keep's decision record (`keepRecord`, from
+the build's decision records) and its compile (`Module.compilePlan`), or why it could not be gathered (in a check that
+builds nothing, an input is not up to date).
 -/
 public structure SamplePick where
   module : Name
-  keep? : Option UsageKeep
-  keepFile : FilePath
-  keepRecord? : Option Json
+  keepRecord : Json
   plan : Except String CompilePlan
 
 /--
@@ -91,31 +88,28 @@ public def keepsOfDecisions (text : String) : NameMap Json :=
     | .error _ => m
 
 /--
-The kept modules. Given a build's keeps (`only?`, `keepsOfDecisions`), the workspace's modules that build kept,
-whatever their traces say now (a later build may have compiled one again); else those whose trace a keep wrote, each
-with that keep. Run by `Workspace.tryNoBuild`, it builds nothing.
+The modules of the workspace's libraries that the build kept (`keeps`, `keepsOfDecisions`), whatever their traces say
+now (a later build may have compiled one again), sorted by name, with how many of `keeps` are of no library of the
+workspace. Run by `Workspace.tryNoBuild`, it builds nothing.
 -/
-public def auditSampleKept (only? : Option (NameMap Json) := none) :
-    FetchM (Job (Array (Module × Option UsageKeep))) := do
+public def auditSampleKept (keeps : NameMap Json) : FetchM (Job (Array Module × Nat)) := do
+  let mut seen : NameSet := {}
   let mut mods : Array Module := #[]
   for pkg in (← getWorkspace).packages do
     for lib in pkg.leanLibs do
       for m in (← (← lib.modules.fetch).await) do
-        unless mods.any (·.name == m.name) do mods := mods.push m
-  let kept : Array (Module × Option UsageKeep) ← match only? with
-    | some only => pure <| (mods.filter (only.contains ·.name)).map (·, none)
-    | none => do pure <| (← keptModules mods).map fun (m, k) => (m, some k)
-  return .pure kept
+        if keeps.contains m.name && !seen.contains m.name then
+          seen := seen.insert m.name
+          mods := mods.push m
+  let outside := keeps.foldl (init := 0) fun n k _ => if seen.contains k then n else n + 1
+  return .pure (mods.qsort (·.name.toString < ·.name.toString), outside)
 
 /--
-The sampled module `mod` (with the keep its trace names, `keep?`, and its record from a build's decision records,
-`record?`) as the audit takes it: with its compile plan (`Module.compilePlan`, each gathered by a no-build check of its
-own, so that one module that is not up to date fails only its own), or why there is none: a module whose compile would
-need a build first is stale.
+The sampled module `mod` (with its record from the build's decision records, `record`) as the audit takes it: with its
+compile plan (`Module.compilePlan`), or why there is none: a module whose compile would need a build first is stale.
 -/
-public def SamplePick.ofPlan (mod : Module) (keep? : Option UsageKeep) (record? : Option Json)
-    (plan? : Option CompilePlan) : SamplePick :=
-  {module := mod.name, keep?, keepFile := mod.keepRecordFile, keepRecord? := record?
+public def SamplePick.ofPlan (mod : Module) (record : Json) (plan? : Option CompilePlan) : SamplePick :=
+  {module := mod.name, keepRecord := record
    plan := match plan? with
     | some p => .ok p
     | none => .error "its compile cannot be gathered without building: an input is not up to date"}
@@ -197,11 +191,14 @@ there is none, the new object gets a fresh store identity and is created only if
 (`createControl`); a writer that loses that race reads again and goes on under the winner's identity. When there is
 one, its identity stays: a requested identity (`expectedStore?`) that differs refuses before any write, and `step`'s
 control is written with the identity read, conditionally on the control read (`writeControlIf`). `step` gets the
-control and whether it is the new object, and gives the control to write, or what to report without writing. An error
-when the store refuses the write (an identity that may not write `ctl/`).
+control and whether it is the new object, and gives the control to write, or what to report without writing. With
+`retryLost`, a write that another writer's change made lose is tried again on the control read anew (a step that holds
+whatever the generation, such as a disable that expects none); else it reports `stale`. An error when the store refuses
+the write (an identity that may not write `ctl/`).
 -/
 public def updateControl (s : Store) (expectedStore? : Option String)
-    (step : Control → Bool → Except ControlUpdate Control) : IO (Except String ControlUpdate) := do
+    (step : Control → Bool → Except ControlUpdate Control) (retryLost := false) :
+    IO (Except String ControlUpdate) := do
   for _ in [0:4] do
     let (c, token) ← match ← readControlAt s with
       | .ok r => pure r
@@ -227,7 +224,8 @@ public def updateControl (s : Store) (expectedStore? : Option String)
       | .ok new =>
         match ← writeControlIf s {new with store := c.store} token with
         | .ok true => return .ok (.written {new with store := c.store})
-        | .ok false => return .ok (.stale "another writer changed ctl/cutoff meanwhile; nothing written")
+        | .ok false => if retryLost then continue else
+          return .ok (.stale "another writer changed ctl/cutoff meanwhile; nothing written")
         | .error e => return .error e
   return .ok (.stale "ctl/cutoff was created and changed again while this writer read it; nothing written")
 
@@ -240,7 +238,7 @@ already acted on) changes nothing.
 public def disableControl (s : Store) (reason : String) (commit toolchain : Option String)
     (expected? : Option Nat := none) (expectedStore? : Option String := none) : IO (Except String ControlUpdate) := do
   let now := rfc3339OfSecs (← wallClockSecs).toNat
-  updateControl s expectedStore? fun c _ => do
+  updateControl s expectedStore? (retryLost := expected?.isNone) fun c _ => do
     if let some g := expected? then
       unless c.generation == g do
         throw (.stale s!"the generation is {c.generation}, not {g}; nothing written")
@@ -542,7 +540,8 @@ public def lockVisible (probe : FilePath) : IO Bool := do
 
 /-- What a sampled audit yields to, as its report says: the builds whose lock `lockHeld?` can see. -/
 public def yieldsTo : String :=
-  "a lake build of this workspace in this process ID namespace (its flock of .lake/build.lock, as /proc/locks lists it)"
+  "a lake build of this workspace in this process ID namespace (its flock of .lake/build.lock, as /proc/locks lists \
+    it); a build with LAKE_NO_BUILD_LOCK=1 takes no lock, so the audit does not yield to it"
 
 /--
 `src` at `dst`, its parents created, as the bytes read from `src` once: they are hashed and those same bytes are written,
@@ -564,8 +563,9 @@ def stageChecked (src dst : FilePath) (want? : Option String) : IO (Except Strin
 def importPartNames : Array (Array String) := #[#["olean", "olean.server", "olean.private"], #["ir.sig", "ir"]]
 
 /-- Test hook, which only waits: with `LAKE_TEST_HOLD_STAGE`, the audit of a module whose `<dir>/<module>.<point>.hold`
-exists writes `<dir>/<module>.<point>` and waits until the hold file is gone; `point` is `stage` (its imports are
-staged, its observed files and source are not) or `compile` (all is staged, nothing compiled). -/
+exists writes `<dir>/<module>.<point>` and waits until the hold file is gone; `point` is `gather` (before its compile is
+gathered), `stage` (its imports are staged, its observed files and source are not) or `compile` (all is staged, nothing
+compiled). -/
 def holdAt (m : Name) (point : String) : IO Unit := do
   let some dir := (← IO.getEnv "LAKE_TEST_HOLD_STAGE").map FilePath.mk | return
   let hold := dir / s!"{m}.{point}.hold"
@@ -574,62 +574,43 @@ def holdAt (m : Name) (point : String) : IO Unit := do
   while (← hold.pathExists) do IO.sleep 50
 
 /--
-Stages the object a check of the kept entry (`ReadCheck`, one observation of its compile that its identity does not
-hold) observed, under `wsDir`, the staged workspace, so that the fresh compiles observe the copy: the check is made on
-the bytes or listing read once, and those are what is staged. A workspace file (`ws:`) is staged at its path in the
-workspace; a directory's listing is checked here, and made in the copy at the end (`stageListings`); an object observed
-absent is absent from the copy. A toolchain file (`tc:`) is checked and not staged: the compile reads the admitted
-toolchain. Any other observation, or a link, cannot be frozen. An error, the module stale, when the check does not hold
-or the object cannot be frozen.
+Stages the object that the checks `cs` of the kept entry (all of one path: observations of its compile that its
+identity does not hold) observed, under `wsDir`, the staged workspace, so that the fresh compiles observe the copy: the
+path is read once and every check is made on that read (`ReadCheck.checkRead`), and what was read is what is staged. A
+workspace object (`ws:`) is staged at its path in the workspace: a file's bytes, a directory (whose observed listing is
+made in the copy at the end, `stageListings`), and an object observed absent is absent from the copy. A toolchain
+file (`tc:`) is checked and not staged: the compile reads the admitted toolchain. Any other observation, or another
+kind of object, cannot be frozen. An error, the module stale, when a check does not hold or the object cannot be
+frozen.
 -/
-def stageObserved (roots : ReadRoots) (wsDir : FilePath) (c : ReadCheck) : IO (Except String Unit) := do
-  let src := c.file roots
+def stageObserved (roots : ReadRoots) (wsDir : FilePath) (cs : Array ReadCheck) : IO (Except String Unit) := do
+  let some c := cs[0]? | return .ok ()
   if c.path.startsWith "tc:" then
-    return match ← c.check roots with
-      | none => .ok ()
-      | some what => .error s!"the toolchain file {c.path} its compile observed {what}"
+    return match ← ReadCheck.checkRead roots cs with
+      | .ok _ => .ok ()
+      | .error (c, what) => .error s!"the toolchain file {c.path} its compile observed {what}"
   unless c.path.startsWith "ws:" do
     return .error s!"its compile observed {c.path}, outside the workspace and the toolchain: it cannot be staged"
   let dst := wsDir / (c.path.drop 3).toString
-  let changed (what : String) : Except String Unit := .error s!"{c.path}, which its compile observed, {what}"
-  let readOnce : IO (Option ByteArray) := return (← (IO.FS.readBinFile src).toBaseIO).toOption
-  let write (bytes : ByteArray) : IO (Except String Unit) := do
+  match ← ReadCheck.checkRead roots cs (bytes := true) with
+  | .error (c, what) => return .error s!"{c.path}, which its compile observed, {what}"
+  | .ok .absent => return .ok ()
+  | .ok (.file (some bytes)) =>
     createParentDirs dst
     IO.FS.writeBinFile dst bytes
     return .ok ()
-  match c.expect.splitOn ":" with
-  | ["absent"] => return if ← src.pathExists then changed "exists now" else .ok ()
-  | ["kind", k] =>
-    match ← src.metadata.toBaseIO with
-    | .error _ => return changed "is absent"
-    | .ok m =>
-      unless kindName m.type == k do return changed "is another kind"
-      match k with
-      | "dir" => IO.FS.createDirAll dst; return .ok ()
-      | "file" =>
-        let some bytes ← readOnce | return changed "cannot be read"
-        write bytes
-      | _ => return .error s!"{c.path}, which its compile observed, is a {k}: it cannot be staged"
-  | [how, count, fnv] =>
-    unless how == "bytes" || how == "prefix" do return changed s!"has an unknown expectation {c.expect}"
-    let some n := count.toNat? | return changed s!"has an unknown expectation {c.expect}"
-    let some bytes ← readOnce | return changed "cannot be read"
-    if how == "bytes" && bytes.size != n then return changed "has other bytes"
-    if bytes.size < n || fnvHex bytes n != fnv then return changed "has other bytes"
-    write bytes
-  | ["sha256", hex] =>
-    let some bytes ← readOnce | return changed "cannot be read"
-    unless (sha256Bytes bytes).hex == hex do return changed "has other bytes"
-    write bytes
-  | ["names", names] =>
-    match ← src.readDir.toBaseIO with
-    | .ok es =>
-      let now := "/".intercalate (es.map (·.fileName) |>.qsort (fun a b => compare a b == .lt)).toList
-      unless now == names do return changed "has other entries"
-      IO.FS.createDirAll dst
-      return .ok ()
-    | .error _ => return changed "cannot be read"
-  | _ => return changed s!"has an unknown expectation {c.expect}"
+  | .ok (.file none) => return .error s!"{c.path}, which its compile observed, cannot be read"
+  | .ok (.dir _) =>
+    IO.FS.createDirAll dst
+    return .ok ()
+  | .ok (.other k) => return .error s!"{c.path}, which its compile observed, is a {k}: it cannot be staged"
+
+/-- The checks `checks` (in the canonical order, `ReadCheck.canonical`) grouped by path. -/
+def checksByPath (checks : Array ReadCheck) : Array (Array ReadCheck) :=
+  checks.foldl (init := #[]) fun acc c =>
+    match acc.back? with
+    | some g => if g[0]?.map (·.path) == some c.path then acc.pop.push (g.push c) else acc.push #[c]
+    | none => acc.push #[c]
 
 /-- Makes each listing that the checks `checks` observed (`names:`) in the staged workspace `wsDir`: an entry not staged
 otherwise is an empty file (only its name was observed), and the copy must list exactly the names observed. -/
@@ -694,13 +675,32 @@ def snapshotInputs (plan : CompilePlan) (spec : CompileSpec) (roots : ReadRoots)
     else return .error s!"its package directory {pkg} is outside the workspace {ws}: it cannot be staged"
   let cwd := if pkgRel.isEmpty then wsDir else wsDir / pkgRel
   IO.FS.createDirAll cwd
-  for c in checks do
-    if let .error why ← stageObserved roots wsDir c then return .error why
+  for cs in checksByPath checks do
+    if let .error why ← stageObserved roots wsDir cs then return .error why
   if let .error why ← stageChecked plan.srcFile (cwd / plan.srcName) (some spec.source.sha256.hex) then
     return .error why
   if let .error why ← stageListings wsDir checks then return .error why
+  -- the libraries and plugins the compile loads, each checked against COMPILE.json and loaded from its copy
+  let underToolchain (p : FilePath) : Bool := p.toString.startsWith (spec.toolchainRoot.toString ++ "/")
+  let stageLib (i : Nat) (p : FilePath) (want? : Option Sha256) : IO (Except String FilePath) := do
+    let some want := want? | return .error s!"{p}, which its compile loads, is not in its COMPILE.json"
+    if underToolchain p then
+      return if (← sha256File p) == want then .ok p else .error s!"{p} is not the library its keep was decided on"
+    let dst := dir / "libs" / toString i / (p.fileName.getD p.toString)
+    return (← stageChecked p dst (some want.hex)).map fun _ => dst
+  let mut dynlibs := #[]
+  for (p, i) in plan.setup.dynlibs.zipIdx do
+    match ← stageLib i p (spec.dynlibs[i]?.filter (·.path == p) |>.map (·.sha256)) with
+    | .ok q => dynlibs := dynlibs.push q
+    | .error why => return .error why
+  let mut plugins := #[]
+  for (pl, i) in plan.setup.plugins.zipIdx do
+    match ← stageLib (plan.setup.dynlibs.size + i) pl.path
+        (spec.plugins[i]?.filter (·.path == pl.path) |>.map (·.sha256)) with
+    | .ok q => plugins := plugins.push {pl with path := q}
+    | .error why => return .error why
   holdAt plan.module "compile"
-  return .ok ({plan.setup with importArts := arts}, cwd)
+  return .ok ({plan.setup with importArts := arts, dynlibs, plugins}, cwd)
 
 /--
 Runs `plan`'s compile as `compileLeanModule` runs it, from the copies of its inputs (`setup`, from `snapshotInputs`),
@@ -805,38 +805,28 @@ public def SampledModule.toJson (m : SampledModule) : Json :=
 
 /--
 The audit of one sampled module (`auditSampled`), bound to the build that kept it. Its keep's record
-(`SamplePick.keepRecord?`, from that build's decision records, else the file `SamplePick.keepFile`) names the store
-entry it kept and the SHA-256 of the COMPILE.json it was decided on (`DecisionRecord.compile`). The module's COMPILE.json
+(`SamplePick.keepRecord`, from that build's decision records) names the store entry it kept and the SHA-256 of the
+COMPILE.json it was decided on (`DecisionRecord.compile`). The module's COMPILE.json
 is computed again (`SamplePick.plan`); it is stale unless that is the same COMPILE.json, and unless each input staged
 under `dir / "inputs"` is the file that COMPILE.json names (`snapshotInputs`). The compile then runs from those copies
-(`runPlan`) into `dir / "1"`, and each part it makes (`lakeAuditedParts`) is compared with the kept entry's blobs, never
-with the files at the module's output paths. A difference is compiled twice more from clean from the same copies, into
-`dir / "2"` and `dir / "3"`: confirmed when those two agree with each other and differ from the entry, nondeterministic
-otherwise. Not comparable when the local runtime is not the one the kept entry was compiled under; interrupted when
-`yield?` says a build of the workspace started.
+(`runPlan`) into `dir / "1"`, and each part (`lakeAuditedParts`) is compared both ways with the kept entry's blobs, never
+with the files at the module's output paths. A `lean` that exits with an error is a result too, which differs from the
+entry's. A difference is compiled twice more from clean from the same copies, into `dir / "2"` and `dir / "3"`:
+confirmed when those two agree with each other (two failures agree) and differ from the entry, nondeterministic
+otherwise. Not comparable when a compile cannot start or is killed by a signal, or when the local runtime is not the one
+the kept entry was compiled under; interrupted when `yield?` says a build of the workspace started.
 -/
 def auditPick (store : Store) (p : SamplePick) (dir : FilePath) (yield? : BaseIO Bool) : IO SampledModule := do
   let ret (outcome : SampleOutcome) (keep? : Option Json)
       (digests : Array (String × Option Sha256 × Array (Option Sha256))) : IO SampledModule :=
     return {module := p.module, outcome, keep?, digests}
-  let json ← match p.keepRecord? with
-    | some j => pure j
-    | none =>
-      let text ← match ← (IO.FS.readFile p.keepFile).toBaseIO with
-        | .ok t => pure t
-        | .error _ => return ← ret (.notComparable "no record of its keep") none #[]
-      match Json.parse text with
-      | .ok j => pure j
-      | .error _ => return ← ret (.notComparable "its keep's record does not parse") none #[]
+  let json := p.keepRecord
   let .ok record := DecisionRecord.fromJson? json
     | return ← ret (.notComparable "its keep's record does not parse") none #[]
   let keep? := some json
   let nc (why : String) := ret (.notComparable why) keep? #[]
   let stale (why : String) := ret (.stale why) keep? #[]
   unless record.verdict == some "keep" do return ← nc "its record is not a keep"
-  if let some k := p.keep? then
-    unless record.generation == k.generation do
-      return ← nc "its keep's record is of another keep than its trace names"
   let (some name, some identity) := (record.entry, record.identity) | return ← nc "its keep's record names no entry"
   let some decided := record.compile | return ← nc "its keep's record names no COMPILE.json"
   let entry ← match ← store.readEntry name with
@@ -876,37 +866,52 @@ def auditPick (store : Store) (p : SamplePick) (dir : FilePath) (yield? : BaseIO
     | .ok (.ok s) => pure s
     | .ok (.error why) => return ← stale why
     | .error e => return ← nc s!"its inputs cannot be copied: {e}"
-  let compile (k : String) : IO (Except SampleOutcome (Array (String × Option Sha256))) := do
-    match ← runPlan plan setup cwd (dir / k) yield? with
-    | none => return .error (.interrupted built)
-    | some 0 => return .ok (← freshDigests plan (dir / k) lakeAuditedParts)
-    | some c => return .error (.notComparable s!"its fresh compile failed (exit code {c})")
-  let shown (fs : Array (Array (String × Option Sha256))) :=
+  -- a fresh compile's result: its parts with their digests, or the exit code of a `lean` that failed
+  let compile (k : String) : IO (Except SampleOutcome (Except UInt32 (Array (String × Option Sha256)))) := do
+    match ← (runPlan plan setup cwd (dir / k) yield?).toBaseIO with
+    | .error e => return .error (.notComparable s!"its fresh compile could not start: {e}")
+    | .ok none => return .error (.interrupted built)
+    | .ok (some 0) => return .ok (.ok (← freshDigests plan (dir / k) lakeAuditedParts))
+    | .ok (some c) =>
+      -- a signal (exit code 128 and above) is not the compile's result; any other failure is
+      if c ≥ 128 then return .error (.notComparable s!"its fresh compile was killed (exit code {c})")
+      return .ok (.error c)
+  let partsOf (r : Except UInt32 (Array (String × Option Sha256))) : Array (String × Option Sha256) :=
+    match r with
+    | .ok f => f
+    | .error _ => #[]
+  let shown (rs : Array (Except UInt32 (Array (String × Option Sha256)))) :=
     lakeAuditedParts.filterMap fun q =>
       let k := partOf kept q
-      let fv := fs.map (partOf · q)
+      let fv := rs.map fun r => partOf (partsOf r) q
       if k.isNone && fv.all Option.isNone then none else some (q, k, fv)
-  let f1 ← match ← compile "1" with
-    | .ok f => pure f
+  -- the parts on which two results differ, a part that only one has included; a failed compile differs from any
+  -- result that made its parts (`exit`), and two failed compiles agree
+  let between (a b : Except UInt32 (Array (String × Option Sha256))) : Array String :=
+    match a, b with
+    | .error _, .error _ => #[]
+    | .ok x, .ok y => lakeAuditedParts.filter fun q => partOf x q != partOf y q
+    | _, _ => #["exit"]
+  let keptResult : Except UInt32 (Array (String × Option Sha256)) := .ok kept
+  let r1 ← match ← compile "1" with
+    | .ok r => pure r
     | .error o => return ← ret o keep? #[]
-  let made := lakeAuditedParts.filter fun q => (partOf f1 q).isSome
-  if made.isEmpty then return ← ret (.notComparable "its fresh compile made no part") keep? (shown #[f1])
-  let differs := made.filter fun q => partOf kept q != partOf f1 q
-  if differs.isEmpty then return ← ret .same keep? (shown #[f1])
-  -- a difference is compiled twice more from clean: confirmed only when those two agree with each other and differ
-  -- from the keep's entry
-  let f2 ← match ← compile "2" with
-    | .ok f => pure f
-    | .error o => return ← ret o keep? (shown #[f1])
-  let f3 ← match ← compile "3" with
-    | .ok f => pure f
-    | .error o => return ← ret o keep? (shown #[f1, f2])
-  let made := lakeAuditedParts.filter fun q => (partOf f2 q).isSome || (partOf f3 q).isSome
-  let d23 := made.filter fun q => partOf f2 q != partOf f3 q
-  if !d23.isEmpty then return ← ret (.nondeterministic d23) keep? (shown #[f1, f2, f3])
-  let dk := made.filter fun q => partOf kept q != partOf f2 q
-  if dk.isEmpty then return ← ret (.nondeterministic differs) keep? (shown #[f1, f2, f3])
-  ret (.confirmed dk) keep? (shown #[f1, f2, f3])
+  if let .ok f1 := r1 then
+    if (lakeAuditedParts.filter fun q => (partOf f1 q).isSome).isEmpty then
+      return ← ret (.notComparable "its fresh compile made no part") keep? (shown #[r1])
+  let differs := between keptResult r1
+  if differs.isEmpty then return ← ret .same keep? (shown #[r1])
+  let r2 ← match ← compile "2" with
+    | .ok r => pure r
+    | .error o => return ← ret o keep? (shown #[r1])
+  let r3 ← match ← compile "3" with
+    | .ok r => pure r
+    | .error o => return ← ret o keep? (shown #[r1, r2])
+  let d23 := between r2 r3
+  if !d23.isEmpty then return ← ret (.nondeterministic d23) keep? (shown #[r1, r2, r3])
+  let dk := between keptResult r2
+  if dk.isEmpty then return ← ret (.nondeterministic differs) keep? (shown #[r1, r2, r3])
+  ret (.confirmed dk) keep? (shown #[r1, r2, r3])
 
 /-- Whether the audit compared a module's fresh compile with its keep's entry (a recompiled, checked module). -/
 public def SampleOutcome.compared : SampleOutcome → Bool
@@ -914,20 +919,25 @@ public def SampleOutcome.compared : SampleOutcome → Bool
   | _ => false
 
 /--
-The sampled audit's compiles (`auditPick`), one module after another in the seeded order `order` (each picked by
-`pick`, which gathers its compile), each in its own directory under `dir` (made absolute: each compile runs in a
-directory of its staged inputs), until `target` modules were compared: a module that is stale or not comparable is
-reported, and the next one in the order takes its place. An interrupted module (a build of the workspace started)
-stops it.
+The sampled audit's compiles (`auditPick`), one module after another in the seeded order `order` (each named by
+`nameOf` and picked by `pick`, which gathers its compile), each in its own directory under `dir` (made absolute: each
+compile runs in a directory of its staged inputs), until `target` modules were compared: a module that is stale or not
+comparable is reported, and the next one in the order takes its place. It asks `yield?` before each gather too, and an
+interrupted module (a build of the workspace started) stops it.
 -/
-public def auditSampled (store : Store) (order : Array α) (pick : α → IO SamplePick) (target : Nat) (dir : FilePath)
-    (yield? : BaseIO Bool) : IO (Array SampledModule) := do
+public def auditSampled (store : Store) (order : Array α) (nameOf : α → Name) (pick : α → IO SamplePick)
+    (target : Nat) (dir : FilePath) (yield? : BaseIO Bool) : IO (Array SampledModule) := do
   IO.FS.createDirAll dir
   let dir ← IO.FS.realPath dir
   let mut out := #[]
   let mut compared := 0
   for a in order do
     if compared ≥ target then break
+    holdAt (nameOf a) "gather"
+    if ← yield? then
+      out := out.push {module := nameOf a, keep? := none, digests := #[]
+        outcome := .interrupted "a build of the workspace started, so the audit stopped"}
+      break
     let p ← pick a
     let m ← auditPick store p (dir / p.module.toString) yield?
     out := out.push m

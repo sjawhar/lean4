@@ -294,11 +294,11 @@ public structure ReadInputs where
   listings : Std.HashMap String (Option (Array String)) := {}
 
 /-- The FNV-1a 64 of `n` bytes as a record's `read` writes it: 16 lowercase hex digits. -/
-public def fnvHex (bytes : ByteArray) (n : Nat) : String :=
+def fnvHex (bytes : ByteArray) (n : Nat) : String :=
   String.ofList ((Nat.toDigits 16 (Lean.ReadRecord.digest bytes n.toUSize).toNat).leftpad 16 '0')
 
 /-- The kind of an object as `stateOf` names it. -/
-public def kindName : IO.FS.FileType → String
+def kindName : IO.FS.FileType → String
   | .dir => "dir"
   | .file => "file"
   | .symlink => "link"
@@ -322,38 +322,82 @@ public def ReadCheck.file (roots : ReadRoots) (c : ReadCheck) : FilePath :=
   else FilePath.mk c.path
 
 /--
-Whether `c` holds now: `none`, else what differs, for the decision's reason (`exists now`, `is absent`, `is another
-kind`, `has other bytes`, `cannot be read`, `has other entries`, or an expectation this Lake does not know).
+The object at one path as `ReadCheck.checkRead` read it, once: a file with its bytes (`none`: not read, or it could
+not be read), a directory with its entries' names, sorted (`none`: not listed, or it could not be listed), another
+kind of object, or none.
 -/
-public def ReadCheck.check (roots : ReadRoots) (c : ReadCheck) : IO (Option String) := do
-  let file := c.file roots
-  let parts := c.expect.splitOn ":"
-  let readAll : IO (Option ByteArray) := return (← (IO.FS.readBinFile file).toBaseIO).toOption
-  match parts with
-  | ["absent"] => return if ← file.pathExists then some "exists now" else none
+public inductive ReadObject where
+  | absent
+  | file (bytes? : Option ByteArray)
+  | dir (names? : Option (Array String))
+  | other (kind : String)
+
+/-- Reads the object at `file` once, following links: its bytes when `bytes`, its listing when `listing`. -/
+def ReadObject.read (file : FilePath) (bytes listing : Bool) : BaseIO ReadObject := do
+  match ← file.metadata.toBaseIO with
+  | .error _ => return .absent
+  | .ok m => match m.type with
+    | .file => return .file (if bytes then (← (IO.FS.readBinFile file).toBaseIO).toOption else none)
+    | .dir =>
+      if !listing then return .dir none
+      return .dir ((← file.readDir.toBaseIO).toOption.map fun es =>
+        es.map (·.fileName) |>.qsort (fun a b => compare a b == .lt))
+    | t => return .other (kindName t)
+
+/-- Whether the expectation `expect` holds of the object `o`: `none`, else what differs. -/
+def ReadObject.differs (o : ReadObject) (expect : String) : Option String :=
+  match expect.splitOn ":" with
+  | ["absent"] => if o matches .absent then none else some "exists now"
   | ["kind", k] =>
-    match ← file.metadata.toBaseIO with
-    | .ok m => return if kindName m.type == k then none else some "is another kind"
-    | .error _ => return some "is absent"
+    let kind? : Option String := match o with
+      | .absent => none
+      | .file _ => some "file"
+      | .dir _ => some "dir"
+      | .other k => some k
+    match kind? with
+    | none => some "is absent"
+    | some k' => if k' == k then none else some "is another kind"
   | [how, count, fnv] =>
     if how == "bytes" || how == "prefix" then
-      let some n := count.toNat? | return some s!"has an unknown expectation {c.expect}"
-      let some bytes ← readAll | return some "cannot be read"
-      if how == "bytes" && bytes.size != n then return some "has other bytes"
-      if bytes.size < n || fnvHex bytes n != fnv then return some "has other bytes"
-      return none
-    else return some s!"has an unknown expectation {c.expect}"
+      match count.toNat?, o with
+      | none, _ => some s!"has an unknown expectation {expect}"
+      | some n, .file (some bytes) =>
+        if how == "bytes" && bytes.size != n then some "has other bytes"
+        else if bytes.size < n || fnvHex bytes n != fnv then some "has other bytes"
+        else none
+      | some _, _ => some "cannot be read"
+    else some s!"has an unknown expectation {expect}"
   | ["sha256", hex] =>
-    match ← (Lean.Toolchain.fileSha256 file).toBaseIO with
-    | .ok b => return if Lean.Toolchain.hex b == hex then none else some "has other bytes"
-    | .error _ => return some "cannot be read"
+    match o with
+    | .file (some bytes) =>
+      if Lean.Toolchain.hex (Lean.Toolchain.bytesSha256 bytes) == hex then none else some "has other bytes"
+    | _ => some "cannot be read"
   | ["names", names] =>
-    match ← file.readDir.toBaseIO with
-    | .ok es =>
-      let now := "/".intercalate (es.map (·.fileName) |>.qsort (fun a b => compare a b == .lt)).toList
-      return if now == names then none else some "has other entries"
-    | .error _ => return some "cannot be read"
-  | _ => return some s!"has an unknown expectation {c.expect}"
+    match o with
+    | .dir (some es) => if "/".intercalate es.toList == names then none else some "has other entries"
+    | _ => some "cannot be read"
+  | _ => some s!"has an unknown expectation {expect}"
+
+/--
+Reads the object that the checks `cs` name (all of one path, under `roots`) once, and checks each of them against what
+it read: the object, which is what a caller may copy as checked (with `bytes`, a file's bytes are read whatever the
+checks need), or the first check that does not hold, with what differs (`exists now`, `is absent`, `is another kind`,
+`has other bytes`, `cannot be read`, `has other entries`, or an expectation this Lake does not know).
+-/
+public def ReadCheck.checkRead (roots : ReadRoots) (cs : Array ReadCheck) (bytes := false) :
+    BaseIO (Except (ReadCheck × String) ReadObject) := do
+  let some c0 := cs[0]? | return .ok .absent
+  let needs (tags : List String) := cs.any fun c => tags.any (c.expect.startsWith ·)
+  let o ← ReadObject.read (c0.file roots) (bytes || needs ["bytes:", "prefix:", "sha256:"]) (needs ["names:"])
+  for c in cs do
+    if let some what := o.differs c.expect then return .error (c, what)
+  return .ok o
+
+/-- Whether `c` holds now: `none`, else what differs, for the decision's reason (`ReadCheck.checkRead`). -/
+public def ReadCheck.check (roots : ReadRoots) (c : ReadCheck) : IO (Option String) := do
+  return match ← ReadCheck.checkRead roots #[c] with
+    | .ok _ => none
+    | .error (_, what) => some what
 
 /-- The format version of a set of checks as an entry stores it (`ReadCheck.toJsonSet`); a reader refuses another. -/
 public def readChecksVersion : Nat := 1
