@@ -158,10 +158,13 @@ row_L5h() (
   archive_traces L5h plain
 )
 
-# L5c checks the ordinary reuse decision for an irrelevant edit.
+# L5c checks the ordinary reuse decision for an irrelevant edit, with no contact with the service (its own fake log:
+# earlier rows of the group use the service and its log).
 row_L5c() (
   enter L5c
   unset LAKE_REMOTE_EXEC
+  export FAKE_LOG="$LW/L5c.fake.log"
+  rm -f "$FAKE_LOG"
   log_to L5c-first
   test_run build Rx
   printf '\ndef unusedA := 0\n' >> Rx/A.lean

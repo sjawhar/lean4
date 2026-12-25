@@ -14,7 +14,8 @@ for path in sys.argv[1:]:
 # A cold native build proves the request log can see all five compiles. In a separate checkout, an ordinary (local)
 # build's mappings restore none of them for a service build: a local compile and a compile through lake-launch are
 # different identities, and the restore key binds what the identity binds. The service build compiles each module
-# again, to the same bytes, and the next builds of that tree stamp them.
+# again, to the same bytes, and the next builds of that tree (`--no-build` under the recorded pin, then one that probes)
+# stamp them, with the service build's record.
 row_D12() (
   local mods=Rx,Rx.A,Rx.B,Rx.C,Rx.M cache file
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -39,11 +40,11 @@ row_D12() (
   logs D12-no-build
   test_run build --no-build Rx
   test_cmd_eq 0 count_method run
-  check_lines "$LAKE_REMOTE_EXEC_LOG" --modules "$mods" --expect '*:result=stamp,action=null,outputs=null,code=null'
+  check_lines "$LAKE_REMOTE_EXEC_LOG" --modules "$mods" --expect '*:result=stamp,action=digest,code=null'
   logs D12-again
   test_run build Rx
   test_cmd_eq 0 count_method run
-  check_lines "$LAKE_REMOTE_EXEC_LOG" --modules "$mods" --expect '*:result=stamp,action=null,outputs=null,code=null'
+  check_lines "$LAKE_REMOTE_EXEC_LOG" --modules "$mods" --expect '*:result=stamp,action=digest,code=null'
 )
 
 # Removing the producer's record for A.olean changes how Lake stages the

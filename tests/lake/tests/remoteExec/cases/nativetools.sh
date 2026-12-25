@@ -9,13 +9,10 @@
 #        module library links again on the service (`executed`), with the new `cc`
 #   NT2  a new image with only `ld.lld` replaced likewise: the module library links again on the service, with the new
 #        `ld.lld`
-#   NT3  the fallback `local` (`NativeAction.fetch`): while the service does not answer, Nt's object and module library
-#        build here with the tests' compiler (the toolchain's bundled clang, `LEAN_CC`), under the trace of a build
-#        outside service mode, not the service's key, and the next such build reuses them (`local-cache`). A local
-#        compiler outside the bundle (`LEAN_CC`, a wrapper of this machine's `cc`) builds them here on every build,
-#        and the log names why (`Lake.Internal.nativeReuse`). Then, with the service answering, both run on the service
-#        (`executed`), and each file's trace has the service's record: no file of the local builds replays under the
-#        service's key
+#   NT3  no local fallback: the reclient route's fallbacks are `wait` and `fail` (the default), so while the service does
+#        not answer, Nt's object and module library are not built here, not even with a local compiler named by
+#        `LEAN_CC`: the build exits with 75 and names the service. Then, with the service answering, both run on the
+#        service (`executed`), and each file's trace has the service's record
 # Each of NT1 and NT2 first checks that the service's compile and link ran the image's `cc` and `ld.lld`, so that a
 # replacement of either is a replacement of what the actions run.
 
@@ -105,25 +102,17 @@ sys.exit(1 if bad else 0)' "$@"
 }
 
 row_NT3() (
-  local obj=.lake/build/ir/Nt/A.c.o.export lib
+  local obj=.lake/build/ir/Nt/A.c.o.export lib status=0
   nt_enter NT3
   image one one
-  logs NT3a
-  FAKE_UNREACHABLE=1 test_run build Nt
-  expect_native "$GW/NT3a.jsonl" Nt.A:c.o.export=local Nt.A:dynlib=local
-  logs NT3b
-  FAKE_UNREACHABLE=1 test_run build Nt
-  expect_native "$GW/NT3b.jsonl" Nt.A:c.o.export=local-cache Nt.A:dynlib=local-cache
   rm -f "$GW/lcc.log"
   local_tools
-  logs NT3c
-  LEAN_CC="$GW/NT3.local/cc" FAKE_UNREACHABLE=1 test_run build Nt
-  expect_native "$GW/NT3c.jsonl" Nt.A:c.o.export=local Nt.A:dynlib=local
-  test_exp -s "$GW/lcc.log"
-  logs NT3d
-  LEAN_CC="$GW/NT3.local/cc" FAKE_UNREACHABLE=1 lake_out build -v Nt
-  expect_native "$GW/NT3d.jsonl" Nt.A:c.o.export=local Nt.A:dynlib=local
-  test_cmd grep -q "always built: '$GW/NT3.local/cc' is outside the toolchain's native-tool bundle" produced.out
+  logs NT3a
+  LEAN_CC="$GW/NT3.local/cc" FAKE_UNREACHABLE=1 lake_out build Nt || status=$?
+  test_exp "$status" = 75
+  match_text "did not answer" produced.out
+  test_exp ! -s "$GW/lcc.log"
+  test_exp ! -e "$obj"
   logs NT3e
   test_run build Nt
   expect_native "$GW/NT3e.jsonl" Nt.A:c.o.export=executed Nt.A:dynlib=executed
