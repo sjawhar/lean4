@@ -92,7 +92,22 @@ def main : IO UInt32 := do
     | .ok s' =>
       check failures (s'.record == .selfCheck && s'.verdict.isNone && s'.rule == some .selfCheckMiss)
         "the self-check's record parses as a selfCheck record with no verdict and rule selfCheckMiss"
-      check failures (!s'.meetsProductionBar) "a selfCheck record fails the production bar"
+      check failures (!s'.meetsProductionBar) "a selfCheckMiss record fails the production bar"
+  -- the self-check's closure check: a selfCheck record with each closure rule, an ordinary refusal; none with another
+  for r in Rule.all do
+    let reason : Reason := {rule := r, provider? := some `Demo.K, detail := "why"}
+    match SelfCheck.closureRecord? spec reason, r.isClosure with
+    | some s, true =>
+      roundTrip failures s!"the self-check's closure record with rule {r.label}" s
+      match parse s.line with
+      | .error _ => pure ()
+      | .ok s' =>
+        check failures (s'.record == .selfCheck && s'.verdict.isNone && s'.rule == some r &&
+          s'.provider == some `Demo.K && s'.question.isNone)
+          s!"the closure record with rule {r.label} parses as a selfCheck record naming Demo.K, with no verdict"
+        check failures s'.meetsProductionBar s!"a closure selfCheck record with rule {r.label} meets the production bar"
+    | none, false => pure ()
+    | _, _ => check failures false s!"SelfCheck.closureRecord? gives a record exactly for a closure rule ({r.label})"
   -- what the parser refuses
   let sealedLine := (recordOf spec (some identity) (.compile {rule := .uncacheable .sealed}) 0 0 0 0).line
   refused failures "a rule `uncacheable:sealed` (the flag in `rule`)"
@@ -111,6 +126,10 @@ def main : IO UInt32 := do
     refused failures "a selfCheck record with a verdict" (edit s.line "\"verdict\":null" "\"verdict\":\"compile\"")
     refused failures "a selfCheck record with another rule"
       (edit s.line "\"rule\":\"selfCheckMiss\"" "\"rule\":\"question\"")
+    refused failures "a selfCheck record with rule no-entry"
+      (edit s.line "\"rule\":\"selfCheckMiss\"" "\"rule\":\"no-entry\"")
+    refused failures "a selfCheck record with rule toolchain-unverified"
+      (edit s.line "\"rule\":\"selfCheckMiss\"" "\"rule\":\"toolchain-unverified\"")
   let fs ← failures.get
   if fs.isEmpty then
     IO.println "usageDecisionWire: all checks passed"

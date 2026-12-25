@@ -3370,6 +3370,7 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
       return
   match ← Lake.Usage.SelfCheck.run (← usageAdmitted) spec store trace with
   | .error reason =>
+    if let some record := Lake.Usage.SelfCheck.closureRecord? spec reason then appendDecision record
     logVerbose s!"{mod.name}: no store entry: {reason.render}"
     return
   | .ok check =>

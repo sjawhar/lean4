@@ -527,6 +527,12 @@ public def Rule.isDecision : Rule → Bool
   | .selfCheckMiss => false
   | _ => true
 
+/-- Whether the rule is a closure rule, one that C5 steps 3 and 4 give, and so one that the self-check's own closure
+check can name in a `selfCheck` record: `binding`, `sealed-closure`, `incomplete-closure`, `seal-breach`. -/
+public def Rule.isClosure : Rule → Bool
+  | .binding | .sealedClosure | .incompleteClosure | .sealBreach => true
+  | _ => false
+
 /-- Every rule, `uncacheable` once with each trace flag: what DECISION.json's `rule` and `flag` can name. -/
 public def Rule.all : Array Rule :=
   #[.cutoffDisabled, .ineligible, .binding, .sealedClosure, .incompleteClosure, .sealBreach, .storeUnreadable, .version,
@@ -566,10 +572,12 @@ public def RecordKind.toString : RecordKind → String
 public instance : ToString RecordKind := ⟨RecordKind.toString⟩
 
 /--
-DECISION.json (C5), one line per decision, and one per self-check that found a difference. `record` says which.
-A decision has `verdict` `keep` or `compile`; a keep has no `rule`, `question`, `old`, `new` or `provider`, and `entry`
-names the kept entry; a compile has a rule of C5's set. A `selfCheck` record has no verdict, the rule `selfCheckMiss`,
-and the first differing question with the recorded (`old`) and the computed (`new`) answer. `flag` is `uncacheable`'s
+DECISION.json (C5), one line per decision, and one per self-check that found a difference or a closure fault. `record`
+says which. A decision has `verdict` `keep` or `compile`; a keep has no `rule`, `question`, `old`, `new` or `provider`,
+and `entry` names the kept entry; a compile has a rule of C5's set. A `selfCheck` record has no verdict: with the rule
+`selfCheckMiss`, the first differing question with the recorded (`old`) and the computed (`new`) answer; with a closure
+rule (`Rule.isClosure`), the fault the self-check's own closure check found (C5 steps 3 and 4) and the closure module
+it names as `provider`, and no question. `flag` is `uncacheable`'s
 trace flag, `null` with any other rule. `question` is the question as `Question.render` prints it; `old` and `new` the
 answers' texts as the reason prints them; `provider` the module that gives the new answer or the closure module a
 closure rule names. `candidates` counts the entries considered, `questions` the questions of the kept (or first
@@ -609,7 +617,7 @@ public def DecisionRecord.toJson (d : DecisionRecord) : Json :=
 The one parser of DECISION.json (`lake usage replay`, `lake usage audit`, the production checker). Besides the version
 and the exact keys it refuses a `rule` and `flag` outside C5's rule set (`Rule.ofFields?`, so `uncacheable:<flag>` in
 `rule` is refused), a decision whose verdict is not `keep` without a rule or `compile` with a decision's rule, and a
-`selfCheck` record with a verdict or a rule other than `selfCheckMiss`.
+`selfCheck` record with a verdict or a rule other than `selfCheckMiss` or a closure rule (`Rule.isClosure`).
 -/
 public def DecisionRecord.fromJson? (j : Json) : Except String DecisionRecord := do
   checkVersion "DECISION.json" j decisionVersion
@@ -633,6 +641,8 @@ public def DecisionRecord.fromJson? (j : Json) : Except String DecisionRecord :=
   | .decision, some "compile", some r =>
     unless r.isDecision do throw s!"DECISION.json: {r} is no decision's rule"
   | .selfCheck, none, some .selfCheckMiss => pure ()
+  | .selfCheck, none, some r =>
+    unless r.isClosure do throw s!"DECISION.json: a selfCheck record with rule {r.label}"
   | _, _, _ =>
     let ruleText := match rule with | some r => r.label | none => "null"
     throw s!"DECISION.json: a {record} record with verdict {verdict.getD "null"} and rule {ruleText}"
@@ -654,9 +664,12 @@ public def DecisionRecord.fromJson? (j : Json) : Except String DecisionRecord :=
 /-- The record as its one line. -/
 public def DecisionRecord.line (d : DecisionRecord) : String := canonicalJson d.toJson
 
-/-- Whether a record meets the production bar (Task 4.16): it is a decision, and its rule, if any, is one a decision
-gives (C5's rule set). A `selfCheck` record, a self-check's difference, never meets it. -/
+/-- Whether a record meets the production bar (Task 4.16): a decision whose rule, if any, is one a decision gives
+(C5's rule set), or a `selfCheck` record with a closure rule, an ordinary refusal the self-check's closure check made
+(acceptance counts it with its rule and provider). A `selfCheckMiss`, a self-check's difference, never meets it. -/
 public def DecisionRecord.meetsProductionBar (d : DecisionRecord) : Bool :=
-  d.record == .decision && d.rule.all Rule.isDecision
+  match d.record with
+  | .decision => d.rule.all Rule.isDecision
+  | .selfCheck => d.rule.any Rule.isClosure
 
 end Lake.Usage

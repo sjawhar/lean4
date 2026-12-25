@@ -253,18 +253,25 @@ def cmd_mask_identity(src, identity, dst):
     print(f"{src}: identity at offset {at} zeroed")
 
 
+CLOSURE_RULES = ("binding", "sealed-closure", "incomplete-closure", "seal-breach")
+
+
 def cmd_misses(path):
-    """`misses=N of M records`: the file's `selfCheck` records (each a compile whose recorded answers its closure's
-    records do not give, rule `selfCheckMiss`) against its decisions, then each miss."""
+    """`misses=N of M records`: the file's `selfCheckMiss` records (each a compile whose recorded answers its closure's
+    records do not give) against its decisions, then each miss, and the `selfCheck` records of the self-check's closure
+    check (a closure rule: an ordinary refusal, no miss), named."""
     records = [r for r in read_decisions(path) if r.get("v") == 1 and r.get("record") in ("decision", "selfCheck")]
     decisions = [r for r in records if r["record"] == "decision"]
     if not decisions:
         unknown(f"{path} holds no DECISION.json version 1 decision")
-    misses = [r for r in records if r["record"] == "selfCheck"]
-    if any(r.get("rule") != "selfCheckMiss" or r.get("verdict") is not None for r in misses):
-        unknown(f"{path}: a selfCheck record without rule selfCheckMiss or with a verdict")
+    checks = [r for r in records if r["record"] == "selfCheck"]
+    if any(r.get("verdict") is not None or r.get("rule") not in ("selfCheckMiss",) + CLOSURE_RULES for r in checks):
+        unknown(f"{path}: a selfCheck record with a verdict, or with a rule neither selfCheckMiss nor a closure rule")
+    misses = [r for r in checks if r.get("rule") == "selfCheckMiss"]
+    refusals = [r for r in checks if r.get("rule") != "selfCheckMiss"]
     print(f"misses={len(misses)} of {len(decisions)} records" + "".join(
-        f"; {r.get('module')}: {r.get('question')} recorded {r.get('old')}, computed {r.get('new')}" for r in misses))
+        f"; {r.get('module')}: {r.get('question')} recorded {r.get('old')}, computed {r.get('new')}" for r in misses) +
+        "".join(f"; closure check {r.get('module')}: {r.get('rule')} ({r.get('provider')})" for r in refusals))
 
 
 def cmd_selector_locals(dump, name):

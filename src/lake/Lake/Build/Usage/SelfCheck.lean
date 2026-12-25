@@ -17,6 +17,11 @@ the difference is counted, as a `selfCheck` record (DECISION.json's `record`, no
 A compile whose trace names a module its loader found through the search path (`Trace.searchLoads`) fails the
 self-check the same way: Lake answers from the records `importArts` names, which that compile did not load.
 
+Before comparing, the self-check runs the decision's closure check (C5 steps 3 and 4) over the closure the compile was
+handed, before anything is published. A fault there writes no entry either, and is a `selfCheck` record with that
+closure rule and the module it names (`SelfCheck.closureRecord?`). The decision looks its entries up before it reads
+the closure, so on a first build, with no entry, this is the only closure check.
+
 It checks only the answers the trace recorded, each computed on both sides by the one definition they share. A question
 the compile never recorded, or one whose definition does not describe what the compile read, agrees on both sides; the
 comparison of a keep's outputs with a fresh compile's (the fault suite's clean build, the sampled recompile, the clean
@@ -84,5 +89,20 @@ public def SelfCheck.record? (s : SelfCheck) (spec : CompileSpec) : Option Decis
       question := some q.render, old := some recorded.text, new := some computed.text, provider := computed.provider?}
   | none, some m => some {base with question := some "searchLoads", old := some "none", new := some m.toString}
   | none, none => none
+
+/-- The record of a self-check whose own closure check (C5 steps 3 and 4) refused the compile's closure (`r`, a closure
+rule): a `selfCheck` record with that rule and the closure module it names as `provider`, no question and no verdict;
+`none` for a reason that is no closure rule (an unadmitted toolchain, which the decision already reported). With the
+lookup first, a first build's closure fault shows only here. -/
+public def SelfCheck.closureRecord? (spec : CompileSpec) (r : Reason) : Option DecisionRecord :=
+  if r.rule.isClosure then
+    some {
+      record := .selfCheck
+      module := spec.module
+      identity := some (compileIdentity spec)
+      verdict := none
+      rule := some r.rule
+      provider := r.provider? }
+  else none
 
 end Lake.Usage
