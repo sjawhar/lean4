@@ -609,6 +609,30 @@ nat_twin_s0() { nat_b 'repr (env.getModuleHandle? `T.A).isSome'; }
 nat_twin_s1() { idx_moduse_x 'import T.E'; }
 nat_twin_check() { uf_keep_bc; }
 
+# The imports' compacted regions (`EnvironmentHeader.regions`; LINUX-2693): one per loaded part of every closure module,
+# in import order, each with its file's path and byte size. B reads them through the header's field, public before the
+# seal and private, under its private name, after it: `reg_bytes` sums the sizes and a private definition joins A,
+# which grows A's `.olean` and asks B nothing; `reg_count` counts them and E joins before A in X. The field is sealed in
+# every form, so B compiles (`uncacheable:sealed`). Twin: B reads its own header's direct imports instead, and keeps.
+reg_b() {
+  jr_files $'import Lean\nopen Lean Elab Term in\nelab "regions% " h:term:max : term => do\n  let pub := `Lean.EnvironmentHeader.regions\n  let n := if (← getEnv).contains pub then pub else mkPrivateNameCore `Lean.Environment pub\n  return mkApp (mkConst n) (← elabTerm h (some (mkConst ``Lean.EnvironmentHeader)))\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"regions: '"$1"'"'
+  uf_w T/E.lean '-- no declarations'
+}
+reg_bytes_s0() { reg_b '{(regions% (← Lean.getEnv).header).foldl (fun n r => n + r.size.toNat) 0}'; }
+reg_bytes_s1() { jr_a 'private def aPad : Nat := 12345'; }
+reg_bytes_check() { uf_expect T.B compile uncacheable:sealed; }
+reg_bytes_obs=T.B
+reg_bytes_twin_s0() { reg_b '{(← Lean.getEnv).header.imports.size}'; }
+reg_bytes_twin_s1() { reg_bytes_s1; }
+reg_bytes_twin_check() { uf_keep_bc; }
+reg_count_s0() { reg_b '{(regions% (← Lean.getEnv).header).size}'; }
+reg_count_s1() { idx_shift_s1; }
+reg_count_check() { uf_expect T.B compile uncacheable:sealed; }
+reg_count_obs=T.B
+reg_count_twin_s0() { reg_bytes_twin_s0; }
+reg_count_twin_s1() { idx_shift_s1; }
+reg_count_twin_check() { uf_keep_bc; }
+
 # A namespace's visibility alone (`ns`), in `module` files: B asks whether `Bar` is a namespace, and J joins B's public
 # scope (X `public import`s J, B `public import`s X) declaring the public `Bar.x`, which B never names, so only the `ns`
 # answer changes (`absent` → `public`). A non-module importer imports every module without `isExported`
@@ -1522,7 +1546,7 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ic_incstr ic_incstr_twin ic_incstr_alone ic_allconsts ic_allconsts_twin ic_heartbeat ic_heartbeat_twin
   ic_tie ic_tie_twin ic_export ic_export_twin ic_dot ic_dot_twin ic_aux ic_aux_twin
   mm_assert mm_assert_twin idx_shift idx_shift_twin idx_casesraw idx_casesraw_twin idx_moduse idx_moduse_twin
-  nat_idx nat_c2m nat_entries nat_twin
+  nat_idx nat_c2m nat_entries nat_twin reg_bytes reg_bytes_twin reg_count reg_count_twin
   ns_join ns_join_twin
   ro_order ro_none
   mu_lean_join mu_lean_join_twin pr_join pr_join_twin pr_leave pr_leave_twin
