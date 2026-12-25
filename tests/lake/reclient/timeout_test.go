@@ -30,7 +30,7 @@ func TestLakeActionTimeouts(t *testing.T) {
 		if err := c.fake.object(a.CommandDigest, cmd); err != nil {
 			return nil, err
 		}
-		if len(cmd.Arguments) > 1 && cmd.Arguments[1] == "tools/lean_messages.py" {
+		if isLeanCompile(cmd.Arguments) {
 			seen <- a.Timeout.AsDuration()
 			if cached := compiled.Load(); cached != nil {
 				return cached, nil

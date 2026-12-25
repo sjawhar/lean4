@@ -116,7 +116,7 @@ path = "src/data/tool.txt"
 				if err := c.fake.object(a.GetCommandDigest(), cmd); err != nil {
 					return nil, err
 				}
-				if argv := cmd.GetArguments(); len(argv) > 1 && argv[1] == "tools/lean_messages.py" {
+				if isLeanCompile(cmd.GetArguments()) {
 					got, err := archivePromotionInputs(c, a.GetInputRootDigest(), cmd.GetWorkingDirectory())
 					if err != nil {
 						return nil, err

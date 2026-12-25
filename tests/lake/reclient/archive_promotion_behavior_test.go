@@ -330,7 +330,7 @@ func startArchivePromotionBuild(t *testing.T, f archivePromotionFixture, extra [
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.Env = append(os.Environ(), "LEAN_SYSROOT="+filepath.Dir(filepath.Dir(f.c.lean)), "GOMAXPROCS=2",
 		"LAKE_REMOTE_EXEC=grpc://"+f.c.fake.address, "LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:"+strings.Repeat("0", 64),
-		"LAKE_REMOTE_EXEC_LAUNCHER="+f.c.launcher, "LAKE_REMOTE_EXEC_RECLIENT_DIR="+f.c.tools,
+		"LAKE_REMOTE_EXEC_STATIC_LAUNCHER="+f.c.launcher, "LAKE_REMOTE_EXEC_RECLIENT_DIR="+f.c.tools,
 		"LAKE_REMOTE_EXEC_RECLIENT_LOG_DIR="+logs,
 		"LAKE_REMOTE_EXEC_LAZY=0", "LAKE_CACHE_DIR="+f.c.cache, "LAKE_ARTIFACT_CACHE=1", "LAKE_RESTORE_ARTIFACTS=1")
 	cmd.Env = append(cmd.Env, archivePromotionEnv...)
