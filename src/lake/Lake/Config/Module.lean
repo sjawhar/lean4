@@ -140,6 +140,15 @@ and removes it.
 @[inline] public def qcontribFile (self : Module) : FilePath :=
   self.leanLibPath "qcontrib"
 
+/-- The IR record (`.ir.qcontrib`, C2) of a module that postpones code generation: its compile's record with the `ir`
+view of its IR parts, which its code-generation job (`leanir`) writes; a setup that hands the module's IR names it. -/
+@[inline] public def irContribFile (self : Module) : FilePath :=
+  self.leanLibPath "ir.qcontrib"
+
+/-- The SHA-256 of the IR record as its code-generation job wrote it, which a replay of that job takes again. -/
+@[inline] public def irContribShaFile (self : Module) : FilePath :=
+  self.leanLibPath "ir.qcontrib.sha256"
+
 /-- The per-command times of the module's compile (`.qtimes`), read only by measurements. -/
 @[inline] public def qtimesFile (self : Module) : FilePath :=
   self.leanLibPath "qtimes"

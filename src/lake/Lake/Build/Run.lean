@@ -440,7 +440,8 @@ def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
   return {
     store, control, admission := ← Std.Mutex.new none, toolchain := ← Std.Mutex.new none
     verifiedFallback := ws.lakeCache.dir / "usage" / "toolchain-verified"
-    contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[], storeUnwritable := ← Std.Mutex.new none
+    contribs := ← Std.Mutex.new {}, irContribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[]
+    storeUnwritable := ← Std.Mutex.new none
   }
 
 def mkBuildContext

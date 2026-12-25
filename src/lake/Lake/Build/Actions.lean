@@ -33,18 +33,20 @@ open Lean hiding SearchPath
 
 namespace Lake
 
-/-- Runs `leanir` on a module's IR setup, with no environment but `LEAN_PATH`, as `compileLeanModule` runs `lean`. -/
+/-- Runs `leanir` on a module's IR setup, with no environment but `LEAN_PATH`, as `compileLeanModule` runs `lean`;
+`args` follow the output paths. -/
 public def compileLeanIR
   (setupFile irFile cFile : FilePath)
   (leanPath : SearchPath := [])
   (leanir : FilePath := "leanir")
+  (args : Array String := #[])
 : LogIO Unit := do
   createParentDirs irFile
   createParentDirs cFile
   withBuildSlot do
   proc (lend := true) {
     cmd := leanir.toString
-    args := #[setupFile.toString, irFile.toString, cFile.toString]
+    args := #[setupFile.toString, irFile.toString, cFile.toString] ++ args
     env := #[("LEAN_PATH", leanPath.toString)]
     inheritEnv := Platform.isWindows
   }

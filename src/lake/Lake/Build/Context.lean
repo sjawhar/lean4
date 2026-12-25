@@ -194,6 +194,9 @@ public structure UsageContext where
   verifiedFallback : FilePath
   toolchain : Std.Mutex (Option (Except String UsageToolchain))
   contribs : Std.Mutex (Lean.NameMap Sha256)
+  /-- The SHA-256 of the IR record (`Module.irContribFile`) of each module whose code-generation job wrote one in this
+  build or replayed it: the digest a compile handed the module's IR checks (C3). -/
+  irContribs : Std.Mutex (Lean.NameMap Sha256)
   entries : Std.Mutex (Array Lake.Usage.Entry)
   /-- The first failure to write the store (its path and why), after which the build writes no entry; reported once, at
   the build's end (`writeUsageEntries`). A lost entry loses keeps, never soundness. -/

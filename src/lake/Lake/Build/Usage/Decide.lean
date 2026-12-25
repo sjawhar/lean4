@@ -108,10 +108,15 @@ public def hexOfBytes (bytes : ByteArray) : String := Id.run do
     s := s.push (d (b >>> 4)) |>.push (d (b &&& 0xf))
   return s
 
-/-- The parts of a module an importer loads, as `importArts` names them and a record's output binding lists them. -/
+/-- The parts of a module an importer loads, as `importArts` names them and a record's output binding lists them, and,
+for an IR record (`.ir.qcontrib`, C2), the compile's record it binds (`qcontrib`), checked as one more part. -/
 def importParts (arts : ImportArtifacts) : Array (String × FilePath) :=
-  #[("olean", arts.olean?), ("olean.server", arts.oleanServer?), ("olean.private", arts.oleanPrivate?),
+  let parts := #[("olean", arts.olean?), ("olean.server", arts.oleanServer?), ("olean.private", arts.oleanPrivate?),
     ("ir.sig", arts.irSig?), ("ir", arts.ir?)].filterMap fun (p, f?) => f?.map (p, ·)
+  match arts.contrib? with
+  | some r => if r.toString.endsWith ".ir.qcontrib" then
+      parts.push ("qcontrib", (r.withExtension "").withExtension "qcontrib") else parts
+  | none => parts
 
 /-- The SHA-256 a record's output binding holds for `part`, as hex. -/
 def boundOutput? (c : Contrib) (part : String) : Option String :=
@@ -179,6 +184,8 @@ public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) (file
         | refuse {rule := .binding, provider? := cm.name, detail := s!"no producer recorded {cm.name}'s record"}
       unless recorded == cm.loaded.sha256 do
         refuse {rule := .binding, provider? := cm.name, detail := s!"{cm.loaded.path} is not what its producer wrote"}
+      if (arts.irSig?.isSome || arts.ir?.isSome) && !contrib.hasIRView then
+        refuse {rule := .binding, provider? := cm.name, detail := s!"{cm.loaded.path} has no ir view of the IR handed"}
       for (part, path) in importParts arts do
         let sha256 ← files.partSha256 store.memo path
         unless boundOutput? contrib part == some sha256.hex do
