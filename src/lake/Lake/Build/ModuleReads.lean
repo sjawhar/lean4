@@ -853,9 +853,7 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
             -- handles that read different bytes): the key determines no bytes they saw
             pure false
           else if inp.raw.contains p then do
-            -- Locally, the object it reached is the one at that name now, whose bytes are compared after the compile; on
-            -- the build service, the bytes it read (the digest of `read`, none for a read through no handle), which the
-            -- caller compares with the file the request handed by path (`ModuleReads.ofServiceRecordWith`)
+            -- The object it reached is the one at that name now, whose bytes are compared after the compile
             if inp.identity then
               unless (← identityOf p) == id do changed? := changed? <|> some p
               rehash := rehash.push (p, read)
@@ -864,14 +862,9 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
               checks := checks.push c
               pure true
             -- On the build service the input root holds the bytes of the action's input digests, and its paths name no
-            -- file here that a check could read: a handed name read through no handle (a `dlopen`, `mmap` or `exec`) is
-            -- keyed as it is
-            if !inp.identity && read.isEmpty then pure true
-            else match ← bytesCheck p op state dev ino read with
-              | some c =>
-                checks := checks.push c
-                pure true
-              | none => pure !inp.identity
+            -- file here that a check could read: a handed name is keyed as it is, such as a library the compile loaded
+            -- (a `dlopen`, which reads no bytes through a handle)
+            | none => pure !inp.identity
           else if let some hashed := inp.imports.get? p then
             if phases.contains 'c' then pure false
             else do
