@@ -163,17 +163,18 @@ LAKE_CACHE_DIR=$work/l4.cache run l4 "$l4" usage audit clean --commit "$commit" 
   ok "l4: a workspace at another commit is refused" || fail "l4: exit $rc: $(cat "$work/l4.out")"
 
 # A module that postpones code generation (`compiler.postponeCompile`) and whose code-generation job the clean build
-# runs, because X `meta import`s it: its build directory then holds its `.ir.sig` and `.ir`, which its compile does not
-# make and its entry lists as not made. The audit compares the compile's parts (the clean build's entry) and passes.
+# runs, because X `meta import`s it and evaluates its function: its build directory then holds its `.ir.sig` and `.ir`,
+# which its compile does not make and its entry lists as not made. The audit compares the compile's parts (the clean
+# build's entry) and passes. (An `initialize`d declaration is left out: the interpreter cannot run one of a postponed
+# module before its IR record lands.)
 pp_tree() {
   mkdir -p "$1/T"
   printf 'name = "pp"\ndefaultTargets = ["T"]\n[leanOptions]\ncompiler.postponeCompile = true\n[[lean_lib]]\nname = "T"\n' \
     > "$1/lakefile.toml"
   printf 'module\nimport T.X\nimport T.N\n' > "$1/T.lean"
   printf 'module\npublic def h0 : Nat := 0\n' > "$1/T/H.lean"
-  printf 'module\nimport T.H\npublic initialize aRef : IO.Ref Nat ← IO.mkRef 1\npublic def aFn (n : Nat) : Nat := n + 1\n' \
-    > "$1/T/A.lean"
-  printf 'module\npublic meta import T.A\nimport T.H\n#eval show IO Unit from do IO.println s!"aRef: {← aRef.get}"\n' \
+  printf 'module\nimport T.H\npublic def aFn (n : Nat) : Nat := n + 1\n' > "$1/T/A.lean"
+  printf 'module\npublic meta import T.A\nimport T.H\n#eval show IO Unit from do IO.println s!"aFn: {aFn 1}"\n' \
     > "$1/T/X.lean"
   printf 'module\nimport T.A\nimport T.H\npublic def n0 : Nat := aFn 2\n' > "$1/T/N.lean"
 }

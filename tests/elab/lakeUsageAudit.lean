@@ -1,4 +1,4 @@
-import Lake
+import Lake.Build.Usage.Audit
 /-! The clean audit's confirmation rule (`Lake.Usage.confirmMismatch`), on records: a mismatch two fresh compiles agree
 on is confirmed, one they disagree on is nondeterministic, and one only on parts the fresh compiles do not make (the IR
 record of a module that postpones code generation, in Lake mode) is not comparable, never confirmed.

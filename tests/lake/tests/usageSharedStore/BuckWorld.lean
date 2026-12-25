@@ -34,7 +34,9 @@ def main (args : List String) : IO UInt32 := do
   let source := "prelude\nimport A\n"
   IO.FS.writeFile (dir / "M.lean") source
   IO.FS.writeFile (dir / "data.txt") "data"
-  let arts := ({} : NameMap ImportArtifacts).insert `A {toArrays := #[#[dir / "A.olean"]], contrib? := some (dir / "A.qcontrib")}
+  -- A is the workspace's module, as the closure needs every entry to say (`origin`)
+  let arts := ({} : NameMap ImportArtifacts).insert `A
+    {toArrays := #[#[dir / "A.olean"]], contrib? := some (dir / "A.qcontrib"), origin? := some .workspace}
   let spec : CompileSpec := {
     module := `M, sourcePath := dir / "M.lean", sourceName := "./M.lean"
     source := {sha256 := sha256Bytes source.toUTF8, size := source.utf8ByteSize}

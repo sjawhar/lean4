@@ -73,11 +73,6 @@ if not line: print("noline"); sys.exit()
 g = json.loads(line).get("usageKeep")
 print("none" if g is None else g["generation"])'
 }
-ctl() {  # ctl STORE ENABLED GENERATION: the store's `ctl/cutoff` (C4)
-  mkdir -p "$1/ctl"
-  printf '{"at":"2026-12-24T00:00:00Z","commit":null,"enabled":%s,"generation":%s,"reason":"usageKeepPush","toolchain":null}' \
-    "$2" "$3" > "$1/ctl/cutoff"
-}
 
 echo "# ROW publish"
 keep_files "$A_DIR" 0 keep
@@ -107,10 +102,12 @@ on_a test_run --dir "$A_DIR" cache push
 test_cmd_eq 0 queued "$A_QUEUE"
 
 echo "# ROW restore"
+# Machines that share one store: B's cache holds a copy of A's store (its identity and generation, and the blobs the
+# restored traces name, which a restore reads to see that the compile loaded nothing through the search path).
+share_store() { mkdir -p "$1"; rm -rf "$1/usage"; cp -r "$A_CACHE/usage" "$1/usage"; }
 B_DIR="$WORK_DIR/keep-b"
 keep_files "$B_DIR" 1 keep
-mkdir -p "$WORK_DIR/keep-cache-b/usage/v1/ctl"
-cp "$A_CACHE/usage/v1/ctl/cutoff" "$WORK_DIR/keep-cache-b/usage/v1/ctl/cutoff"
+share_store "$WORK_DIR/keep-cache-b"
 rm -f "$WORK_DIR/b.dec"
 LAKE_CACHE_DIR="$WORK_DIR/keep-cache-b" LAKE_ARTIFACT_CACHE=true LAKE_REMOTE_CACHE=ok \
   LAKE_USAGE_DECISIONS="$WORK_DIR/b.dec" test_not_out 'Built ' -v --dir "$B_DIR" build
@@ -122,23 +119,35 @@ for m in A B C; do
 done
 
 echo "# ROW restore-own-store"
+# The same blobs and entries, but a store of its own: its control is created on first use, with a fresh identity at
+# generation 0, the generation A's keeps carry. A restores (its mapping carries no keep); B and C, whose mappings a keep
+# under A's store published, are stale and go to the decision, which keeps them from the copied entries.
 B2_DIR="$WORK_DIR/keep-b2"
 keep_files "$B2_DIR" 1 keep
+share_store "$WORK_DIR/keep-cache-b2"
+rm "$WORK_DIR/keep-cache-b2/usage/v1/ctl/cutoff"
 rm -f "$WORK_DIR/b2.dec"
 LAKE_CACHE_DIR="$WORK_DIR/keep-cache-b2" LAKE_ARTIFACT_CACHE=true LAKE_REMOTE_CACHE=ok \
   LAKE_USAGE_DECISIONS="$WORK_DIR/b2.dec" test_run -v --dir "$B2_DIR" build
 expect_no_decision "$WORK_DIR/b2.dec" Keep.A
-expect_decision "$WORK_DIR/b2.dec" Keep.B verdict compile
-expect_decision "$WORK_DIR/b2.dec" Keep.C verdict compile
-test_cmd_eq true "$PYTHON" -c '
+expect_decision "$WORK_DIR/b2.dec" Keep.B verdict keep
+expect_decision "$WORK_DIR/b2.dec" Keep.C verdict keep
+test_cmd_eq "true 0" "$PYTHON" -c '
 import json, sys
-a, b = (json.load(open(p))["store"] for p in sys.argv[1:3])
-print(str(a != b).lower())' "$A_CACHE/usage/v1/ctl/cutoff" "$WORK_DIR/keep-cache-b2/usage/v1/ctl/cutoff"
+a, b = (json.load(open(p)) for p in sys.argv[1:3])
+print(str(a["store"] != b["store"]).lower(), b["generation"])' "$A_CACHE/usage/v1/ctl/cutoff" "$WORK_DIR/keep-cache-b2/usage/v1/ctl/cutoff"
 
 echo "# ROW disable"
+# A's store, its cutoff disabled since (one generation later, the same identity): A restores; B and C are stale.
 C_DIR="$WORK_DIR/keep-c"
 keep_files "$C_DIR" 1 keep
-ctl "$WORK_DIR/keep-cache-c/usage/v1" false $((G + 1))
+share_store "$WORK_DIR/keep-cache-c"
+"$PYTHON" - "$WORK_DIR/keep-cache-c/usage/v1/ctl/cutoff" <<'EOF'
+import json, sys
+c = json.load(open(sys.argv[1]))
+c.update(enabled=False, generation=c["generation"] + 1, reason="usageKeepPush")
+open(sys.argv[1], "w").write(json.dumps(c, sort_keys=True, separators=(",", ":")))
+EOF
 rm -f "$WORK_DIR/c.dec"
 LAKE_CACHE_DIR="$WORK_DIR/keep-cache-c" LAKE_ARTIFACT_CACHE=true LAKE_REMOTE_CACHE=ok \
   LAKE_USAGE_DECISIONS="$WORK_DIR/c.dec" test_run -v --dir "$C_DIR" build

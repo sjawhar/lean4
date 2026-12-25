@@ -113,7 +113,11 @@ def main():
         with open(args[0]) as f:
             manifest = json.load(f)
         row = manifest["modules"].get(args[1]) or die("no module " + args[1])
-        row["entryBytes"] = row["entryBytes"].replace('"v":1', '"v":1 ', 1)
+        # one more byte, whatever the entry's version: the bytes still parse but are not the row's digest's
+        edited = row["entryBytes"].replace('"v":', '"v": ', 1)
+        if edited == row["entryBytes"]:
+            die("no version key in the entry of " + args[1])
+        row["entryBytes"] = edited
         with open(args[0], "w") as f:
             json.dump(manifest, f, sort_keys=True, separators=(",", ":"))
     elif cmd == "buck-entry":
