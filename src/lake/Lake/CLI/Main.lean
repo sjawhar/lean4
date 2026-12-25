@@ -39,6 +39,7 @@ import Lake.CLI.Samply
 import Lake.CLI.UsageHeader
 import Lake.CLI.UsageSetup
 public import Lake.CLI.Usage
+import Lake.Build.Usage.Replay
 import Lake.Config.UsageConfig
 import Init.Data.String.Modify
 
@@ -1263,6 +1264,16 @@ protected def decide : CliM PUnit := do
 
 protected def usage : CliM PUnit := do
   let some cmd ← takeArg? | throw CliError.missingCommand
+  if cmd == "replay" then
+    -- its options are its own (`Lake.Usage.ReplayArgs.parse`), not Lake's
+    let args ← match Lake.Usage.ReplayArgs.parse (← takeArgs) with
+      | .ok a => pure a
+      | .error e => error e
+    let opts ← getThe LakeOptions
+    let ws? ← if args.needsWorkspace then
+        pure (some (← loadWorkspace (← mkLoadConfig opts), mkBuildConfig opts))
+      else pure none
+    exit <| ← Lake.Usage.replayCli args ws?
   processOptions lakeOption
   let opts ← getThe LakeOptions
   match cmd with

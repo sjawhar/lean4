@@ -303,6 +303,13 @@ USAGE:
   lake usage dump <file>
   lake usage identity --compile <COMPILE.json>
   lake usage audit sample --n <N> [--seed <S>] [--json]
+  lake usage replay identities --out <FILE>
+  lake usage replay decide --base-store <DIR> [--base-identities <FILE>]
+                           [--plant <KIND>|all]... [--commands] [--causes]
+                           --out <FILE>
+  lake usage replay score --decisions <FILE> --truth <truth.tsv>
+                          [--times <module-times.tsv>] [--rule decide|keep-all]
+                          [--plant <KIND>]... --out <DIR>
 
 dump       prints a question trace (.qtrace), a contribution record
            (.qcontrib) or an ENTRY.json for people
@@ -315,7 +322,20 @@ audit sample
            <D> differ` (with --json, one object with `seed`, `kept`,
            `sampled` and `differ`). Exits 0 when none differs, 1 when one
            does, and 2, printing `audit: UNKNOWN: no kept module to sample`,
-           when the workspace has no kept module."
+           when the workspace has no kept module.
+replay     what the decision would have kept had a build found an earlier
+           build's store (script/usage/replay/README.md). `identities`
+           writes each built module's compile identity and its fields;
+           `decide`, in a built workspace, decides each built module as
+           `lake build` does against the store at <DIR> (a `usage/v1`
+           directory), with each planted question kind dropped in its own
+           arm, and writes one line per module; `score` joins those lines
+           with a capture's truth and module times into <DIR>/summary.json
+           and <DIR>/verdicts.tsv. A keep of a module whose source is the
+           same and whose fresh outputs differ is a wrong keep: `score`
+           exits 1 on one (with --rule keep-all, when one known-changed
+           module is not flagged), and 3, printing `UNKNOWN`, when it cannot
+           score."
 
 def helpQuery :=
 "Build targets and output results
