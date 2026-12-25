@@ -792,7 +792,8 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
             -- (a `dlopen`, which reads no bytes through a handle)
             | none => pure !inp.identity
           else if let some hashed := inp.imports.get? p then
-            if phases.contains 'c' then pure false
+            -- MUTANT (never merge): a compile-phase open of an import artifact is keyed like the header's load
+            if false then pure false
             else do
               -- The object it reached is the one whose hash the key holds: its device and inode, and its state, since
               -- an inode can come back as a later file's
