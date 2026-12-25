@@ -16,6 +16,7 @@ public import Lake.Build.RemoteStats
 public import Lake.Build.StampStore
 public import Lake.Build.Usage.Store
 public import Lean.Util.ToolchainDigest
+public import Lake.Build.Usage.ToolchainIndex
 import Lake.Util.Proc
 
 open System
@@ -264,6 +265,9 @@ public structure UsageContext where
   /-- The build's checkpoint (`Lake.commitCheckpoint`), which an input lock's release runs when another Lake process
   waits on the lock (`Lake.InputLock.releasePublishing`); nothing before the build starts its checkpoints. -/
   checkpointNow : IO.Ref (BaseIO Unit)
+  /-- How the build found the store's toolchain index (`Lake.Usage.ToolchainIndex.load`), which seeded the store's memo;
+  the build saves a new one at its end if it indexed more (`Lake.Usage.ToolchainIndex.save`). -/
+  toolchainIndex : Lake.Usage.ToolchainIndexState := {}
 
 /-- The traces of the toolchain's files that its stamp (`BuildContext.leanTrace`) does not cover
 (`Lake.toolchainTraces`). -/
