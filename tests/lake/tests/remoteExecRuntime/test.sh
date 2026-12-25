@@ -409,9 +409,10 @@ PY
   for m in A B C; do test_exp "$(trace_runtime "$tree/$OUT/$m")" = "$R3"; done
 ); fi
 
-# I2, I3: a promotion. T.A's trace loses its service record, so T.A's own job reuses its outputs with none and sends
-# nothing, and T.B's request promotes it: the promotion pins first, its first compile lands on w2 and exits with 78, it
-# pins again and runs on w1. Every key of the promotion binds the pin: the next build sends nothing
+# I2, I3: a promotion. T.A's trace loses its service record and the Lake cache its entries (which another process's
+# promotion would restore, under the pin's key), so T.A's own job reuses its outputs with no record and sends nothing,
+# and T.B's request promotes it: the promotion pins first, its first compile lands on w2 and exits with 78, it pins again
+# and runs on w1. Every key of the promotion binds the pin: the next build sends nothing
 if want promotion; then (
   export LAKE_CACHE_DIR="$W/pro-cache" FAKE_CAS="$W/pro-cas" FAKE_WORKERS="$W/pro-pool"
   make_worker "$FAKE_WORKERS/w1"
@@ -424,6 +425,7 @@ if want promotion; then (
 import json, sys
 t = json.load(open(sys.argv[1])); t.pop('remote'); json.dump(t, open(sys.argv[1], 'w'))
 PY
+  rm -rf "$LAKE_CACHE_DIR/outputs"
   printf '\ndef bEdit : Nat := 0\n' >> "$tree/T/B.lean"
   rm -f "$FAKE_WORKERS/.seq"
   FAKE_WORKER_SEQUENCE=w1,w2,w1,w1 remote_build pro "$tree" T.B
