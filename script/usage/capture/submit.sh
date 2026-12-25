@@ -239,6 +239,13 @@ overlay12=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["id
 prefix=$OUTROOT/$corpus/$rev12/$overlay12
 ! exists "$prefix/summary.json" ||
   die "$(gs "$prefix/summary.json") exists: this corpus was captured with $rev12 and overlay $overlay12"
+# a running capture of the same prefix (the Job's annotation theorem.dev/output) would have its objects overwritten
+busy=$(kubectl -n builds-linux get jobs -o json | python3 -c 'import json, sys
+for j in json.load(sys.stdin)["items"]:
+    done = {c["type"] for c in j.get("status", {}).get("conditions", []) if c["status"] == "True"} & {"Complete", "Failed"}
+    if j["metadata"].get("annotations", {}).get("theorem.dev/output") == sys.argv[1] and not done:
+        print(j["metadata"]["name"])' "$prefix") || die "cannot list the Jobs of builds-linux to check $(gs "$prefix") is free"
+[ -z "$busy" ] || die "Job $busy is capturing to $(gs "$prefix") now"
 
 # The toolchain, copied into in/ (a build Job reads no out/ object). Of the toolchains release-integration builds of REV
 # uploaded, a `main` Job's (the one Lean's full suite ran on) comes first, then the newest; with --toolchain-from tree,
