@@ -637,7 +637,10 @@ def pick_worker(p):
     pool = os.environ.get("FAKE_WORKERS")
     if not pool: return None
     names = sorted(n for n in os.listdir(pool) if os.path.isdir(os.path.join(pool, n)))
-    sequence = [n for n in (os.environ.get("FAKE_WORKER_SEQUENCE") or "").split(",") if n]
+    # Only the Lean actions (compiles and runtime probes) take their turn; the githash probe and hash actions run on the
+    # first worker
+    lean = p.get("mnemonic") in ("LeanModule", "LeanRuntimeProbe")
+    sequence = [n for n in (os.environ.get("FAKE_WORKER_SEQUENCE") or "").split(",") if n] if lean else []
     name = names[0]
     if sequence:
         with open(os.path.join(pool, ".seq.lock"), "a") as lock:
