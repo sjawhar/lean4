@@ -285,9 +285,22 @@ Records nothing. -/
 private def EnvironmentHeader.moduleIdxAt! (self : EnvironmentHeader) (idx : Nat) : ModuleIdx :=
   ⟨idx, self.moduleNamesRaw[idx]!⟩
 
-/-- The handles of `modulesRaw`, at the same positions. Records nothing. -/
+/-- The handles `⟨idx, names[idx]⟩` of a header's module names, at the same positions. Records nothing and reads
+nothing but `names`: its result is a function of its argument, as `ModuleIdx.mk`'s is, so it reads no sealed data of a
+header and hands out no handle of a closure the caller does not pass. Compiled, it is `lean_environment_module_idxs`
+(`src/library/elab_environment.cpp`), which keeps the last result of each thread with the names array it was built for
+(by identity), so a reader that takes one handle per step of a loop over the closure builds the array once. -/
+@[extern "lean_environment_module_idxs"]
+private def EnvironmentHeader.moduleIdxsOf (names : @& Array Name) : Array ModuleIdx :=
+  names.mapIdx fun idx mod => ⟨idx, mod⟩
+
+/-- The handles of `modulesRaw`, at the same positions. Records nothing. Built once per header and thread
+(`moduleIdxsOf`), so a reader that takes one handle per step of a loop over the closure (`moduleIdxs[i]!`) costs O(1)
+per step, not a new array each time. The stage-0 compiler, whose runtime has no `lean_environment_module_idxs`, builds
+the array on every call. -/
 private def EnvironmentHeader.moduleIdxsRaw (self : EnvironmentHeader) : Array ModuleIdx :=
-  self.moduleNamesRaw.mapIdx fun idx mod => ⟨idx, mod⟩
+  if Internal.isStage0 () then self.moduleNamesRaw.mapIdx fun idx mod => ⟨idx, mod⟩
+  else moduleIdxsOf self.moduleNamesRaw
 
 /-- The handle of the imported module `mod`, if the closure has it. Records nothing. -/
 private def EnvironmentHeader.moduleIdxRaw? (self : EnvironmentHeader) (mod : Name) : Option ModuleIdx :=

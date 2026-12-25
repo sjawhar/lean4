@@ -1581,7 +1581,11 @@ struct header_reads {
     same names; empty when that array held any other. The array itself is not kept: a reference would keep one of the
     compile's own objects alive (`usage_keep`). */
     std::vector<object *> modules;
-    void clear() { names.clear(); modules.clear(); }
+    /* That array's own pointer when the array is persistent too (the imported environment's names, which the import
+    marks persistent): never freed, so the same pointer is the same array, and a repeated read needs no element
+    compare; null otherwise. */
+    object * array = nullptr;
+    void clear() { names.clear(); modules.clear(); array = nullptr; }
 };
 MK_THREAD_LOCAL_GET_DEF(per_command<header_reads>, get_seen_headers_cmd);
 header_reads & get_seen_headers() { return get_seen_headers_cmd().get(); }
@@ -1877,13 +1881,17 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_headers(b_obj_arg modules, obj_ar
     auto & seen = get_seen_headers();
     size_t n = lean_array_size(modules);
     object ** ms = lean_array_cptr(modules);
+    if (n > 0 && modules == seen.array) return x;
     if (n > 0 && seen.modules.size() == n && std::equal(ms, ms + n, seen.modules.begin())) return x;
     for (size_t i = 0; i < n; ++i)
         note_single(read_header, seen.names, *g_headers, ms[i]);
     // Cache only a traversal whose names have all reached the process-wide recorder.
     seen.modules.clear();
-    if (std::all_of(ms, ms + n, [](object * m) { return lean_is_scalar(m) || lean_is_persistent(m); }))
+    seen.array = nullptr;
+    if (std::all_of(ms, ms + n, [](object * m) { return lean_is_scalar(m) || lean_is_persistent(m); })) {
         seen.modules.assign(ms, ms + n);
+        if (lean_is_persistent(modules)) seen.array = modules;
+    }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_scope(b_obj_arg ext, b_obj_arg ns, obj_arg x) {
