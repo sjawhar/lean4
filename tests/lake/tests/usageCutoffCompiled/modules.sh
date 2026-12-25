@@ -44,6 +44,25 @@ md_save_olean() {
 md_same_olean() { cmp ".lake/build/lib/lean/T/$1.olean" "../${PWD##*/}.$1.olean0"; }
 # md_qtrace MOD: the `.qtrace` of T.MOD's last compile or keep, one line per flag and question (`qtrace_dump`)
 md_qtrace() { qtrace_dump ".lake/build/lib/lean/T/$1.qtrace"; }
+# md_qtrace_has MOD REGEX: T.MOD's `.qtrace` holds a line matching REGEX. The dump is read whole first: a pipe into
+# `grep -q` closes at the first match, the dumper then fails on the broken pipe, and under `pipefail` the check failed
+# whatever matched
+md_qtrace_has() { local q; q=$(md_qtrace "$1") || return 1; grep -qE "$2" <<< "$q"; }
+# md_compiled_flag MOD FLAG: state 1 compiled T.MOD for a trace flag, rule `uncacheable` with `flag` FLAG (DECISION.json
+# keeps the flag in its own field, C5)
+md_compiled_flag() {
+  usage_compiled "$(md_dec 1)" "T.$1" uncacheable && [ "$(usage_decision "$(md_dec 1)" "T.$1" flag)" = "$2" ]
+}
+# md_snap MOD REGEX TAG: the lines of T.MOD's `.qcontrib` (`lake usage dump`) that match REGEX, saved as
+# `../CASE.MOD.TAG`; nothing when it has none (a fresh tree before its build). Read whole first, as `md_qtrace_has`
+md_snap() {
+  local f=.lake/build/lib/lean/T/$1.qcontrib d
+  [ -f "$f" ] || return 0
+  d=$("$LAKE" usage dump "$f") || return 1
+  grep -E "$2" <<< "$d" > "../${PWD##*/}.$1.$3" || true
+}
+# md_changed MOD TAG0 TAG1: the lines `md_snap` saved under TAG0 exist and differ from those under TAG1
+md_changed() { [ -s "../${PWD##*/}.$1.$2" ] && ! cmp -s "../${PWD##*/}.$1.$2" "../${PWD##*/}.$1.$3"; }
 # md_decision MOD: the decision on T.MOD in state 1, printed whether or not the case passes
 md_decision() { usage_decision_show "$(md_dec 1)" "T.$1"; }
 
@@ -184,10 +203,14 @@ md_t8_s0() {
 md_t8_used_s0() { md_t8_s0; }
 md_t8_used_s1() { md_t8_m 2 7 '1 = 1'; }
 md_t8_used_c_check() { md_built N; }
-# (ii) an unused meta helper, which changes `.ir`: N2 compiles too, under the pin of the IR it loads
+# (ii) an unused meta helper, which changes `.ir`: N compiles (it runs M's code), and N2, which meta-imports M and runs
+# none of its code, asks no question whose answer changes, so it is kept; a premise checks that M's `.ir` changed
 md_t8_unused_ir_s0() { md_t8_s0; }
-md_t8_unused_ir_s1() { md_t8_m 1 8 '1 = 1'; }
-md_t8_unused_ir_c_check() { md_built N && md_built N2; }
+md_t8_unused_ir_s1() { md_snap M '^output ir ' ir0; md_t8_m 1 8 '1 = 1'; }
+md_t8_unused_ir_c_check() {
+  md_snap M '^output ir ' ir1 || return 1
+  md_built N && md_kept N2 && md_changed M ir0 ir1
+}
 # (iii) an unused theorem's statement (`.olean` changes, `.ir.sig` and `.ir` do not): N compiles under its machinery
 # module's `.olean` pin; (iv) N2, which runs no code from M, is kept
 md_t8_stmt_s0() { md_t8_s0; }
@@ -258,6 +281,9 @@ md_t13_reexport_lost_c_check() { md_failed N; }
 
 ## T14: an exported compiler helper whose name is private and whose kernel declaration is absent from E
 
+# M's macro calls `h`, a meta definition, through compiled helpers whose names are private (`_aux_T_M___macroRules_…`)
+# and which have no kernel declaration. N asks a `const` question of such a helper, answered from M's rows, so an
+# edit of `h` compiles N on that question (its decision record names it).
 md_t14_m() {
   printf 'module\nmeta def h (n : UInt8) : UInt8 := n + %s\n' "$1" > T/M.lean
   printf 'macro "mk" : term => `($(Lean.quote (h 1).toNat))\n' >> T/M.lean
@@ -265,61 +291,38 @@ md_t14_m() {
 md_t14_private_meta_s0() {
   md_package T.N; md_t14_m 1
   printf 'module\npublic import T.M\npublic def v : Nat := mk\n' > T/N.lean
-  cat > ProbeE.lean <<'EOF'
-import T.M
-import Lean
-open Lean
-#eval show CoreM Unit from do
-  let some t := Lean.ModuleUsage.importedExported? (← getEnv) `T.M | throwError "no exported table"
-  let ns := t.map (·.1.toString)
-  logInfo m!"h: {ns.any (·.endsWith ".h")}, boxed: {ns.any (·.endsWith ".h._boxed")}"
-EOF
 }
 md_t14_private_meta_s1() { md_t14_m 2; }
 md_t14_private_meta_c_check() {
-  md_built N && "$LAKE" env lean ProbeE.lean 2>&1 | grep -qF 'h: true, boxed: true'
+  md_decision N
+  md_built N && usage_compiled "$(md_dec 1)" T.N question "const _aux_T_M___macroRules_termMk_1"
 }
 
 ## T15: exposure changes E and not P
 
-# The probe prints `d`'s digests in M's exported and private tables.
-md_t15_probe() {
-  cat > ProbeE.lean <<'EOF'
-import T.M
-import Lean
-open Lean
-#eval show CoreM Unit from do
-  let env ← getEnv
-  let some e := Lean.ModuleUsage.importedExported? env `T.M | throwError "no exported table"
-  let some p := Lean.ModuleUsage.importedPrivate? env `T.M | throwError "no private table"
-  let find (t : Array (Name × Lean.ModuleUsage.Digest)) := (t.find? (·.1 == `d)).map (·.2.hex)
-  logInfo m!"e: {find e}"
-  logInfo m!"p: {find p}"
-EOF
-}
+# M's rows of `d` in its contribution record (`lake usage dump`): `d`'s row in the exported view changes when `d` loses
+# `@[expose]`, its row in the private view does not.
 md_t15_m() { printf 'module\n%spublic def d : Nat := 1\n' "$1" > T/M.lean; }
 md_t15_expose_s0() {
-  md_package T.N T.N2; md_t15_m '@[expose] '; md_t15_probe
+  md_package T.N T.N2; md_t15_m '@[expose] '
   # (a) a plain public importer whose exposed body needs `d` unfolded in the public view
   printf 'module\npublic import T.M\n@[expose] public def w : (if d = 1 then Nat else Bool) := (0 : Nat)\n' > T/N.lean
   # (b) the same through `import all`: it loads M's private data, and the public view still decides
   printf 'module\npublic import T.M\nimport all T.M\n@[expose] public def w2 : (if d = 1 then Nat else Bool) := (0 : Nat)\n' \
     > T/N2.lean
 }
-md_t15_expose_s1() {
-  if [ -f .lake/build/lib/lean/T/M.olean ]; then "$LAKE" env lean ProbeE.lean > "../${PWD##*/}.probe0" 2>&1 || true; fi
-  md_t15_m ''
-}
+md_t15_expose_s1() { md_snap M '^const \[(exported|private)\] d ' d0; md_t15_m ''; }
 md_t15_expose_c_check() {
-  local now=../${PWD##*/}.probe1
+  local s=../${PWD##*/}.M
   # which check compiled N2 (the exported-view reads of an `import all` reader, or another)
   md_decision N2
-  "$LAKE" env lean ProbeE.lean > "$now" 2>&1 || return 1
+  md_snap M '^const \[(exported|private)\] d ' d1 || return 1
   md_failed N && md_failed N2 &&
-    # E changes, P does not
-    ! diff -q <(grep -F 'e: ' "../${PWD##*/}.probe0") <(grep -F 'e: ' "$now") > /dev/null &&
-    diff -q <(grep -F 'p: ' "../${PWD##*/}.probe0") <(grep -F 'p: ' "$now") > /dev/null &&
-    ! grep -qF 'none' "$now"
+    # E changes, P does not: both rows exist in each state, the exported one differs, the private one does not
+    [ "$(grep -c '^const \[exported\] d ' "$s.d0")" = 1 ] && [ "$(grep -c '^const \[private\] d ' "$s.d0")" = 1 ] &&
+    [ "$(grep -c '^const \[exported\] d ' "$s.d1")" = 1 ] && [ "$(grep -c '^const \[private\] d ' "$s.d1")" = 1 ] &&
+    ! cmp -s <(grep '^const \[exported\] d ' "$s.d0") <(grep '^const \[exported\] d ' "$s.d1") &&
+    cmp -s <(grep '^const \[private\] d ' "$s.d0") <(grep '^const \[private\] d ' "$s.d1")
 }
 
 ## T18: read-elision across views
@@ -336,7 +339,8 @@ md_t18_elision_s0() {
 md_t18_elision_s1() { md_t10_l 2; }
 md_t18_elision_c_check() {
   md_decision N
-  md_built N && md_qtrace N | grep -qE '^question [0-9]+: const x '
+  # N's trace asks the `const` question of `x`, and the edit compiles N on it (not for want of an entry)
+  md_built N && md_qtrace_has N '^question [0-9]+: const x ' && usage_compiled "$(md_dec 1)" T.N question 'const x '
 }
 
 ## T19: server mode records are refused
@@ -351,8 +355,7 @@ md_t19_server_s0() {
 md_t19_server_s1() { printf 'module\npublic def m : Nat := 0\npublic theorem z : 1 = 1 := rfl\n' > T/M.lean; }
 md_t19_server_c_check() {
   md_decision N
-  md_built N && md_qtrace N | grep -qE '^flag serverImports(:|$)' &&
-    usage_compiled "$(md_dec 1)" T.N uncacheable:serverImports
+  md_built N && md_qtrace_has N '^flag serverImports(:|$)' && md_compiled_flag N serverImports
 }
 
 ## T20: `leanir` keeps its complete trace: a kept elaboration does not keep IR and C
@@ -507,10 +510,10 @@ md_t30_iteration_c_check() { md_decision N; md_built N; }
 ## T31: a `module` file compiled again from unchanged source
 
 # M is a `module` file with compiled code (`f`) and a macro; N, a non-`module` file, loads every part of M, its IR
-# included, so N's key pins M's `.ir.sig` and `.ir` (`UsageSidecar.pins`). State 1 removes M's outputs and its trace, so
-# Lake compiles M again from the same text, and adds an unused definition to O, which N also imports, so N is stale.
-# Every output of M must have the bytes it had (the `.olean` parts and the IR are deterministic), and N must then be kept:
-# its pins see the same bytes.
+# included. State 1 removes M's outputs, its trace and its store entry (else the decision keeps M from the store: its
+# source and every answer it depends on are the same), so Lake compiles M again from the same text, and adds an
+# unused definition to O, which N also imports, so N is stale. Every output of M must have the bytes it had (the
+# `.olean` parts and the IR are deterministic), and N must then be kept: no answer it depends on changed.
 md_t31_m_outputs() { ls .lake/build/lib/lean/T/M.{olean,olean.server,olean.private,ir,ir.sig} 2>/dev/null; }
 md_t31_rebuild_s0() {
   md_package T.N
@@ -524,6 +527,11 @@ md_t31_rebuild_s1() {
   mkdir -p "../${PWD##*/}.m0"
   for f in $(md_t31_m_outputs); do cp "$f" "../${PWD##*/}.m0/"; done
   rm -f .lake/build/lib/lean/T/M.* .lake/build/ir/T/M.* 2>/dev/null || true
+  # M's store entry: the index of the identity state 0 compiled M under (a fresh tree, not built yet, has none)
+  local id
+  if id=$(usage_decision "$(md_dec 0)" T.M identity 2>/dev/null) && [ -n "$id" ] && [ "$id" != null ]; then
+    rm -f "$(usage_store)/idx/$id"
+  fi
   printf 'def o : Nat := 0\ndef o2 : Nat := 0\n' > T/O.lean
 }
 md_t31_rebuild_c_check() {
@@ -625,10 +633,13 @@ md_t34_exported_contains_c_check() { md_decision N; md_built N; }
 
 ## T36-T39: P loads M for its IR only, through a `meta` import of K and K's private import of M
 
-# P imports K and `meta import`s it too, K privately imports M, so P's compile loads M's IR but none of its data (`importModulesCore`:
-# the `meta` import makes the walk need IR, and K's private import of M gives no data), as Batteries.Tactic.Basic loads
-# Batteries.Tactic.Lint.Misc through Batteries.Util.ProofWanted. M carries no digests in P's compile: P's key must not
-# need them, and M is pinned whole instead (design R5). Each state-1 edit is a theorem, which changes no IR.
+# P imports K and `meta import`s it too, K privately imports M, so P's compile loads M's IR but none of its data
+# (`importModulesCore`: the `meta` import makes the walk need IR, and K's private import of M gives no data), as
+# Batteries.Tactic.Basic loads Batteries.Tactic.Lint.Misc through Batteries.Util.ProofWanted. P reads only `k`. Each
+# state-1 edit is a theorem or an import, which changes no IR. The decision checks only the answers P's compile asked
+# for (the approved spec's R1 drops the closure check): an edit that changes which modules P's compile loads, or how,
+# but no answer P asked for keeps P, and the harness compares its outputs with a clean build's. Each such case checks a
+# premise, that the edited module's imports did change (its contribution record's `import` lines, `md_snap`).
 md_t36_m() { printf 'module\npublic def m : Nat := 1\n' > T/M.lean; }
 md_t36_k() { printf 'module\n%s T.M\npublic def k : Nat := 1\n%s' "$1" "${2:-}" > T/K.lean; }
 md_t36_l() { printf 'module\n%spublic def l : Nat := 0\n' "${1:-}" > T/L.lean; }
@@ -641,18 +652,19 @@ md_t36_k2() { printf 'public theorem k2 : True := trivial\n'; }
 md_t36_private_unread_s0() { md_t36_files; }
 md_t36_private_unread_s1() { md_t36_k import "$(md_t36_k2)"$'\n'; }
 md_t36_private_unread_c_check() { md_decision P; md_kept P; }
-# T37: K's import of M becomes public, so P's compile now loads M's data: P compiles (K's row: its header imports).
+# T37: K's import of M becomes public, so P's compile now loads M's data; no answer P asked for changes: P is kept.
 md_t37_turns_public_s0() { md_t36_files; }
-md_t37_turns_public_s1() { md_t36_k 'public import'; }
-md_t37_turns_public_c_check() { md_decision P; md_built P; }
-# T38: K's import of M becomes `import all`: K's header changes, and P compiles (K's row: its header imports).
+md_t37_turns_public_s1() { md_snap K '^import ' i0; md_t36_k 'public import'; }
+md_t37_turns_public_c_check() { md_decision P; md_snap K '^import ' i1 || return 1; md_kept P && md_changed K i0 i1; }
+# T38: K's import of M becomes `import all`: K's header changes, no answer P asked for does: P is kept.
 md_t38_import_all_s0() { md_t36_files; }
-md_t38_import_all_s1() { md_t36_k 'import all'; }
-md_t38_import_all_c_check() { md_decision P; md_built P; }
-# T39: L, which P loads with data, gains a public import of M: a new path to M's data, and P compiles (L's row).
+md_t38_import_all_s1() { md_snap K '^import ' i0; md_t36_k 'import all'; }
+md_t38_import_all_c_check() { md_decision P; md_snap K '^import ' i1 || return 1; md_kept P && md_changed K i0 i1; }
+# T39: L, which P loads with data, gains a public import of M: a new path to M's data, and no answer P asked for
+# changes: P is kept.
 md_t39_new_path_s0() { md_t36_files; }
-md_t39_new_path_s1() { md_t36_l $'public import T.M\n'; }
-md_t39_new_path_c_check() { md_decision P; md_built P; }
+md_t39_new_path_s1() { md_snap L '^import ' i0; md_t36_l $'public import T.M\n'; }
+md_t39_new_path_c_check() { md_decision P; md_snap L '^import ' i1 || return 1; md_kept P && md_changed L i0 i1; }
 # Control: P a non-`module` file, which loads every part of its closure, M included, with data; the edit of T36 keeps
 # it before and after the change.
 md_t36_plain_ctl_s0() {
@@ -675,11 +687,13 @@ md_t40_ir_only_edit_s0() { md_t40_files 1; }
 md_t40_ir_only_edit_s1() { printf 'module\npublic def m : Nat := 2\n' > T/M.lean; }
 md_t40_ir_only_edit_c_check() { md_decision P; md_built P; }
 
-## T41-T44: a plain importer's closure is its load order, as in the base (design R5.7)
+## T41-T44: a change of K's imports that P's answers do not see
 
 # P, K, A, B, M and N are plain files; Z is a `module` file deep in the closure (M imports it), so the closure holds a
-# `module` file while every direct import of P is plain. P imports K and reads `k`; K's own load order is what P's key
-# composes. A plain file loads every module it reaches at the private level, with data, so only that order matters.
+# `module` file while every direct import of P is plain. P imports K and reads `k`. The decision checks only the answers
+# P's compile asked for (R1 drops the closure check, which once composed K's load order into P's key): a change of K's
+# imports that changes no such answer keeps P, and the harness compares P's outputs with a clean build's. T42-T44 check
+# a premise, that K's imports did change (its contribution record's `import` lines, `md_snap`).
 md_t41_files() {
   md_package T.P
   printf 'module\npublic def z : Nat := 0\n' > T/Z.lean
@@ -699,15 +713,16 @@ md_t41_ineffective_add_c_check() { md_decision P; md_kept P; }
 md_t41b_ineffective_remove_s0() { md_t41_files $'import T.A\nimport T.M\n'; }
 md_t41b_ineffective_remove_s1() { md_t41_files $'import T.A\n'; }
 md_t41b_ineffective_remove_c_check() { md_decision P; md_kept P; }
-# T42: K's two imports swap, and each reaches modules the other does not, so the load order changes: P compiles.
+# T42: K's two imports swap, and each reaches modules the other does not, so the load order changes; no answer P asked
+# for does: P is kept.
 md_t42_reorder_s0() { md_t41_files $'import T.A\nimport T.B\n'; }
-md_t42_reorder_s1() { md_t41_files $'import T.B\nimport T.A\n'; }
-md_t42_reorder_c_check() { md_decision P; md_built P; }
-# T43: K gains an import of N, which nothing loaded before: P compiles.
+md_t42_reorder_s1() { md_snap K '^import ' i0; md_t41_files $'import T.B\nimport T.A\n'; }
+md_t42_reorder_c_check() { md_decision P; md_snap K '^import ' i1 || return 1; md_kept P && md_changed K i0 i1; }
+# T43: K gains an import of N, which nothing loaded before; no answer P asked for changes: P is kept.
 md_t43_new_load_s0() { md_t41_files $'import T.A\n'; }
-md_t43_new_load_s1() { md_t41_files $'import T.A\nimport T.N\n'; }
-md_t43_new_load_c_check() { md_decision P; md_built P; }
-# T44: the change of T41 with every file a `module` file: a `module` importer keeps the per-header check, so P compiles.
+md_t43_new_load_s1() { md_snap K '^import ' i0; md_t41_files $'import T.A\nimport T.N\n'; }
+md_t43_new_load_c_check() { md_decision P; md_snap K '^import ' i1 || return 1; md_kept P && md_changed K i0 i1; }
+# T44: the change of T41 with every file a `module` file, K gaining a public import of M: P is kept.
 md_t44_files() {
   md_package T.P
   printf 'module\npublic def z : Nat := 0\n' > T/Z.lean
@@ -717,8 +732,8 @@ md_t44_files() {
   printf 'module\npublic import T.K\npublic def p : Nat := k\n' > T/P.lean
 }
 md_t44_module_importer_s0() { md_t44_files $'public import T.A\n'; }
-md_t44_module_importer_s1() { md_t44_files $'public import T.A\npublic import T.M\n'; }
-md_t44_module_importer_c_check() { md_decision P; md_built P; }
+md_t44_module_importer_s1() { md_snap K '^import ' i0; md_t44_files $'public import T.A\npublic import T.M\n'; }
+md_t44_module_importer_c_check() { md_decision P; md_snap K '^import ' i1 || return 1; md_kept P && md_changed K i0 i1; }
 
 ## T45, T45b: a direct import that N does not use changes between a `module` file and a plain one
 
@@ -797,9 +812,9 @@ md_t48b_present_c_check() { md_decision N; md_failed N; }
 # so no closure module is a seal breach, and only R's own records name the reader: R's trace has the flag `sealed`,
 # naming `lean_imported_consts_find_entry_cached_raw`. M's names are at the root, so that the edit, which adds `m2`,
 # changes no namespace R or N reads. T49: N imports R publicly and T.M, whose edit N does not read: R compiles for its
-# own flag (`uncacheable:sealed`), and N for R's (`sealed-closure`, a module of its closure whose contribution record
-# says `sealedRead`). T49's control: R instead prints whether M declares `m2` through the recording readers, in an
-# `#eval`: R compiles (its recorded read changed), and N is kept.
+# own flag (rule `uncacheable`, flag `sealed`), and N for R's (`sealed-closure`, a module of its closure whose
+# contribution record says `sealedRead`). T49's control: R instead prints whether M declares `m2` through the recording
+# readers, in an `#eval`: R compiles (its recorded read changed), and N is kept.
 md_t49_m() { printf 'module\npublic theorem m1 : True := trivial\n%b' "$1" > T/M.lean; }
 # md_t49_r IMPORT FACT: R, which imports IMPORT for its `#eval` and prints FACT, whether M declares `m2`
 md_t49_r() {
@@ -821,9 +836,9 @@ md_t49_sealed_s0() {
 md_t49_sealed_s1() { md_t49_m 'public theorem m2 : True := trivial\n'; }
 md_t49_sealed_c_check() {
   md_decision R; md_decision N
-  md_qtrace R | grep -qE '^flag sealed(:|$)' && md_qtrace R | grep -q '^sealed reader .*lean_imported_consts_find_entry_cached_raw' &&
+  md_qtrace_has R '^flag sealed(:|$)' && md_qtrace_has R '^sealed reader .*lean_imported_consts_find_entry_cached_raw' &&
     md_built R && md_built N &&
-    usage_compiled "$(md_dec 1)" T.R uncacheable:sealed &&
+    md_compiled_flag R sealed &&
     usage_compiled "$(md_dec 1)" T.N sealed-closure &&
     [ "$(usage_decision "$(md_dec 1)" T.N provider)" = T.R ]
 }
