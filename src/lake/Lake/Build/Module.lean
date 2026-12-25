@@ -3051,6 +3051,11 @@ def Module.compileFlags (mod : Module) (presetup : ModulePreSetup) (srcArg : Str
   let args := if Lean.Internal.hasLLVMBackend () then args ++ #["-b", "bc"] else args
   args ++ #["--setup", "setup.json", "--json"]
 
+/-- SPIKE (never shipped): whether `mod`'s compile writes its question trace: only a module of the workspace's root
+package does. Every other module writes its contribution record (`--qcontrib`) and command times only. -/
+def Module.writesQTrace (mod : Module) : JobM Bool := do
+  return mod.pkg.keyName == (← getRootPackage).keyName
+
 /--
 The COMPILE.json of the compile of `mod` that `lake build` runs (`Module.buildLean`) with the setup `setup`: its source
 as `lean` is handed it and the source's bytes, its header's imports verbatim, its flags and environment, the plugins
@@ -3277,6 +3282,9 @@ def Module.usageDecision (mod : Module) (presetup : ModulePreSetup) :
   let spec ← match ← mod.usageSpec presetup setup with
     | .ok spec => pure spec
     | .error e => return refuse none {rule := .binding, detail := s!"no compile identity: {e}"}
+  -- SPIKE: a module of another package writes no question trace, so no entry: no store lookup
+  unless ← mod.writesQTrace do
+    return refuse (some spec) {rule := .noEntry, detail := "contribution only: not the root package"}
   let (verdict, record) ← Lake.Usage.decide (← usageAdmitted) spec (← getBuildContext).usage.store
   return (some spec, verdict, record)
 
@@ -3331,9 +3339,13 @@ public def Module.recompileInto (mod : Module) (dir : FilePath) :
       bc? := finals.bc?.map place}
     IO.FS.createDirAll dir
     let srcName := mod.sourceName presetup.srcFile
+    let traced ← mod.writesQTrace
     let usageArgs := match (← mod.usageSpec presetup setup).toOption with
-      | some spec => #[s!"--qtrace={place mod.qtraceFile}", s!"--qcontrib={place mod.qcontribFile}",
-          s!"--qtimes={place mod.qtimesFile}", s!"--qtrace-identity={(Lake.Usage.compileIdentity spec).hex}"]
+      | some spec =>
+        if traced then
+          #[s!"--qtrace={place mod.qtraceFile}", s!"--qcontrib={place mod.qcontribFile}",
+            s!"--qtimes={place mod.qtimesFile}", s!"--qtrace-identity={(Lake.Usage.compileIdentity spec).hex}"]
+        else #[s!"--qcontrib={place mod.qcontribFile}", s!"--qtimes={place mod.qtimesFile}"]
       | none => #[]
     withJobBuildSlot do
       compileLeanModule srcName srcName setup (dir / "setup.json") outputs
@@ -3471,9 +3483,13 @@ def Module.buildLean
       let spec? ← match spec? with
         | some spec => pure (some spec)
         | none => pure (← mod.usageSpec presetup setup).toOption
+      let traced ← mod.writesQTrace
       let args := match spec? with
-        | some spec => args ++ #[s!"--qtrace={staged mod.qtraceFile}", s!"--qcontrib={staged mod.qcontribFile}",
-            s!"--qtimes={staged mod.qtimesFile}", s!"--qtrace-identity={(Lake.Usage.compileIdentity spec).hex}"]
+        | some spec =>
+          if traced then
+            args ++ #[s!"--qtrace={staged mod.qtraceFile}", s!"--qcontrib={staged mod.qcontribFile}",
+              s!"--qtimes={staged mod.qtimesFile}", s!"--qtrace-identity={(Lake.Usage.compileIdentity spec).hex}"]
+          else args ++ #[s!"--qcontrib={staged mod.qcontribFile}", s!"--qtimes={staged mod.qtimesFile}"]
         | none => args
       let finals := mod.mkArtifacts presetup.srcFile presetup.isModule
       let outputPaths : ModuleArtifacts := {finals with
@@ -3624,9 +3640,10 @@ def Module.buildLean
       -- recorded here (`ModuleOutputDescrs.contribSha256?`), and a compile whose key covers its reads gets a store entry
       -- (`Module.recordEntry`) with the checks of the files it read that its identity does not hold
       -- (`ReadVerdict.checks`), which the decision makes again before it keeps the entry.
-      let records ← if spec?.isSome then
-          pure ((← (staged mod.qtraceFile).pathExists) && (← (staged mod.qcontribFile).pathExists))
-        else pure false
+      -- SPIKE: the contribution record is published whenever the compile wrote it, with or without a question trace (a
+      -- module of a package other than the root package writes none); the trace and the store entry need both
+      let records ← if spec?.isSome then (staged mod.qcontribFile).pathExists else pure false
+      let traceWritten ← if records then (staged mod.qtraceFile).pathExists else pure false
       -- The contribution record is an output too, cached, restored and archived with the others, so that a machine
       -- whose store never held it gets it with them (`Module.restoreContrib`)
       let mut contribSha? : Option Sha256 := none
@@ -3639,13 +3656,13 @@ def Module.buildLean
       -- store that never held it gets it with them (`ModuleOutputDescrs.qtrace?`); an unmeasured runtime publishes
       -- neither (plan task 4.21), and then a restore finds no trace and reuses nothing
       let mut qtraceSha? : Option Sha256 := none
-      if records && (← localRuntimeDigest).isSome then
+      if traceWritten && (← localRuntimeDigest).isSome then
         discard <| ((← getBuildContext).usage.store.putFile (staged mod.qtraceFile)).toBaseIO
         let (bytes, obj?) ← withFileObj (staged mod.qtraceFile) (IO.FS.readBinFile (staged mod.qtraceFile))
         outputs := outputs.push (mod.qtraceFile, "qtrace", Hash.ofByteArray bytes, obj?)
         qtraceSha? := some (sha256Bytes bytes)
       if let some spec := spec? then
-        if records && keyed then
+        if traceWritten && keyed then
           let files := (outputs.filter (Lake.Usage.outputParts.contains ·.2.1)).map fun (file, ext, _) =>
             (ext, staged file)
           let qtimes? := if ← (staged mod.qtimesFile).pathExists then some (staged mod.qtimesFile) else none
@@ -3998,10 +4015,13 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   -- machine would run (`Module.usageSpec`): the service's setup differs from it in paths only, which the identity leaves
   -- out; a compile whose COMPILE.json the build cannot make writes none
   let spec? := (← mod.usageSpec presetup setup).toOption
-  let qRels := #["qtrace", "qcontrib", "qtimes"].map (remoteLibPath mod)
+  -- SPIKE: a module of a package other than the root package asks for its contribution record and times only
+  let traced ← mod.writesQTrace
+  let qRels := (if traced then #["qtrace", "qcontrib", "qtimes"] else #["qcontrib", "qtimes"]).map (remoteLibPath mod)
   if let some spec := spec? then
-    argv := argv ++ #[s!"--qtrace={qRels[0]!}", s!"--qcontrib={qRels[1]!}", s!"--qtimes={qRels[2]!}",
+    argv := argv ++ (if traced then #[s!"--qtrace={qRels[0]!}", s!"--qcontrib={qRels[1]!}", s!"--qtimes={qRels[2]!}",
       s!"--qtrace-identity={(Lake.Usage.compileIdentity spec).hex}"]
+      else #[s!"--qcontrib={qRels[0]!}", s!"--qtimes={qRels[1]!}"])
   let mut outs := #[oleanRel, ileanRel]
   if presetup.isModule then
     outs := outs ++ #[remoteLibPath mod "olean.server", remoteLibPath mod "olean.private"]
