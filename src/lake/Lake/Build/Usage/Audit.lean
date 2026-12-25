@@ -11,6 +11,7 @@ import Lake.Build.Common
 import Lake.Util.Sha256
 import Init.Data.Random
 import Lake.Util.IO
+import Init.Data.String.Legacy
 
 /-!
 # The audits and the control's writes
@@ -91,7 +92,7 @@ creates nothing (`updateControl` does).
 -/
 public def readControlAt (s : Store) : IO (Except String (Control × String)) := do
   if let some sh := s.shared? then
-    return (← sh.readControl).mapError (s!"{sh.root}/ctl/cutoff: {·}")
+    return ← sh.readControl
   match ← (IO.FS.readBinFile s.ctlPath).toBaseIO with
   | .error (.noFileOrDirectory ..) => return .ok ({}, "0")
   | .error e => return .error s!"{s.ctlPath}: {e}"
@@ -108,7 +109,7 @@ exclusive lock of `ctl/cutoff.lock`, which every write here holds.
 -/
 public def writeControlIf (s : Store) (c : Control) (token : String) : IO (Except String Bool) := do
   if let some sh := s.shared? then
-    return (← sh.setControl c token).mapError (s!"{sh.root}/ctl/cutoff: {·}")
+    return ← sh.setControl c token
   let write : IO Bool := do
     createParentDirs s.ctlPath
     let h ← IO.FS.Handle.mk (s.ctlPath.addExtension "lock") .append
@@ -132,7 +133,7 @@ public def writeControlIf (s : Store) (c : Control) (token : String) : IO (Excep
 `Store.createLocalControl`): `false`, writing nothing, when one is there. -/
 def createControl (s : Store) (c : Control) : IO (Except String Bool) := do
   if let some sh := s.shared? then
-    return (← sh.setControl c "0").mapError (s!"{sh.root}/ctl/cutoff: {·}")
+    return ← sh.setControl c "0"
   match ← (s.createLocalControl c).toBaseIO with
   | .ok created =>
     s.memo.control.atomically (set (none : Option (Except String Control)))
@@ -346,17 +347,26 @@ public def compareClean (kept : CompileParts) (clean? : Option CompileParts) (am
       if ci != ki then .error s!"identity {ci} here, {ki} in {source}" else .ok (partsDiffering among kept.parts c.parts)
     | _, _ => .error "its compile identity is not known"
 
-/-- The outcome of a kept module whose clean compile differs on `differs`, given two more fresh compiles of it. -/
+/--
+The outcome of a kept module whose clean compile differs on `differs`, given two more fresh compiles of it. Only the
+parts of `among` that a fresh compile lists are compared: a part that the fresh path does not make (in Lake mode, the IR
+record `ir.qcontrib` of a module that postpones code generation, which its code-generation job writes, not its compile)
+can be neither confirmed nor cleared, so a mismatch on such parts alone is not comparable, never a disable.
+-/
 public def confirmMismatch (kept : CompileParts) (differs : Array String) (f1 f2 : CompileParts) (among : Array String) :
     CleanOutcome :=
   if f1.identity != kept.identity || f2.identity != kept.identity then
     .notComparable "a fresh compile is of another identity"
   else
-    let d12 := partsDiffering among f1.parts f2.parts
-    if !d12.isEmpty then .nondeterministic d12
+    let made := among.filter fun p => f1.parts.any (·.1 == p) || f2.parts.any (·.1 == p)
+    if !differs.any made.contains then
+      .notComparable s!"its fresh compiles do not make {", ".intercalate differs.toList}"
     else
-      let dk := partsDiffering among kept.parts f1.parts
-      if dk.isEmpty then .nondeterministic differs else .confirmed dk
+      let d12 := partsDiffering made f1.parts f2.parts
+      if !d12.isEmpty then .nondeterministic d12
+      else
+        let dk := partsDiffering made kept.parts f1.parts
+        if dk.isEmpty then .nondeterministic differs else .confirmed dk
 
 /--
 The clean audit's comparison (task 4.6): each kept module (`kept`, with the name of the manifest that says so) against
@@ -390,8 +400,9 @@ public structure CleanCounts where
   confirm : Array Name
 
 public def CleanCounts.of (ms : Array CleanModule) : CleanCounts :=
-  ms.foldl (init := {kept := ms.size, compared := 0, notComparable := 0, differ := 0, nondeterministic := 0,
-    confirm := #[]}) fun c m =>
+  let init : CleanCounts :=
+    {kept := ms.size, compared := 0, notComparable := 0, differ := 0, nondeterministic := 0, confirm := #[]}
+  ms.foldl (init := init) fun c m =>
     match m.outcome with
     | .same => {c with compared := c.compared + 1}
     | .notComparable _ => {c with notComparable := c.notComparable + 1}

@@ -213,15 +213,17 @@ run r4 "$work" usage audit clean --commit "$commit" --manifest buck --audit-run 
   ok "r4: the same run, confirmed: one record, verdict fail" ||
   fail "r4: exit $rc: $(cat "$work/r4.out"); $(cat "$T/ctl/audits/r4" 2> /dev/null)"
 # An audited manifest whose kept rows do not bind their entries gets no record: one whose row parts are not its entry's
-# (cut-b), and one whose entries are version 1, as a Lake before entry version 2 wrote them (plan v33: a version-1
-# entry is refused). The control is r1: the same manifest at the current version records.
+# (cut-b, audited against a clean build that made those parts, so that nothing waits for confirmation), and one whose
+# entries are version 1, as a Lake before entry version 2 wrote them (plan v33: a version-1 entry is refused). The
+# control is r1: the same manifest at the current version records.
 cp "$work/cut-b.json" "$S/manifests/$commit/unbound.json"
 act v1manifest "$work/cut.json" "$S/manifests/$commit/v1.json"
-for b in unbound v1; do
-  run "r7-$b" "$work" usage audit clean --commit "$commit" --manifest $b --audit-run "r7-$b" --target "$T" --staging "$S" \
-    --clean-manifest "$work/clean.json"
-  has "r7-$b" "no record: the audited manifest does not bind its entries" && [ ! -e "$T/ctl/audits/r7-$b" ] &&
-    ok "r7-$b: no record for a manifest that does not bind its entries" || fail "r7-$b: $(cat "$work/r7-$b.out")"
+for b in unbound:cut-b v1:clean; do
+  run "r7-${b%%:*}" "$work" usage audit clean --commit "$commit" --manifest "${b%%:*}" --audit-run "r7-${b%%:*}" \
+    --target "$T" --staging "$S" --clean-manifest "$work/${b#*:}.json"
+  has "r7-${b%%:*}" "no record: the audited manifest does not bind its entries" && [ ! -e "$T/ctl/audits/r7-${b%%:*}" ] &&
+    ok "r7-${b%%:*}: no record for a manifest that does not bind its entries" ||
+    fail "r7-${b%%:*}: $(cat "$work/r7-${b%%:*}.out")"
 done
 # No record when the target's cutoff is on, or the staging store has no ctl/staging.
 T2=$work/target2/usage/v1

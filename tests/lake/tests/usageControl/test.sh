@@ -334,12 +334,13 @@ as auditor usage control disable --reason replayed --generation 0 --store "$url"
 [ $rc = 3 ] && [ "$(field "$(cat "$shared/ctl/cutoff")" reason)" = planted ] &&
   ok "shared: a disable that names generation 0 after the disable: exit 3, nothing written" ||
   fail "shared: stale disable: exit $rc: $(cat "$work/last.out")"
-# Another writer changes ctl/cutoff between this read and this write: the conditional write gets 412, exit 3.
+# Another writer creates ctl/cutoff between this read and this write: the create (generation match 0) gets 412, and the
+# disable reads the other writer's object again, which here is no control: UNKNOWN (2), and nothing of ours is written.
 rm "$shared/ctl/cutoff"
 printf '{"race": {"lake-usage/usage/v1/ctl/cutoff": ["other", 1]}}' > "$work/faults.json"
 as auditor usage control disable --reason lost --store "$url" && rc=0 || rc=$?
-[ $rc = 3 ] && grep -q 'another writer changed ctl/cutoff' "$work/last.out" && [ "$(cat "$shared/ctl/cutoff")" = '["other"]' ] &&
-  ok "shared: a disable that loses the race writes nothing: exit 3" ||
+[ $rc = 2 ] && grep -q '^usage control: UNKNOWN: ' "$work/last.out" && [ "$(cat "$shared/ctl/cutoff")" = '["other"]' ] &&
+  ok "shared: a disable that loses the create race writes nothing: exit 2" ||
   fail "shared: race: exit $rc: $(cat "$work/last.out"); bucket: $(cat "$shared/ctl/cutoff" 2> /dev/null)"
 echo '{}' > "$work/faults.json"
 

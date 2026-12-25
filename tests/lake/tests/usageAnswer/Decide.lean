@@ -47,8 +47,8 @@ def mkWorld (dir : FilePath) (edit : Contrib → Contrib := id) (imports : Array
   let c := edit {module := `A, isModule := false, isPrelude := true, imports := #[], outputs := #[("olean", sha256 olean)]}
   let bytes := (c.withViews #[.plain]).encode
   IO.FS.writeBinFile (dir / "A.qcontrib") bytes
-  return {dir, spec := specOf dir (sha256Bytes bytes) imports,
-    store := ← Store.ofDir (dir / "store") dir (createsControl := true)}
+  let store ← Store.ofDir (dir / "store") dir (createsControl := true)
+  return {dir, spec := specOf dir (sha256Bytes bytes) imports, store}
 
 /-- The trace of `w`'s compile, with no question. -/
 def World.trace (w : World) : Trace := {
@@ -159,8 +159,9 @@ def main : IO UInt32 := do
     let w ← mkWorld dir
     discard <| w.addEntry w.trace
     IO.FS.createDirAll (w.store.ctlPath.parent.get!)
-    IO.FS.writeFile w.store.ctlPath (canonicalJson ({enabled := false, generation := 1, reason := some "audit",
-      store := some "0123456789abcdef0123456789abcdef"} : Control).toJson)
+    let off : Control :=
+      {enabled := false, generation := 1, reason := some "audit", store := some "0123456789abcdef0123456789abcdef"}
+    IO.FS.writeFile w.store.ctlPath (canonicalJson off.toJson)
     return w
   expectRule failures "an unreadable control" "store-unreadable" fun dir => do
     let w ← mkWorld dir

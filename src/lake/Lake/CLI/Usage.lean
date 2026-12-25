@@ -14,6 +14,7 @@ import Lean.Util.ModuleUsage.Trace
 import Lean.Util.ModuleUsage.Contrib
 import Lake.Util.IO
 import Std.Data.HashMap
+import Init.Data.String.Legacy
 
 /-!
 # The decision's commands
@@ -142,9 +143,11 @@ def readPartDigests (file : String) : IO DecideFiles := do
     let some h := (s.splitOn ":").head?.bind Sha256.ofHex?
       | throw <| IO.userError s!"{file}: {k}: {s.quote} is not <sha256 hex>[:<size>]"
     return m.insert k h
-  return {DecideFiles.disk with partSha256 := fun memo path => match digests.get? path.toString with
+  let partSha256 (memo : Memo) (path : FilePath) : IO Sha256 :=
+    match digests.get? path.toString with
     | some h => pure h
-    | none => memo.sha256File path}
+    | none => memo.sha256File path
+  return {DecideFiles.disk with partSha256}
 
 /--
 `lake decide --compile COMPILE.json [--entry ENTRY.json]… [--graph-record RECORD] [--part-digests FILE] [--store URL|DIR]
@@ -352,12 +355,14 @@ def cleanBuild (lake root buildDir dir : FilePath) : IO (NameMap Sha256) := do
     throw <| IO.userError s!"a clean build needs a tree without a build directory, and {buildDir} exists"
   let cache := dir / "cache"
   let store ← Store.ofDir (cache / "usage" / "v1") root
-  discard <| store.createLocalControl {enabled := false, generation := 1, store := some (← freshStoreId),
-    reason := some "the clean audit's build"}
+  let off : Control :=
+    {enabled := false, generation := 1, store := some (← freshStoreId), reason := some "the clean audit's build"}
+  discard <| store.createLocalControl off
   let decisions := dir / "decisions.jsonl"
-  let out ← IO.Process.output {cmd := lake.toString, args := #["build"], cwd := some root, env := #[
-    ("LAKE_CACHE_DIR", some cache.toString), ("LAKE_ARTIFACT_CACHE", some "false"), ("LAKE_REMOTE_CACHE", none),
-    ("LAKE_CACHE_TOKEN_CMD", none), ("LAKE_USAGE_DECISIONS", some decisions.toString)]}
+  let env : Array (String × Option String) := #[("LAKE_CACHE_DIR", some cache.toString),
+    ("LAKE_ARTIFACT_CACHE", some "false"), ("LAKE_REMOTE_CACHE", none), ("LAKE_CACHE_TOKEN_CMD", none),
+    ("LAKE_USAGE_DECISIONS", some decisions.toString)]
+  let out ← IO.Process.output {cmd := lake.toString, args := #["build"], cwd := some root, env}
   unless out.exitCode == 0 do
     throw <| IO.userError s!"the clean build failed (exit code {out.exitCode}):\n{out.stdout}{out.stderr}"
   let text ← match ← (IO.FS.readFile decisions).toBaseIO with
@@ -553,7 +558,7 @@ def Evidence.fromJson? (j : Json) : Except String Evidence := do
     let o ← j.getObj?
     o.foldlM (init := #[]) fun acc k v => do return acc.push (k, ← match v with
       | .null => pure none
-      | v => some <$> fromJson? v)
+      | v => some <$> Sha256.fromJson? v)
   let mods ← (← j.getObjVal? "modules").getObj?
   let modules ← mods.foldlM (init := #[]) fun acc k v => do
     let n := k.toName
@@ -563,9 +568,12 @@ def Evidence.fromJson? (j : Json) : Except String Evidence := do
     unless fresh.size == 2 do throw s!"evidence module {k}: two fresh compiles, not {fresh.size}"
     return acc.push (n, ← v.getObjValAs? Sha256 "identity", ← v.getObjValAs? Sha256 "entry", ← parts fresh[0]!,
       ← parts fresh[1]!)
-  return {run := ← j.getObjValAs? String "run", attempt := ← j.getObjValAs? Nat "attempt",
-    commit := ← j.getObjValAs? String "commit", toolchain := ← j.getObjValAs? String "toolchain",
-    generation := ← j.getObjValAs? Nat "generation", modules}
+  let run ← j.getObjValAs? String "run"
+  let attempt ← j.getObjValAs? Nat "attempt"
+  let commit ← j.getObjValAs? String "commit"
+  let toolchain ← j.getObjValAs? String "toolchain"
+  let generation ← j.getObjValAs? Nat "generation"
+  return {run, attempt, commit, toolchain, generation, modules}
 
 /--
 `lake usage audit ingest --evidence FILE --commit SHA --run RUN --attempt N [--json] [--store URL|DIR]` (task 4.6, the
@@ -617,10 +625,14 @@ public def auditIngestCli (sel : StoreSelection) (args : CliArgs) (commit? : Opt
     | .ok names => unless names.contains name do
         return ← notComparable s!"the store's index of {identity} does not name entry {name}"
     | .error e => return ← notComparable s!"the store's index of {identity}: {e}"
-    let d12 := partsDiffering auditedParts f1 f2
-    let dk := partsDiffering auditedParts entry.outputs f1
+    -- only the parts a fresh compile lists (`null`: it did not make it) are compared; a part neither lists, such as the
+    -- IR record of a module that postpones code generation, can be neither confirmed nor cleared
+    let made := auditedParts.filter fun p => f1.any (·.1 == p) || f2.any (·.1 == p)
+    let d12 := partsDiffering made f1 f2
+    let dk := partsDiffering made entry.outputs f1
     let outcome : CleanOutcome :=
-      if !d12.isEmpty then .nondeterministic d12 else if !dk.isEmpty then .confirmed dk else .same
+      if made.isEmpty then .notComparable "its fresh compiles list no part"
+      else if !d12.isEmpty then .nondeterministic d12 else if !dk.isEmpty then .confirmed dk else .same
     return {module := n, source, outcome}
   let counts ← printAudit json ms
   if counts.differ > 0 then
