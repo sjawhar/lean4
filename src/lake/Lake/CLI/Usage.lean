@@ -247,7 +247,9 @@ workspace, as a step of its own after a build, which never makes a `lake build` 
 `LAKE_USAGE_DECISIONS` file of the build just run) it audits that build: it samples the modules that build kept
 (`keepsOfDecisions`), whatever their traces say now, each with its decision record from there; `N` is by default
 max(32, ⌈2% of those⌉), all of them when fewer, and `S` the SHA-256 of `FILE`. Without it, `N` is required, `S` is
-random by default, and the kept modules are those whose trace a keep wrote.
+random by default, and the kept modules are those whose trace a keep wrote. It takes the kept modules in the order `S`
+gives until it compared `N` of them (every kept module when fewer): a module that is stale or not comparable is
+reported, and the next in that order takes its place. A sample that cannot compare its full count is `UNKNOWN`.
 - each module is bound to the build that kept it (`auditPick`): its COMPILE.json, computed again, must be the one its
   keep was decided on (`DecisionRecord.compile`), and each input is staged by reading it once, checking its digest and
   writing those bytes (`snapshotInputs`); else it is stale, neither a difference nor a pass. Its fresh compiles are
@@ -262,14 +264,15 @@ A mismatch with the keep's entry is compiled twice more from clean, from the sam
 with each other and differ from the entry, which disables the store's cutoff (`disableControl`: one generation later, so
 every keep before it compiles again); nondeterministic otherwise (the cutoff stays on).
 
-Prints one line per sampled module (`audit: <M>: same | confirmed: <parts> | nondeterministic: <parts> | not comparable:
-<why> | stale: <why> | interrupted: <why>`) and `usage audit: <N> kept modules recompiled, <D> differ, <S> stale`
-(`usage audit: UNKNOWN: <why>` when it recompiled nothing), or with `json` none of them. Each confirmed or
-nondeterministic module also gets a JSON line (`SampledModule.toJson`: the module, its keep's DECISION.json record and
-each part's kept and fresh digests; a confirmed one with the control after the disable), on stdout and appended to
-`FILE`, and so does the summary (`SampleCounts.toJson`). Exits 0 (pass), 1 (confirmed; the cutoff is off now), 2
-(`UNKNOWN`: no kept module, or none recompiled: never a pass), 3 (interrupted), 5 (confirmed, but the disable was not
-written) or 6 (nondeterministic).
+Prints one line per audited module (`audit: <M>: same | confirmed: <parts> | nondeterministic: <parts> | not comparable:
+<why> | stale: <why> | interrupted: <why>`) and `usage audit: <N> kept modules recompiled, <D> differ, <S> stale`, or
+for a sample short of its full count `usage audit: UNKNOWN: compared <N> of <T> kept modules (<S> stale, <X> not
+comparable, <D> differ)` (`usage audit: UNKNOWN: <why>` when it could not sample), or with `json` none of them. Each
+confirmed or nondeterministic module also gets a JSON line (`SampledModule.toJson`: the module, its keep's DECISION.json
+record and each part's kept and fresh digests; a confirmed one with the control after the disable), on stdout and
+appended to `FILE`, and so does the summary (`SampleCounts.toJson`, with `target`, the full count). Exits 0 (pass), 1
+(confirmed; the cutoff is off now), 2 (`UNKNOWN`: no kept module, or fewer than the full count compared: never a pass),
+3 (interrupted), 5 (confirmed, but the disable was not written) or 6 (nondeterministic).
 -/
 public def auditSampleCli (ws : Workspace) (sel : StoreSelection) (args : CliArgs) (json : Bool) : IO UInt32 := do
   let decisions? ← args.decisions?.mapM fun f => do
@@ -297,9 +300,7 @@ public def auditSampleCli (ws : Workspace) (sel : StoreSelection) (args : CliArg
       IO.println <| match counts.verdict, detail? with
         | "UNKNOWN", some d => s!"usage audit: UNKNOWN: {d}"
         | "UNKNOWN", none =>
-          if counts.kept == 0 then "usage audit: UNKNOWN: no kept module to sample"
-          else s!"usage audit: UNKNOWN: none of the {counts.sampled} sampled modules was recompiled \
-            ({counts.stale} stale, {counts.notComparable} not comparable)"
+          if counts.kept == 0 then "usage audit: UNKNOWN: no kept module to sample" else counts.line
         | _, _ => counts.line
     return code
   let none' : SampleCounts :=
@@ -315,18 +316,22 @@ public def auditSampleCli (ws : Workspace) (sel : StoreSelection) (args : CliArg
   let only? := decisions?.map (·.1)
   let some keptMods ← ws.tryNoBuild (auditSampleKept only?) {verbosity := .quiet}
     | return ← finish none' [("detail", .str "the kept modules could not be read under --no-build")] 2
-  -- each sampled module's compile in a no-build check of its own, so that one not up to date fails only its own
-  let picks ← (sampleOf keptMods n seed).mapM fun (mod, keep?) => do
-    return SamplePick.ofPlan mod keep? (only?.bind (·.find? mod.name))
-      (← ws.tryNoBuild mod.compilePlan {verbosity := .quiet})
+  -- the seeded order of every kept module; the audit takes them in turn until it compared its full count (N, or every
+  -- kept module when fewer), each gathered in a no-build check of its own, so that one not up to date fails only its
+  -- own: a stale or not comparable module is reported, and the next takes its place
   let kept := keptMods.size
+  let target := min n kept
+  let pick (mk : Module × Option UsageKeep) : IO SamplePick := do
+    return SamplePick.ofPlan mk.1 mk.2 (only?.bind (·.find? mk.1.name))
+      (← ws.tryNoBuild mk.1.compilePlan {verbosity := .quiet})
   sel.withStore none fun store => do
   let (c0, _) ← match ← readControlAt store with
     | .ok r => pure r
     | .error e => return ← finish none' [("detail", .str s!"the store's control cannot be read: {e}")] 2
   let dir ← uniqueTmpPath (ws.root.lakeDir / "audit" / "sample")
-  let ms ← try auditSampled store picks dir building finally removeDirAllIfExists dir
-  let counts := SampleCounts.of kept ms
+  let order := sampleOf keptMods kept seed
+  let ms ← try auditSampled store order pick target dir building finally removeDirAllIfExists dir
+  let counts := SampleCounts.of kept target ms
   let mut code := counts.exitCode
   let mut control? : Option Json := none
   unless json do ms.forM fun m => IO.println m.line

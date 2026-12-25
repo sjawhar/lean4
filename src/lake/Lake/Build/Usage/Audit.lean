@@ -908,27 +908,38 @@ def auditPick (store : Store) (p : SamplePick) (dir : FilePath) (yield? : BaseIO
   if dk.isEmpty then return ← ret (.nondeterministic differs) keep? (shown #[f1, f2, f3])
   ret (.confirmed dk) keep? (shown #[f1, f2, f3])
 
+/-- Whether the audit compared a module's fresh compile with its keep's entry (a recompiled, checked module). -/
+public def SampleOutcome.compared : SampleOutcome → Bool
+  | .same | .confirmed _ | .nondeterministic _ => true
+  | _ => false
+
 /--
-The sampled audit's compiles (`auditPick`), one module after another, each in its own directory under `dir` (made
-absolute: each compile runs in a directory of its staged inputs). An interrupted module (a build of the workspace
-started) stops it: the modules left are interrupted.
+The sampled audit's compiles (`auditPick`), one module after another in the seeded order `order` (each picked by
+`pick`, which gathers its compile), each in its own directory under `dir` (made absolute: each compile runs in a
+directory of its staged inputs), until `target` modules were compared: a module that is stale or not comparable is
+reported, and the next one in the order takes its place. An interrupted module (a build of the workspace started)
+stops it.
 -/
-public def auditSampled (store : Store) (picks : Array SamplePick) (dir : FilePath) (yield? : BaseIO Bool) :
-    IO (Array SampledModule) := do
+public def auditSampled (store : Store) (order : Array α) (pick : α → IO SamplePick) (target : Nat) (dir : FilePath)
+    (yield? : BaseIO Bool) : IO (Array SampledModule) := do
   IO.FS.createDirAll dir
   let dir ← IO.FS.realPath dir
   let mut out := #[]
-  for p in picks do
-    if out.any (·.outcome matches .interrupted _) then
-      out := out.push
-        {module := p.module, outcome := .interrupted "the audit stopped before it", keep? := none, digests := #[]}
-    else
-      out := out.push (← auditPick store p (dir / p.module.toString) yield?)
+  let mut compared := 0
+  for a in order do
+    if compared ≥ target then break
+    let p ← pick a
+    let m ← auditPick store p (dir / p.module.toString) yield?
+    out := out.push m
+    if m.outcome.compared then compared := compared + 1
+    if m.outcome matches .interrupted _ then break
   return out
 
-/-- A sampled audit's counts: kept modules, sampled ones, and each outcome's. -/
+/-- A sampled audit's counts: kept modules, the full count it must compare (`target`: N, or every kept module when
+fewer), the modules it audited (`sampled`, replacements included), and each outcome's. -/
 public structure SampleCounts where
   kept : Nat
+  target : Nat := 0
   sampled : Nat
   same : Nat
   confirmed : Nat
@@ -943,17 +954,22 @@ public def SampleCounts.recompiled (c : SampleCounts) : Nat := c.same + c.confir
 /-- The recompiled modules whose fresh compile differed from their keep's entry. -/
 public def SampleCounts.differ (c : SampleCounts) : Nat := c.confirmed + c.nondeterministic
 
-public def SampleCounts.of (kept : Nat) (ms : Array SampledModule) : SampleCounts :=
+public def SampleCounts.of (kept target : Nat) (ms : Array SampledModule) : SampleCounts :=
   let n (f : SampleOutcome → Bool) := (ms.filter (f ·.outcome)).size
-  {kept, sampled := ms.size, same := n (· matches .same), confirmed := n (· matches .confirmed _),
+  {kept, target, sampled := ms.size, same := n (· matches .same), confirmed := n (· matches .confirmed _),
    nondeterministic := n (· matches .nondeterministic _), notComparable := n (· matches .notComparable _),
    stale := n (· matches .stale _), interrupted := n (· matches .interrupted _)}
 
-/-- The audit's verdict: `confirmed`, `interrupted`, `nondeterministic`, `pass` when it recompiled a sampled module and
-found it its keep's, else `UNKNOWN` (no kept module, or none recompiled: all stale or not comparable): never a pass. -/
+/-- Whether the audit compared fewer modules than its full count (`target`), stale and not comparable ones replaced
+while the kept modules lasted. -/
+public def SampleCounts.short (c : SampleCounts) : Bool := c.recompiled < c.target
+
+/-- The audit's verdict: `confirmed`, `interrupted`, `UNKNOWN` when it compared fewer than its full count (`short`) or
+nothing at all (no kept module), `nondeterministic`, else `pass`: never a pass on fewer than the full count. -/
 public def SampleCounts.verdict (c : SampleCounts) : String :=
   if c.confirmed > 0 then "confirmed"
   else if c.interrupted > 0 then "interrupted"
+  else if c.short then "UNKNOWN"
   else if c.nondeterministic > 0 then "nondeterministic"
   else if c.same > 0 then "pass"
   else "UNKNOWN"
@@ -968,15 +984,20 @@ public def SampleCounts.exitCode (c : SampleCounts) : UInt32 :=
   | "nondeterministic" => 6
   | _ => 2
 
-/-- The summary line: `usage audit: N kept modules recompiled, D differ, S stale`. -/
+/-- The summary line: `usage audit: N kept modules recompiled, D differ, S stale`; for a sample short of its full
+count, `usage audit: UNKNOWN: compared N of T kept modules (S stale, X not comparable, D differ)`. -/
 public def SampleCounts.line (c : SampleCounts) : String :=
-  s!"usage audit: {c.recompiled} kept modules recompiled, {c.differ} differ, {c.stale} stale"
+  if c.short && c.confirmed == 0 && c.interrupted == 0 then
+    s!"usage audit: UNKNOWN: compared {c.recompiled} of {c.target} kept modules ({c.stale} stale, \
+      {c.notComparable} not comparable, {c.differ} differ)"
+  else s!"usage audit: {c.recompiled} kept modules recompiled, {c.differ} differ, {c.stale} stale"
 
 public def SampleCounts.toJson (c : SampleCounts) (seed : Nat) : Json :=
   Json.mkObj [("audit", .str "sample"), ("verdict", .str c.verdict), ("seed", Lean.toJson seed),
-    ("kept", Lean.toJson c.kept), ("sampled", Lean.toJson c.sampled), ("same", Lean.toJson c.same),
-    ("recompiled", Lean.toJson c.recompiled), ("differ", Lean.toJson c.differ), ("stale", Lean.toJson c.stale),
-    ("confirmed", Lean.toJson c.confirmed), ("nondeterministic", Lean.toJson c.nondeterministic),
-    ("notComparable", Lean.toJson c.notComparable), ("interrupted", Lean.toJson c.interrupted)]
+    ("kept", Lean.toJson c.kept), ("target", Lean.toJson c.target), ("sampled", Lean.toJson c.sampled),
+    ("same", Lean.toJson c.same), ("recompiled", Lean.toJson c.recompiled), ("differ", Lean.toJson c.differ),
+    ("stale", Lean.toJson c.stale), ("confirmed", Lean.toJson c.confirmed),
+    ("nondeterministic", Lean.toJson c.nondeterministic), ("notComparable", Lean.toJson c.notComparable),
+    ("interrupted", Lean.toJson c.interrupted)]
 
 end Lake.Usage

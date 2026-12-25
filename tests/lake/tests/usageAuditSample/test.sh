@@ -9,7 +9,9 @@
 # - stale (the sample is bound to the build it audits: a keep's record names the SHA-256 of its COMPILE.json): an edit
 #   between the build and the sample to a kept module's source (stale-src), and one to an import (stale-import), and an
 #   edit of a source while the audit stages its inputs (stale-stage, held with `LAKE_TEST_HOLD_STAGE`): each edited
-#   module is stale, neither a difference nor a pass, and nothing is disabled.
+#   module is stale, neither a difference nor a pass, and nothing is disabled. The full count (N, or every kept module
+#   when fewer) must be compared: with stale modules short of it, UNKNOWN with the counts (stale-src); a stale module
+#   first in the seeded order is replaced by the next, which fills a count of 1 (replacement).
 # - observed: a kept module whose compile read a data file that its identity does not hold (the kept entry's file
 #   checks name it): compiled again from the staged copy: same; the file changed after the build (observed-after) or
 #   while the inputs are staged (observed-stage): stale; changed after staging (observed-frozen): the compile reads the
@@ -168,15 +170,30 @@ ctl_now() {
 c0=$(ctl_now)
 cp "$p/A.lean" "$work/A.lean.saved"
 cp "$p/B.lean" "$work/B.lean.saved"
-# a kept module's source edited between the build and the sample
+# a kept module's source edited between the build and the sample; the sample's full count is every kept module (3),
+# which it cannot compare: UNKNOWN, exit 2, with its counts (the full-count rule)
 printf 'def tb2 : TA := TA.b\n' >> "$p/B.lean"
 audit stale-src "$p" --decisions "$work/p2.dec" --report "$work/stale-src.report"
-if [ $rc = 0 ] && grep -q '^audit: B: stale: ' "$work/stale-src.out" && grep -q '^audit: C: same' "$work/stale-src.out" &&
+if [ $rc = 2 ] && grep -q '^audit: B: stale: ' "$work/stale-src.out" && grep -q '^audit: C: same' "$work/stale-src.out" &&
     grep -qE '^audit: D: (same|stale)' "$work/stale-src.out" &&
-    grep -qE '^usage audit: [12] kept modules recompiled, 0 differ, [12] stale$' "$work/stale-src.out" &&
+    grep -qE '^usage audit: UNKNOWN: compared [12] of 3 kept modules \([12] stale, 0 not comparable, 0 differ\)$' \
+      "$work/stale-src.out" &&
+    [ "$(jfield "$work/stale-src.report" target)" = 3 ] && [ "$(jfield "$work/stale-src.report" verdict)" = UNKNOWN ] &&
     [ "$(ctl_now)" = "$c0" ]
-then ok "stale-src: B's source edited after the build: B stale, C same, nothing differs, nothing disabled"
+then ok "stale-src: B's source edited after the build: B stale, C same, fewer than the full count compared: UNKNOWN"
 else fail "stale-src: exit $rc: $(cat "$work/stale-src.out"); ctl/cutoff $(ctl_now), was $c0"; fi
+# replacement: a sample of 1 whose first module in the seeded order is stale takes the next one in its place, and
+# passes on the full count (the seeds are tried in turn until one puts a stale module first)
+found=
+for s in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  audit replace-$s "$p" --decisions "$work/p2.dec" --n 1 --seed $s --json
+  if [ $rc = 0 ] && [ "$(jfield "$work/replace-$s.out" target)" = 1 ] &&
+      [ "$(jfield "$work/replace-$s.out" recompiled)" = 1 ] && [ "$(jfield "$work/replace-$s.out" stale)" != 0 ]
+  then found=$s; break; fi
+done
+[ -n "$found" ] &&
+  ok "replacement: seed $found: a stale module first in the order, the next in it took its place: 1 compared, pass" ||
+  fail "replacement: no seed of 1-12 put a stale module first and filled the count: $(cat "$work/replace-1.out")"
 cp "$work/B.lean.saved" "$p/B.lean"
 # an import edited between the build and the sample (and not built again)
 printf 'def aLater : TA := TA.a\n' >> "$p/A.lean"
@@ -207,9 +224,9 @@ held_audit() {
 # B's source edited while the audit stages B's inputs: after its imports, before its source
 held_audit stale-stage "$p" B stage 'printf "def tb2 : TA := TA.b\n" >> "$p/B.lean"' --decisions "$work/p2.dec"
 if [ $held = 0 ]; then fail "stale-stage: UNKNOWN: the audit never reached B's staging: $(cat "$work/stale-stage.out")"
-elif [ $arc = 0 ] && grep -q '^audit: B: stale: .*is not the file its keep was decided on' "$work/stale-stage.out" &&
-    [ "$(ctl_now)" = "$c0" ]
-then ok "stale-stage: B's source edited while its inputs were staged: B stale, nothing disabled"
+elif [ $arc = 2 ] && grep -q '^audit: B: stale: .*is not the file its keep was decided on' "$work/stale-stage.out" &&
+    grep -q '^usage audit: UNKNOWN: compared [0-9] of 3 kept modules' "$work/stale-stage.out" && [ "$(ctl_now)" = "$c0" ]
+then ok "stale-stage: B's source edited while its inputs were staged: B stale, short of the full count: UNKNOWN"
 else fail "stale-stage: exit $arc: $(cat "$work/stale-stage.out"); ctl/cutoff $(ctl_now), was $c0"; fi
 cp "$work/B.lean.saved" "$p/B.lean"
 

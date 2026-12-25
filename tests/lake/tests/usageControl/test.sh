@@ -236,9 +236,10 @@ lake_in "$w5" "$LAKE_CACHE_DIR" usage control disable --reason r && rc=0 || rc=$
 ## The store identity (C4): a generation means something only inside one store's control lineage.
 
 # A keep made under store A at generation 0 is accepted under A and refused under store B, whose control is also at
-# generation 0. B holds a copy of A's entries and blobs (all a restore and a decision read) with a control of its own,
-# so only the store identity tells the keeps apart: under B the kept modules go to the decision, which keeps them from
-# the copied entries.
+# generation 0. B is a copy of A's whole cache (entries, blobs and the builds' commit records, all a restore and a
+# decision read) with a control of its own, so only the store identity tells the keeps apart: under B the kept modules
+# go to the decision, which keeps them from the copied entries. Control: the same copy with A's control (A's identity)
+# replays the keeps, so the copy itself sends nothing to the decision.
 w8=$work/w8
 tree "$w8"
 export LAKE_CACHE_DIR=$work/w8-a.cache
@@ -249,8 +250,13 @@ kept s2 B C D
 build s3 "$w8" || fail "s3: the build failed"
 [ "$(count s3 keep)" = 0 ] && [ "$(count s3 compile)" = 0 ] && ok "s3: under store A, the keeps replay" ||
   fail "s3 under store A decided: $(cat "$work/s3.dec")"
-mkdir -p "$work/w8-b.cache"
-cp -r "$work/w8-a.cache/usage" "$work/w8-b.cache/usage"
+cp -r "$work/w8-a.cache" "$work/w8-same.cache"
+export LAKE_CACHE_DIR=$work/w8-same.cache
+build s3same "$w8" || fail "s3same: the build failed"
+[ "$(count s3same keep)" = 0 ] && [ "$(count s3same compile)" = 0 ] &&
+  ok "s3same: a copy of store A with A's control: the keeps replay" ||
+  fail "s3same: a copy of store A with A's control decided: $(cat "$work/s3same.dec")"
+cp -r "$work/w8-a.cache" "$work/w8-b.cache"
 rm "$work/w8-b.cache/usage/v1/ctl/cutoff"
 lake_in "$w8" "$work/w8-b.cache" usage control init --json || fail "store B's init: $(cat "$work/last.out")"
 id_a=$(field "$(cat "$work/w8-a.cache/usage/v1/ctl/cutoff")" store)
