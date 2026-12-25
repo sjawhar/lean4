@@ -37,7 +37,7 @@ test_run explain T.B --json
 test_run build -v
 test_run usage dump $lib/A.qcontrib > a1.dump
 row() { grep -E "^const \[[a-z]+\] T\.$2 " "$1"; }
-field() { sed -E "s/.* $2 ([0-9a-f]+).*/\1/"; }
+field() { sed -E "s/.* $1 ([0-9a-f]+).*/\1/"; }
 echo "A's T.tA before: $(row a0.dump tA)"
 echo "A's T.tA after:  $(row a1.dump tA)"
 s0=$(row a0.dump tA | field sig); s1=$(row a1.dump tA | field sig)
