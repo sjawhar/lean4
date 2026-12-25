@@ -207,6 +207,9 @@ public structure UsageContext where
   toolchain facts, the toolchain traces, the stored index's key and the read checks take of it. A manifest changed
   during the build fails the admission at its end (`writeUsageEntries`), which then writes no entry. -/
   manifest : Except String Lean.Toolchain.Manifest := .error "not read"
+  /-- `lean --runtime-digest` in the environment a compile gets (`Lake.leanRuntimeDigestHex`), started when the build
+  began, so that the build's first decision does not wait for the process (`Lake.usageToolchain`). -/
+  runtimeDigest : Task (Option String) := .pure none
 
 /-- The traces of the toolchain's files that its stamp (`BuildContext.leanTrace`) does not cover
 (`Lake.toolchainTraces`). -/

@@ -2682,12 +2682,7 @@ plugin linked against it (`computeModuleDeps`). The compile identity drops that 
 (`Lake.Usage.identityEnv`).
 -/
 def compileEnv : JobM (Array (String × String)) := do
-  let env := (← getLakeEnv).leanEnv ++ (← usageTestEnv) ++ (← leanRuntimeEnv)
-  unless Platform.isLinux do return env
-  let lib := ((← getLeanSysroot) / "lib" / "lean").toString
-  if env.any (·.1 == "LD_LIBRARY_PATH") then
-    return env.map fun (n, v) => if n == "LD_LIBRARY_PATH" then (n, s!"{lib}:{v}") else (n, v)
-  return env.push ("LD_LIBRARY_PATH", lib)
+  compileEnvOf (← getLakeEnv).leanEnv (← getLeanSysroot)
 
 /--
 The toolchain facts of the build's COMPILE.json files (`UsageContext.toolchain`), made once: the compiler digest from
@@ -2698,9 +2693,7 @@ environment a compile gets, `none` when it matches no mapping or cannot run.
 def usageToolchain : JobM (Except String UsageToolchain) := do
   let ctx ← getBuildContext
   let root ← getLeanSysroot
-  let lean ← getLean
   let githash := (← getLeanInstall).githash
-  let env := (← compileEnv).push ("PATH", leanCompilePath lean)
   (ctx.usage.toolchain.atomically do
     if let some t ← get then return t
     let t ← id do
@@ -2713,12 +2706,8 @@ def usageToolchain : JobM (Except String UsageToolchain) := do
       let coreContribDigest ← match ctx.usage.manifest with
         | .ok m => pure (Lake.Usage.coreContribDigest m.paths m.exact?)
         | .error e => return .error e
-      let out? ← (IO.Process.output {
-        cmd := lean.toString, args := #["--runtime-digest"], env := env.map (fun (n, v) => (n, some v))
-        inheritEnv := false}).toBaseIO
-      let runtimeDigest := match out? with
-        | .ok out => if out.exitCode == 0 then Sha256.ofHex? out.stdout.trimAscii.copy else none
-        | .error _ => none
+      -- `lean --runtime-digest`, started when the build began (`UsageContext.runtimeDigest`)
+      let runtimeDigest := (← IO.wait ctx.usage.runtimeDigest).bind Sha256.ofHex?
       return .ok {root, compilerDigest, coreContribDigest, githash, runtimeDigest}
     set (some t)
     return t : IO _)

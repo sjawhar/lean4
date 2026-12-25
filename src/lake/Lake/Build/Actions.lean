@@ -218,6 +218,33 @@ public def usageKeyedTestEnv : BaseIO (Array (String × String)) :=
   usageKeyedTestVars.filterMapM fun name => return (← IO.getEnv name).map (name, ·)
 
 /--
+The variables a module's compile gets besides `LEAN_PATH` and `PATH` (`Lake.compileEnv`), from the Lake environment's
+`leanEnv` (`LAKE_LEAN_ENV`) and the toolchain at `sysroot`: those, the usage recorders' test switches and the runtime's
+variables (`usageTestEnv`, `leanRuntimeEnv`), and on Linux the toolchain's library directory first on
+`LD_LIBRARY_PATH`.
+-/
+public def compileEnvOf (leanEnv : Array (String × String)) (sysroot : FilePath) :
+    BaseIO (Array (String × String)) := do
+  let env := leanEnv ++ (← usageTestEnv) ++ (← leanRuntimeEnv)
+  unless Platform.isLinux do return env
+  let lib := (sysroot / "lib" / "lean").toString
+  if env.any (·.1 == "LD_LIBRARY_PATH") then
+    return env.map fun (n, v) => if n == "LD_LIBRARY_PATH" then (n, s!"{lib}:{v}") else (n, v)
+  return env.push ("LD_LIBRARY_PATH", lib)
+
+/-- `lean --runtime-digest` run with the environment `env` of a compile (`compileEnvOf`) and its `PATH`
+(`leanCompilePath`), nothing of Lake's own: the runtime digest a compile measures here, as 64 hex digits, `none` when it
+matches no mapping or cannot run. -/
+public def leanRuntimeDigestHex (lean : FilePath) (env : Array (String × String)) : BaseIO (Option String) := do
+  let env := env.push ("PATH", leanCompilePath lean)
+  let out? ← (IO.Process.output {
+    cmd := lean.toString, args := #["--runtime-digest"], env := env.map (fun (n, v) => (n, some v))
+    inheritEnv := false}).toBaseIO
+  return match out? with
+    | .ok out => if out.exitCode == 0 then some out.stdout.trimAscii.copy else none
+    | .error _ => none
+
+/--
 The variables of a compile's environment whose value its key holds, or stands for: `PATH` (Lake's own, a constant of
 the machine), those `leanEnv` names (`LAKE_LEAN_ENV`), and Lean's runtime variables and the usage recorders' test
 switches the key holds (`leanRuntimeVars`, `usageKeyedTestVars`), each in the key when set. A compile's read of any

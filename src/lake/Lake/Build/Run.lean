@@ -431,9 +431,12 @@ def mkDecisionSink? : BaseIO (Option DecisionSink) := do
 
 /-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, its memo
 seeded with the store's toolchain index (`Lake.Usage.ToolchainIndex.load`), the control it holds now, the directory
-beside the store where the toolchain's verification goes when the toolchain's own directory is not writable, and the
-toolchain's manifest `manifest` as the build read it. -/
+beside the store where the toolchain's verification goes when the toolchain's own directory is not writable, the
+toolchain's manifest `manifest` as the build read it, and `lean --runtime-digest`, started first, in a task of its own,
+since every build that decides a module needs it. -/
 def mkUsageContext (ws : Workspace) (manifest : Except String Lean.Toolchain.Manifest) : BaseIO UsageContext := do
+  let runtimeDigest ← BaseIO.asTask (prio := .dedicated) do
+    leanRuntimeDigestHex ws.lakeEnv.lean.lean (← compileEnvOf ws.lakeEnv.leanEnv ws.lakeEnv.lean.sysroot)
   let store ← Lake.Usage.Store.local (usageStoreCache ws.lakeEnv ws.lakeCache) ws.root.dir
   let toolchainIndex ← Lake.Usage.ToolchainIndex.load store.root ws.lakeEnv.lean.sysroot manifest store.memo
   let control ← match ← store.control.toBaseIO with
@@ -443,7 +446,7 @@ def mkUsageContext (ws : Workspace) (manifest : Except String Lean.Toolchain.Man
     store, control, admission := ← Std.Mutex.new none, toolchain := ← Std.Mutex.new none
     verifiedFallback := ws.lakeCache.dir / "usage" / "toolchain-verified"
     contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[], storeUnwritable := ← Std.Mutex.new none
-    toolchainIndex, manifest
+    toolchainIndex, manifest, runtimeDigest
   }
 
 /-- The manifest of the toolchain at `sysroot`, read and parsed once per build, and the files it lists put in the read
