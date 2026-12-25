@@ -171,11 +171,6 @@ private def IndexWriter.part (w : IndexWriter) (rows : Array (Array UInt64 × Ar
   let mut io : Array String := #[]
   let ask (asked : Std.HashMap Question (Array UInt64)) (q : Question) (cmd : UInt64) :=
     asked.alter q fun cs? => some ((cs?.getD #[]).push cmd)
-  -- a name or symbol row names no extension, and a command can read a set's names without reading the set by key (a
-  -- scoped `simp ←` entry's activation asks whether the forward theorem is in the set): each is asked of every indexed
-  -- extension whose family answers it (R6's "under every selector that could have")
-  let nameExts := w.targets.fold (init := #[]) fun acc n t => if t.fam.nameFacts?.isSome then acc.push n else acc
-  let symbolExts := w.targets.fold (init := #[]) fun acc n t => if t.fam.symbolFacts?.isSome then acc.push n else acc
   for r in rows do
     let some row := IndexRec.of? r | io := io.push "a short index row"; continue
     match row.kind with
@@ -196,17 +191,20 @@ private def IndexWriter.part (w : IndexWriter) (rows : Array (Array UInt64 × Ar
       match row.words[0]?, row.names[0]? with
       | some inv, some n => returned := returned.push (row.cmd, row.tree, n, inv == 1)
       | _, _ => io := io.push "a malformed index returned row"
-    | 6 =>
+    | 6 | 7 =>
       let some n := row.names[0]? | io := io.push "an index name row with no name"; continue
-      for ext in nameExts do
-        asked := ask asked { kind := .index, names := #[ext, n], words := #[0, IndexMode.name.tag], selector := .loaded }
-          row.cmd
-    | 7 =>
-      let some n := row.names[0]? | io := io.push "an index symbol row with no name"; continue
-      for ext in symbolExts do
-        for table in [(0 : UInt64), 1] do
-          asked := ask asked
-            { kind := .index, names := #[ext, n], words := #[table, IndexMode.symbol.tag], selector := .loaded } row.cmd
+      for ext in (keyed[row.cmd]?).getD #[] do
+        let some t := w.targets[ext]? | continue
+        if row.kind == 6 then
+          if t.fam.nameFacts?.isSome then
+            let q : Question := { kind := .index, names := #[ext, n], words := #[0, IndexMode.name.tag]
+                                  selector := .loaded }
+            asked := ask asked q row.cmd
+        else if t.fam.symbolFacts?.isSome then
+          for table in [(0 : UInt64), 1] do
+            let q : Question := { kind := .index, names := #[ext, n], words := #[table, IndexMode.symbol.tag]
+                                  selector := .loaded }
+            asked := ask asked q row.cmd
     | k => io := io.push s!"an index row of unknown kind {k}"
   -- answers over the imported state; a question that cannot be answered makes each asker's keyed read fall back
   let mut answers : Std.HashMap Question Digest := {}
