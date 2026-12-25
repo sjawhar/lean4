@@ -1174,13 +1174,21 @@ private def rawStateField (env : Environment) (numParams : Nat) (field? : Option
       rawStateField env numParams field? b (k + 1)
   | _, _ => false
 
+/-- The private fields of `EnvironmentHeader` that hold the closure: its modules, their names and positions and its
+`import all` subset. Read raw, they give the closure with no record (their readers `EnvironmentHeader.modules` and the
+others record), so they are sealed as raw extension states are, in every form. -/
+def sealedHeaderFields : List Name := [`modulesRaw, `moduleNamesRaw, `moduleName2Idx, `importAllModulesRaw]
+
 /-- Whether the inductive `s` holds raw extension states: a field of its single constructor does (`holdsStates`; with
 `field? := some i`, field `i` does). The toolchain's are `Kernel.Environment`, `Environment`, `AsyncConst` and
-`Environment.ConstPromiseVal` (the census prints them). -/
+`Environment.ConstPromiseVal` (the census prints them), and `EnvironmentHeader`, whose raw fields are
+`sealedHeaderFields`. -/
 def holdsRawStates (env : Environment) (s : Name) (field? : Option Nat := none) : Bool := Id.run do
   let some (.inductInfo i) := env.find? s | return false
   let [c] := i.ctors | return false
   let some ci := env.find? c | return false
+  if s == ``EnvironmentHeader then
+    return field?.all fun k => (getStructureFields env s)[k]?.any sealedHeaderFields.contains
   return rawStateField env i.numParams field? ci.type 0
 
 /-- The suffixes of the eliminators and no-confusion principles a structure's declaration generates. -/

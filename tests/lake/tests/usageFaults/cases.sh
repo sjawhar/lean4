@@ -1162,6 +1162,17 @@ seal_evalraw_twin_s0() {
 seal_evalraw_twin_s1() { seal_evalraw_s1; }
 seal_evalraw_twin_check() { uf_expect T.B keep; }
 
+# The same read through the header's eliminator: `seal_casesraw`'s B takes the header apart with `casesOn` and counts
+# the private `moduleNamesRaw` it gets positionally. The eliminator of a structure with sealed fields is sealed by its
+# form, so B compiles (`uncacheable:sealed`); `seal_evalraw_twin` is its twin too.
+seal_casesraw_b=$'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do
+  let n := (← Lean.getEnv).header.casesOn (motive := fun _ => Nat) fun _ _ _ _ _ _ names _ _ _ => names.size
+  Lean.logInfo m!"mods: {n}"'
+seal_casesraw_s0() { jr_files "$seal_casesraw_b"; }
+seal_casesraw_s1() { seal_evalraw_s1; }
+seal_casesraw_check() { uf_expect T.B compile uncacheable:sealed; }
+seal_casesraw_obs=T.B
+
 # A truncated trace in the local store (bytes cut, name not recomputed): B's trace, so B compiles with
 # `store-unreadable` after J joins. Twin: A's trace, which no decision of this build reads.
 st_trunc_s0() { jr_files "$jr_b_plain"; }
@@ -1322,4 +1333,4 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
-  ia_attr_join ia_attr_join_twin vw_meta_whole seal_evalraw seal_evalraw_twin"
+  ia_attr_join ia_attr_join_twin vw_meta_whole seal_evalraw seal_evalraw_twin seal_casesraw"

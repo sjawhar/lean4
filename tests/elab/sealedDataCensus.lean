@@ -16,8 +16,9 @@ read code makes of an import): those whose type or value mentions `SealedData` (
 natives (`@[extern]` or `@[implemented_by]`) whose type mentions a sealed type (`SealedData`, `ImportedConsts`,
 `ModuleData`, `EnvironmentHeader`), the private definitions that extract a field holding raw extension states from a
 structure that holds them (`Lean.ModuleUsage.holdsRawStates`: `Kernel.Environment`, `Environment`, `AsyncConst`,
-`ConstPromiseVal`; printed below), in any form, which a cast or `EnvExtension.getStateImpl` turns into any extension's
-imported entries (LINUX-2693, dispatch://LINUX-2693/comment/0cf3b95a-ac7b-4bb8-a778-02cc960ab1e3): a raw projection
+`ConstPromiseVal`, and `EnvironmentHeader` with its private module-list fields; printed below), in any form, which a
+cast or `EnvExtension.getStateImpl` turns into any extension's imported entries (LINUX-2693,
+dispatch://LINUX-2693/comment/0cf3b95a-ac7b-4bb8-a778-02cc960ab1e3): a raw projection
 (`Expr.proj`) of such a field, the fields' projection functions included, or the use of an eliminator, no-confusion
 principle or matcher of such a structure (`takesApart`). Those forms themselves are sealed by their form: Lean's usage
 record names each one a compile names (`Lean.ModuleUsage.takesApartConst`, `projectsRawState`). With the unrecorded
@@ -334,8 +335,6 @@ def allowed : List (Name × String) := [
   (`Lean.ImportedConsts.modifyAt, "replaces a subview, returning a view, ConstTrie.lean:737"),
   (`Lean.ImportedConsts.forceExpanded, "forces lazy nodes, returning a view, ConstTrie.lean:756"),
   -- eliminators: they hand on the field's `SealedData` value, still sealed (`SealedData.get` stays private)
-  (`Lean.EnvironmentHeader.casesOn, "eliminator of EnvironmentHeader (Environment.lean:185): moduleDataSealed stays sealed"),
-  (`Lean.EnvironmentHeader.recOn, "eliminator of EnvironmentHeader (Environment.lean:185): moduleDataSealed stays sealed"),
   (`Lean.ImportedConsts.casesOn, "eliminator of ImportedConsts (ConstTrie.lean:346): root stays sealed"),
   (`Lean.ImportedConsts.recOn, "eliminator of ImportedConsts (ConstTrie.lean:346): root stays sealed"),
   -- recording readers (public callers of the raw accessors)

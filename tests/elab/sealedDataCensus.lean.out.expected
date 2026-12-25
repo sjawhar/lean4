@@ -17,7 +17,7 @@ state-array field copied by an update, plantedCopy, in S: false; projected and i
 state array taken apart by the eliminator, plantedCases, in S: true; by a pattern, plantedMatch, in S: true; by a raw projection, plantedProj, in S: true
 SealRedTeam's shapes: direct-read=true copy-control=false expr-proj-read=true alias-read=true
 SealRedTeam's second shapes: public-direct=true public-expr=true public-alias=true direct-native=true alias-native=true no-recorder-in-S=true no-recorder-public-reported=true wrong-recorder-in-S=true wrong-recorder-public-reported=true
-structures holding raw extension states (their extraction forms are sealed): [AliasBox, Lean.AsyncConst, Lean.Environment, Lean.Environment.ConstPromiseVal, Lean.Kernel.Environment, PlantedStates, RawBox]
+structures holding raw extension states (their extraction forms are sealed): [AliasBox, Lean.AsyncConst, Lean.Environment, Lean.Environment.ConstPromiseVal, Lean.EnvironmentHeader, Lean.Kernel.Environment, PlantedStates, RawBox]
 eliminators, no-confusion principles and matchers of those structures not sealed by their form: []
 readers (Lean.sealedDataReaders equals S): missing from the list: []; listed but not in S: []
 symbols (Lean.sealedDataSymbols equals the symbols of S): missing from the list: []; listed but not of S: []
