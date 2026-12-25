@@ -1353,17 +1353,18 @@ pc_names() {
   if grep -qF "T/$2\"" "$f" 2>/dev/null; then echo "PREMISE ok: $1's setup names $2"
   else uf_fail "PREMISE $1's setup names $2: not in $f"; fi
 }
-# pc_detail MODULE ERE: the `detail` of MODULE's decision record matches ERE.
+# pc_detail MODULE ERE: the reason the build gives for compiling MODULE ("Compiling MODULE: RULE: DETAIL" in its log)
+# matches ERE. The decision record holds the rule, not its detail.
 pc_detail() {
   local got
-  got=$(usage_decision "$UF_OUT.$uf_cur.dec" "$1" detail) || :
-  if [[ $got =~ $2 ]]; then echo "EXPECT ok: $1@$uf_cur detail ~ $2"; else uf_fail "EXPECT $1@$uf_cur detail ~ $2: got $got"; fi
+  got=$(grep -E "Compiling $1: " "$UF_OUT.$uf_cur.log" | head -n 1) || :
+  if [[ $got =~ $2 ]]; then echo "EXPECT ok: $1@$uf_cur reason ~ $2"
+  else uf_fail "EXPECT $1@$uf_cur reason ~ $2: got ${got:-UNKNOWN: no line Compiling $1}"; fi
 }
 # Row 1: X reads the IR record and keeps. Its twin: A's IR changes, and X compiles on a question of A.
 pc_ir_record_s0() { pc_files; pc_a 1; }
 pc_ir_record_s1() { pc_names X A.ir.qcontrib; vw_touch; }
 pc_ir_record_check() { uf_expect T.X keep; }
-pc_ir_record_obs=T.X
 pc_ir_record_twin_s0() { pc_ir_record_s0; }
 pc_ir_record_twin_s1() { pc_a 2; }
 pc_ir_record_twin_check() { uf_expect T.X compile question '(@ir( |$)|^extra T\.A$|aVal)'; }
@@ -1371,7 +1372,6 @@ pc_ir_record_twin_check() { uf_expect T.X compile question '(@ir( |$)|^extra T\.
 pc_core_record_s0() { pc_files; pc_a 1; }
 pc_core_record_s1() { pc_names N A.qcontrib; vw_touch; }
 pc_core_record_check() { uf_expect T.N keep; }
-pc_core_record_obs=T.N
 # Row 3: the IR record of another build of A, against the digest its code-generation job recorded: `binding`.
 pc_ir_stale_s0() { pc_files; pc_a 2; }
 pc_ir_stale_s1() {
@@ -1406,15 +1406,30 @@ pc_no_change_check() {
   else echo "EXPECT ok: T.A not decided again"; fi
 }
 
-# Row 5: an IR record with a forged row (the name `aFn` changed, its output binding intact) and, beside it, a file
-# `A.ir.qcontrib.sha256` holding its SHA-256. The producer digest is the code-generation job's trace's, never a file
-# beside the record, so `X` refuses the record.
+# Row 5: an IR record that is not the one its producer wrote (its flag `sealedInternals` flipped, which leaves it
+# decodable and changes nothing X reads, its output binding intact) and, beside it, a file `A.ir.qcontrib.sha256`
+# holding its SHA-256. The producer digest is the code-generation job's trace's, never a file beside the record, so `X`
+# refuses the record.
 pc_forged_pair_s0() { pc_files; pc_a 1; }
 pc_forged_pair_s1() {
   local r=.lake/build/lib/lean/T/A.ir.qcontrib out
-  mkdir -p "$UF_OUT.saved"
-  if out=$(uf_tool edit-contrib "$r" .lake/build/lib/lean/T/A.olean aFn aFx "$UF_OUT.saved/forged.ir.qcontrib") &&
-      cp "$UF_OUT.saved/forged.ir.qcontrib" "$r"; then
+  if out=$(python3 - "$r" <<'EOF'
+import sys
+path = sys.argv[1]
+data = bytearray(open(path, "rb").read())
+for order in ("little", "big"):
+    name = b"\x01" + (1).to_bytes(8, order) + b"T" + b"\x01" + (1).to_bytes(8, order) + b"A"
+    at = data.find(name)
+    if at >= 0:
+        flags = at + len(name)
+        data[flags] ^= 8
+        open(path, "wb").write(data)
+        print(f"flipped sealedInternals in the flags byte at {flags}: now {data[flags]:#x}")
+        sys.exit(0)
+print("UNKNOWN: the record names no module T.A")
+sys.exit(1)
+EOF
+  ); then
     uf_planted lib/lean/T/A.ir.qcontrib
     printf '%s' "$(sha256sum "$r" | cut -d' ' -f1)" > "$r.sha256"
     echo "PLANT the forged IR record and its digest beside it: $out"
