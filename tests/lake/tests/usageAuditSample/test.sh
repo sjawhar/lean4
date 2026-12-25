@@ -126,6 +126,13 @@ audit required "$u" --n 3 --seed 1 --json
   grep -q '"detail":"--decisions FILE is required' "$work/required.out" &&
   ok "required: without --decisions: UNKNOWN, exit 2, with its detail" ||
   fail "required: exit $rc: $(cat "$work/required.out")"
+# crash: an audit that fails (its decision records cannot be read) is UNKNOWN, exit 2 with its summary, never 1: the
+# experiments' wrapper turns reuse off on exit 1
+audit crash "$u" --decisions "$work/no-such-file.dec" --json --report "$work/crash.report"
+[ $rc = 2 ] && [ "$(jfield "$work/crash.out" verdict)" = UNKNOWN ] &&
+  grep -q '"detail":"the audit failed: ' "$work/crash.out" && [ "$(jfield "$work/crash.report" verdict)" = UNKNOWN ] &&
+  ok "crash: an audit that fails: UNKNOWN, exit 2, its summary on stdout and in the report" ||
+  fail "crash: exit $rc: $(cat "$work/crash.out")"
 
 ## pass: B, C, D kept and audited
 p=$work/p
