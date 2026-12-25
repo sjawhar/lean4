@@ -1,0 +1,577 @@
+ELAN=elan
+LAKE=/scratch/l22/src/tests/lake/.lake/build/bin/lake
+OS=
+UNAME=Linux
+$ lean -R ../../../../src/lake -o work/lean/Lake/Build/ReservationTable.olean -c work/ReservationTable.c ../../../../src/lake/Lake/Build/ReservationTable.lean
+$ lean -o work/Test.olean -c work/Test.c Test.lean
+$ leanc -O3 -o work/model work/Test.c work/ReservationTable.c
+$ env STORE_ONCE_MODEL_TASKS=0 work/model
+uncaught exception: STORE_ONCE_MODEL_TASKS must be positive
+Program exited with code 1
+$ work/model
+replay joinerEnds (18 steps) under control edges-until-build-end: stopped at a violation after 18 of 18 steps: property 3: false cycle error [1, 0, 1]; as recorded
+replay reentry (50 steps) under repaired: passed 50 steps
+replay tworepeat (63 steps) under repaired: passed 63 steps
+replay reentry (47 steps) under repaired: passed 47 steps
+replay reentry (47 steps) under control count-pending: stopped at a violation after 47 of 47 steps: property 3: false cycle error [2, 1, 0, 2]; as recorded
+replay reentry (49 steps) under repaired: passed 49 steps
+replay reentry (49 steps) under control edge-kept: stopped at a violation after 49 of 49 steps: property 3: false cycle error [2, 1, 0, 2]; as recorded
+replay retryAlias (20 steps) under repaired: passed 20 steps
+replay keptLinkHold2 (43 steps) under repaired: passed 43 steps
+replay keptLinkHold2 (43 steps) under control noLifeEndTrigger: stopped at a violation after 43 of 43 steps: property 3: a closing join or fetch missed its live join cycle; as recorded
+replay holdOwnEdgeKey2Full (39 steps) under repaired: passed 39 steps
+replay holdOwnEdgeKey2 (39 steps) under repaired: passed 39 steps
+replay holdCloseKeyEdge (33 steps) under repaired: passed 33 steps
+replay holdCloseKeyEdge (34 steps) under repaired: passed 34 steps
+replay holdCloseKeyEdge (32 steps) under repaired: passed 32 steps
+replays: 11 schedules passed with the transition function, 4 schedules failed under their controls
+API idempotence/counter-debit check passed
+API checks: whole-cycle keys, owner-key lifetime, dormant joins and idempotent finishes passed
+API checks: opaque snapshot closures, token filtering, task expiry, join scope and edge revalidation passed
+API checks: hold links, holder keys, created job closures and holder lifetimes passed
+API checks: a join's own edge against other live joins passed
+API checks: a fetch that closes two joins' cycles names the older join's cycle passed
+API checks: cycles through holds name the owner only through a hold of its joining task passed
+API checks: a hold's check names a cycle only where its walks share no record passed
+API checks: a hold's check closes only at a closer off its walk to the link passed: (some [1, 2, 0, 3, 1])
+API checks: a hold's check names only a cycle with a step that counts through the hold passed
+API checks: a hold that makes nothing count from a new key names no cycle passed
+API checks: a hold's check leaves a step of any join's chain that counts without it passed: (some [0, 2, 1, 0])
+API checks: a hold whose kept links below make an edge count from a new key names its cycle passed
+API checks: a join held after its task ends keeps its counter share, and a fetch names its cycle passed
+API checks: snapshot paths follow only their closure's holds passed
+control finish-drops-hold-links failed property 3 on handedOnTwiceAcrossRecords: no cycle error
+API checks: finished records' hold links stay reachable until release passed
+API checks: held-join cycle errors name holder keys and only unfinished joining keys passed
+model-system model26752 roots=#[0, 0] sweep-system=2:26752 roots=#[0, 0, 0]
+model-system model26756 roots=#[0, 0] sweep-system=2:26756 roots=#[0, 0, 0]
+differential: 8 hold sequences, 106 steps: both instances agree
+universe-counts two-key-by-size=#[2, 40, 412, 2584, 10258, 24592, 26912] two-key=64800 three-key-by-size=#[3, 76, 1528, 20754, 200554, 1406856, 7126633, 25132096, 56089770, 59902370] selected-systems=6
+tasks=8 source=cgroup-v2 cpu.max full=false two-key-bound=2 step-bound=3 shard=1/1 jobs-limit=8 deadline-limit=84600
+step-bound-estimates per Job of 8 Jobs of 8 tasks, limit 84600 s: bound 3 average 63429 s makespan bound 65126 s; bound 4 average 83513 s makespan bound 85210 s
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=0/6 states=2256896 states-per-second=37611 transitions=8544222 interleavings=0 peakKiB=527640
+fixed holdCloseStack: states=689074 transitions=2512471 interleavings=11679666965857344900704214 elapsedMs=100902 differential=762901 differentialMs=29110
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=1/6 states=4383666 states-per-second=36474 transitions=17187373 interleavings=11679666965857344900704214 peakKiB=815432
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=1/6 states=6038450 states-per-second=33481 transitions=24229148 interleavings=11679666965857344900704214 peakKiB=1204404
+system=holdCloseKeyEdge repaired: property 3: a closing join or fetch missed its live join cycle
+system={ name := "holdCloseKeyEdge",
+  programs := #[#[], #[], #[]],
+  continuations := #[#[Op.fetch 2], #[Op.fetch 0], #[Op.fetch 1]],
+  detached := #[],
+  roots := #[0, 1, 2],
+  cells := #[{ key := 1, slot := 2, inputs := [], inner := [], marked := false },
+             { key := 2, slot := 0, inputs := [0], inner := [], marked := false }],
+  prune := false,
+  splitCheck := false }
+  1. { actor := 0, kind := 0, pc := PC.read }
+  2. { actor := 0, kind := 0, pc := PC.miss }
+  3. { actor := 1, kind := 0, pc := PC.read }
+  4. { actor := 1, kind := 0, pc := PC.miss }
+  5. { actor := 2, kind := 0, pc := PC.read }
+  6. { actor := 2, kind := 0, pc := PC.miss }
+  7. { actor := 0, kind := 1, pc := PC.creating }
+  8. { actor := 4, kind := 0, pc := PC.read }
+  9. { actor := 1, kind := 1, pc := PC.creating }
+  10. { actor := 1, kind := 1, pc := PC.creating }
+  11. { actor := 1, kind := 1, pc := PC.creating }
+  12. { actor := 7, kind := 0, pc := PC.read }
+  13. { actor := 2, kind := 1, pc := PC.creating }
+  14. { actor := 2, kind := 1, pc := PC.creating }
+  15. { actor := 4, kind := 0, pc := PC.miss }
+  16. { actor := 4, kind := 0, pc := PC.edge }
+  17. { actor := 4, kind := 0, pc := PC.counter }
+  18. { actor := 7, kind := 0, pc := PC.miss }
+  19. { actor := 7, kind := 0, pc := PC.drain }
+  20. { actor := 7, kind := 0, pc := PC.joinCons }
+  21. { actor := 7, kind := 0, pc := PC.joinScan }
+  22. { actor := 0, kind := 1, pc := PC.creating }
+  23. { actor := 7, kind := 0, pc := PC.promise }
+  24. { actor := 0, kind := 1, pc := PC.creating }
+  25. { actor := 2, kind := 1, pc := PC.creating }
+  26. { actor := 10, kind := 0, pc := PC.read }
+  27. { actor := 10, kind := 0, pc := PC.edge }
+  28. { actor := 10, kind := 0, pc := PC.counter }
+  29. { actor := 1, kind := 11, pc := PC.read }
+  30. { actor := 1, kind := 12, pc := PC.read }
+  31. { actor := 1, kind := 14, pc := PC.read }
+  32. { actor := 1, kind := 2, pc := PC.read }
+  33. { actor := 1, kind := 2, pc := PC.done }
+  34. { actor := 1, kind := 4, pc := PC.read }
+state=(#[{ key := 0,
+     parent := 0,
+     stack := 1,
+     request := 0,
+     stage := Stage.success,
+     pos := 0,
+     child := 0,
+     cont := Cont.busy,
+     contPos := 0,
+     contChild := 5,
+     contShare := true,
+     contError := 0,
+     contJoins := 0,
+     dcont := Cont.absent,
+     dcontPos := 0,
+     dcontChild := 0,
+     dcontShare := false,
+     dcontJoins := 0,
+     count := 1,
+     creationLeft := true,
+     creationError := 0,
+     jobError := 0,
+     hasJob := true,
+     jobEnded := false,
+     jobDone := false,
+     published := true,
+     finished := false,
+     live := true,
+     joinable := true,
+     settle := false,
+     debit := 0,
+     fast := 0,
+     pending := false,
+     lives := 0,
+     parentLife := 0 },
+   { key := 1,
+     parent := 0,
+     stack := 2,
+     request := 1,
+     stage := Stage.success,
+     pos := 0,
+     child := 0,
+     cont := Cont.done,
+     contPos := 1,
+     contChild := 0,
+     contShare := false,
+     contError := 0,
+     contJoins := 2,
+     dcont := Cont.absent,
+     dcontPos := 0,
+     dcontChild := 0,
+     dcontShare := false,
+     dcontJoins := 0,
+     count := 0,
+     creationLeft := true,
+     creationError := 0,
+     jobError := 0,
+     hasJob := true,
+     jobEnded := true,
+     jobDone := false,
+     published := true,
+     finished := false,
+     live := true,
+     joinable := true,
+     settle := false,
+     debit := 0,
+     fast := 0,
+     pending := false,
+     lives := 0,
+     parentLife := 0 },
+   { key := 2,
+     parent := 0,
+     stack := 3,
+     request := 2,
+     stage := Stage.success,
+     pos := 0,
+     child := 0,
+     cont := Cont.busy,
+     contPos := 0,
+     contChild := 11,
+     contShare := true,
+     contError := 0,
+     contJoins := 0,
+     dcont := Cont.absent,
+     dcontPos := 0,
+     dcontChild := 0,
+     dcontShare := false,
+     dcontJoins := 0,
+     count := 2,
+     creationLeft := true,
+     creationError := 0,
+     jobError := 0,
+     hasJob := true,
+     jobEnded := false,
+     jobDone := false,
+     published := true,
+     finished := false,
+     live := true,
+     joinable := true,
+     settle := false,
+     debit := 0,
+     fast := 0,
+     pending := false,
+     lives := 0,
+     parentLife := 0 }],
+ #[{ key := 0,
+     stack := 0,
+     owner := 0,
+     kind := 0,
+     awaitJob := false,
+     pc := PC.done,
+     target := 0,
+     newCreation := false,
+     joinId := 0,
+     result := 0,
+     edgeAdded := false,
+     life := 0 },
+   { key := 1,
+     stack := 0,
+     owner := 0,
+     kind := 0,
+     awaitJob := false,
+     pc := PC.done,
+     target := 0,
+     newCreation := false,
+     joinId := 0,
+     result := 0,
+     edgeAdded := false,
+     life := 0 },
+   { key := 2,
+     stack := 0,
+     owner := 0,
+     kind := 0,
+     awaitJob := false,
+     pc := PC.done,
+     target := 0,
+     newCreation := false,
+     joinId := 0,
+     result := 0,
+     edgeAdded := false,
+     life := 0 },
+   { key := 0,
+     stack := 0,
+     owner := 1,
+     kind := 1,
+     awaitJob := false,
+     pc := PC.done,
+     target := 0,
+     newCreation := false,
+     joinId := 0,
+     result := 0,
+     edgeAdded := false,
+     life := 0 },
+   { key := 2,
+     stack := 1,
+     owner := 1,
+     kind := 2,
+     awaitJob := false,
+     pc := PC.mark,
+     target := 2,
+     newCreation := false,
+     joinId := 0,
+     result := 0,
+     edgeAdded := true,
+     life := 0 },
+   { key := 0,
+     stack := 0,
+     owner := 1,
+     kind := 3,
+     awaitJob := false,
+     pc := PC.done,
+     target := 0,
+     newCreation := false,
+     joinId := 0,
+     result := 0,
+     edgeAdded := false,
+     life := 0 },
+   { key := 0,
+     stack := 0,
+     owner := 2,
+     kind := 1,
+     awaitJob := false,
+     pc := PC.done,
+     target := 0,
+     newCreation := false,
+     joinId := 0,
+     result := 0,
+     edgeAdded := false,
+     life := 0 },
+   { key := 0,
+     stack := 0,
+     owner := 2,
+     kind := 2,
+     awaitJob := false,
+     pc := PC.done,
+     target := 0,
+     newCreation := false,
+     joinId := 0,
+     result := 0,
+     edgeAdded := false,
+     life := 0 },
+   { key := 0,
+     stack := 0,
+     owner := 2,
+     kind := 3,
+     awaitJob := false,
+     pc := PC.done,
+     target := 0,
+     newCreation := false,
+     joinId := 0,
+     result := 0,
+     edgeAdded := false,
+     life := 0 },
+   { key := 0,
+     stack := 0,
+     owner := 3,
+     kind := 1,
+     awaitJob := false,
+     pc := PC.done,
+     target := 0,
+     newCreation := false,
+     joinId := 0,
+     result := 0,
+     edgeAdded := false,
+     life := 0 },
+   { key := 1,
+     stack := 3,
+     owner := 3,
+     kind := 2,
+     awaitJob := false,
+     pc := PC.check,
+     target := 1,
+     newCreation := false,
+     joinId := 0,
+     result := 0,
+     edgeAdded := true,
+     life := 0 },
+   { key := 0,
+     stack := 0,
+     owner := 3,
+     kind := 3,
+     awaitJob := false,
+     pc := PC.done,
+     target := 0,
+     newCreation := false,
+     joinId := 0,
+     result := 0,
+     edgeAdded := false,
+     life := 0 }],
+ #[{ source := 0, key := 2, target := 2, kind := 2, present := true, mark := 1 },
+   { source := 1, key := 0, target := 0, kind := 2, present := true, mark := 0 },
+   { source := 2, key := 1, target := 1, kind := 2, present := true, mark := 1 }],
+ #[{ request := 7, active := true }],
+ #[{ request := 7, key := 0, stack := 2, owner := 2, kind := 2, target := 0, life := 0 }],
+ #[{ source := 0, key := 2, target := 2, kind := 2, pos := 0, life := 0 },
+   { source := 1, key := 0, target := 0, kind := 2, pos := 0, life := 0 },
+   { source := 2, key := 1, target := 1, kind := 2, pos := 0, life := 0 }],
+ #[1, 2, 3],
+ 1,
+ 0,
+ true,
+ 0,
+ #[],
+ #[{ key := 1,
+     slot := 2,
+     inputs := [],
+     inner := [],
+     phase := 0,
+     hold := 0,
+     holders := [1],
+     mark := true,
+     published := false,
+     share := false,
+     life := 0,
+     holdLife := 0,
+     dead := false },
+   { key := 2,
+     slot := 0,
+     inputs := [0],
+     inner := [],
+     phase := 4,
+     hold := 0,
+     holders := [],
+     mark := true,
+     published := false,
+     share := true,
+     life := 0,
+     holdLife := 1,
+     dead := false }],
+ #[(1, 0)])
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=1/6 states=6943666 states-per-second=28874 transitions=28065115 interleavings=11679666965857344900704214 peakKiB=1403760
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=1/6 states=9204658 states-per-second=30621 transitions=37756355 interleavings=11679666965857344900704214 peakKiB=1866264
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=1/6 states=11232178 states-per-second=31139 transitions=46190799 interleavings=11679666965857344900704214 peakKiB=2241064
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=1/6 states=13202354 states-per-second=31372 transitions=54468908 interleavings=11679666965857344900704214 peakKiB=2809024
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=1/6 states=15233970 states-per-second=31675 transitions=62983100 interleavings=11679666965857344900704214 peakKiB=3182912
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=1/6 states=17212338 states-per-second=31812 transitions=71244128 interleavings=11679666965857344900704214 peakKiB=3603252
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=1/6 states=19051442 states-per-second=31690 transitions=79312623 interleavings=11679666965857344900704214 peakKiB=3935144
+fixed holdCloseDeep: states=5263499 transitions=22166191 interleavings=25334662054376089577432794130717 elapsedMs=628441 differential=6183559 differentialMs=163876
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=2/6 states=20735037 states-per-second=31355 transitions=86545228 interleavings=25334673734043055434777694834931 peakKiB=4100400
+fixed holdCloseOwnEdge: states=6173010 transitions=26514991 interleavings=37493205501095022993465472565 elapsedMs=706410 differential=8945770 differentialMs=217722
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=3/6 states=21996943 states-per-second=30492 transitions=92196548 interleavings=25372166939544150457771160307496 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=3/6 states=22807951 states-per-second=29185 transitions=95417991 interleavings=25372166939544150457771160307496 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=3/6 states=23696783 states-per-second=28158 transitions=99020037 interleavings=25372166939544150457771160307496 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=3/6 states=24798607 states-per-second=27503 transitions=103238455 interleavings=25372166939544150457771160307496 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=3/6 states=25990543 states-per-second=27024 transitions=108145596 interleavings=25372166939544150457771160307496 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=3/6 states=27149711 states-per-second=26570 transitions=112617852 interleavings=25372166939544150457771160307496 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=3/6 states=28345743 states-per-second=26200 transitions=117293047 interleavings=25372166939544150457771160307496 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=3/6 states=29615503 states-per-second=25933 transitions=122909834 interleavings=25372166939544150457771160307496 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=3/6 states=30725519 states-per-second=25560 transitions=127797555 interleavings=25372166939544150457771160307496 peakKiB=4100400
+fixed holdCloseRoot: states=10471731 transitions=44086253 interleavings=805240505117727018325358418418 elapsedMs=1204956 differential=15733105 differentialMs=378181
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=31137474 states-per-second=24670 transitions=129425852 interleavings=26177407444661877476096518725914 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=31522498 states-per-second=23840 transitions=130850159 interleavings=26177407444661877476096518725914 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=31940290 states-per-second=23106 transitions=132844170 interleavings=26177407444661877476096518725914 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=32349890 states-per-second=22427 transitions=134738954 interleavings=26177407444661877476096518725914 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=32796354 states-per-second=21827 transitions=136691839 interleavings=26177407444661877476096518725914 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=33373890 states-per-second=21358 transitions=139207375 interleavings=26177407444661877476096518725914 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=33873602 states-per-second=20875 transitions=141565092 interleavings=26177407444661877476096518725914 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=34258626 states-per-second=20358 transitions=143578909 interleavings=26177407444661877476096518725914 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=34647746 states-per-second=19880 transitions=145613896 interleavings=26177407444661877476096518725914 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=35208898 states-per-second=19528 transitions=148051363 interleavings=26177407444661877476096518725914 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=35720898 states-per-second=19173 transitions=150449408 interleavings=26177407444661877476096518725914 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=36105922 states-per-second=18774 transitions=152441117 interleavings=26177407444661877476096518725914 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=36499138 states-per-second=18404 transitions=154499706 interleavings=26177407444661877476096518725914 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=37060290 states-per-second=18137 transitions=156963033 interleavings=26177407444661877476096518725914 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=37576386 states-per-second=17864 transitions=159370668 interleavings=26177407444661877476096518725914 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=37965506 states-per-second=17548 transitions=161373739 interleavings=26177407444661877476096518725914 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=38358722 states-per-second=17251 transitions=163434653 interleavings=26177407444661877476096518725914 peakKiB=4100400
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=38780610 states-per-second=16982 transitions=165301072 interleavings=26177407444661877476096518725914 peakKiB=4109380
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=39096002 states-per-second=16681 transitions=166826901 interleavings=26177407444661877476096518725914 peakKiB=4181000
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=39374530 states-per-second=16380 transitions=168046521 interleavings=26177407444661877476096518725914 peakKiB=4252972
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=39722690 states-per-second=16122 transitions=169534890 interleavings=26177407444661877476096518725914 peakKiB=4339684
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=40128194 states-per-second=15898 transitions=171359019 interleavings=26177407444661877476096518725914 peakKiB=4438444
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=40558274 states-per-second=15695 transitions=173372415 interleavings=26177407444661877476096518725914 peakKiB=4543540
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=40898242 states-per-second=15467 transitions=174946959 interleavings=26177407444661877476096518725914 peakKiB=4619232
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=41352898 states-per-second=15292 transitions=176935644 interleavings=26177407444661877476096518725914 peakKiB=4719184
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=41737922 states-per-second=15099 transitions=178700734 interleavings=26177407444661877476096518725914 peakKiB=4805320
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=42168002 states-per-second=14930 transitions=180646063 interleavings=26177407444661877476096518725914 peakKiB=4899412
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=42655426 states-per-second=14788 transitions=182589363 interleavings=26177407444661877476096518725914 peakKiB=5012184
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=43138754 states-per-second=14650 transitions=184912321 interleavings=26177407444661877476096518725914 peakKiB=5126660
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=43683522 states-per-second=14538 transitions=187685437 interleavings=26177407444661877476096518725914 peakKiB=5255356
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=44191426 states-per-second=14419 transitions=189935844 interleavings=26177407444661877476096518725914 peakKiB=5371964
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=44707522 states-per-second=14307 transitions=192415609 interleavings=26177407444661877476096518725914 peakKiB=5490736
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=45158082 states-per-second=14179 transitions=195033740 interleavings=26177407444661877476096518725914 peakKiB=5597264
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=45600450 states-per-second=14052 transitions=197025405 interleavings=26177407444661877476096518725914 peakKiB=5697516
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=46124738 states-per-second=13956 transitions=199402956 interleavings=26177407444661877476096518725914 peakKiB=5818364
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=46689986 states-per-second=13874 transitions=201993893 interleavings=26177407444661877476096518725914 peakKiB=5949308
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=47079106 states-per-second=13745 transitions=203927105 interleavings=26177407444661877476096518725914 peakKiB=6039540
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=47484610 states-per-second=13624 transitions=206062088 interleavings=26177407444661877476096518725914 peakKiB=6133832
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=47935170 states-per-second=13520 transitions=208511295 interleavings=26177407444661877476096518725914 peakKiB=7251468
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=48484034 states-per-second=13447 transitions=211588189 interleavings=26177407444661877476096518725914 peakKiB=7251468
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=48873154 states-per-second=13333 transitions=213796304 interleavings=26177407444661877476096518725914 peakKiB=7251468
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=49258178 states-per-second=13221 transitions=216272508 interleavings=26177407444661877476096518725914 peakKiB=7251468
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=49708738 states-per-second=13130 transitions=218880396 interleavings=26177407444661877476096518725914 peakKiB=7251468
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=50257602 states-per-second=13068 transitions=221864131 interleavings=26177407444661877476096518725914 peakKiB=7311076
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=50667202 states-per-second=12972 transitions=224195814 interleavings=26177407444661877476096518725914 peakKiB=7405528
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=51044034 states-per-second=12870 transitions=226625263 interleavings=26177407444661877476096518725914 peakKiB=7495652
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=51441346 states-per-second=12777 transitions=228954689 interleavings=26177407444661877476096518725914 peakKiB=7585612
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=51818178 states-per-second=12681 transitions=231080596 interleavings=26177407444661877476096518725914 peakKiB=7669676
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=52113090 states-per-second=12569 transitions=232702080 interleavings=26177407444661877476096518725914 peakKiB=7739232
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=52358850 states-per-second=12447 transitions=234099456 interleavings=26177407444661877476096518725914 peakKiB=7794656
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=52719298 states-per-second=12357 transitions=236035423 interleavings=26177407444661877476096518725914 peakKiB=7876744
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=53059266 states-per-second=12264 transitions=237993493 interleavings=26177407444661877476096518725914 peakKiB=7952316
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=53481154 states-per-second=12192 transitions=240244107 interleavings=26177407444661877476096518725914 peakKiB=8050600
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=53866178 states-per-second=12114 transitions=242312415 interleavings=26177407444661877476096518725914 peakKiB=8136604
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=54222530 states-per-second=12031 transitions=244366100 interleavings=26177407444661877476096518725914 peakKiB=8216480
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=54623938 states-per-second=11961 transitions=246559893 interleavings=26177407444661877476096518725914 peakKiB=8306620
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=55058114 states-per-second=11899 transitions=248973120 interleavings=26177407444661877476096518725914 peakKiB=8412880
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=55500482 states-per-second=11841 transitions=251525292 interleavings=26177407444661877476096518725914 peakKiB=8517112
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=55889602 states-per-second=11773 transitions=254020645 interleavings=26177407444661877476096518725914 peakKiB=8609228
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=56278722 states-per-second=11707 transitions=256144652 interleavings=26177407444661877476096518725914 peakKiB=8695276
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=56671938 states-per-second=11643 transitions=258079287 interleavings=26177407444661877476096518725914 peakKiB=8787476
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=57114306 states-per-second=11591 transitions=259990446 interleavings=26177407444661877476096518725914 peakKiB=8893936
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=57495234 states-per-second=11528 transitions=261806228 interleavings=26177407444661877476096518725914 peakKiB=8982136
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=57831106 states-per-second=11457 transitions=263546567 interleavings=26177407444661877476096518725914 peakKiB=9059936
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=58183362 states-per-second=11391 transitions=265374502 interleavings=26177407444661877476096518725914 peakKiB=9141848
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=58568386 states-per-second=11333 transitions=267486015 interleavings=26177407444661877476096518725914 peakKiB=9231956
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=59018946 states-per-second=11289 transitions=269910482 interleavings=26177407444661877476096518725914 peakKiB=9340548
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=59387586 states-per-second=11231 transitions=272038128 interleavings=26177407444661877476096518725914 peakKiB=9426628
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=59694786 states-per-second=11162 transitions=273939426 interleavings=26177407444661877476096518725914 peakKiB=9498284
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=60034754 states-per-second=11101 transitions=276038739 interleavings=26177407444661877476096518725914 peakKiB=9576216
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=60366530 states-per-second=11039 transitions=277948692 interleavings=26177407444661877476096518725914 peakKiB=9653892
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=60784322 states-per-second=10995 transitions=280160143 interleavings=26177407444661877476096518725914 peakKiB=9754232
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=61169346 states-per-second=10946 transitions=282393037 interleavings=26177407444661877476096518725914 peakKiB=9844560
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=61472450 states-per-second=10883 transitions=284164975 interleavings=26177407444661877476096518725914 peakKiB=9914064
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=61763266 states-per-second=10819 transitions=286054373 interleavings=26177407444661877476096518725914 peakKiB=9985776
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=62074562 states-per-second=10760 transitions=287924965 interleavings=26177407444661877476096518725914 peakKiB=10055304
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=62402242 states-per-second=10706 transitions=289693075 interleavings=26177407444661877476096518725914 peakKiB=10131084
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=62660290 states-per-second=10640 transitions=291215674 interleavings=26177407444661877476096518725914 peakKiB=10188388
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=62901954 states-per-second=10573 transitions=292518032 interleavings=26177407444661877476096518725914 peakKiB=10245876
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=63110850 states-per-second=10502 transitions=293673301 interleavings=26177407444661877476096518725914 peakKiB=10293128
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=63422146 states-per-second=10450 transitions=295365450 interleavings=26177407444661877476096518725914 peakKiB=10364720
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=63733442 states-per-second=10398 transitions=297148834 interleavings=26177407444661877476096518725914 peakKiB=10438472
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=64040642 states-per-second=10347 transitions=298817326 interleavings=26177407444661877476096518725914 peakKiB=10509972
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=64405186 states-per-second=10306 transitions=300767985 interleavings=26177407444661877476096518725914 peakKiB=10595564
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=64704194 states-per-second=10255 transitions=302430916 interleavings=26177407444661877476096518725914 peakKiB=10663236
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=65040066 states-per-second=10211 transitions=304306371 interleavings=26177407444661877476096518725914 peakKiB=10738768
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=65380034 states-per-second=10168 transitions=306170092 interleavings=26177407444661877476096518725914 peakKiB=10816924
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=65773250 states-per-second=10135 transitions=308373515 interleavings=26177407444661877476096518725914 peakKiB=10911096
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=66174658 states-per-second=10103 transitions=310708391 interleavings=26177407444661877476096518725914 peakKiB=11005220
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=66555586 states-per-second=10069 transitions=313113355 interleavings=26177407444661877476096518725914 peakKiB=11095236
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=66920130 states-per-second=10033 transitions=315146050 interleavings=26177407444661877476096518725914 peakKiB=11179156
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=67206850 states-per-second=9986 transitions=316771443 interleavings=26177407444661877476096518725914 peakKiB=11242724
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=67444418 states-per-second=9932 transitions=318288874 interleavings=26177407444661877476096518725914 peakKiB=11298112
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=67915458 states-per-second=9914 transitions=320227765 interleavings=26177407444661877476096518725914 peakKiB=11396080
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=68574914 states-per-second=9923 transitions=322584368 interleavings=26177407444661877476096518725914 peakKiB=11531264
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=68923074 states-per-second=9888 transitions=323913717 interleavings=26177407444661877476096518725914 peakKiB=11596776
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=69590722 states-per-second=9898 transitions=326373437 interleavings=26177407444661877476096518725914 peakKiB=11729964
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=70332098 states-per-second=9919 transitions=329338686 interleavings=26177407444661877476096518725914 peakKiB=11887668
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=71077570 states-per-second=9940 transitions=332093155 interleavings=26177407444661877476096518725914 peakKiB=12045416
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=71823042 states-per-second=9960 transitions=335109950 interleavings=26177407444661877476096518725914 peakKiB=12205164
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=72543938 states-per-second=9977 transitions=338280347 interleavings=26177407444661877476096518725914 peakKiB=12354680
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=73178818 states-per-second=9982 transitions=341143589 interleavings=26177407444661877476096518725914 peakKiB=14533604
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=73858754 states-per-second=9993 transitions=344182505 interleavings=26177407444661877476096518725914 peakKiB=14533604
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=74542786 states-per-second=10004 transitions=347278752 interleavings=26177407444661877476096518725914 peakKiB=14533604
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=75235010 states-per-second=10016 transitions=350452795 interleavings=26177407444661877476096518725914 peakKiB=14533604
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=75947714 states-per-second=10031 transitions=353668024 interleavings=26177407444661877476096518725914 peakKiB=14533604
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=76607170 states-per-second=10038 transitions=356545001 interleavings=26177407444661877476096518725914 peakKiB=14533604
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=77270722 states-per-second=10046 transitions=359602678 interleavings=26177407444661877476096518725914 peakKiB=14533604
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=77950658 states-per-second=10056 transitions=362674007 interleavings=26177407444661877476096518725914 peakKiB=14551972
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=78610114 states-per-second=10063 transitions=365654386 interleavings=26177407444661877476096518725914 peakKiB=14695352
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=79146690 states-per-second=10054 transitions=368066890 interleavings=26177407444661877476096518725914 peakKiB=14805948
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=79691458 states-per-second=10047 transitions=370558515 interleavings=26177407444661877476096518725914 peakKiB=14918644
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=80268994 states-per-second=10044 transitions=372530561 interleavings=26177407444661877476096518725914 peakKiB=15041540
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=80727746 states-per-second=10026 transitions=374327487 interleavings=26177407444661877476096518725914 peakKiB=15139840
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=81202882 states-per-second=10010 transitions=376251595 interleavings=26177407444661877476096518725914 peakKiB=15240260
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=81817282 states-per-second=10011 transitions=378513155 interleavings=26177407444661877476096518725914 peakKiB=15373316
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=82480834 states-per-second=10019 transitions=380934968 interleavings=26177407444661877476096518725914 peakKiB=15514588
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=83078850 states-per-second=10019 transitions=383269351 interleavings=26177407444661877476096518725914 peakKiB=15641504
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=83611330 states-per-second=10010 transitions=385679443 interleavings=26177407444661877476096518725914 peakKiB=15754168
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=84152002 states-per-second=10003 transitions=388180897 interleavings=26177407444661877476096518725914 peakKiB=15868904
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=84717250 states-per-second=9999 transitions=390779125 interleavings=26177407444661877476096518725914 peakKiB=15989748
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=85311170 states-per-second=9998 transitions=393574951 interleavings=26177407444661877476096518725914 peakKiB=16114664
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=85937858 states-per-second=10001 transitions=396543776 interleavings=26177407444661877476096518725914 peakKiB=16247848
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=86527682 states-per-second=10000 transitions=399620325 interleavings=26177407444661877476096518725914 peakKiB=16372700
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=87011010 states-per-second=9986 transitions=401630167 interleavings=26177407444661877476096518725914 peakKiB=16468932
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=87359170 states-per-second=9957 transitions=402968913 interleavings=26177407444661877476096518725914 peakKiB=16534444
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=87875266 states-per-second=9948 transitions=404964948 interleavings=26177407444661877476096518725914 peakKiB=16632796
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=88223426 states-per-second=9920 transitions=406105234 interleavings=26177407444661877476096518725914 peakKiB=16698328
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=88624834 states-per-second=9898 transitions=407638021 interleavings=26177407444661877476096518725914 peakKiB=16778228
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=88968898 states-per-second=9871 transitions=409019639 interleavings=26177407444661877476096518725914 peakKiB=16843768
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=89288386 states-per-second=9840 transitions=410164901 interleavings=26177407444661877476096518725914 peakKiB=16905228
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=89636546 states-per-second=9814 transitions=411399736 interleavings=26177407444661877476096518725914 peakKiB=16972780
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=90013378 states-per-second=9791 transitions=413087722 interleavings=26177407444661877476096518725914 peakKiB=17044480
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=90549954 states-per-second=9785 transitions=414862612 interleavings=26177407444661877476096518725914 peakKiB=17146880
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=91209410 states-per-second=9793 transitions=417531612 interleavings=26177407444661877476096518725914 peakKiB=17273876
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=91848386 states-per-second=9798 transitions=420607899 interleavings=26177407444661877476096518725914 peakKiB=17396784
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=92298946 states-per-second=9783 transitions=422737331 interleavings=26177407444661877476096518725914 peakKiB=17484892
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=92745410 states-per-second=9769 transitions=424959091 interleavings=26177407444661877476096518725914 peakKiB=17568848
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=93269698 states-per-second=9762 transitions=427571880 interleavings=26177407444661877476096518725914 peakKiB=17671280
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=93650626 states-per-second=9741 transitions=429381697 interleavings=26177407444661877476096518725914 peakKiB=17744968
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=94179010 states-per-second=9735 transitions=431964892 interleavings=26177407444661877476096518725914 peakKiB=17847412
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=94568130 states-per-second=9715 transitions=433865204 interleavings=26177407444661877476096518725914 peakKiB=17923200
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=95084226 states-per-second=9708 transitions=436415083 interleavings=26177407444661877476096518725914 peakKiB=18023560
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=95571650 states-per-second=9698 transitions=438768520 interleavings=26177407444661877476096518725914 peakKiB=18119788
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=95973058 states-per-second=9680 transitions=440739788 interleavings=26177407444661877476096518725914 peakKiB=18199708
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=96489154 states-per-second=9673 transitions=443305745 interleavings=26177407444661877476096518725914 peakKiB=18302104
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=96870082 states-per-second=9653 transitions=445137368 interleavings=26177407444661877476096518725914 peakKiB=18379952
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=97398466 states-per-second=9648 transitions=447719712 interleavings=26177407444661877476096518725914 peakKiB=18482368
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=97803970 states-per-second=9631 transitions=449668389 interleavings=26177407444661877476096518725914 peakKiB=18562260
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=98283202 states-per-second=9621 transitions=452067442 interleavings=26177407444661877476096518725914 peakKiB=18652380
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=98700994 states-per-second=9606 transitions=454052107 interleavings=26177407444661877476096518725914 peakKiB=18734328
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=99286722 states-per-second=9606 transitions=456845704 interleavings=26177407444661877476096518725914 peakKiB=18853108
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=100040386 states-per-second=9623 transitions=459781057 interleavings=26177407444661877476096518725914 peakKiB=19010864
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=100798146 states-per-second=9641 transitions=462572070 interleavings=26177407444661877476096518725914 peakKiB=19172656
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=101596866 states-per-second=9661 transitions=465644314 interleavings=26177407444661877476096518725914 peakKiB=19342676
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=102219458 states-per-second=9665 transitions=468443955 interleavings=26177407444661877476096518725914 peakKiB=19469612
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=102592194 states-per-second=9646 transitions=470264818 interleavings=26177407444661877476096518725914 peakKiB=19541312
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=103292610 states-per-second=9657 transitions=473048053 interleavings=26177407444661877476096518725914 peakKiB=19684700
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=104050370 states-per-second=9674 transitions=475684061 interleavings=26177407444661877476096518725914 peakKiB=19848596
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=104726210 states-per-second=9682 transitions=478517685 interleavings=26177407444661877476096518725914 peakKiB=19991964
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=105479874 states-per-second=9698 transitions=481725017 interleavings=26177407444661877476096518725914 peakKiB=20151708
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=106184386 states-per-second=9709 transitions=485062793 interleavings=26177407444661877476096518725914 peakKiB=20303304
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=106909378 states-per-second=9722 transitions=487969199 interleavings=26177407444661877476096518725914 peakKiB=20458980
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=107646658 states-per-second=9736 transitions=490827427 interleavings=26177407444661877476096518725914 peakKiB=20620780
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=108285634 states-per-second=9741 transitions=493274729 interleavings=26177407444661877476096518725914 peakKiB=20753932
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=108977858 states-per-second=9751 transitions=496085107 interleavings=26177407444661877476096518725914 peakKiB=20903436
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=109706946 states-per-second=9763 transitions=498990817 interleavings=26177407444661877476096518725914 peakKiB=21065260
+progress tasks=8 task-source=cgroup-v2 cpu.max systems-done=4/6 states=110497474 states-per-second=9781 transitions=502090219 interleavings=26177407444661877476096518725914 peakKiB=21240600

@@ -1,0 +1,21 @@
+l22-laketests: run lbp-l22-laketests-full-20261225t062852z-87b45b, LINUX-22 Lake tests
+source: 962f2b9574e95ec25ad0ef4ccc6fc2abb4454598 (fetch from sjawhar/lean4)
+patches:
+  patch-01-final-stack.patch sha256=09c60f5df6ae60209202383c36c31029669d119f6840e62614c7a5fb952014d2 git_apply_rc=0
+  patch-02-m1counter.patch sha256=f829a7b08e247dfd3076436d80361a15eb3ff204866e1e69e531c82f865fdfa0 git_apply_rc=0
+toolchain: L22_TC=v4.36-machcsl-r24 at /scratch/tc/l22-v4.36-machcsl-r24, githash 2a14131aee4428ebb5fa4265d3249ddd21b29f72 (want 2a14131aee4428ebb5fa4265d3249ddd21b29f72)
+toolchain release: tag=v4.36-machcsl-r24 commit=2a14131aee4428ebb5fa4265d3249ddd21b29f72 sha256=10eae74a681e6349d2ac039cbee698002a3c8582449f9b6c405b7770f6e038b3
+route lake: none
+lake build: rc=0 seconds=646; LAKE=/scratch/l22/src/tests/lake/.lake/build/bin/lake
+lake plugin: linked /scratch/l22/src/tests/lake/.lake/build/lib/liblake_Lake.so
+kernel: 6.12.114+
+/proc/locks: readable (0 lines)
+settings: L22_ALL=0 L22_TESTS='storeOnceModel' L22_N=1 L22_TEST_TIMEOUT=12000 L22_STRICT=1 L22_HOGS_PER_CPU=0 L22_RESIDENT_LOG=0 L22_ENV_WRAPPER=0
+test timeouts: L22_TEST_TIMEOUT=12000 s for every run
+per test directory (runs passes failures skip_lines):
+  storeOnceModel 1 0 1 0
+failed (dir.i rc phase):
+  storeOnceModel.1 rc=124 listed
+skipped (dir.i skip_lines phase: first):
+  none
+l22-laketests FAIL: L22_STRICT=1 and listed runs failed or printed skip lines: storeOnceModel.1

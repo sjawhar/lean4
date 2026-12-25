@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "run": "lbp-l22-laketests-full-20261225t132109z-c6cbdc",
+  "gate": "l22-laketests",
+  "smoke": false,
+  "args": [],
+  "job_route": "manager",
+  "lbp": {
+    "commit": "0c48ff1c7e60b08a572eb72925b09e78d2f3e044",
+    "dirty": false,
+    "sha256": "905753a38b0d72134d34549807168d23a0818e5ec116def4ae869ad318ea4429",
+    "bytes": 39752295,
+    "job_template_sha256": "054e481bcc649e2e88d15ebac07e576f8a09ea489995ec4501cdbf61036f281a"
+  },
+  "image": "us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/lbp-gates@sha256:ab24a13545f97575c5ce609c171b3d8d15cd213be4ba2013bef68b95573e032b",
+  "shape": "8:64Gi",
+  "compute_class": "spot",
+  "tmpfs": "1Gi",
+  "scratch": "18Gi",
+  "deadline_s": 32400,
+  "submitted": "2026-12-25T13:22:10Z",
+  "submitter": "theorem-agent-infra.svc.id.goog@legion-linux-linux-3839",
+  "inputs": [
+    {
+      "name": "tc.tar.zst",
+      "sha256": "10eae74a681e6349d2ac039cbee698002a3c8582449f9b6c405b7770f6e038b3",
+      "url": "https://github.com/theorem-labs/lean4/releases/download/v4.36-machcsl-r24/lean-v4.36-machcsl-r24-linux.tar.zst"
+    },
+    {
+      "name": "patch-01-final-stack.patch",
+      "sha256": "09c60f5df6ae60209202383c36c31029669d119f6840e62614c7a5fb952014d2",
+      "url": null
+    },
+    {
+      "name": "patch-02-runtime.patch",
+      "sha256": "f3fc4d8258cc5fdc896a4f26523a631ccc02e112b39b3b171e3ca2e5ddf58817",
+      "url": null
+    },
+    {
+      "name": "patch-03-model.patch",
+      "sha256": "55b189bfd6abdf1f2044bf6c5bb259b9bb327633a962f6f1b62503336ab792bb",
+      "url": null
+    },
+    {
+      "name": "patch-04-diag.patch",
+      "sha256": "52b22f86a1001897eff1d47a7e857a6ca8d57a078a83d83a61c2249ec5c36021",
+      "url": null
+    },
+    {
+      "name": "patch-05-row.patch",
+      "sha256": "4423a0baa72ed56f0531141eda437f1c400923639b624338c4b5d2406113ff9f",
+      "url": null
+    }
+  ],
+  "env": {
+    "L22_TC": "v4.36-machcsl-r24",
+    "L22_TC_TAG": "v4.36-machcsl-r24",
+    "L22_TC_COMMIT": "2a14131aee4428ebb5fa4265d3249ddd21b29f72",
+    "L22_TC_SHA256": "10eae74a681e6349d2ac039cbee698002a3c8582449f9b6c405b7770f6e038b3",
+    "L22_TESTS": "storeOnceModel",
+    "L22_N": "1",
+    "L22_STRICT": "1",
+    "LEAN_ABORT_ON_PANIC": "1",
+    "L22_LIVE_LOG_EVERY": "1800",
+    "L22_TEST_TIMEOUT": "30000",
+    "STORE_ONCE_MODEL_SYSTEMS": "holdCloseFetchFirst",
+    "CUT_COMMIT": "962f2b9574e95ec25ad0ef4ccc6fc2abb4454598"
+  }
+}

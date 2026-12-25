@@ -1,0 +1,17 @@
+date=2026-12-25T13:31:39Z
+node=gk3-dispatch-nap-1lsk4hh9-3e47c396-w7pd
+pod=lbp-gate-rqrgw-l9sz7
+image=us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/lbp-gates@sha256:ab24a13545f97575c5ce609c171b3d8d15cd213be4ba2013bef68b95573e032b
+kernel=6.12.114+
+nproc=8
+cpu_model=AMD EPYC 9B14
+cpu_sockets_cores=Thread(s) per core=2;Core(s) per socket=8;Socket(s)=1;NUMA node(s)=1;
+mem_total_kb=131908460
+cgroup_cpu_max=800000 100000
+cgroup_memory_max=68719476736
+work=tmpfs tmpfs 1073741824
+scratch=/dev/nvme0n2 ext4 18843648000
+stack_soft_kb=131072 stack_hard_kb=131072 LEAN_STACK_SIZE_KB=1048576
+perf_event_paranoid=2
+ip_local_port_range=32768 60999
+tcp_tw_reuse=0 tcp_fin_timeout=60 somaxconn=1024
