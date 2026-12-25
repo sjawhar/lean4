@@ -3,7 +3,7 @@
 # constant's statement asks `const n sig`, an unfolding of its value asks `const n value`, and the axioms a dependent's
 # own declarations take from it ask `entry Lean.exportedAxiomsExt n`. `T.A` changes; `T.B` imports it, `T.C` imports
 # `T.B`.
-s5h_cases="sg_proof sg_stmt sg_axioms sg_unfold sg_mention sg_irreducible sg_attr sg_priv sg_priv_twin sg_native
+s5h_cases="sg_proof sg_rw sg_stmt sg_axioms sg_unfold sg_mention sg_irreducible sg_attr sg_priv sg_priv_twin sg_native
   sg_native_boxed sg_pred sg_inst_prio sg_inst_add"
 
 # `A` with the lines `$@` in namespace `T`.
@@ -24,6 +24,18 @@ sg_thm='theorem tA : 2 + 2 = 4 := rfl'
 sg_proof_s0() { SG_B='theorem tB : 2 + 2 = 4 := tA' SG_C='theorem tC : 2 + 2 = 4 := tB' sg_files "$sg_thm"; }
 sg_proof_s1() { sg_a 'theorem tA : 2 + 2 = 4 := by decide'; }
 sg_proof_check() { uf_expect T.B keep; uf_expect T.C keep; }
+
+# The release notes' demo: A's theorem about A's definition keeps its statement and gets another proof; B rewrites
+# with it (`rw` first asks whether the name is a definition whose equations it should use, a read of its kind and
+# type) and C uses B's theorem: both keep.
+sg_rw_def='def double (n : Nat) : Nat := n + n'
+sg_rw_s0() {
+  SG_B='theorem double_even (n : Nat) : double n % 2 = 0 := by rw [double_eq]; omega' \
+    SG_C='example : double 3 % 2 = 0 := double_even 3' \
+    sg_files "$sg_rw_def" 'theorem double_eq (n : Nat) : double n = 2 * n := by unfold double; omega'
+}
+sg_rw_s1() { sg_a "$sg_rw_def" 'theorem double_eq (n : Nat) : double n = 2 * n := by simp only [double]; omega'; }
+sg_rw_check() { uf_expect T.B keep; uf_expect T.C keep; }
 
 # Its compile twin: A's theorem changes its statement, which B's proof uses: B compiles on the statement.
 sg_stmt_s0() { SG_B='theorem tB : True := by have := tA; trivial' SG_C='theorem tC : True := tB' sg_files "$sg_thm"; }
