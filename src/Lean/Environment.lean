@@ -3368,7 +3368,8 @@ partial def importModulesCore
   for i in imports do
     if let some mod := (← get).moduleNameMap[i.module]?.bind (·.mainModule?) then
       -- usage selector: closure
-      if !noteModuleHeaderKind i.module mod.isModule && globalLevel < .private then
+      let isModule := noteModuleHeaderKind i.module mod.isModule
+      if !isModule && globalLevel < .private then
         throw <| IO.userError s!"cannot import non-`module` {i.module} from `module`"
 /-
 When the module system is disabled for the root, we import all transitively referenced modules and
