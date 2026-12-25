@@ -424,24 +424,23 @@ match_pat 'Built Th\.A:dynlib' ldafter.out
 
 # leanswap: the compiler replaced after Th.A compiled, before Th.C compiles
 keep bin/lean
-edit A leanswap
+# (Th.H edited, so that it compiles and holds; a comment in Th.A alone leaves Th.H's inputs as they were)
+edit H leanswap
 hstart leanswap h
 swap bin/lean 'bytes after the program'
 hfail leanswap h "bin/lean"
 putback bin/lean
 hbuild leanafter
-match_pat 'Built Th\.A' leanafter.out
 match_pat 'Built Th\.H' leanafter.out
-match_pat 'Built Th\.C' leanafter.out
 
 # consistent: a Lake file and its manifest line replaced, the toolchain verified again, during the build
-edit A consistent
+edit H consistent
 hstart consistent h
 python3 "$SETFILE" "$TC" lib/lean/Lake/ReadProbe.olean "read by compile-time code, third"
 "$TC/bin/lean" --verify-toolchain
 hfail consistent h "compiler-digest.manifest"
 hbuild consistentafter
-match_pat 'Built Th\.A' consistentafter.out
+match_pat 'Built Th\.H' consistentafter.out
 
 # inplace: the linker written in place (same inode) after the build started and before the link
 edit A inplace
@@ -482,6 +481,7 @@ rm "$TC/bin/clang-helper"
 # checkpoint: held at Th.H until the build's first checkpoint (60 s) commits Th.A, then a header replaced
 keep include/lean/lean.h
 edit A checkpoint
+edit H checkpoint
 hstart checkpoint h
 hid=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["commit"]["build"])' .lake/build/lib/lean/Th/A.trace)
 for _ in $(seq 1 1500); do [ -s "$LAKE_CACHE_DIR/builds/$hid" ] && break; sleep 0.1; done
