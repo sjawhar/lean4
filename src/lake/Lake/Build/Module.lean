@@ -2844,24 +2844,35 @@ inductive DecideOutcome where
   | compile (spec? : Option Lake.Usage.CompileSpec)
 
 /--
-The decision of `mod` with the pre-setup `presetup` (`Lake.Usage.decide`), with its COMPILE.json when the build can make
-one and its record: rule `binding` when the build can make no compile identity (`Module.usageSpec`), and
-`toolchain-unverified` when the toolchain is not admitted (`usageAdmission`). It writes nothing.
+What the decision of `mod` with the pre-setup `presetup` decides from: the COMPILE.json of its compile, or the reason it
+compiles without a decision, with the COMPILE.json if the build could make one: rule `binding` when the build can make
+no compile identity (`Module.usageSpec`), and `toolchain-unverified` when the toolchain is not admitted
+(`usageAdmission`).
 -/
-def Module.usageDecision (mod : Module) (presetup : ModulePreSetup) :
-    JobM (Option Lake.Usage.CompileSpec × Lake.Usage.Verdict × Lake.Usage.DecisionRecord) := do
-  let refuse (spec? : Option Lake.Usage.CompileSpec) (reason : Lake.Usage.Reason) :=
-    (spec?, Lake.Usage.Verdict.compile reason, ({
-      module := mod.name, identity := spec?.map Lake.Usage.compileIdentity, verdict := "compile"
-      rule := some reason.rule.toString} : Lake.Usage.DecisionRecord))
+def Module.decisionSpec (mod : Module) (presetup : ModulePreSetup) :
+    JobM (Except (Option Lake.Usage.CompileSpec × Lake.Usage.Reason) Lake.Usage.CompileSpec) := do
   let setup ← mkModuleSetup mod presetup
   let spec ← match ← mod.usageSpec presetup setup with
     | .ok spec => pure spec
-    | .error e => return refuse none {rule := .binding, detail := s!"no compile identity: {e}"}
+    | .error e => return .error (none, {rule := .binding, detail := s!"no compile identity: {e}"})
   if let some (file, why) ← usageAdmission then
-    return refuse (some spec) {rule := .toolchainUnverified, path? := some file.toString, detail := s!"{file}: {why}"}
-  let (verdict, record) ← Lake.Usage.decide spec (← getBuildContext).usage.store
-  return (some spec, verdict, record)
+    return .error (some spec, {rule := .toolchainUnverified, path? := some file.toString, detail := s!"{file}: {why}"})
+  return .ok spec
+
+/--
+The decision of `mod` with the pre-setup `presetup` (`Lake.Usage.decide`) from `Module.decisionSpec`, with its
+COMPILE.json when the build can make one and its record. It writes nothing.
+-/
+def Module.usageDecision (mod : Module) (presetup : ModulePreSetup) :
+    JobM (Option Lake.Usage.CompileSpec × Lake.Usage.Verdict × Lake.Usage.DecisionRecord) := do
+  match ← mod.decisionSpec presetup with
+  | .error (spec?, reason) =>
+    return (spec?, .compile reason, {
+      module := mod.name, identity := spec?.map Lake.Usage.compileIdentity, verdict := "compile"
+      rule := some reason.rule.toString})
+  | .ok spec =>
+    let (verdict, record) ← Lake.Usage.decide spec (← getBuildContext).usage.store
+    return (some spec, verdict, record)
 
 /--
 The decision of a module whose Lake trace is stale (`Module.usageDecision`): its record goes to `LAKE_USAGE_DECISIONS`,
@@ -2893,6 +2904,15 @@ public def Module.explain (mod : Module) : FetchM (Job (Lake.Usage.Verdict × La
   (← mod.presetup.fetch).mapM fun presetup => do
     let (_, verdict, record) ← mod.usageDecision presetup
     return (verdict, record)
+
+/--
+What `lake build` would decide `mod` from now (`Module.decisionSpec`), whatever its Lake trace says: the module's imports
+are built first, and nothing of the module is written. `lake usage replay decide` decides it against another build's
+store.
+-/
+public def Module.replaySpec (mod : Module) :
+    FetchM (Job (Except (Option Lake.Usage.CompileSpec × Lake.Usage.Reason) Lake.Usage.CompileSpec)) := do
+  (← mod.presetup.fetch).mapM fun presetup => mod.decisionSpec presetup
 
 /--
 Compiles `mod` again into the directory `dir` (`lake usage audit sample`), with the setup, arguments and environment
