@@ -496,7 +496,7 @@ def allowed : List (Name × String) := [
   (`Lean.getReducibilityStatusCore, "records noteFound for an imported declaration's core status, \
     ReducibilityAttrs.lean:94-105; reducibilityExtraExt, whose state it reads unrecorded, is a whole cross-module table \
     (moduleEntries := false, ReducibilityAttrs.lean:81-84), which the closure digest covers \
-    (Environment.lean:1902-1905; ModuleUsage.lean:589), ReducibilityAttrs.lean:94-105"),
+    (Environment.lean:1902-1905; ModuleUsage.lean:587), ReducibilityAttrs.lean:94-105"),
   -- readers of the module's own data, or of nothing: they hand no imported data to the caller (public callers of the raw accessors)
   (`Lean.Environment.getModulePackage?, "the module's own package: the import gives the extension its initial state \
     (addImportedFn, ModPkgExt.lean:29), ModPkgExt.lean:66-67"),
@@ -522,7 +522,7 @@ def allowed : List (Name × String) := [
   (`Lean.Environment.forceLazyImportedViews, "forces the lazy views and returns an environment, \
     Environment.lean:1722-1738"),
   (`Lean.ModuleUsage.localDigests, "the digests of the module's own declarations (ownNodes), \
-    ModuleUsage.lean:496-499"),
+    ModuleUsage.lean:494-497"),
   (`Lean.ModuleUsage.setLocalDigests, "stores the module's own digests and table records for the usage writer and \
     returns an environment; its one read past the seal is each loaded module's kind (`exportedTables`), and only for a \
     `module` file's compile. Lake binds those kinds for such a module: its key records whether its closure holds a \

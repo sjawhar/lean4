@@ -707,56 +707,8 @@ def compilerCodeSeen : BaseIO Bool :=
 /-- Whether a plugin's initializers are running (`withPluginLoading`). -/
 private builtin_initialize pluginLoadingRef : IO.Ref Bool ← IO.mkRef false
 
-/-- Whether the toolchain's own registrations are over (`sealToolchainCode`). -/
-private builtin_initialize toolchainSealedRef : IO.Ref Bool ← IO.mkRef false
-/-- Snapshots to take when the toolchain's registrations are sealed (`registerSealedState`). -/
-private builtin_initialize sealHooksRef : IO.Ref (Array (BaseIO (BaseIO Bool))) ← IO.mkRef #[]
-/-- The checks the snapshots returned: each tells whether its state changed after the seal. -/
-private builtin_initialize sealChecksRef : IO.Ref (Array (BaseIO Bool)) ← IO.mkRef #[]
-
-/-- Seals the toolchain's own registrations (LINUX-2693 Key 2): everything registered from now on comes from a plugin
-or an imported module, not from the toolchain. Called before a plugin's initializers run (`withPluginLoading`) and when
-usage recording starts, before the compile's imports run theirs (`ModuleUsage.prepareReadRecording`). Takes each
-registered snapshot (`registerSealedState`) the first time. -/
-def sealToolchainCode : BaseIO Unit := do
-  if (← toolchainSealedRef.get) then return
-  toolchainSealedRef.set true
-  sealChecksRef.set (← (← sealHooksRef.get).mapM id)
-
-/-- Whether the toolchain's own registrations are sealed (`sealToolchainCode`). -/
-def toolchainSealed : BaseIO Bool :=
-  toolchainSealedRef.get
-
-/-- Registers `snapshot`, which `sealToolchainCode` runs: it reads a state only the toolchain should set up (a table of
-builtin callbacks) and returns a check that tells whether that state changed since. For toolchain initializers, before
-the seal. -/
-def registerSealedState (snapshot : BaseIO (BaseIO Bool)) : IO Unit := do
-  unless (← toolchainSealedRef.get) do sealHooksRef.modify (·.push snapshot)
-
-/-- Whether a state registered with `registerSealedState` changed after the seal. -/
-def sealedStateChanged : BaseIO Bool := do
-  (← sealChecksRef.get).anyM id
-
-private unsafe def refSnapshotUnsafe {α : Type} (r : IO.Ref α) : BaseIO (BaseIO Bool) := do
-  -- The snapshot keeps `a` alive, so no later write can update it in place: a write leaves another object in `r`.
-  let a ← r.get
-  return return ptrAddrUnsafe a != ptrAddrUnsafe (← r.get)
-
-/-- A snapshot of `r` for `registerSealedState`: its check tells whether `r` holds another object than when the snapshot
-was taken. Outside compiled code it always reports a change. -/
-@[implemented_by refSnapshotUnsafe]
-private def refSnapshot {α : Type} (_r : IO.Ref α) : BaseIO (BaseIO Bool) :=
-  pure (pure true)
-
-/-- Registers the table `r`, which only the toolchain's initializers should write, with `registerSealedState`: a write
-after the seal (a plugin or an imported module replacing a builtin callback) shows in `sealedStateChanged`. -/
-def registerSealedRef {α : Type} (r : IO.Ref α) : IO Unit :=
-  registerSealedState (refSnapshot r)
-
-/-- Runs `act`, a plugin's initializers (`Lean.loadPlugin`), marked as such for `pluginLoading`. The toolchain's
-registrations are sealed first (`sealToolchainCode`): what a plugin registers is not the toolchain's. -/
+/-- Runs `act`, a plugin's initializers (`Lean.loadPlugin`), marked as such for `pluginLoading`. -/
 def withPluginLoading (act : IO α) : IO α := do
-  sealToolchainCode
   pluginLoadingRef.set true
   try act finally pluginLoadingRef.set false
 
