@@ -525,7 +525,7 @@ def ShellOptions.process (opts : ShellOptions)
       eprint s!"error: {e}\n"
       throw 1
   | 'Q' => -- `--verify-toolchain`
-    match ← liftIO do Toolchain.verify (← getBuildDir) with
+    match ← liftIO do Toolchain.verify (← getBuildDir) IO.Process.output with
     | .ok () => throw 0
     | .error (file, why) =>
       eprint s!"error: toolchain not verified: {file}: {why}\n"

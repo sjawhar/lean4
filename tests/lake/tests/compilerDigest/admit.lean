@@ -5,7 +5,7 @@ import Lean.Util.ToolchainDigest
 and exits 1. -/
 def main (args : List String) : IO UInt32 := do
   let [root, fallback] := args | throw <| IO.userError "usage: admit.lean ROOT FALLBACK"
-  match ← Lean.Toolchain.admitPinned root fallback with
+  match ← Lean.Toolchain.admitPinned root fallback IO.Process.output with
   | .ok _ =>
     IO.println "admitted"
     return 0

@@ -160,7 +160,7 @@ def expectRule (failures : IO.Ref (Array String)) (what rule : String) (setup : 
     (plant : Trace → Trace := id) (admitRoot : World → FilePath := (·.spec.toolchainRoot)) : IO Unit := do
   IO.FS.withTempDir fun dir => do
     let w ← setup dir
-    let adm := Admission.ofStart (← Lean.Toolchain.admitPinned (admitRoot w) (dir / "verified"))
+    let adm := Admission.ofStart (← Lean.Toolchain.admitPinned (admitRoot w) (dir / "verified") IO.Process.output)
     let (v, d) ← decide adm w.spec w.store (plant := plant)
     let reason := match v with | .keep _ => "" | .compile r => s!" ({r.render})"
     check failures (ruleOf v == rule && d.rule.map (·.label) == (if rule == "keep" then none else some rule))

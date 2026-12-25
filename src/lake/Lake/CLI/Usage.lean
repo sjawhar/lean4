@@ -13,6 +13,7 @@ import Lake.Util.Sha256
 import Lean.Util.ModuleUsage.Trace
 import Lean.Util.ModuleUsage.Contrib
 import Lake.Util.IO
+import Lake.Util.Proc
 
 /-!
 # The decision's commands
@@ -81,7 +82,8 @@ public def decideCli (args : CliArgs) (defaultStore : Option FilePath) : IO Unit
     let entry ← IO.ofExcept (Json.parse (← IO.FS.readFile f) >>= Entry.fromJson?)
     names := names.push (← store.putBytes entry.bytes)
   let entries? := if args.entries.isEmpty then none else some names
-  let start ← match ← (Lean.Toolchain.admitPinned spec.toolchainRoot (root / ".." / "toolchain-verified")).toBaseIO with
+  let verified := root / ".." / "toolchain-verified"
+  let start ← match ← (Lean.Toolchain.admitPinned spec.toolchainRoot verified outputProc).toBaseIO with
     | .ok r => pure r
     | .error e => pure (.error (spec.toolchainRoot, toString e))
   let admission := Admission.ofStart start
