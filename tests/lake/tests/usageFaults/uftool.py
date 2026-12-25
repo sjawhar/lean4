@@ -113,7 +113,7 @@ def entries_of(store, module):
                 e = json.load(f)
         except (UnicodeDecodeError, ValueError):
             continue
-        if not isinstance(e, dict) or e.get("v") != 1 or "trace" not in e:
+        if not isinstance(e, dict) or e.get("v") != 2 or "trace" not in e:
             continue
         m = e.get("module")
         if isinstance(m, list):

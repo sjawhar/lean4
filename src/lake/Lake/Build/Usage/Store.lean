@@ -15,10 +15,12 @@ public import Lean.Data.PersistentHashMap
 public import Lean.Data.PersistentHashSet
 public import Std.Sync.Mutex
 public import Std.Data.HashSet
+public import Lean.Util.ToolchainDigest
 import Lake.Build.Trace
 import Lake.Util.IO
 import Lake.Util.Proc
 import Lake.Util.Url
+import Lean.Environment
 
 /-!
 # The store (C4)
@@ -63,6 +65,41 @@ public structure Contributor where
   view : String
   digest : Digest
 
+/-- A toolchain module as a setup names it (`Memo.toolchainModule?`), each path relative to the toolchain's
+`lib/lean`. -/
+public structure ToolchainModule where
+  /-- `ImportArtifacts.toArrays`: the `.olean` parts, then the IR parts if it has any. -/
+  arts : Array (Array FilePath)
+  /-- Its contribution record, if the toolchain has one. -/
+  contrib? : Option FilePath
+  /-- Its direct imports, as its contribution record lists them, else as its `.olean`'s header does. -/
+  imports : Array Import
+
+/--
+A toolchain admitted for decisions (C3): its root, and the exact projection of the manifest that the one admission of
+the build (or of `lake decide`) read once and checked (`Lean.Toolchain.admitPinned`, PC14 r11). Only `Admission.ofStart`
+makes one (its constructor is private), so a decision (`Lake.Usage.decide`, which takes one) runs only after its
+toolchain was admitted, and it checks a closure against the manifest the admission bound, never against another read
+of it.
+-/
+public structure Admission where
+  private mk ::
+  /-- The admitted toolchain's root. -/
+  root : FilePath
+  /-- The exact SHA-256 (64 hex) the admitted manifest lists for a path under the root. -/
+  exact? : String → Option String
+
+/--
+The admission for decisions from `start`, the one admission that a build or a `lake decide` took
+(`Lean.Toolchain.admitPinned`, PC14 r11): the `Admission` holds the pinned root and the manifest that admission read
+once and checked against the SHA-256 its `.verified` file binds, and nothing reads the manifest again; else the first
+file that differs, or the manifest when its bytes are not the verified ones. A `Pin` has no other maker than
+`admitPinned`, so no `Admission` exists without an admission.
+-/
+public def Admission.ofStart (start : Except (FilePath × String) Lean.Toolchain.Pin) :
+    Except (FilePath × String) Admission :=
+  start.map fun pin => Admission.mk pin.root pin.manifest.exact?
+
 /--
 What one build shares between its decisions. Every module job of the build reads and updates these maps, so each is a
 persistent map: an update copies only the path to its entry. (A value a reference shares between threads is never
@@ -84,6 +121,8 @@ public structure Memo where
   duplicated : IO.Ref (PersistentHashSet Name)
   /-- The toolchain manifest's exact projection (path under the root to 64 hex), with the root it was read under. -/
   toolchain : IO.Ref (Option (String × (String → Option String)))
+  /-- Each toolchain module a setup named (`Memo.toolchainModule?`), by its library directory and name. -/
+  toolchainModules : IO.Ref (PersistentHashMap (String × Name) (Option ToolchainModule))
   /-- Held while a record view is added to the index (`Memo.indexItems`): the check that it is not indexed yet and its
   insertion are one step, so two jobs never both add one view, and no job answers from a view another job is adding. -/
   indexLock : Std.Mutex Unit
@@ -102,8 +141,69 @@ public def Memo.new : BaseIO Memo := do
   return {
     files := ← IO.mkRef {}, contribs := ← IO.mkRef {}, index := ← IO.mkRef {}, indexed := ← IO.mkRef {}
     declarers := ← IO.mkRef {}, duplicated := ← IO.mkRef {}, toolchain := ← IO.mkRef none
-    indexLock := ← Std.Mutex.new (), control := ← Std.Mutex.new none, sharedOnly := ← IO.mkRef {}
-    keptShared := ← IO.mkRef 0, sharedReads := ← IO.mkRef (0, 0, none) }
+    toolchainModules := ← IO.mkRef {}, indexLock := ← Std.Mutex.new (), control := ← Std.Mutex.new none
+    sharedOnly := ← IO.mkRef {}, keptShared := ← IO.mkRef 0, sharedReads := ← IO.mkRef (0, 0, none) }
+
+/-- The path of `mod`'s file with extension `ext` relative to a toolchain's `lib/lean`, `/`-separated. -/
+public def libRelPath (mod : Name) (ext : String) : FilePath :=
+  "/".intercalate (mod.components.map (·.toString (escape := false))) ++ "." ++ ext
+
+/-- The first `n` bytes of the file at `path`, or all of them if it is shorter. -/
+public def readFileHead (path : FilePath) (n : USize := 65536) : IO ByteArray := do
+  (← IO.FS.Handle.mk path .read).read n
+
+/-- A record's first bytes that hold its header: a head of the file (`readFileHead`), or the whole file when `decode`
+cannot read the header from that head and the file is longer. -/
+public def decodeFileHead {α : Type} (path : FilePath) (decode : ByteArray → Except String α) :
+    IO (Except String α) := do
+  let head ← readFileHead path
+  match decode head with
+  | .ok a => return .ok a
+  | .error e => if head.size < 65536 then return .error e else return decode (← IO.FS.readBinFile path)
+
+/--
+The toolchain module `mod` under the toolchain library directory `libDir`, read once per build
+(`ToolchainModule`): the `.olean` parts and IR parts it has there, which the loader would find through the search path
+(`Lean.readModuleDataPartsOfFile` reads the server and private parts beside a `module` file's `.olean`,
+`Lean.readIRPartsOfMod` the `.ir` beside an `.ir.sig`), and its imports. They come from its contribution record, else,
+for a toolchain built without records, from its `.olean`'s header, read only if that file has the exact SHA-256 the
+toolchain's manifest lists for its path (`exact?`, by path under the toolchain's root), so that the closure a setup
+names comes from no file the manifest does not bind. `none` when it has no `.olean`, its record cannot be read, or its
+`.olean` is not the manifest's.
+-/
+public def Memo.toolchainModule? (m : Memo) (libDir : FilePath) (exact? : String → Option String) (mod : Name) :
+    IO (Option ToolchainModule) := do
+  let key := (libDir.toString, mod)
+  if let some r := (← m.toolchainModules.get).find? key then return r
+  let has (ext : String) : IO Bool := (libDir / libRelPath mod ext).pathExists
+  let r ← id do
+    unless ← has "olean" do return none
+    let some (imports, contrib?) ← importsOf | return none
+    let mut data := #[libRelPath mod "olean"]
+    if (← has "olean.server") && (← has "olean.private") then
+      data := data ++ #[libRelPath mod "olean.server", libRelPath mod "olean.private"]
+    let mut ir := #[]
+    if ← has "ir.sig" then
+      ir := #[libRelPath mod "ir.sig"] ++ (if ← has "ir" then #[libRelPath mod "ir"] else #[])
+    return some {arts := if ir.isEmpty then #[data] else #[data, ir], contrib?, imports}
+  m.toolchainModules.modify (·.insert key r)
+  return r
+where
+  /-- `mod`'s imports and record, from its record, else from its manifest-bound `.olean`'s header. -/
+  importsOf : IO (Option (Array Import × Option FilePath)) := do
+    let contrib := libRelPath mod "qcontrib"
+    if ← (libDir / contrib).pathExists then
+      -- a record of another module still names the closure; the decision refuses it, naming `mod` (`checkClosure`)
+      let .ok (.ok (_, imports)) ← (decodeFileHead (libDir / contrib) Contrib.decodeImports?).toBaseIO
+        | return none
+      return some (imports, some contrib)
+    let olean := libRelPath mod "olean"
+    let some expected := exact? s!"lib/lean/{olean}" | return none
+    let .ok sha ← (Lake.sha256File (libDir / olean)).toBaseIO | return none
+    if sha.hex != expected then return none
+    -- the region stays mapped for the rest of the process: the imports live in it
+    let .ok (data, _) ← (readModuleData (libDir / olean)).toBaseIO | return none
+    return some (data.imports, none)
 
 /-- The SHA-256 of the file at `path`, hashed once per build unless its stamp changes. -/
 public def Memo.sha256File (m : Memo) (path : FilePath) : IO Sha256 := do

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""An independent reader of the `.qtrace` and `.qcontrib` records, version 1, run on the golden hex of
-`usageTraceCodec.lean.out.expected`.
+"""An independent reader of the `.qtrace` record, version 2, and the `.qcontrib` record, version 1, run on the golden
+hex of `usageTraceCodec.lean.out.expected`.
 
 It is written from the layout that the module docstrings of `src/Lean/Util/ModuleUsage/Trace.lean` and `Contrib.lean`
 state, from `Enc`'s primitives (`Basic.lean`) and from the tags of `Question.lean`, never from the Lean decoder. It
@@ -295,6 +295,10 @@ def read_trace(b):
     t["identity"] = r.bytes_(32)
     t["githash"] = r.str_()
     t["runtime"] = r.opt(lambda: r.bytes_(32))
+    t["searchFree"] = r.bool_()
+    t["searchLoads"] = name_list(r, "the search loads")
+    if t["searchFree"] and t["searchLoads"]:
+        fail("searchFree beside search loads")
     t["flags"] = r.varray(lambda: (r.u8(), r.str_()))
     for f, _ in t["flags"]:
         if f not in FLAG_TAGS:
@@ -549,8 +553,9 @@ def expected_trace():
     readers = [nm("refusedDescriptor.Lean.docStringExt"), nm("Lean.Environment.foo")]
     readers.sort(key=functools.cmp_to_key(quick_cmp))
     return {
-        "version": 1, "module": nm("Demo.C"), "identity": b32(0x11), "githash": "0123456789abcdef0123456789abcdef01234567",
-        "runtime": b32(0x22), "flags": [(5, "refusedDescriptor.Lean.docStringExt"), (7, "noskip:compilerCode")],
+        "version": 2, "module": nm("Demo.C"), "identity": b32(0x11), "githash": "0123456789abcdef0123456789abcdef01234567",
+        "runtime": b32(0x22), "searchFree": True, "searchLoads": [],
+        "flags": [(5, "refusedDescriptor.Lean.docStringExt"), (7, "noskip:compilerCode")],
         "sealedReaders": readers, "questions": qs,
         "commands": [
             command(0, [q("resolve", ["Demo.helper"]), q("ns", ["Demo"])], []),

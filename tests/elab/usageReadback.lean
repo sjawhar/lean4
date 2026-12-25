@@ -43,13 +43,19 @@ def record (base : FilePath) : IO Contrib := do
   IO.ofExcept <| Contrib.decode? (← IO.FS.readBinFile ⟨base.toString ++ ".qcontrib"⟩)
 
 /-- The self-check of the trace `t` of a compile with header imports `imports` (not a `module` file), whose closure's
-records are read from `dir`. -/
+records are read from `dir`; the setup names each import as a toolchain module (`importArtsComplete`: every closure
+module has an entry with its origin), with all five parts relative to the toolchain's `lib/lean`. -/
 def selfCheck (dir : FilePath) (t : Trace) (imports : Array Import) : IO Lake.Usage.SelfCheck := do
   let contrib : Lake.Usage.ContribSource := fun m => do
     let path := modToFilePath dir m "qcontrib"
     let bytes ← IO.FS.readBinFile path
     return { contrib := ← IO.ofExcept (Contrib.decode? bytes), sha256 := Lake.sha256Bytes bytes, path }
-  let closure ← Lake.Usage.Closure.ofSetup { name := t.module } contrib imports false
+  let importArts : NameMap ImportArtifacts := imports.foldl (init := {}) fun arts i =>
+    let f (ext : String) := modToFilePath "." i.module ext
+    arts.insert i.module { toArrays := #[#[f "olean", f "olean.server", f "olean.private"], #[f "ir.sig", f "ir"]]
+                           origin? := some .toolchain }
+  let closure ← Lake.Usage.Closure.ofSetup { name := t.module, importArts, importArtsComplete := true } contrib
+    imports false
   let answerer ← Lake.Usage.Answerer.ofClosure closure Lean.githash (← Lake.Usage.Memo.new) fun _ => none
   Lake.Usage.SelfCheck.compare t answerer
 

@@ -155,11 +155,13 @@ def readPartDigests (file : String) : IO DecideFiles := do
 (`StoreSelection.withStore`: a `usage/v1` directory alone, or a shared store read through the local one; by default the
 local store of the workspace in the current directory, read through to the shared store Lake's configuration names),
 with the given entries as the candidates (each put into the store's `cas/` first, named by its bytes) or, with none,
-the entries the store's index holds for the compile's identity. Given the module's OneGraph record, a record that does
-not bind COMPILE.json (`graphRecordRefusal?`) compiles with its rule, after the rules that come before the binding
-check (`cutoff-disabled`, a control without a store identity, `ineligible`). Given part digests (`readPartDigests`),
-the binding check takes each listed part's SHA-256 from them. Writes the DECISION.json line to `--out`, whatever the
-verdict.
+the entries the store's index holds for the compile's identity. It admits the compile's toolchain first, once
+(`Lean.Toolchain.admitPinned`, with `<store>/../toolchain-verified` as the fallback for a read-only toolchain, as `lake
+build` uses its cache's; `Admission.ofStart`), and the decision refuses without that admission (`toolchain-unverified`).
+Given the module's OneGraph record, a record that does not bind COMPILE.json (`graphRecordRefusal?`) compiles with its
+rule, after the rules that come before the binding check (admission, `cutoff-disabled`, a control without a store
+identity, `ineligible`). Given part digests (`readPartDigests`), the binding check takes each listed part's SHA-256
+from them. Writes the DECISION.json line to `--out`, whatever the verdict.
 -/
 public def decideCli (args : CliArgs) (sel : StoreSelection) : IO Unit := do
   let compile ← required "lake decide" "--compile" args.compile?
@@ -184,13 +186,19 @@ public def decideCli (args : CliArgs) (sel : StoreSelection) : IO Unit := do
       let entry ← IO.ofExcept (Json.parse (← IO.FS.readFile f) >>= Entry.fromJson?)
       names := names.push (← store.putBytes entry.bytes)
     let entries? := if args.entries.isEmpty then none else some names
+    let verified := store.root / ".." / "toolchain-verified"
+    let start ← match ← (Lean.Toolchain.admitPinned spec.toolchainRoot verified).toBaseIO with
+      | .ok r => pure r
+      | .error e => pure (.error (spec.toolchainRoot, toString e))
+    let admitted := start matches .ok _
+    -- a record that does not bind COMPILE.json refuses after the rules before the binding check, admission included
     let refusal? ← match graphRefusal?, ← store.control with
       | some r, .ok c =>
-        pure <| if c.enabled && c.store.isSome && !spec.precompile then some (r, c.generation) else none
+        pure <| if admitted && c.enabled && c.store.isSome && !spec.precompile then some (r, c.generation) else none
       | _, _ => pure none
     let record ← match refusal? with
       | some (r, generation) => pure (recordOf spec (some (compileIdentity spec)) (.compile r) 0 0 0 generation)
-      | none => (·.2) <$> decide spec store entries? files
+      | none => (·.2) <$> decide (Admission.ofStart start) spec store entries? files
     IO.FS.writeFile out (record.line ++ "\n")
 
 /-- `lake usage identity --compile COMPILE.json`: the compile identity (`compileIdentity`) as 64 hex digits. -/

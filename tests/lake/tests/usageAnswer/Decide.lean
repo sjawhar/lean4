@@ -1,5 +1,6 @@
 import Lake.Build.Usage.SelfCheck
 import Lake.Build.ModuleReads
+import Lean.Util.ToolchainDigest
 
 /-!
 `decide`'s steps (C5) on a synthetic workspace: a root `M` that imports `A`, with `A`'s `.olean` and record on disk,
@@ -21,7 +22,8 @@ def bytesOfHex (s : String) : ByteArray := Id.run do
 
 /-- `A`'s import artifacts in `dir`: its `.olean` and its record. -/
 def artsOf (dir : FilePath) : NameMap ImportArtifacts :=
-  ({} : NameMap ImportArtifacts).insert `A {toArrays := #[#[dir / "A.olean"]], contrib? := some (dir / "A.qcontrib")}
+  ({} : NameMap ImportArtifacts).insert `A
+    {toArrays := #[#[dir / "A.olean"]], contrib? := some (dir / "A.qcontrib"), origin? := some .workspace}
 
 def specOf (dir : FilePath) (contribSha : Sha256) (imports : Array Import) : CompileSpec := {
   module := `M, sourcePath := dir / "M.lean", sourceName := "./M.lean"
@@ -34,14 +36,29 @@ def specOf (dir : FilePath) (contribSha : Sha256) (imports : Array Import) : Com
   toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
   contribDigests := ({} : NameMap Sha256).insert `A contribSha }
 
+/-- A toolchain at `root` that the one admission (`Lean.Toolchain.admitPinned`, `Admission.ofStart`) admits: a manifest
+that lists no file, and a `.verified` file (format 2) holding the manifest's stamp and the SHA-256 of its bytes,
+written after it (`admitPinned` takes it as it is). -/
+def admittedToolchain (root : FilePath) : IO Unit := do
+  IO.FS.createDirAll (root / "lib" / "lean")
+  let manifest := s!"{Lean.Toolchain.manifestHeader}\ngithash\t-\ndigest\t{"".pushn '0' 64}\n"
+  IO.FS.writeFile (root / Lean.Toolchain.manifestFile) manifest
+  let some stamp ← Lean.Toolchain.stampOf (root / Lean.Toolchain.manifestFile)
+    | throw <| IO.userError "the fixture's manifest has no stamp"
+  let sha := Lean.Toolchain.hex (Lean.Toolchain.bytesSha256 manifest.toUTF8)
+  IO.FS.writeFile (root / Lean.Toolchain.verifiedFile)
+    s!"{Lean.Toolchain.verifiedHeader}\n{stamp}\t{Lean.Toolchain.manifestFile}\t{sha}\n"
+
 structure World where
   dir : FilePath
   spec : CompileSpec
   store : Store
 
-/-- `A`'s record, outside the module system, binding its `.olean`; `edit` changes it before it is written. -/
+/-- `A`'s record, outside the module system, binding its `.olean`; `edit` changes it before it is written. The world's
+toolchain is admitted (`admittedToolchain`). -/
 def mkWorld (dir : FilePath) (edit : Contrib → Contrib := id) (imports : Array Import := #[{module := `A}]) :
     IO World := do
+  admittedToolchain (dir / "toolchain")
   let olean := "A olean".toUTF8
   IO.FS.writeBinFile (dir / "A.olean") olean
   let c := edit {module := `A, isModule := false, isPrelude := true, imports := #[], outputs := #[("olean", sha256 olean)]}
@@ -50,10 +67,10 @@ def mkWorld (dir : FilePath) (edit : Contrib → Contrib := id) (imports : Array
   let store ← Store.ofDir (dir / "store") dir (createsControl := true)
   return {dir, spec := specOf dir (sha256Bytes bytes) imports, store}
 
-/-- The trace of `w`'s compile, with no question. -/
+/-- The trace of `w`'s compile, with no question; its compile loaded nothing through the search path (`searchFree`). -/
 def World.trace (w : World) : Trace := {
   module := `M, identity := bytesOfHex (compileIdentity w.spec).hex, githash := "g"
-  runtimeDigest := w.spec.runtimeDigest.map (bytesOfHex ·.hex), questions := #[] }
+  runtimeDigest := w.spec.runtimeDigest.map (bytesOfHex ·.hex), searchFree := true, questions := #[] }
 
 /-- What `w`'s closure answers to `q` now, as a fresh compile of `w` would record it. -/
 def World.answer (w : World) (q : Question) : IO Digest := do
@@ -114,6 +131,7 @@ def World.corpus (w : World) : IO (DecideFiles × Array FilePath) := do
     partSha256 := fun _ path => match parts[path.toString]? with
       | some h => pure h
       | none => throw <| IO.userError s!"{path} is not in the corpus"
+    realPath := fun path => pure path
     check := fun _ c => pure (seen.getD s!"{c.path} {c.op} {c.expect}" (some "not in the corpus")) }
   return (files, covered)
 
@@ -131,21 +149,23 @@ def check (failures : IO.Ref (Array String)) (ok : Bool) (what : String) : IO Un
     IO.println s!"FAIL: {what}"
     failures.modify (·.push what)
 
-/-- Runs `setup` in a fresh directory, decides with `plant`, and checks the rule; then decides again through the
-world's corpus, the files it covers removed, and checks that the verdict is the one the files on disk gave. -/
+/-- Runs `setup` in a fresh directory, admits the toolchain at `admitRoot` (by default the compile's), decides with
+`plant`, and checks the rule; then decides again through the world's corpus, the files it covers removed, with the
+same admission, and checks that the verdict is the one the files on disk gave. -/
 def expectRule (failures : IO.Ref (Array String)) (what rule : String) (setup : FilePath → IO World)
-    (plant : Trace → Trace := id) : IO Unit := do
+    (plant : Trace → Trace := id) (admitRoot : World → FilePath := (·.spec.toolchainRoot)) : IO Unit := do
   IO.FS.withTempDir fun dir => do
     let w ← setup dir
-    let (v, d) ← decide w.spec w.store (plant := plant)
+    let adm := Admission.ofStart (← Lean.Toolchain.admitPinned (admitRoot w) (dir / "verified"))
+    let (v, d) ← decide adm w.spec w.store (plant := plant)
     let reason := match v with | .keep _ => "" | .compile r => s!" ({r.render})"
     check failures (ruleOf v == rule && d.rule.map (·.label) == (if rule == "keep" then none else some rule))
       s!"{what}: {rule}, got {ruleOf v}{reason}"
     let (files, covered) ← w.corpus
     for f in covered do
       if ← f.pathExists then IO.FS.removeFile f
-    let (v', _) ← decide w.spec (← Store.ofDir w.store.root w.store.workspace (createsControl := true)) (files := files)
-      (plant := plant)
+    let (v', _) ← decide adm w.spec (← Store.ofDir w.store.root w.store.workspace (createsControl := true))
+      (files := files) (plant := plant)
     check failures (sameVerdict v v') s!"{what}: through a corpus, {ruleOf v}, got {ruleOf v'}"
 
 def main : IO UInt32 := do
@@ -155,6 +175,21 @@ def main : IO UInt32 := do
     let w ← mkWorld dir
     discard <| w.addEntry w.trace
     return w
+  -- the decision takes the toolchain's admission, and refuses without it: an entry that keeps (above) compiles when the
+  -- toolchain's manifest changed after it was verified, and when the admission is of another toolchain than the
+  -- compile's
+  expectRule failures "a toolchain that is not admitted" "toolchain-unverified" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace
+    IO.FS.writeFile (w.spec.toolchainRoot / Lean.Toolchain.manifestFile) "edited after its verification\n"
+    return w
+  expectRule failures "an admission of another toolchain" "toolchain-unverified" (admitRoot := (·.dir / "toolchain"))
+    fun dir => do
+      let w ← mkWorld dir
+      admittedToolchain (dir / "other")
+      let w := {w with spec := {w.spec with toolchainRoot := dir / "other"}}
+      discard <| w.addEntry w.trace
+      return w
   expectRule failures "the cutoff disabled" "cutoff-disabled" fun dir => do
     let w ← mkWorld dir
     discard <| w.addEntry w.trace
@@ -195,7 +230,8 @@ def main : IO UInt32 := do
   expectRule failures "an import whose importArts names no record" "binding" fun dir => do
     let w ← mkWorld dir
     discard <| w.addEntry w.trace
-    let arts : NameMap ImportArtifacts := ({} : NameMap ImportArtifacts).insert `A (.ofArrays #[#[dir / "A.olean"]])
+    let arts : NameMap ImportArtifacts := ({} : NameMap ImportArtifacts).insert `A
+      {toArrays := #[#[dir / "A.olean"]], origin? := some .workspace}
     return {w with spec := {w.spec with setup := {w.spec.setup with importArts := arts}}}
   expectRule failures "an import whose compile read past the seal" "sealed-closure" fun dir => do
     let w ← mkWorld dir (fun c => {c with sealedRead := true})
@@ -224,16 +260,18 @@ def main : IO UInt32 := do
     let bytes ← IO.FS.readBinFile (w.store.casPath e.trace)
     IO.FS.writeBinFile (w.store.casPath e.trace) (bytes.extract 0 (bytes.size - 3))
     return w
-  expectRule failures "a trace of version 2" "version" fun dir => do
+  expectRule failures "a trace of version 3" "version" fun dir => do
     let w ← mkWorld dir
     let bytes := w.trace.encode
-    discard <| w.addEntry w.trace (traceBytes? := some (bytes.set! 4 2))
+    discard <| w.addEntry w.trace (traceBytes? := some (bytes.set! 4 3))
     return w
-  expectRule failures "an entry of version 2" "version" fun dir => do
+  -- An entry of another version than `entryVersion` (2): version 1, which a Lake before the build commit (PC14 r11)
+  -- wrote, is of an older namespace and refused
+  expectRule failures "an entry of version 1" "version" fun dir => do
     let w ← mkWorld dir
     let name ← w.addEntry w.trace
     let some e := (← w.store.readEntry name).toOption | throw <| IO.userError "entry"
-    let v2 := (canonicalJson e.toJson).replace "\"v\":1" "\"v\":2"
+    let v2 := (canonicalJson e.toJson).replace "\"v\":2" "\"v\":1"
     let name2 ← w.store.putBytes v2.toUTF8
     IO.FS.writeFile (w.store.idxPath (compileIdentity w.spec)) (canonicalJson (toJson #[name2]))
     return w
@@ -244,6 +282,21 @@ def main : IO UInt32 := do
   expectRule failures "a trace of another runtime" "binding" fun dir => do
     let w ← mkWorld dir
     discard <| w.addEntry {w.trace with runtimeDigest := some (bytesOfHex (sha256Bytes "other".toUTF8).hex)}
+    return w
+  -- PC17: the stored trace must vouch that its compile loaded nothing through the search path; the current setup's
+  -- `importArtsComplete` never stands in for it
+  expectRule failures "a trace without searchFree, the setup's flag on" "binding" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry {w.trace with searchFree := false}
+    return {w with spec := {w.spec with setup := {w.spec.setup with importArtsComplete := true}}}
+  expectRule failures "a trace with search loads" "binding" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry {w.trace with searchFree := false, searchLoads := #[`Init.Prelude]}
+    return w
+  -- a trace written before searchFree was (version 1) is refused by its version
+  expectRule failures "a version 1 trace" "version" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace (traceBytes? := some (w.trace.encode.set! 4 1))
     return w
   expectRule failures "a runtime that could not be measured" "uncacheable:runtime" fun dir => do
     let w ← mkWorld dir

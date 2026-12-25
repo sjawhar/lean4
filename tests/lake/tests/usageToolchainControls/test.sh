@@ -30,6 +30,25 @@ source ../common.sh
 #              own manifest line, it is refused on that file; with that line too, it is admitted and keeps nothing
 #   slices     a copy whose slice file lists a slice its `lean` does not register, with its manifest line (manifest
 #              renamed), is refused by copy admission's full verification
+#   relocated  a pristine copy of the toolchain at another path (`cp -a`): an importer of a Lake module
+#              (`Lake.Util.Lift`, which no other row's closure holds) keeps its identity and keeps, the setup's
+#              toolchain entries being relative to the toolchain's `lib/lean`
+#   redirect   in that copy, that module's parts and record made symbolic links (inside the toolchain tree) to
+#              another Lake module's (`Lake.Util.Error`), the manifest's lines rewritten to match (coherent, so the copy
+#              is admitted): the importer's decision refuses it, `binding` naming the module. Control: the mutant
+#              `linux-2693/s1-mutant-entry-classifier` classifies that one toolchain entry as a workspace entry (the
+#              toolchain still loads, and every other row's closure is classified as before); it fails these two rows
+#              and no other
+#   norecords  a copy with every `.qcontrib` removed, their manifest lines dropped: Lake lists the toolchain closure
+#              from the `.olean` headers, so the setup still names every module and sets `importArtsComplete`; an
+#              unchanged build reuses its outputs; and a decision over a toolchain module with no record keeps nothing
+#              (`incomplete-closure`, naming it: no question about it can hold, C1 R2)
+#   olean      in such a copy, the manifest's line of a closure module's `.olean` rewritten to another SHA-256: the
+#              listing reads no header the manifest does not bind, so the setup has no `importArtsComplete`
+#   entryv1    a store entry of entry version 1 (a Lake before the build commit, PC14 r11, wrote it) is refused with rule
+#              `version`, and the module compiles; before the rewrite to version 1 it keeps
+#   startadmission  a toolchain that fails admission at the build's start: the build succeeds, compiling, and writes no
+#              commit record, mapping or store entry; after verification the next build compiles again
 # The LLVM archive row of task 1.12 (another compiler builds another compilerDigest) is in twoDirBuild: the archive
 # binds the toolchain through the bytes it builds, which only a second build shows.
 fails=0
@@ -447,6 +466,178 @@ echo "verify (slices): rc=$rc $OUT"
 pkg "$WORK/sl"
 build "$TS" "$WORK/sl" "$WORK/sl-cache" sl1 || fail "slices: the build with the forged copy failed"
 expect sl1 T.K compile toolchain-unverified
+
+echo "# ROW relocated"
+TR=$WORK/tc-redirect LAKEMOD=Lake/Util/Lift OTHER=Lake/Util/Error
+copy_toolchain "$TR" || fail "relocated: the copy does not verify: $(cat "$WORK/verify-tc-redirect.log")"
+pkg "$WORK/rd"
+printf 'import Lake.Util.Lift\ndef T.l : Nat := 1\n' > "$WORK/rd/T/L.lean"
+build "$LEAN_ROOT" "$WORK/rd" "$WORK/rd-cache" rd0 || fail "relocated: the first build failed: $(tail -n 20 "$WORK/rd0.log")"
+rm -rf "$WORK/rd/.lake/build"
+build "$TR" "$WORK/rd" "$WORK/rd-cache" rd1 || fail "relocated: the copy's build failed: $(tail -n 20 "$WORK/rd1.log")"
+if grep -q 'toolchain-unverified' "$WORK/rd1.log"; then fail "relocated: UNKNOWN: the copy was not admitted"; fi
+expect rd1 T.L keep
+rdid0=$(usage_decision "$WORK/rd0.dec" T.L identity 2>/dev/null || echo none)
+rdid1=$(usage_decision "$WORK/rd1.dec" T.L identity 2>/dev/null || echo none)
+[ "$rdid0" != none ] && [ "$rdid0" = "$rdid1" ] && echo "EXPECT ok: relocated: T.L's identity is the same" ||
+  fail "relocated: T.L's identity moved ($rdid0 / $rdid1)"
+
+echo "# ROW redirect"
+for ext in olean olean.server olean.private ir.sig ir qcontrib; do
+  if [ -e "$TR/lib/lean/$OTHER.$ext" ]; then
+    rm -f "$TR/lib/lean/$LAKEMOD.$ext"
+    ln -s "$(basename "$OTHER").$ext" "$TR/lib/lean/$LAKEMOD.$ext"
+    manifest_set "$TR" "lib/lean/$LAKEMOD.$ext" || fail "redirect: the manifest edit of $ext failed"
+  fi
+done
+rm -rf "$WORK/rd/.lake/build"
+build "$TR" "$WORK/rd" "$WORK/rd-cache" rd2 || true
+if grep -q 'toolchain-unverified' "$WORK/rd2.log"; then
+  fail "redirect: UNKNOWN: the redirected copy was not admitted, so the row shows nothing of the decision"
+fi
+expect rd2 T.L compile binding
+if grep -q "Compiling T.L: binding: .*Lake.Util.Lift" "$WORK/rd2.log"; then echo "EXPECT ok: redirect: the refusal names the module"
+else fail "redirect: the refusal does not name Lake.Util.Lift: $(grep -m1 'Compiling T.L' "$WORK/rd2.log")"; fi
+
+# drop_records TOOLCHAIN: every `.qcontrib` of TOOLCHAIN's `lib/lean` removed, and its manifest line dropped (the
+# manifest replaced by a rename)
+drop_records() {
+  find "$1/lib/lean" -name '*.qcontrib' -delete
+  python3 - "$1" <<'EOF'
+import os, sys
+man = os.path.join(sys.argv[1], "lib/lean/compiler-digest.manifest")
+lines = [l for l in open(man).read().split("\n") if not (len(l.split("\t")) == 3 and l.split("\t")[2].endswith(".qcontrib"))]
+open(man + ".forge", "w").write("\n".join(lines))
+os.replace(man + ".forge", man)
+EOF
+}
+# setup_flag DIR MODULE-PATH: whether the build's setup of the module sets importArtsComplete, and how many of its
+# toolchain entries name a record, as `<flag> <entries> <with records>`
+setup_flag() {
+  python3 - "$1/.lake/build/ir/$2.setup.json" <<'EOF'
+import json, sys
+s = json.load(open(sys.argv[1]))
+tc = [e for e in s["importArts"].values() if isinstance(e, dict) and e.get("origin") == "toolchain"]
+print(s.get("importArtsComplete"), len(tc), len([e for e in tc if "contrib" in e]))
+EOF
+}
+
+echo "# ROW norecords"
+TN=$WORK/tc-norecords
+copy_toolchain "$TN" || fail "norecords: the copy does not verify: $(cat "$WORK/verify-tc-norecords.log")"
+drop_records "$TN"
+pkg "$WORK/nr"
+build "$TN" "$WORK/nr" "$WORK/nr-cache" nr0 || fail "norecords: the first build failed: $(tail -n 20 "$WORK/nr0.log")"
+if grep -q 'toolchain-unverified' "$WORK/nr0.log"; then fail "norecords: UNKNOWN: the copy was not admitted"; fi
+read -r flag ents recs <<<"$(setup_flag "$WORK/nr" T/K)"
+if [ "$flag" = True ] && [ "$ents" -gt 0 ] && [ "$recs" = 0 ]; then
+  echo "EXPECT ok: norecords: T.K's setup sets importArtsComplete and names $ents toolchain modules, none with a record"
+else fail "norecords: T.K's setup: importArtsComplete $flag, $ents toolchain entries, $recs with a record"; fi
+"$TN/bin/lake" usage dump "$WORK/nr/.lake/build/lib/lean/T/K.qtrace" > "$WORK/nr0.dump" 2>&1 || true
+grep -qx 'searchFree true' "$WORK/nr0.dump" && echo "EXPECT ok: norecords: T.K's trace has searchFree" ||
+  fail "norecords: T.K's trace has no searchFree: $(head -n 6 "$WORK/nr0.dump")"
+build "$TN" "$WORK/nr" "$WORK/nr-cache" nr1 || fail "norecords: the unchanged build failed"
+if grep -qE '^(Compiling|Kept) T\.K' "$WORK/nr1.log" || grep -q 'T.K: its outputs are not reused' "$WORK/nr1.log"; then
+  fail "norecords: the unchanged build did not reuse T.K's outputs: $(grep -m2 'T\.K' "$WORK/nr1.log")"
+else echo "EXPECT ok: norecords: the unchanged build reuses T.K's outputs"; fi
+rm -rf "$WORK/nr/.lake/build"
+build "$TN" "$WORK/nr" "$WORK/nr-cache" nr2 || fail "norecords: the build after emptying failed"
+expect nr2 T.K compile incomplete-closure
+if grep -q 'Compiling T.K: incomplete-closure: the toolchain has no contribution record of ' "$WORK/nr2.log"; then
+  echo "EXPECT ok: norecords: the refusal names a toolchain module without a record"
+else fail "norecords: the refusal names no toolchain module: $(grep -m1 'Compiling T.K' "$WORK/nr2.log")"; fi
+
+echo "# ROW olean"
+TL=$WORK/tc-olean
+copy_toolchain "$TL" || fail "olean: the copy does not verify: $(cat "$WORK/verify-tc-olean.log")"
+drop_records "$TL"
+python3 - "$TL" <<'EOF' || fail "olean: the manifest edit failed"
+import os, sys
+man = os.path.join(sys.argv[1], "lib/lean/compiler-digest.manifest")
+lines = open(man).read().split("\n")
+n = 0
+for i, l in enumerate(lines):
+    f = l.split("\t")
+    if len(f) == 3 and f[2] == "lib/lean/Init/Core.olean":
+        lines[i] = "\t".join([f[0], "0" * 64, f[2]])
+        n += 1
+assert n == 1, f"{n} manifest lines name lib/lean/Init/Core.olean"
+open(man + ".forge", "w").write("\n".join(lines))
+os.replace(man + ".forge", man)
+EOF
+pkg "$WORK/ol"
+build "$TL" "$WORK/ol" "$WORK/ol-cache" ol0 || true
+read -r flag ents recs <<<"$(setup_flag "$WORK/ol" T/K)"
+if [ "$flag" != True ]; then echo "EXPECT ok: olean: T.K's setup has no importArtsComplete ($flag, $ents toolchain entries)"
+else fail "olean: T.K's setup sets importArtsComplete, its closure listed from an .olean the manifest does not bind"; fi
+
+echo "# ROW entryv1"
+# A store entry that a Lake before the build commit (PC14 r11) wrote has entry version 1: it is of an older namespace,
+# refused by the rule `version`, and the module compiles. The workspace's entries written again at version 1 (each under
+# its new name, the index pointing at it, as such a Lake writes them), its outputs emptied: T.K compiles with rule
+# `version`. Control: before that rewrite, emptied the same way, T.K keeps. The mutant that reads version-1 entries
+# keeps T.K after the rewrite.
+pkg "$WORK/ev"
+build "$LEAN_ROOT" "$WORK/ev" "$WORK/ev-cache" ev0 || fail "entryv1: the first build failed: $(tail -n 20 "$WORK/ev0.log")"
+rm -rf "$WORK/ev/.lake/build"
+build "$LEAN_ROOT" "$WORK/ev" "$WORK/ev-cache" ev1 || fail "entryv1: the second build failed"
+expect ev1 T.K keep
+n=$(python3 - "$WORK/ev-cache/usage/v1" <<'EOF'
+import hashlib, json, os, sys
+store = sys.argv[1]
+idx, cas = os.path.join(store, "idx"), os.path.join(store, "cas")
+n = 0
+for ident in sorted(os.listdir(idx)) if os.path.isdir(idx) else []:
+    if ".tmp." in ident:
+        continue
+    path = os.path.join(idx, ident)
+    names = json.load(open(path))
+    new = []
+    for name in names:
+        b = open(os.path.join(cas, name), "rb").read()
+        if b'"v":2,' not in b:
+            new.append(name)
+            continue
+        old = b.replace(b'"v":2,', b'"v":1,', 1)
+        h = hashlib.sha256(old).hexdigest()
+        open(os.path.join(cas, h), "wb").write(old)
+        new.append(h)
+        n += 1
+    json.dump(new, open(path, "w"))
+print(n)
+EOF
+)
+if [ "${n:-0}" -gt 0 ]; then
+  rm -rf "$WORK/ev/.lake/build"
+  build "$LEAN_ROOT" "$WORK/ev" "$WORK/ev-cache" ev2 || fail "entryv1: the build after the rewrite failed"
+  expect ev2 T.K compile version
+else fail "entryv1: UNKNOWN: the store holds no entry of version 2 to write again"; fi
+
+echo "# ROW startadmission"
+# A toolchain that fails admission when the build starts: a listed file rewritten with its own bytes (a new inode, so
+# its stamp is not its `.verified` line's). The build succeeds, each module compiles (`toolchain-unverified`), and it
+# writes no commit record, no Lake cache mapping and no store entry: its results are local only. With the toolchain
+# verified again, the next build compiles them again. Mutants: an unadmitted build commits its checkpoints (the next
+# build replays); an unadmitted build fails at its end.
+TS=$WORK/tc-start
+copy_toolchain "$TS" || fail "startadmission: the copy does not verify: $(cat "$WORK/verify-tc-start.log")"
+pkg "$WORK/sa"
+PRELUDE=$TS/lib/lean/Init/Prelude.olean
+cp -p "$PRELUDE" "$PRELUDE.new" && mv "$PRELUDE.new" "$PRELUDE"
+if build "$TS" "$WORK/sa" "$WORK/sa-cache" sa0 LAKE_ARTIFACT_CACHE=true; then
+  grep -q '^.*Built T\.K' "$WORK/sa0.log" || fail "startadmission: T.K did not compile: $(tail -n 10 "$WORK/sa0.log")"
+  grep -q 'toolchain-unverified' "$WORK/sa0.log" "$WORK/sa0.dec" 2> /dev/null ||
+    fail "startadmission: no toolchain-unverified reason: $(tail -n 10 "$WORK/sa0.log")"
+  [ -z "$(find "$WORK/sa-cache/builds" -type f 2> /dev/null)" ] || fail "startadmission: the build wrote a commit record"
+  [ -z "$(find "$WORK/sa-cache/outputs" -name '*.json' 2> /dev/null)" ] || fail "startadmission: the build wrote a mapping"
+  [ ! -d "$WORK/sa-cache/usage/v1/idx" ] || [ -z "$(ls -A "$WORK/sa-cache/usage/v1/idx")" ] ||
+    fail "startadmission: the build wrote a store entry"
+else fail "startadmission: the build failed: $(tail -n 20 "$WORK/sa0.log")"; fi
+"$TS/bin/lean" --verify-toolchain > "$WORK/verify-tc-start2.log" 2>&1 ||
+  fail "startadmission: the toolchain does not verify again: $(cat "$WORK/verify-tc-start2.log")"
+build "$TS" "$WORK/sa" "$WORK/sa-cache" sa1 LAKE_ARTIFACT_CACHE=true ||
+  fail "startadmission: the build after verification failed: $(tail -n 20 "$WORK/sa1.log")"
+grep -q 'Built T\.K' "$WORK/sa1.log" || fail "startadmission: T.K was reused from an unadmitted build"
 
 if [ $fails -gt 0 ]; then echo "FAILURE: $fails checks failed"; exit 1; fi
 echo "the toolchain controls hold"

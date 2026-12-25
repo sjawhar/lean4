@@ -34,8 +34,10 @@ namespace Lake.Usage
 /-- `j` as canonical JSON. -/
 public def canonicalJson (j : Json) : String := j.compress
 
-public def compileVersion : Nat := 1
-public def entryVersion : Nat := 1
+public def compileVersion : Nat := 2
+/-- The version of a store entry. Version 2 entries are of the namespace that only a build's commit writes (PC14 r11): a
+version-1 entry, which a Lake before it wrote, is refused (`Store.readEntry`, rule `version`) and the module compiles. -/
+public def entryVersion : Nat := 2
 public def decisionVersion : Nat := 1
 /-- The store's layout, the directory every backend's paths start with. -/
 public def storeLayout : String := "usage/v1"
@@ -159,6 +161,35 @@ def compileKeys : Array String :=
     "lean_flags", "lean_path", "module", "platform", "plugins", "precompile", "prelude", "release", "runtimeDigest",
     "setup", "source", "source_name", "source_path", "toolchain_digest", "toolchain_githash", "toolchain_root", "v"]
 
+/-- The keys of COMPILE.json's `setup` (`ModuleSetup`'s `ToJson`): each must be there, but `package` and `imports`,
+which it leaves out when they are `none`. -/
+def setupKeys : Array String :=
+  #["dynlibs", "importArts", "importArtsComplete", "isModule", "name", "options", "plugins"]
+
+/--
+Refuses COMPILE.json's `setup` unless it holds exactly the keys `ModuleSetup` writes (`setupKeys`), with
+`importArtsComplete` among them, and each `importArts` entry is the parts' arrays or an object of `arts` with
+`contrib` and `origin` beside it when set; with `importArtsComplete`, every entry names its origin.
+-/
+def checkSetupKeys (setup : Json) : Except String Unit := do
+  let obj ← setup.getObj?
+  unless obj.all (fun k _ => setupKeys.contains k || k == "package" || k == "imports") do
+    throw "COMPILE.json setup: a key this Lake does not read"
+  for k in setupKeys do
+    unless obj.contains k do throw s!"COMPILE.json setup: missing key {k}"
+  let complete ← setup.getObjValAs? Bool "importArtsComplete"
+  let arts ← (← setup.getObjVal? "importArts").getObj?
+  arts.foldlM (init := ()) fun _ n entry => do
+    match entry with
+    | .arr _ => if complete then throw s!"COMPILE.json setup: the importArts entry of {n} names no origin"
+    | .obj kvs =>
+      unless kvs.all fun k _ => k == "arts" || k == "contrib" || k == "origin" do
+        throw s!"COMPILE.json setup: the importArts entry of {n} has a key this Lake does not read"
+      unless kvs.contains "arts" do throw s!"COMPILE.json setup: the importArts entry of {n} has no arts"
+      if complete && !kvs.contains "origin" then
+        throw s!"COMPILE.json setup: the importArts entry of {n} names no origin"
+    | _ => throw s!"COMPILE.json setup: the importArts entry of {n} is neither arrays nor an object"
+
 def nameComponents (n : Name) : Except String (Array String) :=
   n.components.toArray.mapM fun
     | .str .anonymous s => pure s
@@ -201,6 +232,7 @@ public def CompileSpec.toJson (c : CompileSpec) : Except String Json := do
 public def CompileSpec.fromJson? (j : Json) : Except String CompileSpec := do
   checkVersion "COMPILE.json" j compileVersion
   exactKeys "COMPILE.json" j compileKeys
+  checkSetupKeys (← j.getObjVal? "setup")
   let components ← j.getObjValAs? (Array String) "components"
   if components.isEmpty then throw "COMPILE.json: empty module name"
   let module := nameOfComponents components

@@ -80,7 +80,7 @@ def docF : Question := { kind := .entry, names := #[`Lean.docStringExt, `Demo.f]
 
 def trace : Trace := {
   module := `Demo.C, identity := b32 0x11, githash := "0123456789abcdef0123456789abcdef01234567",
-  runtimeDigest := some (b32 0x22),
+  runtimeDigest := some (b32 0x22), searchFree := true,
   flags := #[(.sealed, "refusedDescriptor.Lean.docStringExt"), (.io, "noskip:compilerCode")],
   sealedReaders := #[`refusedDescriptor.Lean.docStringExt, `Lean.Environment.foo].qsort Name.quickLt,
   questions := questions,
@@ -106,7 +106,8 @@ def refusal {α : Type} : Except String α → String
   let b := trace.encode
   let q := trace.questions
   IO.println s!"wrong magic: {refusal (Trace.decode? (b.set! 0 0x58))}, version? {Trace.version? (b.set! 0 0x58)}"
-  IO.println s!"version 2: {refusal (Trace.decode? (b.set! 4 2))}, version? {Trace.version? (b.set! 4 2)}"
+  IO.println s!"version 1: {refusal (Trace.decode? (b.set! 4 1))}, version? {Trace.version? (b.set! 4 1)}"
+  IO.println s!"version 3: {refusal (Trace.decode? (b.set! 4 3))}, version? {Trace.version? (b.set! 4 3)}"
   let unsorted : Trace := { trace with questions := q.swapIfInBounds 0 1 }
   let twice : Trace := { trace with questions := #[q[0]!] ++ q }
   IO.println s!"table out of order: {refusal (Trace.decode? unsorted.encode)}"
@@ -117,6 +118,20 @@ def refusal {α : Type} : Except String α → String
   IO.println s!"table digest: {refusal (Trace.decode? (b.set! 6 (b[6]! ^^^ 1)))}"
   let readersTwice : Trace := { trace with sealedReaders := trace.sealedReaders ++ trace.sealedReaders }
   IO.println s!"sealed readers twice: {refusal (Trace.decode? readersTwice.encode)}"
+  -- the header: a compile that loaded through the search path is no `searchFree` one, and its loads are a sorted set
+  let loads := #[`Init.Prelude, `Lake.Util.Version].qsort Name.quickLt
+  let loaded : Trace := { trace with searchFree := false, searchLoads := loads }
+  let shown := (Trace.decode? loaded.encode).map fun t => (t.searchFree, t.searchLoads)
+  IO.println s!"search loads: {shown.toOption}"
+  let beside : Trace := { loaded with searchFree := true }
+  IO.println s!"search loads beside searchFree: {refusal (Trace.decode? beside.encode)}"
+  let loadsTwice : Trace := { loaded with searchLoads := loads ++ loads }
+  IO.println s!"search loads twice: {refusal (Trace.decode? loadsTwice.encode)}"
+  -- the header reads from a prefix of the record, which a reuse route reads of a stored trace: this trace's header,
+  -- up to its search loads, is its first 187 bytes
+  let head := (Trace.decodeHead? (b.extract 0 200)).map fun h => (h.module, h.searchFree, h.searchLoads)
+  IO.println s!"header from the first 200 bytes: {head.toOption}"
+  IO.println s!"header from the first 20 bytes: {refusal (Trace.decodeHead? (b.extract 0 20))}"
 
 def sortedBy {α : Type} (key : α → Name) (xs : Array α) : Array α := xs.qsort fun a b => Name.quickLt (key a) (key b)
 

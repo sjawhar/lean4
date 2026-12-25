@@ -1330,15 +1330,18 @@ public structure NativeAction where
   deriving Inhabited
 
 /-- A native artifact of this process: its action; the package and trace of its job (`NativeAction.fetch`, with the
-timeout rule); the service's record of the file when the file holds the service's output; and the file's hash after this
-process promoted it (`NativeAction.promote`), which then holds the service's output in place of the one its job
-hashed. -/
+timeout rule and the native-tools rule), under which a promotion keys the service's output; the service's record of the
+file when the file holds the service's output; the file's hash after this process promoted it
+(`NativeAction.promote`), which then holds the service's output in place of the one its job hashed; and, for a file
+that the fallback `local` built or replayed here, the hash of its local trace, under which its job wrote its `-o`
+entry (the trace with this machine's compiler or linker in place of the service's tools). -/
 public structure NativeArtifact where
   action : NativeAction
   pkg : Package
   depTrace : BuildTrace
   record? : Option RemoteExec.Record
   promotedHash? : Option Hash := none
+  localHash? : Option Hash := none
   deriving Inhabited
 
 /-- The service's output that the artifact's file holds, from its record. -/
@@ -1365,8 +1368,8 @@ def nativeTraceFile (file : FilePath) : FilePath :=
 record `record`, and whose job's trace after the promotion of the action's inputs is `depTrace`
 (`NativeAction.retrace`): writes the record into the file's trace, which keeps the log of `savedTrace` and, when
 `savedTrace` has another hash, takes `depTrace`; removes the trace of a `--no-build` run; makes the artifact's `-o`
-entry, which its job wrote under the job's trace, `depTrace`'s hash mapped to the file; and writes the record into
-`nativeArtifacts`, with `depTrace` and the file's hash. -/
+entry, which its job wrote under the job's trace (its local trace, for a file of the fallback `local`), `depTrace`'s
+hash mapped to the file; and writes the record into `nativeArtifacts`, with `depTrace` and the file's hash. -/
 def NativeArtifact.notePromoted (a : NativeArtifact) (depTrace : BuildTrace) (savedTrace : SavedTrace) (art : Artifact)
     (record : RemoteExec.Record) : JobM Unit := do
   let traceFile := nativeTraceFile a.action.file
@@ -1378,8 +1381,8 @@ def NativeArtifact.notePromoted (a : NativeArtifact) (depTrace : BuildTrace) (sa
   data.writeFile traceFile
   removeFileIfExists (traceFile.addExtension "nobuild")
   if let some ref ← Internal.getOutputsRef? a.pkg then
-    ref.replace a.depTrace.hash depTrace.hash art.descr
-  registerNativeArtifact {a with depTrace, record? := some record, promotedHash? := some art.hash}
+    ref.replace (a.localHash?.getD a.depTrace.hash) depTrace.hash art.descr
+  registerNativeArtifact {a with depTrace, record? := some record, promotedHash? := some art.hash, localHash? := none}
 
 /--
 Another Lake process's promotion of the native artifact `a`, if the Lake cache entry of `depTrace`, the trace of its job
@@ -1792,8 +1795,10 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace 
   return {art, record, outcome := run, depTrace := ← act.retrace s depTrace}
 
 /-- The job of `buildNativeArtifact` but its line: returns the artifact and its entry of `nativeArtifacts`. -/
-def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PUnit)
+def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PUnit) (localTools : JobM (Array FilePath))
     (outcome : IO.Ref RemoteOutcome) : JobM (Artifact × NativeArtifact) := do
+  -- The job's trace before the service's rules: the fallback `local` mixes this machine's tools into it instead
+  let baseTrace ← getTrace
   modifyTrace s.mixTimeout
   modifyTrace s.mixNativeTools
   let depTrace ← getTrace
@@ -1813,25 +1818,18 @@ def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PU
     return (← Internal.withTraceMTime art traceFile, {action := act, pkg, depTrace, record?})
   -- A replay or a restore that fails did not bring the output into the tree
   outcome.set (.error "materialize")
-  if (← savedTrace.fileUpToDate inputHash file) then
-    -- A file that a local build made has no record: a build that uses the service builds it there (below), so that
-    -- each consumer of this build takes the hash of the service's bytes, as the next build does
-    let toService ← do
-      if savedTrace.remote?.isSome then pure false else buildUsesService s
-    unless toService do
-      discard <| savedTrace.replayCachedIfUpToDate inputHash
-      let (art, record?) ← replayServiceArtifact pkg inputHash savedTrace file ext name
-      outcome.set (.ofRecord "local-cache" record?)
-      return ← finish art record? depTrace
+  -- Under the service's key, only the service's output: a file that a local build made is under its local trace
+  if savedTrace.remote?.isSome && (← savedTrace.fileUpToDate inputHash file) then
+    discard <| savedTrace.replayCachedIfUpToDate inputHash
+    let (art, record?) ← replayServiceArtifact pkg inputHash savedTrace file ext name
+    outcome.set (.ofRecord "local-cache" record?)
+    return ← finish art record? depTrace
   else if let some (art, record) ← restoreServiceArtifact? pkg inputHash savedTrace file traceFile name then
     outcome.set (.ofRecord "local-cache" record)
     return ← finish art (some record) depTrace
-  let useIt ← do
-    if (← getNoBuild) then
-      -- `buildAction` fails before any request
-      outcome.set (.error "no-build")
-      pure true
-    else useService s outcome
+  let noBuild ← getNoBuild
+  -- `--no-build` sends no request
+  let useIt ← if noBuild then pure false else useService s outcome
   if useIt then
     let built? ← retryWhileUnavailable s outcome fun attempt =>
       buildAction depTrace traceFile (act.buildRemote s depTrace outcome attempt) (remote? := (some ·.record))
@@ -1841,57 +1839,65 @@ def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PU
         (← readTraceFile traceFile).log
       outcome.set b.outcome
       return ← finish art (some b.record) b.depTrace
+  -- The fallback `local`, and `--no-build`, which sends no request: this machine's compiler or linker, under the job's
+  -- local trace, the one the job has outside service mode, computed before any replay or restore of the file
   let result ← fallbackResult
-  -- A local build that fails gives the line no exit code
-  outcome.set {result}
+  -- A local build that fails gives the line no exit code; under `--no-build`, a file that is not up to date fails
+  outcome.set (if noBuild then .error "no-build" else {result})
+  setTrace baseTrace
+  let tools ← localTools
+  let localHash := (← getTrace).hash
+  let reuse ← Internal.nativeReuse tools
   let built ← trackBuilds
   -- Native outputs are always at their path, which a link's request names
-  let art ← buildArtifactUnlessUpToDate file build (ext := ext) (restore := true) (remoteRead := false)
+  let art ← buildArtifactUnlessUpToDate file build (ext := ext) (restore := true) (remoteRead := false) (reuse := reuse)
   if (← built) then
     recordRemoteNativeLocal
     outcome.set {result, exitCode? := some 0}
   else
     outcome.set (.ofRecord "local-cache" none)
-  return (art, {action := act, pkg, depTrace, record? := none})
+  return (art, {action := act, pkg, depTrace, record? := none, localHash? := some localHash})
 
 /--
 Builds the native artifact of `act` in service mode (contract C3.1) as `buildArtifactUnlessUpToDate` builds it with
 `build` (under the extension `NativeKind.cacheExt` in the Lake cache), with the current job's trace, the timeout rule
-(`RemoteSession.mixTimeout`) and the native-tools rule (`RemoteSession.mixNativeTools`). The artifact is up to date
-when its trace has the job's input hash and describes the file (`SavedTrace.fileUpToDate`): the job replays it
-(`replayServiceArtifact`) with the trace's service record. A
-file that a local build made has no record: while the build does not use the service (`buildUsesService`: under
-`--no-build`, or the service does not answer, is refused or runs another Lean), it replays with none, and goes to
-the service later in this build only when a service action takes it as an input (`NativeArtifact.serviceOutput`);
-otherwise the job builds it on the service as below (its promotion), so that each consumer of this build takes the hash
-of the service's bytes, as the next build does. An artifact that is not up to date is restored from the Lake cache when
-its trace or entry has a service record (`restoreServiceArtifact?`; the shared remote cache is not read, because its
-native bytes come from another machine's compiler). Else `useService` decides: the service runs the action
-(`NativeAction.buildRemote`, its inputs promoted first), its output is materialized at the file's path, and the trace
-and the Lake cache entry (`cacheServiceArtifact`) get the service's record, under the hash of the action's inputs after
-their promotion (`NativeAction.retrace`). The fallback `local` builds the artifact here with `build` on
-`buildArtifactUnlessUpToDate`'s path, with no record (it replays a file that is up to date, or restores one from the
-Lake cache, without the shared remote cache); under `fail` and `wait` it follows the rules of a Lean module
-(`useService`, `retryWhileUnavailable`). Under `--no-build` it sends no request. The job writes one line to
-`LAKE_REMOTE_EXEC_LOG`, also when it fails (`withRemoteLine`), and registers the artifact (`nativeArtifacts`).
+(`RemoteSession.mixTimeout`) and the native-tools rule (`RemoteSession.mixNativeTools`): the service's key. A file
+whose trace has that key and the service's record, and describes the file (`SavedTrace.fileUpToDate`), is the
+service's output: the job replays it (`replayServiceArtifact`) with the record. Else it is restored from the Lake cache
+when the trace or the entry of that key has a service record (`restoreServiceArtifact?`; the shared remote cache is
+not read, because its native bytes come from another machine's compiler). Else `useService` decides: the service runs
+the action (`NativeAction.buildRemote`, its inputs promoted first), its output is materialized at the file's path,
+and the trace and the Lake cache entry (`cacheServiceArtifact`) get the service's record, under the hash of the
+action's inputs after their promotion (`NativeAction.retrace`). The fallback `local`, and `--no-build`, which sends
+no request, build or replay the artifact here with `build` on `buildArtifactUnlessUpToDate`'s path, with no record,
+under the job's local trace: the current job's trace with `localTools` mixed in, the identity of this machine's
+compiler or linker that `build` runs (`addCcTrace`, `addLinkerTrace`), computed before any replay or restore, as a
+build outside service mode has it. So a local file is never under the service's key: it replays while the build does
+not use the service and this machine's tools are the same, and once the service is used, the job builds the artifact
+there, so that each consumer of this build takes the hash of the service's bytes, as the next build does, or a service
+action that takes it as an input promotes it (`NativeArtifact.serviceOutput`). Under `fail` and `wait` the job follows
+the rules of a Lean module (`useService`, `retryWhileUnavailable`). The job writes one line to `LAKE_REMOTE_EXEC_LOG`,
+also when it fails (`withRemoteLine`), and registers the artifact (`nativeArtifacts`).
 -/
-public def buildNativeArtifact (s : RemoteSession) (act : NativeAction) (build : JobM PUnit) : JobM Artifact := do
+public def buildNativeArtifact (s : RemoteSession) (act : NativeAction) (build : JobM PUnit)
+    (localTools : JobM (Array FilePath)) :
+    JobM Artifact := do
   let start ← RemoteLogStart.now
   let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
   let write (o : RemoteOutcome) : IO Unit := do
     if let some log := s.cfg.log? then appendRemoteLog log act.kind.lineKind act.target start o
   withRemoteLine act.target write outcome do
-    let (art, native) ← act.fetch s build outcome
+    let (art, native) ← act.fetch s build localTools outcome
     registerNativeArtifact native
     return art
 
 /--
 Builds the object file `oFile` of a module from its C file as `Internal.buildLeanO` does (with `srcName?`); in service
 mode on the build service (`CCompile`, `buildNativeArtifact`), with the same trace but for the identity of the local C
-compiler (`addCcTrace`), which Lake does not run in service mode: the service's tools are in the trace by the
-native-tools rule instead (`RemoteSession.mixNativeTools`). `facet` is the object's facet, `c.o.export` or
-`c.o.noexport`; `promote` gives the module a service record before the service takes its C file (see
-`NativeInputs.source`).
+compiler (`addCcTrace`), which Lake does not run there: the service's tools are in the trace by the native-tools rule
+instead (`RemoteSession.mixNativeTools`), and the fallback `local` mixes in the local compiler's identity. `facet` is
+the object's facet, `c.o.export` or `c.o.noexport`; `promote` gives the module a service record before the service
+takes its C file (see `NativeInputs.source`).
 -/
 public def buildModuleO (mod : Module) (facet : String) (oFile : FilePath) (cJob : Job FilePath)
     (weakArgs traceArgs : Array String) (leanIncludeDir? : Option (FilePath × BuildTrace))
@@ -1899,17 +1905,21 @@ public def buildModuleO (mod : Module) (facet : String) (oFile : FilePath) (cJob
     (promote : RemoteSession → JobM (Except PromotionError (Option Artifact))) : SpawnM (Job FilePath) := do
   if (← getLakeEnv).remoteExec?.isNone then
     return ← Internal.buildLeanO oFile cJob weakArgs traceArgs leanIncludeDir? srcName?
-  let args := Internal.leanOArgs (← getLeanInstall) weakArgs traceArgs leanIncludeDir?
+  let lean ← getLeanInstall
+  let args := Internal.leanOArgs lean weakArgs traceArgs leanIncludeDir?
   cJob.mapM fun cFile => do
     Internal.addLeanOTrace weakArgs traceArgs leanIncludeDir?
     let compile := Internal.compileLeanO oFile cFile args srcName?
+    let localTools := addCcTrace lean.cc args (ccLanguage lean.cc cFile) lean.sysroot
     let art ← match ← remoteSession? with
-      | none => buildArtifactUnlessUpToDate oFile compile (ext := "o")
+      | none => do
+        let tools ← localTools
+        buildArtifactUnlessUpToDate oFile compile (ext := "o") (reuse := ← Internal.nativeReuse tools)
       | some s =>
         let act : NativeAction := {
           kind := .cCompile, target := s!"{mod.name}:{facet}", file := oFile, rel := remoteIrPath mod facet
           inputs := .source cFile (remoteIrPath mod "c") promote, args := weakArgs ++ traceArgs }
-        buildNativeArtifact s act compile
+        buildNativeArtifact s act compile localTools
     return art.path
 
 /--
@@ -1943,6 +1953,7 @@ public def buildNativeSharedLib (kind : NativeKind) (target : String) (rel? : Op
     let act : NativeAction :=
       {kind, target, file := libFile, rel, inputs := .objects objs (libs.map (·.path)), args}
     let art ← buildNativeArtifact s act (Internal.linkLeanSharedLib libFile objs libs args (linkDeps := linkDeps))
+      (Internal.addLeanSharedLibLinkerTrace args linkDeps)
     return {name := libName, path := art.path, deps := libs, plugin}
 
 end Lake
