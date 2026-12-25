@@ -88,7 +88,7 @@ ci_closure_repr_obs=T.B
 # A proof inside `keyFn`'s value changes: its kernel value changes and its IR (proofs erased) does not, so `B`, which
 # runs `keyFn`, keeps. On the base `B` compiles on `const T.keyFn semantic`.
 ci_proof_body_s0() { ci_files "$ci_b_run"; ci_a '' 'have _h : 1 + 1 = 2 := rfl; helper n'; }
-ci_proof_body_s1() { ci_a '' 'have _h : 1 + 1 = 2 := by decide; helper n'; }
+ci_proof_body_s1() { ci_a '' 'have _h : 1 + 1 = 2 := (by decide); helper n'; }
 ci_proof_body_check() { uf_keep_bc; }
 
 # An initializer's code changes (`counter` starts at 6): the import runs it, so `B`, which logs the value, compiles on
@@ -167,7 +167,7 @@ ci_hk_opt_s0() { ci_cc_files "$(ci_hk "$ci_hk_off")"; }
 ci_hk_opt_s1() { ci_cc_flag; }
 ci_hk_opt_check() { uf_expect T.M compile question '^resolve T\.flagOn'; }
 ci_hk_opt_obs=T.M
-ci_fold_env_folder='open Lean.Compiler.LCNF.Simp.ConstantFold
+ci_fold_env_folder='open Lean Lean.Compiler.LCNF.Simp.ConstantFold
 def envFolder : Folder := fun args => do
   let #[_] := args | return none
   if (← getEnv).contains `T.flagOn then return some (.lit (.nat 42)) else return none

@@ -398,7 +398,7 @@ def main : IO UInt32 := do
   let codeAt (s : Selector) : Question := {kind := .code, names := #[`X], selector := s}
   check failures (Trace.decode? (traceWith (codeAt .ir)).encode).toBool
     "a trace holding code X through ir decodes"
-  check failures !(Trace.decode? (traceWith (codeAt .loaded)).encode).toBool
+  check failures (!(Trace.decode? (traceWith (codeAt .loaded)).encode).toBool)
     "a trace holding code X through loaded does not decode"
   views failures
   let fs ← failures.get
