@@ -53,9 +53,11 @@ def world (dir : FilePath) (env : Array (String × String)) : IO String := do
     toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
     contribDigests := ({} : NameMap Sha256).insert `A (sha256Bytes contrib) }
   IO.FS.writeFile (dir / "COMPILE.json") (← IO.ofExcept spec.toJson).compress
+  -- the compile ran with complete `importArts` and loaded nothing through the search path (`searchFree`), as Buck's
+  -- compiles do: every reuse route refuses a trace without it (`Lake.Usage.searchFreeRefusal?`)
   let trace : Trace := {
     module := `M, identity := bytesOfHex (compileIdentity spec).hex, githash := "g"
-    runtimeDigest := spec.runtimeDigest.map (bytesOfHex ·.hex), questions := #[] }
+    runtimeDigest := spec.runtimeDigest.map (bytesOfHex ·.hex), questions := #[], searchFree := true }
   IO.FS.writeBinFile (out / "qtrace") trace.encode
   IO.FS.writeFile (out / "qcontrib") "M record"
   IO.FS.writeFile (out / "olean") "M olean"

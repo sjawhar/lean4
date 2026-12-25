@@ -288,8 +288,10 @@ else fail "w7: C's messages: W1 '$(c_msgs w1)', W7 '$(c_msgs w7)'"; fi
 bw=$work/buck
 mkdir -p "$bw"
 lean --run BuckWorld.lean "$bw" > "$work/buck.world" || fail "BuckWorld.lean: $(cat "$work/buck.world")"
-# the compile's toolchain is a fixture `lake decide` admits, as every decision needs
+# each world's compile toolchain is a fixture `lake decide` and `cache usage-record` admit, as every decision needs
 lean --run ../usageContracts/fixture.lean "$bw/toolchain" > "$work/tc.out" 2>&1 || fail "the fixture toolchain"
+lean --run ../usageContracts/fixture.lean "$bw/withpath/toolchain" > "$work/tc-withpath.out" 2>&1 ||
+  fail "the withpath fixture toolchain"
 m_identity=$(sed -n 's/^identity //p' "$work/buck.world")
 buck_cache() { (cd "$bw" && "${who[@]}" LAKE_CACHE_DIR="$work/$1.cache" "$LAKE" cache "${@:2}"); }
 who=("${as_writer[@]}")

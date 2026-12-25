@@ -253,8 +253,9 @@ random by default, and the kept modules are those whose trace a keep wrote.
   writing those bytes (`snapshotInputs`); else it is stale, neither a difference nor a pass. Its fresh compiles are
   compared with the kept entry's blobs, never with the files at its output paths;
 - it takes no lock: a build that builds nothing gathers each sampled module's compile (`Workspace.tryNoBuild`,
-  `auditSamplePlan`), and each compile runs from the staged copies into a scratch directory under `.lake/audit`
-  (`auditSampled`); it writes nothing else but, on a confirmed wrong keep, the local store's `ctl/cutoff`;
+  `auditSampleKept`, then one check per module), and each compile runs from the staged copies into a scratch
+  directory under `.lake/audit` (`auditSampled`); it writes nothing else but, on a confirmed wrong keep, the local
+  store's `ctl/cutoff`;
 - while a `lake build` of the workspace runs (it holds `.lake/build.lock`, `lockHeld?`), it does not start, and once
   one starts, it stops its compile and reports `interrupted`, never a pass.
 A mismatch with the keep's entry is compiled twice more from clean, from the same copies: confirmed when those two agree
@@ -311,9 +312,14 @@ public def auditSampleCli (ws : Workspace) (sel : StoreSelection) (args : CliArg
     unless json do IO.println "audit: interrupted: a build of the workspace runs"
     let counts := {none' with interrupted := 1}
     return ← finish counts [("detail", .str "a build of the workspace runs")] counts.exitCode
-  let (kept, picks) ← match ← ws.tryNoBuild (auditSamplePlan n seed (decisions?.map (·.1))) {verbosity := .quiet} with
-    | some r => pure r
-    | none => return ← finish none' [("detail", .str "the sample could not be gathered under --no-build")] 2
+  let only? := decisions?.map (·.1)
+  let some keptMods ← ws.tryNoBuild (auditSampleKept only?) {verbosity := .quiet}
+    | return ← finish none' [("detail", .str "the kept modules could not be read under --no-build")] 2
+  -- each sampled module's compile in a no-build check of its own, so that one not up to date fails only its own
+  let picks ← (sampleOf keptMods n seed).mapM fun (mod, keep?) => do
+    return SamplePick.ofPlan mod keep? (only?.bind (·.find? mod.name))
+      (← ws.tryNoBuild mod.compilePlan {verbosity := .quiet})
+  let kept := keptMods.size
   sel.withStore none fun store => do
   let (c0, _) ← match ← readControlAt store with
     | .ok r => pure r

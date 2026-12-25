@@ -282,9 +282,12 @@ for line in open(dec, encoding="utf-8"):
         recs[r["module"]] = r
 def entry(name):
     return json.loads(open(f"{store}/cas/{name}", encoding="utf-8").read())
+def newest(r):
+    # a compile's record names no entry: its entry is the newest of its identity's index
+    return json.load(open(f"{store}/idx/{r['identity']}"))[0]
 b, cc = recs["B"], recs["C"]
-e = entry(b["entry"])
-e["outputs"]["olean"] = entry(cc["entry"])["outputs"]["olean"]
+e = entry(newest(b))
+e["outputs"]["olean"] = entry(newest(cc))["outputs"]["olean"]
 text = json.dumps(e, sort_keys=True, separators=(",", ":"))
 name = hashlib.sha256(text.encode()).hexdigest()
 open(f"{store}/cas/{name}", "w", encoding="utf-8").write(text)

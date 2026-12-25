@@ -22,8 +22,9 @@ import Lean.Util.ModuleUsage.Trace
 
 A keep claims that the module's outputs are the ones a fresh compile would make. The sampled recompile (`lake usage
 audit sample`) takes that claim at its word for a sample of the workspace's kept modules: a build that builds nothing and
-takes no lock gathers each one's compile (`auditSamplePlan`); each compile then runs from copies of its inputs into a
-scratch directory (`auditSampled`), and every output part it makes is compared with the keep's store entry. A
+takes no lock gathers each one's compile (`auditSampleKept`, `SamplePick.ofPlan`); each compile then runs from copies
+of its inputs into a scratch directory (`auditSampled`), and every output part it makes is compared with the keep's
+store entry. A
 difference is compiled twice more from clean: two that agree with each other and differ from the entry confirm it;
 otherwise the module is nondeterministic.
 
@@ -62,7 +63,7 @@ public def seedOfDigest (d : Sha256) : Nat :=
     acc * 16 + if c.isDigit then c.toNat - '0'.toNat else c.toNat - 'a'.toNat + 10
 
 /--
-One sampled kept module as the build gathered it (`auditSamplePlan`): the keep its trace names now (`keep?`, only
+One sampled kept module as the build gathered it (`SamplePick.ofPlan`): the keep its trace names now (`keep?`, only
 without a build's decision records), its keep's decision record (`keepRecord?`, from a build's decision records, else
 the file `Module.keepRecordFile`), and its compile (`Module.compilePlan`), or why the build could not gather it (a job
 failed: in a build that builds nothing, one whose inputs are not up to date).
@@ -90,14 +91,12 @@ public def keepsOfDecisions (text : String) : NameMap Json :=
     | .error _ => m
 
 /--
-The number of kept modules, and `n` of them chosen by `seed` (`sampleOf`), each with its compile plan. Given a build's
-keeps (`only?`, `keepsOfDecisions`), the kept modules are the workspace's modules that build kept, each with its record
-from there, whatever their traces say now (a later build may have compiled one again); else those whose trace a keep
-wrote. Run by `Workspace.tryNoBuild`, it builds nothing: a module whose compile would need a build first gets the
-reason.
+The kept modules. Given a build's keeps (`only?`, `keepsOfDecisions`), the workspace's modules that build kept,
+whatever their traces say now (a later build may have compiled one again); else those whose trace a keep wrote, each
+with that keep. Run by `Workspace.tryNoBuild`, it builds nothing.
 -/
-public def auditSamplePlan (n seed : Nat) (only? : Option (NameMap Json) := none) :
-    FetchM (Job (Nat × Array SamplePick)) := do
+public def auditSampleKept (only? : Option (NameMap Json) := none) :
+    FetchM (Job (Array (Module × Option UsageKeep))) := do
   let mut mods : Array Module := #[]
   for pkg in (← getWorkspace).packages do
     for lib in pkg.leanLibs do
@@ -106,15 +105,20 @@ public def auditSamplePlan (n seed : Nat) (only? : Option (NameMap Json) := none
   let kept : Array (Module × Option UsageKeep) ← match only? with
     | some only => pure <| (mods.filter (only.contains ·.name)).map (·, none)
     | none => do pure <| (← keptModules mods).map fun (m, k) => (m, some k)
-  let jobs ← (sampleOf kept n seed).mapM fun (mod, keep?) => do
-    let pick (plan : Except String CompilePlan) : SamplePick :=
-      {module := mod.name, keep?, keepFile := mod.keepRecordFile, keepRecord? := only?.bind (·.find? mod.name)
-       plan}
-    let stale := "its compile cannot be gathered without building: an input is not up to date"
-    return (← mod.compilePlan).mapResult (sync := true) fun
-      | .ok p s => .ok (pick (.ok p)) s
-      | .error _ s => .ok (pick (.error stale)) s
-  return (Job.collectArray jobs "audit").map fun picks => (kept.size, picks)
+  return .pure kept
+
+/--
+The sampled module `mod` (with the keep its trace names, `keep?`, and its record from a build's decision records,
+`record?`) as the audit takes it: with its compile plan (`Module.compilePlan`, each gathered by a no-build check of its
+own, so that one module that is not up to date fails only its own), or why there is none: a module whose compile would
+need a build first is stale.
+-/
+public def SamplePick.ofPlan (mod : Module) (keep? : Option UsageKeep) (record? : Option Json)
+    (plan? : Option CompilePlan) : SamplePick :=
+  {module := mod.name, keep?, keepFile := mod.keepRecordFile, keepRecord? := record?
+   plan := match plan? with
+    | some p => .ok p
+    | none => .error "its compile cannot be gathered without building: an input is not up to date"}
 
 /-! ## The control, as a command reads and writes it -/
 

@@ -61,7 +61,7 @@ python3 - "$tmp/entry" "$identity" "$blob" "$compiler" <<'EOF'
 import json, sys
 path, identity, blob, compiler = sys.argv[1:]
 parts = ["olean", "olean.server", "olean.private", "ilean", "ir.sig", "ir", "c", "bc", "log"]
-entry = {"v": 1, "module": "GcPermissions", "identity": identity, "trace": blob, "contrib": blob, "reads": None,
+entry = {"v": 2, "module": "GcPermissions", "identity": identity, "trace": blob, "contrib": blob, "reads": None,
          "times": None, "commands": None, "outputs": {p: None for p in parts}, "toolchain": "t", "compiler": compiler,
          "reusedCommands": 0, "writer": "lake", "commit": None, "createdAt": "2026-12-24T00:00:00Z"}
 open(path, "w").write(json.dumps(entry, sort_keys=True, separators=(",", ":")))
