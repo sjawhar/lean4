@@ -1259,3 +1259,6 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
   ia_attr_join ia_attr_join_twin"
+
+# Each S5 slice's cases, in a file of its own, run by its slice directory (`s5c/test.sh`), not by `all_cases`.
+source "$(dirname "${BASH_SOURCE[0]}")/cases-s5c.sh"
