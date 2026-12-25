@@ -133,7 +133,7 @@ run_meta do
   let _ ← findDeclarationRanges? ``Nat.add
   pure ()
 macro "twice! " t:term : term => `($t + $t)
-example : twice! 2 = 4 := rfl
+example : (twice! 2) = 4 := rfl
 example : (3 : Nat) + 4 = 7 := by decide
 example (n : Nat) : n + 0 = n := by omega
 example (xs : List Nat) : (xs ++ []).length = xs.length := by simp
@@ -158,15 +158,17 @@ EOF
 ## Builds and the store
 
 # lkt BIN WS CACHE LABEL [VAR=VALUE...]: `lake build -v` in WS with the Lake cache CACHE, by the toolchain whose `bin` is
-# BIN (empty: the one under test); its output in work/LABEL.out, wall time in milliseconds in LABEL.ms, exit in LABEL.rc
+# BIN (empty: the one under test); its output in work/LABEL.out, wall time in milliseconds in LABEL.ms, exit in LABEL.rc.
+# A build that runs for 20 minutes is stopped (exit 124): no build here takes a tenth of that, so it waited on a lock.
 lkt() {
   local bin=$1 ws=$2 cache=$3 label=$4 s e r=0
   shift 4
   s=$(date +%s%N)
   if [ -n "$bin" ]; then
-    (cd "$ws" && env PATH="$bin:$PATH" LAKE_CACHE_DIR="$cache" "$@" "$bin/lake" build -v) > "$W/$label.out" 2>&1 || r=$?
+    (cd "$ws" && env PATH="$bin:$PATH" LAKE_CACHE_DIR="$cache" "$@" timeout 1200 "$bin/lake" build -v) > "$W/$label.out" 2>&1 ||
+      r=$?
   else
-    (cd "$ws" && env LAKE_CACHE_DIR="$cache" "$@" "$LAKE" build -v) > "$W/$label.out" 2>&1 || r=$?
+    (cd "$ws" && env LAKE_CACHE_DIR="$cache" "$@" timeout 1200 "$LAKE" build -v) > "$W/$label.out" 2>&1 || r=$?
   fi
   e=$(date +%s%N)
   echo $(((e - s) / 1000000)) > "$W/$label.ms"
@@ -175,14 +177,22 @@ lkt() {
 lk() { lkt "" "$@"; }
 # built LABEL: the build LABEL succeeded
 built() {
-  [ "$(cat "$W/$1.rc")" = 0 ] && return 0
-  fail "build $1 exited $(cat "$W/$1.rc"); its errors, then its last lines:"
+  local r
+  r=$(cat "$W/$1.rc")
+  [ "$r" = 0 ] && return 0
+  if [ "$r" = 124 ]; then fail "build $1 ran 20 minutes and was stopped: it waited"; return 1; fi
+  fail "build $1 exited $r; its errors, then its last lines:"
   grep -E -A 6 '(^|: )error' "$W/$1.out" | head -n 60 || true
   tail -n 15 "$W/$1.out"
   return 1
 }
 # has LABEL TEXT / hasnt LABEL TEXT: the build LABEL's output has (has no) a line with TEXT
-has() { grep -qF -- "$2" "$W/$1.out" || { fail "$1: no line with '$2'"; grep -F 'toolchain index' "$W/$1.out" || true; }; }
+has() {
+  local l
+  if l=$(grep -F -m 1 -- "$2" "$W/$1.out"); then echo "  $1: ${l#trace: }"; return 0; fi
+  fail "$1: no line with '$2'"
+  grep -F 'toolchain index' "$W/$1.out" || true
+}
 hasnt() { ! grep -qF -- "$2" "$W/$1.out" || fail "$1: a line with '$2': $(grep -F -- "$2" "$W/$1.out" | head -n 1)"; }
 # verify BIN WS CACHE LABEL: `lake usage index verify` in WS (toolchain BIN, empty for the one under test); its output in
 # work/LABEL.vout, exit in LABEL.vrc
@@ -200,7 +210,8 @@ verified() {
   local got
   got=$(cat "$W/$1.vrc")
   if [ "$got" != "$2" ]; then fail "verify $1 exited $got, not $2:"; head -n 20 "$W/$1.vout"; return 0; fi
-  if [ -n "${3:-}" ] && ! grep -qF -- "$3" "$W/$1.vout"; then fail "verify $1: no line with '$3':"; head -n 20 "$W/$1.vout"; fi
+  if [ -n "${3:-}" ] && ! grep -qF -- "$3" "$W/$1.vout"; then fail "verify $1: no line with '$3':"; head -n 20 "$W/$1.vout"; return 0; fi
+  echo "  verify $1 (exit $got): $(tail -n 1 "$W/$1.vout")"
 }
 tci_of() { echo "$1/usage/v1/tci"; }
 # pointers TCI: the pointer files of TCI, one per line
@@ -811,7 +822,7 @@ row_moved() {
 # cold build, three one-module edits of the leaf and three no-op builds; prints their times and writes the medians to
 # work/NAME.edit and work/NAME.noop
 cost_run() {
-  local bin=$1 fx=$2 name=$3 ws=$W/$3/ws c=$W/$3/cache i e=() n=()
+  local bin=$1 fx=$2 name=$3 ws=$W/$3/ws c=$W/$3/cache i e=() n=() j=()
   "$fx" "$ws"
   lkt "$bin" "$ws" "$c" "$name-cold"
   built "$name-cold" || return 1
@@ -821,6 +832,7 @@ cost_run() {
     lkt "$bin" "$ws" "$c" "$name-edit$i"
     built "$name-edit$i" || return 1
     e+=("$(cat "$W/$name-edit$i.ms")")
+    j+=("$(grep -oE 'Built [A-Za-z.]+ \([0-9.]+m?s\)' "$W/$name-edit$i.out" | tr '\n' ' ')")
   done
   for i in 1 2 3; do
     lkt "$bin" "$ws" "$c" "$name-noop$i"
@@ -830,6 +842,7 @@ cost_run() {
   median3 "${e[@]}" > "$W/$name.edit"
   median3 "${n[@]}" > "$W/$name.noop"
   echo "cost: $name: cold $(cat "$W/$name-cold.ms") ms; one-module edits ${e[*]} ms (median $(cat "$W/$name.edit")); no-op builds ${n[*]} ms (median $(cat "$W/$name.noop"))"
+  echo "cost: $name: the edits' module jobs: ${j[*]}"
 }
 
 # Row 1 on this toolchain alone (`cost_r24` holds its bound against r24): every warm build maps the stored index and
