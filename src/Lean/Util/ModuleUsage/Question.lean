@@ -361,7 +361,7 @@ def privateItem (held : Array Name) : Digest := tagged "private" (·.varray held
 its loaded view. The modules that hold none of `n`'s `privateKeys` give nothing (R2). -/
 def privateHolders (n : Name) (importAll : Array Name) (holds : Name → Name → Bool) : Digest :=
   let keys := privateKeys n
-  ordered <| importAll.filterMap fun m =>
+  ordered <| (importAll.filter (·.isPrefixOf n)).filterMap fun m =>
     let held := keys.filter (holds m)
     if held.isEmpty then none else some (m, privateItem held)
 
