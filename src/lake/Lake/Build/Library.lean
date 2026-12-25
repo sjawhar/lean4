@@ -49,7 +49,7 @@ partial def LeanLib.recCollectLocalModules
     discard <| (← self.extraDep.fetch).wait
   let mut col : ModuleCollection := {}
   let roots ← self.getModuleArray
-  let roots := if roots.size < 2 || (← getLakeEnv).remoteExec?.isNone then roots else
+  let roots := if roots.size < 2 then roots else
     -- Compare module components, not their rendered paths, so a prefix precedes its descendants.
     (roots.map fun mod => (mod.name.components, mod)).qsort
       (fun a b => a.1.lex b.1 Name.lt) |>.map Prod.snd
