@@ -74,27 +74,32 @@ done
 stamp "toolchain $(cat "$OUT/lean-githash.txt") at $TC"
 
 # --profile MODULE: the toolchain's lean becomes a wrapper that runs the module's compile, Lake's own command, with
-# Lean's profiler on and keeps its output and time under $S/profile (each build moves them into its directory, and a
-# terminated build uploads them with its partial log); every other compile runs lean as it is
+# Lean's profiler on and keeps its output and time under $S/profile; it also writes each compile's lean process time
+# (seconds, exit code, source) to lean-times.txt, so that Lake's module times show how much lies outside lean. Each
+# build moves the files into its directory, and a terminated build uploads them with its partial log.
 PROFILE_SRC=$(input profile | python3 -c 'import sys; m = sys.stdin.read().strip()
 print("" if m in ("", "None", "null") else m.replace(".", "/") + ".lean")')
 if [ -n "$PROFILE_SRC" ]; then
   mv "$TC/bin/lean" "$TC/bin/lean.real" || exit 2
   cat > "$TC/bin/lean" <<EOF || exit 2
 #!/usr/bin/env bash
-for a in "\$@"; do
-  case \$a in
-    $PROFILE_SRC | */$PROFILE_SRC)
-      mkdir -p $S/profile
-      start=\$(date +%s.%N)
-      "\$0.real" -Dprofiler=true -Dprofiler.threshold=1000 "\$@" > >(tee -a $S/profile/profile-stdout.txt) \\
-        2> >(tee -a $S/profile/profile-stderr.txt >&2)
-      rc=\$?
-      echo "\$* exit \$rc, \$(python3 -c "import sys; print(round(float(sys.argv[2]) - float(sys.argv[1]), 1))" "\$start" "\$(date +%s.%N)") s" >> $S/profile/profile-time.txt
-      exit \$rc ;;
-  esac
-done
-exec "\$0.real" "\$@"
+src=
+for a in "\$@"; do case \$a in *.lean) src=\$a ;; esac; done
+[ -n "\$src" ] || exec "\$0.real" "\$@"
+mkdir -p $S/profile
+start=\$(date +%s%N)
+case \$src in
+  $PROFILE_SRC | */$PROFILE_SRC)
+    "\$0.real" -Dprofiler=true -Dprofiler.threshold=1000 "\$@" > >(tee -a $S/profile/profile-stdout.txt) \\
+      2> >(tee -a $S/profile/profile-stderr.txt >&2)
+    rc=\$? ;;
+  *) "\$0.real" "\$@"; rc=\$? ;;
+esac
+ms=\$(( (\$(date +%s%N) - start) / 1000000 ))
+secs=\$(printf '%d.%03d' \$((ms / 1000)) \$((ms % 1000)))
+printf '%s\t%s\t%s\n' "\$secs" "\$rc" "\$src" >> $S/profile/lean-times.txt
+case \$src in $PROFILE_SRC | */$PROFILE_SRC) echo "\$* exit \$rc, \$secs s" >> $S/profile/profile-time.txt ;; esac
+exit \$rc
 EOF
   chmod +x "$TC/bin/lean"
   stamp "profile: $PROFILE_SRC compiles with -Dprofiler=true -Dprofiler.threshold=1000 (perf: $(command -v perf || echo none))"
@@ -220,6 +225,11 @@ json.dump({'phase': name, 'commit': inputs[side], 'targets': inputs['targets'], 
 PY
 }
 
+# The pod's CPU time so far in microseconds (cgroup v2 cpu.stat): lean, Lake, the C compiler and this script together.
+# A build's cpu-usec.txt is the difference over its build; empty when the cgroup file is missing.
+CPU0=
+cpu_usec() { awk '$1 == "usage_usec" {print $2}' /sys/fs/cgroup/cpu.stat 2> /dev/null; }
+
 running() {  # the lean processes running longer than 5 min, longest first: elapsed seconds and the source they compile
   python3 - <<'PY'
 import os
@@ -252,6 +262,7 @@ partial() {  # NAME DIR: on SIGTERM (the deadline, or a delete), the build log's
   [ -f "$2/build.log" ] && timeout 20 grep -aoE 'Built [^ ]+ \([^)]*\)' "$2/build.log" > "$2/partial/built.txt"
   running > "$2/partial/running.txt" 2>&1
   date -u +%FT%TZ > "$2/partial/terminated-at.txt"
+  [ -n "$CPU0" ] && echo $(($(cpu_usec) - CPU0)) > "$2/partial/cpu-usec.txt"
   [ -d "$S/profile" ] && cp "$S/profile"/* "$2/partial/"
   publish "$1/partial"
   exit 143
@@ -308,6 +319,7 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
     stamp "$name: $npatches patch(es) applied"
   fi
   stamp "$name: build of ${TARGETS[*]} (LEAN_CC=${LEAN_CC:-none}, ${BUILD_ENV[*]})"
+  CPU0=$(cpu_usec)
   (cd "$TREE" && DECISIONS=$dir/decisions.jsonl benv bash tools/lb.sh "${TARGETS[@]}" -v) > "$dir/build.log" 2>&1 &
   local pid=$! tick=0
   trap 'partial "$name" "$dir"' TERM
@@ -325,6 +337,8 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
   wait "$pid"
   code=$?
   stamp "$name: build exit $code"
+  [ -n "$CPU0" ] && echo $(($(cpu_usec) - CPU0)) > "$dir/cpu-usec.txt"
+  CPU0=
   [ -f "$TREE/.lake/module-times.tsv" ] && cp "$TREE/.lake/module-times.tsv" "$dir/module-times.tsv"
   [ -d "$S/profile" ] && mv "$S/profile"/* "$dir/" && rmdir "$S/profile"
   python3 "$S/truth.py" outputs "$TREE" "$dir/outputs.json"
