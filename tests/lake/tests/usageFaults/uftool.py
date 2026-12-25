@@ -139,10 +139,10 @@ def cmd_trunc_trace(store, module):
         print(f"truncated trace {t} of entry {name} ({module}) from {size} to {size // 2} bytes")
 
 
-def cmd_edit_contrib(contrib, olean, name, new):
-    """Changes the first occurrence of the name component `name` that follows the output binding in a `.qcontrib`
-    to `new` (same length): one answer section changes, and the output binding, which holds `olean`'s SHA-256, stays
-    intact."""
+def cmd_edit_contrib(contrib, olean, name, new, out):
+    """Writes to `out` the `.qcontrib` `contrib` with the first occurrence of the name component `name` that follows
+    the output binding changed to `new` (same length): one answer section changes, and the output binding, which holds
+    `olean`'s SHA-256, stays intact."""
     if len(name) != len(new) or name == new:
         unknown("the new name must differ and have the old one's length")
     try:
@@ -162,10 +162,73 @@ def cmd_edit_contrib(contrib, olean, name, new):
     if pos < 0:
         unknown(f"{contrib} holds no name component {name} after its output binding (offset {start})")
     data[pos:pos + len(name)] = new.encode()
-    open(contrib, "wb").write(data)
+    open(out, "wb").write(data)
     if data.find(raw if width == len(raw) else hexd) != at:
         unknown("the output binding moved")
-    print(f"edited {contrib}: {name} -> {new} at offset {pos}; output binding at {at} intact")
+    print(f"edited {contrib} into {out}: {name} -> {new} at offset {pos}; output binding at {at} intact")
+
+
+def lake_hash(data):
+    """Lake's hash of a file's bytes (`Hash.ofByteArray` = `Hash.ofHashable`: `mixHash 1723 (hash bytes)`, with Lean's
+    `hash` of a `ByteArray`, `lean_byte_array_hash`, MurmurHash64A with seed 11 (src/runtime/hash.cpp), and `mixHash`,
+    `lean_uint64_mix_hash` (lean.h)), as 16 lowercase hex digits (`Hash.hex`)."""
+    m, r, mask = 0xc6a4a7935bd1e995, 47, (1 << 64) - 1
+    n = len(data)
+    h = (11 ^ (n * m)) & mask
+    end = n - n % 8
+    for i in range(0, end, 8):
+        k = int.from_bytes(data[i:i + 8], "little")
+        k = (k * m) & mask
+        k ^= k >> r
+        k = (k * m) & mask
+        h ^= k
+        h = (h * m) & mask
+    if n % 8:
+        h ^= int.from_bytes(data[end:], "little")
+        h = (h * m) & mask
+    h ^= h >> r
+    h = (h * m) & mask
+    h ^= h >> r
+    k = (h * m) & mask
+    k ^= k >> r
+    k ^= m
+    return f"{((1723 ^ k) * m) & mask:016x}"
+
+
+def cmd_plant_traced(trace, key, path, src):
+    """Puts the bytes of `src` at `path`, an output of the module whose Lake trace is `trace`, as that output: the
+    trace's description `outputs.KEY` (`ModuleOutputDescrs`) and `path`'s `.hash` file name the planted bytes, so that
+    the module's replay keeps them (an output whose bytes its trace does not name is removed, and the module compiles).
+    The record's SHA-256 the trace gives (`qcs`, what the module's compile wrote) stays. First checks that this tool's
+    hash of the current bytes is the one Lake recorded, the trace's and the `.hash` file's, if any: a hash of other bytes
+    or by another function cannot be planted."""
+    try:
+        cur = open(path, "rb").read()
+        new = open(src, "rb").read()
+        t = json.load(open(trace, encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        unknown(f"cannot read the output, the planted bytes or the trace: {e}")
+    descr = (t.get("outputs") or {}).get(key)
+    if not isinstance(descr, str) or "." not in descr:
+        unknown(f"{trace} describes no output {key} (outputs: {sorted((t.get('outputs') or {}).keys())})")
+    traced, ext = descr.split(".", 1)
+    hash_file = path + ".hash"
+    recorded = open(hash_file).read().strip() if os.path.exists(hash_file) else None
+    mine = lake_hash(cur)
+    if mine != traced or recorded not in (None, traced):
+        unknown(f"{path}: this tool's hash {mine}, the trace's {traced}, the .hash file's {recorded}: not Lake's hash "
+                "of these bytes, so a planted hash would not be either")
+    if new == cur:
+        unknown(f"{src} holds the bytes of {path}, so planting it changes nothing")
+    planted = lake_hash(new)
+    for p in (path, hash_file):
+        if os.path.exists(p):
+            os.remove(p)
+    open(path, "wb").write(new)
+    open(hash_file, "w").write(planted)
+    t["outputs"][key] = f"{planted}.{ext}"
+    json.dump(t, open(trace, "w", encoding="utf-8"))
+    print(f"planted {src} at {path} as output {key} of {trace}: {traced} -> {planted}")
 
 
 def cmd_mask_identity(src, identity, dst):
@@ -238,7 +301,8 @@ def main(argv):
         "ctl": (cmd_ctl, 4),
         "entries": (cmd_entries, 2),
         "trunc-trace": (cmd_trunc_trace, 2),
-        "edit-contrib": (cmd_edit_contrib, 4),
+        "edit-contrib": (cmd_edit_contrib, 5),
+        "plant-traced": (cmd_plant_traced, 4),
         "mask-identity": (cmd_mask_identity, 3),
         "misses": (cmd_misses, 1),
         "selector-locals": (cmd_selector_locals, 2),

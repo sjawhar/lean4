@@ -1065,14 +1065,15 @@ uj_csimp_check() { uf_expect T.B compile question; }
 # `A.olean` of a `module` file (with `compiler.postponeCompile`, under which `leanir` writes the `.ir.sig` from the
 # module's exported data). `ib_edit`: one name of an answer section of `A.qcontrib` is changed, its output binding
 # intact, and J joins. Twins: no plant (`ib_none`, `ib_irsig_twin`), or the edited record is of a module outside B's
-# closure (`ib_edit_twin`).
+# closure (`ib_edit_twin`). A plant of `A.qcontrib` is an output A's trace names (`uf_plant_output`), so that A's replay
+# keeps it and only the importers' decisions can refuse it.
 ib_binding() { local m; for m in "$@"; do uf_expect "$m" compile binding; uf_expect_field "$m" provider T.A; done; }
 ib_contrib_s0() { jr_files "$jr_b_plain"; }
 ib_contrib_s1() {
   uf_save lib/lean/T/A.qcontrib
   jr_a 'def aNew : Nat := 9'
   uf_lake 1a T.A || uf_fail "the build of T.A alone fails"
-  uf_plant_saved lib/lean/T/A.qcontrib
+  uf_plant_saved lib/lean/T/A.qcontrib qc
 }
 ib_contrib_check() { ib_binding T.X T.B T.C; }
 ib_none_s0() { ib_contrib_s0; }
