@@ -67,7 +67,7 @@ import json, sys
 v = json.load(open(sys.argv[1]))
 for k in sys.argv[2:]:
     v = v.get(k) if isinstance(v, dict) else None
-print(json.dumps(v, sort_keys=True))
+print(json.dumps(v, sort_keys=True, ensure_ascii=False))
 EOF
 )
   if [ "$got" = "$value" ]; then echo "ok: ${*:1:$#-1} = $value"; else fail "${*:1:$#-1} is $got, expected $value"; fi
@@ -83,6 +83,9 @@ verdict() { awk -F'\t' -v m="$1" '$1 == m {print $3" "$4" "$5}' work/score/verdi
 expect wrong_keeps '"0"'
 expect controls keep_all every_known_changed_flagged true
 expect controls plants resolve status '"flags"'
+expect controls plants resolve detected '"yes"'
+expect controls plants resolve first_question '"resolve Demo.helper @privateConst: absent → Demo.N (def)"'
+expect controls plant_detection yes 1
 expect controls plants resolve flagged_modules '["Demo.C"]'
 expect identity_mismatches '[]'
 expect self_check misses 0

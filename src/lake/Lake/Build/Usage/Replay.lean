@@ -516,12 +516,23 @@ public def scoreReplay (args : ReplayArgs) (decisionLines : Array Json) (truth :
   let (keepAllFig, keepAllWrong, _) := armFigures pop fun _ => some keepAll
   let plantsDecided := (header.getObjValAs? (Array String) "plants").toOption.getD #[]
   let plantLabels := if args.plants.isEmpty then plantsDecided else args.plants.map (·.label)
+  -- each plant's detection (G2): `yes` when, with the plant's kind dropped, a known-changed module is kept (a wrong
+  -- keep the real decision does not make), named with the question the real decision first failed on; `no` when some
+  -- known-changed module first fails on that kind but none is kept with it dropped; `UNKNOWN` when no known-changed
+  -- module first fails on it, so this corpus cannot show the kind's protection. Neither `no` nor `UNKNOWN` is a pass.
+  let questionText (d : Decided) : String :=
+    let r := d.line.getObjValD "decision"
+    let field (k : String) := (r.getObjValAs? String k).toOption.getD "?"
+    s!"{d.question.getD "?"}: {field "old"} → {field "new"}"
   let mut plants : List (String × Json) := []
   let mut report : Array String := #[]
+  let mut detection : Std.HashMap String Nat := {}
   for k in plantLabels do
     unless plantsDecided.contains k do
-      plants := (k, .str s!"UNKNOWN: the decisions were not made with --plant {k}") :: plants
-      report := report.push s!"replay: plant {k}: UNKNOWN: the decisions were not made with --plant {k}"
+      let msg := s!"UNKNOWN: the decisions were not made with --plant {k}"
+      plants := (k, Json.mkObj [("detected", .str "UNKNOWN"), ("status", .str msg)]) :: plants
+      detection := detection.insert "UNKNOWN" (detection.getD "UNKNOWN" 0 + 1)
+      report := report.push s!"replay: plant {k}\tUNKNOWN\t{msg}"
       continue
     let planted (m : Name) : Option Decided := (decided[m]?).bind fun d =>
       match d.line.getObjValD "plants" |>.getObjVal? k with
@@ -529,14 +540,21 @@ public def scoreReplay (args : ReplayArgs) (decisionLines : Array Json) (truth :
       | .error _ => some d
     let (fig, wrong, _) := armFigures pop planted
     let flags := wrong.filter (!decideWrong.contains ·)
-    if flags.isEmpty then
-      let msg := s!"UNKNOWN: no detection power for {k} in this corpus"
-      plants := (k, Json.mkObj [("status", .str msg), ("arm", fig)]) :: plants
-      report := report.push s!"replay: plant {k}: {msg}"
-    else
-      plants := (k, Json.mkObj [("status", .str "flags"), ("flags", toJson flags.size),
-        ("flagged_modules", toJson (flags.map toString)), ("arm", fig)]) :: plants
-      report := report.push s!"replay: plant {k}: flags {flags.size} ({", ".intercalate (flags.extract 0 5 |>.map toString).toList})"
+    let power := pop.filter fun (m, c) => c == "known-changed" &&
+      (decided[m]?).any fun d => d.verdict == "compile" && d.kind == some k
+    let (detected, status, first?) :=
+      if let some m := flags[0]? then
+        ("yes", "flags", (decided[m]?).map fun d => (m, questionText d))
+      else if let some (m, _) := power[0]? then
+        ("no", s!"no: {power.size} known-changed modules first fail on {k}, and none is kept with it dropped",
+          (decided[m]?).map fun d => (m, questionText d))
+      else ("UNKNOWN", s!"UNKNOWN: no detection power for {k} in this corpus", none)
+    detection := detection.insert detected (detection.getD detected 0 + 1)
+    plants := (k, Json.mkObj [("detected", .str detected), ("status", .str status), ("flags", toJson flags.size),
+      ("flagged_modules", toJson ((flags.extract 0 100).map toString)), ("power", toJson power.size),
+      ("first_module", optStr (first?.map (toString ·.1))), ("first_question", optStr (first?.map (·.2))),
+      ("arm", fig)]) :: plants
+    report := report.push s!"replay: plant {k}\t{detected}\t{first?.elim status fun (m, q) => s!"{m}: {q}"}"
   -- self-check, identity, closure, native libraries, costs, commands, causes, over the population's decisions
   let popDecided := pop.filterMap fun (m, _) => decided[m]?
   let mut misses := 0
@@ -627,7 +645,8 @@ public def scoreReplay (args : ReplayArgs) (decisionLines : Array Json) (truth :
     ("decide", decideFig), ("wrong_keeps", .str wrongText),
     ("wrong_keep_modules", names primaryWrong),
     ("controls", Json.mkObj [("keep_all", keepAllControl), ("keep_all_arm", keepAllFig),
-      ("plants", Json.mkObj plants)]),
+      ("plants", Json.mkObj plants),
+      ("plant_detection", Json.mkObj (["yes", "no", "UNKNOWN"].map fun d => (d, toJson (detection.getD d 0))))]),
     ("self_check", Json.mkObj [("checked", toJson checked), ("misses", toJson misses),
       ("modules_with_misses", names missModules), ("not_checked", toJson checkErrors)]),
     ("identity_mismatches", names idMismatch),
@@ -645,7 +664,9 @@ public def scoreReplay (args : ReplayArgs) (decisionLines : Array Json) (truth :
     s!"replay: population {pop.size}: outputs-equal {classCount "outputs-equal"}, known-changed {knownChanged}, nondeterministic {classCount "nondeterministic"}",
     s!"replay: decide: {(decideFig.getObjValAs? Nat "kept").toOption.getD 0} kept, {(decideFig.getObjValAs? Nat "compiled").toOption.getD 0} compiled; by rule {(decideFig.getObjValD "compiled_by_rule").compress}; by kind {(decideFig.getObjValD "compiled_by_kind").compress}",
     s!"replay: wrong keeps ({args.rule}): {wrongText}{if primaryWrong.isEmpty then "" else s!": {", ".intercalate (primaryWrong.map toString).toList}"}",
-    s!"replay: keep-all: {keepAllControl.compress}"] ++ report ++ #[
+    s!"replay: keep-all: {keepAllControl.compress}",
+    s!"replay: plants detected yes {detection.getD "yes" 0}, no {detection.getD "no" 0}, UNKNOWN {detection.getD "UNKNOWN" 0}",
+    "replay: plant\tdetected\tfirst changed question (module: question: old → new)"] ++ report ++ #[
     s!"replay: self-check: {misses} misses over {checked} answers ({checkErrors} modules not checked)",
     s!"replay: identity mismatches: {idMismatch.size}; closures changed {closureChanged}, unchanged {closureSame}, unknown {closureUnknown}",
     if closureChanged == 0 && closureSame > 0 then

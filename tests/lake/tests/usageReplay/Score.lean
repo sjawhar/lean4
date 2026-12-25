@@ -9,12 +9,15 @@ decisions file that was cut short, names no toolchain, or meets an empty populat
 
 open Lean Lake Lake.Usage
 
-/-- One line of `decisions.jsonl` for module `m`: the decision as DECISION.json, its question's kind, and its plants. -/
+/-- One line of `decisions.jsonl` for module `m`: the decision as DECISION.json (with the question, the recorded and the
+current answer `q?`), its question's kind, and its plants. -/
 def dec (m : String) (verdict : String) (rule? : Option Rule := none) (kind? : Option String := none)
-    (plants : List (String × Json) := []) (extra : List (String × Json) := []) : Json :=
-  let r : DecisionRecord := {module := m.toName, identity := none, verdict := some verdict, rule := rule?}
-  Json.mkObj ([("module", .str m), ("decision", r.toJson), ("kind", kind?.elim .null .str),
-    ("plants", Json.mkObj plants), ("self_check", Json.mkObj [("checked", toJson 3), ("misses", toJson 0)])] ++ extra)
+    (plants : List (String × Json) := []) (q? : Option (String × String × String) := none) : Json :=
+  let r : DecisionRecord := {
+    module := m.toName, identity := none, verdict := some verdict, rule := rule?, question := q?.map (·.1)
+    old := q?.map (·.2.1), new := q?.map (·.2.2) }
+  Json.mkObj [("module", .str m), ("decision", r.toJson), ("kind", kind?.elim .null .str),
+    ("plants", Json.mkObj plants), ("self_check", Json.mkObj [("checked", toJson 3), ("misses", toJson 0)])]
 
 /-- A planted arm's decision for `plants`. -/
 def planted (m : String) (verdict : String) (rule? : Option Rule := none) (kind? : Option String := none) : Json :=
@@ -35,7 +38,8 @@ def truth : Array (Name × String) :=
 /-- `A` kept, `B` compiled on a `resolve` question that the `resolve` plant would have kept, `C` kept, `N` compiled. -/
 def sound : Array Json :=
   #[header, dec "A" "keep",
-    dec "B" "compile" (some .question) (some "resolve") [("resolve", planted "B" "keep")],
+    dec "B" "compile" (some .question) (some "resolve") [("resolve", planted "B" "keep")]
+      (some ("resolve B.x", "absent", "N (def)")),
     dec "C" "keep", dec "N" "compile" (some .noEntry), footer 4]
 
 def args (rule := "decide") (plants : Array Lean.ModuleUsage.QKind := #[]) : ReplayArgs := {cmd := "score", rule, plants}
@@ -77,12 +81,26 @@ def main : IO UInt32 := do
       (s.summary.getObjValD "controls" |>.getObjValD "keep_all" |>.getObjValD "every_known_changed_flagged") ==
         toJson true)
     "keep-all flags every known-changed module (B)"
-  check failures (str? s.summary ["controls", "plants", "resolve", "status"] == some "flags" &&
-      nat? s.summary ["controls", "plants", "resolve", "flags"] == some 1)
-    "the resolve plant flags B"
-  check failures (str? s.summary ["controls", "plants", "ns", "status"] ==
-      some "UNKNOWN: no detection power for ns in this corpus")
-    "the ns plant, which changes no verdict, has no detection power"
+  check failures (str? s.summary ["controls", "plants", "resolve", "detected"] == some "yes" &&
+      nat? s.summary ["controls", "plants", "resolve", "flags"] == some 1 &&
+      str? s.summary ["controls", "plants", "resolve", "first_module"] == some "B" &&
+      str? s.summary ["controls", "plants", "resolve", "first_question"] == some "resolve B.x: absent → N (def)")
+    s!"the resolve plant detects B, named by the question it first failed on, got {(s.summary.getObjValD "controls" |>.getObjValD "plants" |>.getObjValD "resolve").compress}"
+  check failures (str? s.summary ["controls", "plants", "ns", "detected"] == some "UNKNOWN" &&
+      str? s.summary ["controls", "plants", "ns", "status"] == some "UNKNOWN: no detection power for ns in this corpus")
+    "the ns plant, which no known-changed module first fails on, has no detection power: UNKNOWN"
+  check failures (nat? s.summary ["controls", "plant_detection", "yes"] == some 1 &&
+      nat? s.summary ["controls", "plant_detection", "UNKNOWN"] == some 1)
+    "the summary counts the plants by detection: yes 1, UNKNOWN 1"
+  -- a plant whose kind a known-changed module first fails on, but that keeps it nothing: B still compiles on a const
+  -- question with tables dropped
+  let noDetect := #[header (plants := #["tables"]), dec "A" "keep",
+    dec "B" "compile" (some .question) (some "tables") [("tables", planted "B" "compile" (some .question) (some "const"))],
+    dec "C" "keep", footer 3]
+  let nd := scoreReplay (args) noDetect truth none
+  check failures (str? nd.summary ["controls", "plants", "tables", "detected"] == some "no" &&
+      nat? nd.summary ["controls", "plant_detection", "no"] == some 1)
+    "a plant whose kind a known-changed module first fails on, and that keeps nothing with it dropped, is detected no"
   -- a wrong keep: B kept while its outputs changed
   let wrong := sound.set! 2 (dec "B" "keep")
   let w := scoreReplay (args) wrong truth none
@@ -97,8 +115,9 @@ def main : IO UInt32 := do
     s!"--rule keep-all keeps B wrongly and so exits 0 (its control holds), got {k.exitCode}"
   -- a plant the decisions were not made with
   let p := scoreReplay (args (plants := #[.tables])) sound truth none
-  check failures (str? p.summary ["controls", "plants", "tables"] ==
-      some "UNKNOWN: the decisions were not made with --plant tables")
+  check failures (str? p.summary ["controls", "plants", "tables", "status"] ==
+      some "UNKNOWN: the decisions were not made with --plant tables" &&
+      str? p.summary ["controls", "plants", "tables", "detected"] == some "UNKNOWN")
     "a plant that was not decided reads UNKNOWN"
   -- files the score cannot read as a whole
   let cut := scoreReplay (args) (sound.pop) truth none
