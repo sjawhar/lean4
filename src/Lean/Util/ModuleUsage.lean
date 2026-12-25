@@ -245,6 +245,7 @@ structure State where
 instance : Inhabited State := ⟨{}⟩
 
 /-- The digest of node `c` if module `i` (the module defining `c`) wrote one. -/
+@[noinline]
 def State.findAt? (s : State) (i : ModuleIdx) (c : Name) : Option Digest := do
   let es ← s.importedModuleEntries[i.idx]?
   (·.2) <$> es.binSearch (c, default) (fun a b => Name.quickLt a.1 b.1) (lo := Markers.count)
@@ -260,6 +261,7 @@ def State.digestOf (s : State) (env : Environment) (c : Name) : Option Digest :=
   | some ks => some (({} : Enc).opt d? Enc.digest |>.array ks fun e k => e.opt (s.findAt? k c) Enc.digest).finish
 
 /-- Whether module `i`'s `.olean` carries digests (it has the marker entries). -/
+@[noinline]
 def State.hasEntries (s : State) (i : ModuleIdx) : Bool :=
   !(s.importedModuleEntries[i.idx]?.getD #[]).isEmpty
 
@@ -269,6 +271,7 @@ def moduleDigestOf (own : Array (Name × Digest)) : Digest :=
 
 /-- Module `i`'s `moduleDigest` as the current module imported it, from its `.olean`, or `none` if it carries no
 digests. -/
+@[noinline]
 def State.importedModuleDigest? (s : State) (i : ModuleIdx) : Option Digest := do
   let es ← s.importedModuleEntries[i.idx]?
   _ ← Markers.ofPayload? es

@@ -101,6 +101,7 @@ structure ModuleIdx where
   module : Name
 
 /-- Whether the two handles are of the same module. Records nothing. -/
+@[noinline]
 protected def ModuleIdx.beq (a b : ModuleIdx) : Bool :=
   a.idx == b.idx && a.module == b.module
 
@@ -118,6 +119,7 @@ instance : Inhabited ModuleIdx where
   default := ModuleIdx.default
 
 /-- The module's position in the import order. Records a `moduleIdx` question for the module. -/
+@[noinline]
 def ModuleIdx.toNat (i : ModuleIdx) : Nat :=
   -- usage selector: closure; class: exact
   noteModuleIdx i.module i.idx
@@ -129,6 +131,7 @@ instance : Repr ModuleIdx where
   reprPrec i p := reprPrec i.toNat p
 
 /-- Which of the two modules comes first in the import order. Records a `moduleOrder` question for the two. -/
+@[noinline]
 protected def ModuleIdx.compare (a b : ModuleIdx) : Ordering :=
   -- usage selector: closure; class: exact
   noteModuleOrder a.module b.module (compare a.idx b.idx)
@@ -144,6 +147,7 @@ instance : LT ModuleIdx where
   lt := ModuleIdx.lt
 
 /-- Whether `a` comes before `b` in the import order. Records a `moduleOrder` question for the two. -/
+@[noinline]
 protected def ModuleIdx.decLt (a b : ModuleIdx) : Decidable (a < b) :=
   -- usage selector: closure; class: exact
   noteModuleOrder a.module b.module (Nat.decLt a.idx b.idx)

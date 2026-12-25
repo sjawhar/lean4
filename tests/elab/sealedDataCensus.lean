@@ -254,6 +254,19 @@ a defect to fix, not an entry here.
 -/
 def allowed : List (Name × String) := [
   -- recording readers
+  (`Lean.ModuleIdx.toNat, "records moduleIdx of the handle's module (noteModuleIdx), Environment.lean:121-124"),
+  (`Lean.ModuleIdx.compare, "records moduleOrder of the two modules (noteModuleOrder), Environment.lean:132-135"),
+  (`Lean.ModuleIdx.decLt, "records moduleOrder of the two modules (noteModuleOrder), Environment.lean:147-150"),
+  (`Lean.ModuleIdx.beq, "whether two handles are of the same module: one handle per module, so the answer is the \
+    modules' names' equality and gives no position, Environment.lean:104-106"),
+  (`Lean.ModuleIdx.lt, "a proposition: it has no code, and its decision records (ModuleIdx.decLt), \
+    Environment.lean:140-142"),
+  (`Lean.ModuleUsage.State.findAt?, "the digest of a node in the handle's module: a function of that module's own \
+    data, reached by the handle, never of its position, ModuleUsage.lean:248-251"),
+  (`Lean.ModuleUsage.State.hasEntries, "whether the handle's module carries digests: a function of that module's own \
+    data, ModuleUsage.lean:263-265"),
+  (`Lean.ModuleUsage.State.importedModuleDigest?, "the handle's module's own digest: a function of that module's own \
+    data, ModuleUsage.lean:272-276"),
   (`Lean.EnvironmentHeader.moduleData, "records noteUsageHeaders and noteFoundAll, Environment.lean:235-236"),
   (`Lean.EnvironmentHeader.modules, "records noteModuleList, Environment.lean:299-302"),
   (`Lean.EnvironmentHeader.moduleNames, "records noteModuleList, Environment.lean:305-308"),
