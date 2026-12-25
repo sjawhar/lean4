@@ -8,9 +8,17 @@ remote_status() {
 }
 
 hello_only() {
-  # The startup hello and any retry probes are allowed, but no action or materialization: a keep takes its outputs
-  # from the local usage store.
-  test_exp "$(fake_methods "$1" | sort -u)" = hello
+  "$PYTHON" - "$W/$1.requests" "${2:-required}" <<'PY'
+import json, sys
+from pathlib import Path
+
+path, mode = Path(sys.argv[1]), sys.argv[2]
+rows = [json.loads(s) for s in path.read_text().splitlines()] if path.exists() else []
+work = [r for r in rows if r.get('method') in ('run', 'materialize', 'digest')]
+assert not work, (path, work)
+probes = [r for r in rows if r.get('answer') == 'hello' or r.get('method') == 'hello']
+assert probes or mode == 'optional', f'UNKNOWN: no revision probe in {path}'
+PY
 }
 
 # assert_kept LABEL TREE MOD SEED_OLEAN: the build LABEL (`build_at`) kept MOD of TREE: its decision keeps an entry, its

@@ -16,7 +16,7 @@ LAKE = os.environ["LAKE"]
 N = 20
 TARGETS = [f"T.A{i}" for i in range(N)] + ["T.Root"]
 base = {k: v for k, v in os.environ.items() if not k.startswith(("LAKE_REMOTE_", "FAKE_"))}
-base.update(LAKE_ARTIFACT_CACHE="true", LAKE_RESTORE_ARTIFACTS="true")
+base.update(LAKE_USAGE_CUTOFF="false", LAKE_ARTIFACT_CACHE="true", LAKE_RESTORE_ARTIFACTS="true")
 remote = dict(LAKE_REMOTE_EXEC="grpc://fake:1", LAKE_REMOTE_EXEC_FALLBACK="fail",
               LAKE_REMOTE_EXEC_CLIENT=str(HERE.parent / "remoteExec" / "fake_lean_remote.py"),
               LAKE_REMOTE_EXEC_TOOLCHAIN="sha256:" + "0" * 63 + "1",
@@ -120,7 +120,7 @@ requests = runs(tree / "requests.jsonl")
 check(case, sorted(p["target"] for p in requests) == sorted(TARGETS), "each import is promoted once, then the edited module")
 root = [p for p in requests if p["target"] == "T.Root"]
 check(case, len(root) == 1 and sorted(i["rel"] for i in root[0]["inputs"]) ==
-      sorted(["src/T/Root.lean"] + [f"lib/promotion.0/T/A{i}.olean" for i in range(N)]),
+      sorted(["src/T/Root.lean", "T/Root.lean"] + [f"lib/promotion.0/T/A{i}.olean" for i in range(N)]),
       "the edited module's request carries the same inputs")
 print("edited request inputs:", [[i["rel"] for i in p["inputs"]] for p in root], flush=True)
 check(case, (lib / "A0.ilean").read_bytes() == original, "a corrupted present output is replaced by the service bytes")

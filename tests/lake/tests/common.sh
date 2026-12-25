@@ -542,6 +542,89 @@ LAKE_TESTS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # qtrace_dump FILE: the `.qtrace` FILE as `lake usage dump` prints it (`qtrace.lean`): `flag <flag>[: <detail>]`,
 # `sealed reader <name>`, `question <id>: <question> [<selector>] = <answer>`. Fails when FILE cannot be read or decoded.
 qtrace_dump() { lean --run "$LAKE_TESTS_DIR/qtrace.lean" "$1"; }
+
+lake_test_reclient() {
+  local settings
+  settings=$(python3 "$LAKE_TESTS_DIR/remoteExec/fake_reclient.py" "$1" --shell) || return
+  eval "$settings"
+}
+
+lake_test_native_env() {
+  : "${FIXTURE:?set FIXTURE to the pinned compile fixture}"
+  : "${RECLIENT_BIN:?set RECLIENT_BIN to the pinned reclient directory}"
+  : "${RECLIENT_REPROXY_SHA256:?set RECLIENT_REPROXY_SHA256 to the reproxy pin}"
+  FIXTURE=$(realpath "$FIXTURE") || return
+  RECLIENT_BIN=$(realpath "$RECLIENT_BIN") || return
+  local pin
+  pin=$(sha256_of "$RECLIENT_BIN/reproxy") || return
+  test_cmd_eq "$RECLIENT_REPROXY_SHA256" echo "$pin" || return
+  LAKE_BIN=$(command -v "$LAKE") || return
+  test_exp -x "$LAKE_BIN" || return
+  LAKE_BIN=$(realpath "$LAKE_BIN") || return
+  if [ -z "${LEAN_BIN:-}" ]; then
+    local prefix
+    prefix=$(lean --print-prefix) || return
+    LEAN_BIN="$prefix/bin/lean"
+  fi
+  test_exp -x "$LEAN_BIN" || return
+  export FIXTURE RECLIENT_BIN RECLIENT_REPROXY_SHA256 LAKE_BIN LEAN_BIN GOWORK=off
+}
+
+lake_test_native() {
+  lake_test_native_env || return
+  local name pattern= log status=0
+  for name in "$@"; do
+    if [[ ! $name =~ ^Test[[:alnum:]_]+$ ]]; then
+      echo "Expected a named Go test, got $name" >&2
+      return 1
+    fi
+    pattern="${pattern:+$pattern|}$name"
+  done
+  test_exp -n "$pattern" || return
+  log=$(mktemp "${TMPDIR:-/tmp}/lake-native-tests.XXXXXX") || return
+  echo '$' go test -run "^($pattern)$"
+  go -C "$LAKE_TESTS_DIR/../reclient" test -timeout=45m -count=1 -json -run "^($pattern)$" . > "$log" || status=$?
+  python3 - "$log" "$@" <<'PY' || return
+import json
+import sys
+
+expected = set(sys.argv[2:])
+passed = set()
+nonpassing = set()
+with open(sys.argv[1], encoding="utf-8") as log:
+    for line in log:
+        event = json.loads(line)
+        sys.stdout.write(event.get("Output", ""))
+        name, result = event.get("Test", ""), event["Action"]
+        if name in expected and result == "pass":
+            passed.add(name)
+        if name.split("/")[0] in expected and result in ("skip", "fail"):
+            nonpassing.add(name)
+if passed != expected or nonpassing:
+    sys.exit(f"Missing passing tests: {sorted(expected - passed)}. Failed or skipped tests: {sorted(nonpassing)}.")
+PY
+  if [ "$status" != 0 ]; then return "$status"; fi
+  rm -f "$log"
+}
+
+lake_test_native_rows() {
+  local rows=$1 item row tests
+  local -a selected=()
+  shift
+  for item in "$@"; do
+    row=${item%%:*}
+    if [ "${LAKE_NATIVE_ROW_MATCH:-list}" = regex ]; then
+      [[ $row =~ $rows ]] || continue
+    else
+      case ",${rows// /,}," in ,,|*",$row,"*) ;; *) continue ;; esac
+    fi
+    echo "# row $row"
+    tests=${item#*:}
+    selected+=(${tests//,/ })
+  done
+  lake_test_native "${selected[@]}"
+}
+
 # lake_plugin: sets the array LAKE_PLUGIN_ARGS to the `lean` arguments that load the shared library of the Lake under
 # test and initialize every Lake module. The library is found beside the Lake binary (in `lib/lean`, where a toolchain
 # has it, or `lib`, where a package's build puts its shared libraries) as the one whose file's stem, less `lib` and
