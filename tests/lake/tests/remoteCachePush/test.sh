@@ -97,8 +97,12 @@ case_push_queue() {
   on_a test_out 'Built Push.Basic:ltar' --dir "$PUSH_A" build +Push.Basic:ltar
   test_cmd_eq $PUSH_COMPILES queued
   # Unpacked from the tree's archive, with a cache that has none of the outputs:
-  # the trace matches, and the module's other outputs are gone from the tree
+  # the trace matches, and the module's other outputs are gone from the tree. The
+  # cache gets the build records (`builds/`) of the tree's cache and nothing else:
+  # the archive's commit counts only by its build's record (PC14 r9)
   test_cmd rm "$PUSH_A/.lake/build/lib/lean/Push/Basic.olean"
+  test_cmd mkdir -p "$WORK_DIR/push-cache-unpack"
+  test_cmd cp -r "$PUSH_CACHE/builds" "$WORK_DIR/push-cache-unpack/"
   LAKE_CACHE_DIR="$WORK_DIR/push-cache-unpack" LAKE_REMOTE_CACHE=bearer \
     LAKE_CACHE_TOKEN_CMD="$TOKEN_CMD" LAKE_REMOTE_CACHE_QUEUE=true \
     test_out 'leantar' -v --dir "$PUSH_A" build $PUSH_TARGETS
