@@ -902,7 +902,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   -- computes from the module's data (`OwnData.allConstsItem?`; usageAllConstsRecords compares the two, byte for byte)
   let records : Array (Option Contrib) ← match inputs.toolchainLibDir? with
     | some libDir =>
-      if !questions.any (·.kind == .allConsts) then pure #[] else
+      if true || !questions.any (·.kind == .allConsts) then pure #[] else
       env.header.moduleNamesRaw.mapIdxM fun i m => do
         if own[i]!.isNone then return none
         let path := modToFilePath libDir m "qcontrib"
