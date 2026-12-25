@@ -98,7 +98,19 @@ remote_build() {
     build_at "$@"
 }
 
-# await_marker PATH PID, or await_marker PID LABEL COMMAND ARGS... for a condition in the build's log.
+# hold_probe NAME: a line of Lean that holds the compile of the module it is in while the build sets
+# `LAKE_TEST_HOLD_AFTER=lake-test-hold-NAME=GATE` and GATE does not exist, as `hold_eval` (../common.sh) does, keeping
+# the module's key on the build service too: it looks for `lake-test-hold-NAME` in the toolchain's `bin` by its path, a
+# lookup under the toolchain that finds nothing, which the key holds on both routes. `hold_eval` finds that directory
+# through `IO.appPath`, whose observation of `bin/lean` leaves a service compile with no key
+# (`Lake.toolchainVerdict`).
+hold_probe() {
+  printf '#eval show IO Unit from do discard (System.FilePath.pathExists r#"%s/bin/lake-test-hold-%s"#)\n' \
+    "$LAKE_REMOTE_EXEC_SYSROOT" "$1"
+}
+
+# await_marker PATH PID, or await_marker PID LABEL COMMAND ARGS... for a condition in the build's log, for at most
+# 300 s while the build runs: a Job running many suites at once can take tens of seconds to compile a fixture module.
 await_marker() {
   local pid label=
   if [ "$#" = 2 ]; then
@@ -108,7 +120,7 @@ await_marker() {
     pid=$1 label=$2
     shift 2
   fi
-  for _ in $(seq 1 300); do
+  for _ in $(seq 1 3000); do
     if "$@" 2>/dev/null; then return; fi
     kill -0 "$pid" 2>/dev/null || break
     sleep 0.1
