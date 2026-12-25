@@ -329,9 +329,15 @@ def noCoarse (r : Rec) : IO Unit := do
       require ((eoiStates ++ importStates.toList).contains q.names[0]!) s!"trivial importer reads state {q.names[0]!}"
   for n in importStates do
     require (trivial.asks .whole #[n]) s!"the import does not record the import callback of {n}"
+  -- The imported-module deprecation check reads Trivial's entries; the interpreter, resolving whether each declaration
+  -- it calls has native code, reads that declaration's module's package (`getSymbolStem`, ModPkgExt.lean:81-86, from
+  -- `lookup_symbol`, ir_interpreter.cpp:899-917), so a module whose code the end of input runs is asked its package.
+  let modPkgExt := mkPrivateNameCore `Lean.Compiler.ModPkgExt `Lean.modPkgExt
   let modReads := trivial.trace.questions.filter (·.1.kind == .modEntries) |>.map (·.1.names)
-  require (modReads.all (· == #[`Lean.deprecatedModuleExt, `Trivial]) && !modReads.isEmpty)
-    s!"only the imported-module deprecation check reads trivial imported data: {modReads}"
+  require (modReads.contains #[`Lean.deprecatedModuleExt, `Trivial])
+    s!"the imported-module deprecation check does not read Trivial's entries: {modReads}"
+  require (modReads.all fun ns => ns == #[`Lean.deprecatedModuleExt, `Trivial] || ns[0]! == modPkgExt)
+    s!"a trivial importer reads imported data other than the deprecation check's and modules' packages: {modReads}"
   trivial.clean "trivial importer"
 
   -- K1: two cache hits by computed name ask one kernel-data question, not a term use.
