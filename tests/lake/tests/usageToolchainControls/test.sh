@@ -45,6 +45,10 @@ source ../common.sh
 #              (`incomplete-closure`, naming it: no question about it can hold, C1 R2)
 #   olean      in such a copy, the manifest's line of a closure module's `.olean` rewritten to another SHA-256: the
 #              listing reads no header the manifest does not bind, so the setup has no `importArtsComplete`
+#   entryv1    a store entry of entry version 1 (a Lake before the build commit, PC14 r11, wrote it) is refused with rule
+#              `version`, and the module compiles; before the rewrite to version 1 it keeps
+#   startadmission  a toolchain that fails admission at the build's start: the build succeeds, compiling, and writes no
+#              commit record, mapping or store entry; after verification the next build compiles again
 # The LLVM archive row of task 1.12 (another compiler builds another compilerDigest) is in twoDirBuild: the archive
 # binds the toolchain through the bytes it builds, which only a second build shows.
 fails=0
@@ -566,6 +570,74 @@ build "$TL" "$WORK/ol" "$WORK/ol-cache" ol0 || true
 read -r flag ents recs <<<"$(setup_flag "$WORK/ol" T/K)"
 if [ "$flag" != True ]; then echo "EXPECT ok: olean: T.K's setup has no importArtsComplete ($flag, $ents toolchain entries)"
 else fail "olean: T.K's setup sets importArtsComplete, its closure listed from an .olean the manifest does not bind"; fi
+
+echo "# ROW entryv1"
+# A store entry that a Lake before the build commit (PC14 r11) wrote has entry version 1: it is of an older namespace,
+# refused by the rule `version`, and the module compiles. The workspace's entries written again at version 1 (each under
+# its new name, the index pointing at it, as such a Lake writes them), its outputs emptied: T.K compiles with rule
+# `version`. Control: before that rewrite, emptied the same way, T.K keeps. The mutant that reads version-1 entries
+# keeps T.K after the rewrite.
+pkg "$WORK/ev"
+build "$LEAN_ROOT" "$WORK/ev" "$WORK/ev-cache" ev0 || fail "entryv1: the first build failed: $(tail -n 20 "$WORK/ev0.log")"
+rm -rf "$WORK/ev/.lake/build"
+build "$LEAN_ROOT" "$WORK/ev" "$WORK/ev-cache" ev1 || fail "entryv1: the second build failed"
+expect ev1 T.K keep
+n=$(python3 - "$WORK/ev-cache/usage/v1" <<'EOF'
+import hashlib, json, os, sys
+store = sys.argv[1]
+idx, cas = os.path.join(store, "idx"), os.path.join(store, "cas")
+n = 0
+for ident in sorted(os.listdir(idx)) if os.path.isdir(idx) else []:
+    if ".tmp." in ident:
+        continue
+    path = os.path.join(idx, ident)
+    names = json.load(open(path))
+    new = []
+    for name in names:
+        b = open(os.path.join(cas, name), "rb").read()
+        if b'"v":2,' not in b:
+            new.append(name)
+            continue
+        old = b.replace(b'"v":2,', b'"v":1,', 1)
+        h = hashlib.sha256(old).hexdigest()
+        open(os.path.join(cas, h), "wb").write(old)
+        new.append(h)
+        n += 1
+    json.dump(new, open(path, "w"))
+print(n)
+EOF
+)
+if [ "${n:-0}" -gt 0 ]; then
+  rm -rf "$WORK/ev/.lake/build"
+  build "$LEAN_ROOT" "$WORK/ev" "$WORK/ev-cache" ev2 || fail "entryv1: the build after the rewrite failed"
+  expect ev2 T.K compile version
+else fail "entryv1: UNKNOWN: the store holds no entry of version 2 to write again"; fi
+
+echo "# ROW startadmission"
+# A toolchain that fails admission when the build starts: a listed file rewritten with its own bytes (a new inode, so
+# its stamp is not its `.verified` line's). The build succeeds, each module compiles (`toolchain-unverified`), and it
+# writes no commit record, no Lake cache mapping and no store entry: its results are local only. With the toolchain
+# verified again, the next build compiles them again. Mutants: an unadmitted build commits its checkpoints (the next
+# build replays); an unadmitted build fails at its end.
+TS=$WORK/tc-start
+copy_toolchain "$TS" || fail "startadmission: the copy does not verify: $(cat "$WORK/verify-tc-start.log")"
+pkg "$WORK/sa"
+PRELUDE=$TS/lib/lean/Init/Prelude.olean
+cp -p "$PRELUDE" "$PRELUDE.new" && mv "$PRELUDE.new" "$PRELUDE"
+if build "$TS" "$WORK/sa" "$WORK/sa-cache" sa0 LAKE_ARTIFACT_CACHE=true; then
+  grep -q '^.*Built T\.K' "$WORK/sa0.log" || fail "startadmission: T.K did not compile: $(tail -n 10 "$WORK/sa0.log")"
+  grep -q 'toolchain-unverified' "$WORK/sa0.log" "$WORK/sa0.dec" 2> /dev/null ||
+    fail "startadmission: no toolchain-unverified reason: $(tail -n 10 "$WORK/sa0.log")"
+  [ -z "$(find "$WORK/sa-cache/builds" -type f 2> /dev/null)" ] || fail "startadmission: the build wrote a commit record"
+  [ -z "$(find "$WORK/sa-cache/outputs" -name '*.json' 2> /dev/null)" ] || fail "startadmission: the build wrote a mapping"
+  [ ! -d "$WORK/sa-cache/usage/v1/idx" ] || [ -z "$(ls -A "$WORK/sa-cache/usage/v1/idx")" ] ||
+    fail "startadmission: the build wrote a store entry"
+else fail "startadmission: the build failed: $(tail -n 20 "$WORK/sa0.log")"; fi
+"$TS/bin/lean" --verify-toolchain > "$WORK/verify-tc-start2.log" 2>&1 ||
+  fail "startadmission: the toolchain does not verify again: $(cat "$WORK/verify-tc-start2.log")"
+build "$TS" "$WORK/sa" "$WORK/sa-cache" sa1 LAKE_ARTIFACT_CACHE=true ||
+  fail "startadmission: the build after verification failed: $(tail -n 20 "$WORK/sa1.log")"
+grep -q 'Built T\.K' "$WORK/sa1.log" || fail "startadmission: T.K was reused from an unadmitted build"
 
 if [ $fails -gt 0 ]; then echo "FAILURE: $fails checks failed"; exit 1; fi
 echo "the toolchain controls hold"
