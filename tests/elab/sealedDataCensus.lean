@@ -360,7 +360,7 @@ def allowed : List (Name × String) := [
     module-declares-unrecorded"),
   -- builders and transformers: they read nothing out of the seal
   (`Lean.SealedData.mk, "seals a value, ConstTrie.lean:259-260"),
-  (`Lean.finalizeImport, "the loader: seals the loaded module data (`moduleDataSealed := .mk moduleData`), Environment.lean:3743"),
+  (`Lean.finalizeImport, "the loader: seals the loaded module data (`moduleDataSealed := .mk moduleData`), Environment.lean:3776"),
   (`Lean.ImportedConsts.mkMerged, "builds a view from views, ConstTrie.lean:390"),
   (`Lean.ImportedConsts.withCache, "wraps a view's root in a cached root, ConstTrie.lean:397"),
   (`Lean.ImportedConsts.modifyAt, "replaces a subview, returning a view, ConstTrie.lean:748"),
@@ -423,20 +423,20 @@ def allowed : List (Name × String) := [
     keys its lookup under, before it reads, SynthInstance.lean:236-253"),
   (`Lean.Meta.getGlobalInstancesByKey, "records noteTreeKeyed and noteUsageInstance of the class, and of the alias the \
     instance index keys its lookup under, before it reads, and hands on only the entries its recorded query returns \
-    (LINUX-4034), SynthInstance.lean:296-312"),
+    (LINUX-4034), SynthInstance.lean:295-311"),
   (`Lean.Meta.isInstanceCore, "records noteFound, Instances.lean:374-377"),
   -- the running simp set (LINUX-4034's seal): its recorded readers
   (`Lean.Meta.Simp.Context.simpTheorems, "records noteTreeWhole of each set's extension tag, a whole read, \
     Simp/Types.lean:212-216"),
   (`Lean.Meta.Simp.Context.isErased, "records the name it asks about (SimpTheoremsArray.isErased), \
-    Simp/Types.lean:221-223"),
+    Simp/Types.lean:220-221"),
   (`Lean.Meta.Simp.Context.isLetDeclToUnfold, "records the name it asks about \
-    (SimpTheoremsArray.isLetDeclToUnfold), Simp/Types.lean:240-242"),
+    (SimpTheoremsArray.isLetDeclToUnfold), Simp/Types.lean:238-239"),
   (`Lean.Meta.Simp.Context.isDeclToUnfold, "records the name it asks about (SimpTheoremsArray.isDeclToUnfold), \
-    Simp/Types.lean:302-304"),
+    Simp/Types.lean:299-300"),
   (`Lean.Meta.Simp.getMatchingSimpTheorems, "keys its retrievals on each set's pre and post trees \
     (getMatchWithExtraIn with the tree's usageTreeId), records each entry they return (noteTreeReturned) and each \
-    erased check (noteTreeName), Simp/Types.lean:625-636"),
+    erased check (noteTreeName), Simp/Types.lean:620-629"),
   (`Lean.Meta.Simp.rewritePre, "keys its retrievals (rewrite?, which records them and each erased check, \
     Rewrite.lean:233-234, 297, 305), Rewrite.lean:410-415"),
   (`Lean.Meta.Simp.rewritePost, "keys its retrievals (rewrite?), Rewrite.lean:417-422"),
@@ -595,17 +595,17 @@ def allowed : List (Name × String) := [
 read of it; a write reads nothing an importer's change can alter, so it records nothing. -/
 def writers : List (Name × String) := [
   (`Lean.Meta.Simp.Context.eraseTheorem, "erases a name from the running simp set (SimpTheoremsArray.eraseTheorem, \
-    which records the names it asks about) and returns the context, Simp/Types.lean:228-229"),
+    which records the names it asks about) and returns the context, Simp/Types.lean:226-227"),
   (`Lean.Meta.Simp.Context.addTheorem, "adds a local theorem to the running simp set and returns the context, \
-    Simp/Types.lean:233-235"),
-  (`Lean.Meta.Simp.Context.addSimpEntry, "adds and unerases a simp entry in the first set, Simp/Types.lean:251-252"),
+    Simp/Types.lean:231-233"),
+  (`Lean.Meta.Simp.Context.addSimpEntry, "adds and unerases a simp entry in the first set, Simp/Types.lean:248-249"),
   (`Lean.Meta.Simp.Context.addLetDeclToUnfold, "adds a local definition to unfold to the first set, \
-    Simp/Types.lean:256-257"),
-  (`Lean.Meta.Simp.Context.eraseCore, "erases a name from the first set, Simp/Types.lean:262-263"),
+    Simp/Types.lean:253-254"),
+  (`Lean.Meta.Simp.Context.eraseCore, "erases a name from the first set, Simp/Types.lean:259-260"),
   (`Lean.Meta.Simp.Context.erase, "erases a name from the first set (SimpTheorems.erase, which records the name it \
-    asks about), Simp/Types.lean:269-272"),
+    asks about), Simp/Types.lean:266-269"),
   (`Lean.Meta.Simp.Context.pushSimpTheorems, "adds a set, read through its extension's own getter, \
-    Simp/Types.lean:274-275")]
+    Simp/Types.lean:273-274")]
 
 def allowedNames : NameSet := (allowed ++ writers).foldl (fun s (n, _) => s.insert n) {}
 

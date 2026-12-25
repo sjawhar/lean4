@@ -31,7 +31,9 @@ register_builtin_option usage.strict : Bool := {
     declares an initialize holding a mutable cell or a non-persistent extension, declares a definition that uses \
     unsafeCast, unsafeBaseIO, unsafeIO or unsafeEIO, or reads every imported constant, the module list or the whole \
     state of an extension a strict module registers is an error, one per command and kind (`usage.strictAllow`). \
-    Taken only from the compile's options (-Dusage.strict=true, or Lake's leanOptions)"
+    Taken only from the compile's options (-Dusage.strict=true, or Lake's leanOptions). Incomplete in this release: \
+    code still escapes it in known ways (an imported module's initializer, an implemented_by target, a term-level \
+    set_option, other casts than unsafeCast), which the next release closes; do not turn it on before then"
 }
 
 register_builtin_option usage.strictAllow : String := {

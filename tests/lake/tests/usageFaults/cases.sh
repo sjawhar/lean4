@@ -1195,6 +1195,19 @@ seal_casesraw_s1() { seal_evalraw_s1; }
 seal_casesraw_check() { uf_expect T.B compile uncacheable:sealed; }
 seal_casesraw_obs=T.B
 
+# The imports' compacted regions, a private header field (one region per imported module part): `seal_regions`'s B
+# opens the private projection and counts them, the closure's size with no record. The field is sealed
+# (`Lean.sealedDataReaders`), so B compiles (`uncacheable:sealed`) after an unrelated join; `seal_evalraw_twin` is its
+# twin too.
+seal_regions_b=$'import Lean\ndef b0 : Nat := x0
+open private Lean.EnvironmentHeader.regions from Lean.Environment in
+#eval show Lean.CoreM Unit from do
+  Lean.logInfo m!"regions: {(Lean.EnvironmentHeader.regions (← Lean.getEnv).header).size}"'
+seal_regions_s0() { jr_files "$seal_regions_b"; }
+seal_regions_s1() { seal_evalraw_s1; }
+seal_regions_check() { uf_expect T.B compile uncacheable:sealed; }
+seal_regions_obs=T.B
+
 # A truncated trace in the local store (bytes cut, name not recomputed): B's trace, so B compiles with
 # `store-unreadable` after J joins. Twin: A's trace, which no decision of this build reads.
 st_trunc_s0() { jr_files "$jr_b_plain"; }
@@ -1599,7 +1612,7 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
-  ia_attr_join ia_attr_join_twin vw_meta_whole seal_evalraw seal_evalraw_twin seal_casesraw
+  ia_attr_join ia_attr_join_twin vw_meta_whole seal_evalraw seal_evalraw_twin seal_casesraw seal_regions
   ek_map_nondecl ek_map_nondecl_twin
   hd_constnames hd_constnames_twin ke_join ke_join_twin ke_throw ke_key ke_allimp ke_irimp
   ke_getstate tc_evalprim tc_evalprim_twin ds_stats ds_stats_twin oom_mirror"
