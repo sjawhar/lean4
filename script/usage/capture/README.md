@@ -19,26 +19,27 @@ script/usage/capture/submit.sh --run 50703316034 --rev 764f1d7afa76 --aa
 `--target`s. `--rev` is the lean4 commit whose toolchain builds; submit.sh takes the toolchain a release-integration
 build of that commit uploaded (a `main` Job's first), or `--toolchain OBJECT@GENERATION#SHA256`; `--toolchain-from tree`
 falls back to the commit's newest fast-loop tree, an incremental build of stage 1, when no release-integration build
-uploaded one. `--patch DIR=FILE` applies a patch to a directory of every build's tree after Lake fetched the
-dependencies: machcsl's batteries pin 4453b52d does not compile against S1's opaque `ModuleIdx`, so an S1 capture
-passes `--patch .lake/packages/batteries=FILE`. The header of `submit.sh` lists every option. A capture of other
-targets than the run's own, such as a slice, is its own corpus, `RUN.tDIGEST`, and one with patches is `CORPUS.pDIGEST`.
+uploaded one. Every build applies the compatibility overlay first (below; `--overlay BASE..TIP` picks another range).
+`--patch DIR=FILE` applies a patch to a directory of every build's tree after Lake fetched the dependencies. The header
+of `submit.sh` lists every option. A capture of other targets than the run's own, such as a slice, is its own corpus,
+`RUN.tDIGEST`, and one with patches is `CORPUS.pDIGEST`.
 
 submit.sh copies the toolchain and the two source archives into `in/linux/LINUX-2693/capture/` (a build Job reads no
-`out/` object), stages `job.sh`, `truth.py` and `inputs.json`, renders the Job (`render.py`), dry-runs it on the
-manager and creates it in `builds-linux`. It prints a run directory with `inputs.json`, `job.json` and
-`job-record.txt`. A source archive is the run's stored `git archive`, else the commit's GitHub tarball, made flat
-(`--source-from github` always takes the tarball, under a name of its own). It refuses a corpus already captured with
-that toolchain.
+`out/` object), stages `job.sh`, `truth.py`, `kernel_facts.py`, `overlay.py` and `inputs.json`, renders the Job
+(`render.py`), dry-runs it on the manager and creates it in `builds-linux`. It prints a run directory with
+`inputs.json`, `job.json` and `job-record.txt`. A source archive is the run's stored `git archive`, else the commit's
+GitHub tarball, made flat (`--source-from github` always takes the tarball, under a name of its own). It refuses a
+corpus already captured with that toolchain and overlay.
 
 ## What the Job does
 
 `job.sh` downloads the toolchain and both sources by generation, and checks the toolchain's SHA-256 and each source's
-size (zstd's frame checksums check the source bytes as they unpack). Each build extracts its
-commit into one directory, `/scratch/capture/tree`, so that every build sees the same absolute paths, and runs the
-tree's own `tools/lb.sh TARGETS -v` with the toolchain first on `PATH` and every cache off: no artifact cache, no
-remote cache, no remote execution, no build service. So every module of each build is compiled in it. It then writes,
-under `gs://theorem-build-io/out/linux/LINUX-2693/capture/CORPUS/REV12/`:
+size (zstd's frame checksums check the source bytes as they unpack), and the overlay's diffs by SHA-256. Each build
+extracts its commit into one directory, `/scratch/capture/tree`, so that every build sees the same absolute paths,
+applies the compatibility overlay (below), and runs the tree's own `tools/lb.sh TARGETS -v` with the toolchain first on
+`PATH` and every cache off: no artifact cache, no remote cache, no remote execution, no build service. So every module
+of each build is compiled in it. It then writes, under
+`gs://theorem-build-io/out/linux/LINUX-2693/capture/CORPUS/REV12/OVERLAY12/`:
 
 | Object | What it holds |
 | --- | --- |
@@ -46,13 +47,38 @@ under `gs://theorem-build-io/out/linux/LINUX-2693/capture/CORPUS/REV12/`:
 | `{base,head,head-aa}/store.tar.zst` | the build's usage store (`LAKE_CACHE_DIR/usage/v1`, a new directory per build) without output blobs: `idx/`, `ctl/`, the entries the indexes name and the records each entry names |
 | `{base,head,head-aa}/decisions.jsonl.zst` | the build's decision records (`LAKE_USAGE_DECISIONS`) |
 | `{base,head,head-aa}/outputs.json` | per module: the SHA-256 of `.olean`, `.olean.server`, `.olean.private`, `.ilean`, `.ir`, `.ir.sig`, `.c` and of its messages, its source file's path and SHA-256, and Lake's local hash |
-| `{base,head,head-aa}/result.json` | the build's exit code, times, source tree manifest, the pod's memory peak so far, and the counts of its records (read back from the archive), its store and its decisions |
+| `{base,head,head-aa}/result.json` | the build's exit code, times, source tree manifest (of the commit, before the overlay), the overlay's result (`overlay`: status, the Batteries commit the tree pins, lines rewritten, sites not placed), the pod's memory peak so far, and the counts of its records (read back from the archive), its store and its decisions; a build the overlay stopped reads its outputs, records, store and decisions `UNKNOWN: not built` |
+| `{base,head,head-aa}/overlay-rewrite.json`, `batteries-pin.txt`, `overlay-N.log` | the checked rewrite's record of the tree's sites (below), the Batteries commit the tree pins, and what applying overlay commit N printed |
 | `{base,head,head-aa}/build.log.zst`, `build-tail.log`, `module-times.tsv` | the build's log and Lake's module times |
 | `truth.tsv` | one line per module of either build (below) |
-| `summary.json` | the inputs, machine, toolchain, each build's result and the truth's figures; `status` is `ok` only when every build passed, every records archive holds records and no build kept a module |
+| `summary.json` | the inputs, machine, toolchain, each build's result, the truth's figures (`UNKNOWN` when the base or the head was not built) and the overlay's (`overlay`: identity, commits, each build's result and the sites not placed, summed over the builds); `status` is `ok` only when every build passed, every records archive holds records, no build kept a module and the overlay placed every site |
 | `log.txt`, `timeline.txt` | the Job's own log |
 
 Each build's objects go up as the build ends.
+
+## The compatibility overlay
+
+A historical machcsl-riscv tree does not build on a toolchain whose `ModuleIdx` is an opaque handle. The overlay is
+the commits of machcsl-riscv's `linux-2693/compat-overlay` since the main commit it starts from (`COMPAT-OVERLAY.md`
+there). They change only types, so each adapted reader reads what it read before and the build asks the tree's own
+questions. Each build applies them to its tree in order, after the KernelFacts package and before Lake reads the tree:
+
+- The tree must pin the Batteries commit that the overlay vendors, the pin of the overlay's base; else the build stops
+  `UNKNOWN`, not built.
+- A commit that changes none of machcsl's own Lean sources (the vendored Batteries, its adaptation, the notes) applies
+  as a patch (`git apply`); a patch that does not apply stops the build `UNKNOWN`.
+- The commit that changes machcsl's own sources (its 19 `ModuleIdx` sites, the cherry-pick of 1d8fabd2) applies as a
+  checked rewrite, `overlay.py rewrite`: each line the commit replaces is replaced in the same file wherever the line
+  now is. A line of those files that still reads a module name or a module's entries in a site's shape, and that no
+  replaced line and no `KNOWN_UNCHANGED` entry accounts for, is a site the rewrite cannot place: the tree is left as it
+  was, the build stops before it runs, and `overlay-rewrite.json`, `result.json` and `summary.json` name the site by
+  file and line. `overlay-rewrite.json` also names each site rewritten and where, and each site the tree lacks.
+
+The overlay's identity, `OVERLAY12`, is the first 12 hex digits of the SHA-256 of its ordered commit list, one line
+`SHA MODE` per commit, the rewrite's line also naming the SHA-256 of `overlay.py`: a change of the rewrite is another
+overlay. The first submit of a range stores its diffs under `in/linux/LINUX-2693/capture/patches/` and its commit list
+as `in/linux/LINUX-2693/capture/overlay/BASE-TIP.json`, from a clone of machcsl-riscv (`CAPTURE_MACHCSL_REPO`).
+`overlay.py selftest` checks the rewrite on small trees.
 
 ## KernelFacts without the build service
 

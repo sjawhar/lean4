@@ -8,6 +8,9 @@
 #                         build of REV uploaded (out/linux/release-integration/REV/build/*/*/toolchain-receipt.json)
 #   --toolchain-from release|tree  release (default): as above; tree: else the newest fast-loop tree of REV
 #                         (out/linux/release-integration/REV/trees/*.json), an incremental build of stage 1
+#   --overlay BASE..TIP   the compatibility overlay, the machcsl-riscv commits BASE..TIP applied to every tree before it
+#                         builds (README.md, "The compatibility overlay"); default OVERLAY_DEFAULT below. Results go under
+#                         CORPUS/REV12/OVERLAY12/, OVERLAY12 the overlay's identity
 #   --patch DIR=FILE      a patch (git diff, paths relative to DIR) applied in every build to DIR of the tree, after
 #                         Lake fetched the dependencies (repeat it); such a capture is the corpus CORPUS.pDIGEST
 #   --source-from store|github  store (default): the stored `git archive` of each commit, else its GitHub tarball;
@@ -20,7 +23,9 @@
 #                         CORPUS.kf. Refused when no producer Job (kernel_facts_submit.sh) made the package
 #   --dry-run             render and dry-run the Job; create nothing
 # The session that owns the Job is CAPTURE_SESSION (default OMP_SESSION_ID), titled CAPTURE_SESSION_TITLE. Prints the
-# run directory (under CAPTURE_RUNS, default $TMPDIR/usage-capture): inputs.json, job.json and job-record.txt.
+# run directory (under CAPTURE_RUNS, default $TMPDIR/usage-capture): inputs.json, job.json and job-record.txt. An
+# overlay's diffs are stored under in/ once, from the clone of machcsl-riscv CAPTURE_MACHCSL_REPO (a blobless clone
+# fetches what it lacks).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 BUCKET=theorem-build-io
@@ -29,10 +34,12 @@ IN=in/linux/LINUX-2693/capture
 OUTROOT=out/linux/LINUX-2693/capture
 EXTS_DEFAULT='qtrace qcontrib qtimes setup.json compile.json usepack usage resolved usekey usekeyviews usebind bodyreads
   reads.json'
+# machcsl-riscv `linux-2693/compat-overlay` (COMPAT-OVERLAY.md there) since the main commit it starts from
+OVERLAY_DEFAULT=c2c0ca2190ab0cf3a5ac8027d8078a22b3273e72..7e4899c03b7e6b998905e6621a77b3f46f57cc42
 
 die() { echo "submit.sh: $*" >&2; exit 2; }
 run='' base='' head='' rev='' aa=false dry=false source_from=store toolchain='' toolchain_from=release exts=$EXTS_DEFAULT
-kernel_facts=false
+kernel_facts=false overlay=$OVERLAY_DEFAULT
 targets=() envs=() patches=()
 cpu=60 memory=240Gi scratch=600Gi deadline=43200 klass=default
 while [ $# -gt 0 ]; do
@@ -50,6 +57,7 @@ while [ $# -gt 0 ]; do
     --target) targets+=("$2") ;;
     --toolchain) toolchain=$2 ;;
     --toolchain-from) toolchain_from=$2 ;;
+    --overlay) overlay=$2 ;;
     --patch) patches+=("$2") ;;
     --source-from) source_from=$2 ;;
     --exts) exts=$2 ;;
@@ -74,6 +82,8 @@ fi
 case $source_from in store|github) ;; *) die "--source-from $source_from: store or github" ;; esac
 case $klass in default|spot) ;; *) die "--class $klass: default or spot" ;; esac
 case $toolchain_from in release|tree) ;; *) die "--toolchain-from $toolchain_from: release or tree" ;; esac
+[[ $overlay =~ ^([0-9a-f]{40})\.\.([0-9a-f]{40})$ ]] || die "--overlay $overlay is not BASE..TIP of full commit hashes"
+overlay_base=${BASH_REMATCH[1]} overlay_tip=${BASH_REMATCH[2]}
 for p in "${patches[@]+"${patches[@]}"}"; do
   [[ $p == *=* && ${p%%=*} != /* && /${p%%=*}/ != */../* ]] || die "--patch $p is not DIR=FILE with DIR inside the tree"
   [ -f "${p#*=}" ] || die "--patch $p: no file ${p#*=}"
@@ -143,8 +153,68 @@ for p in "${patches[@]+"${patches[@]}"}"; do
 done
 [ ! -s "$work/patches.tsv" ] || corpus=$corpus.p$(cut -f1,4 "$work/patches.tsv" | sort | sha256sum | cut -c1-8)
 [ "$kernel_facts" = false ] || corpus=$corpus.kf
-prefix=$OUTROOT/$corpus/$rev12
-! exists "$prefix/summary.json" || die "$(gs "$prefix/summary.json") exists: this corpus was captured with $rev12"
+
+# The compatibility overlay: the range's commits in order, each with its mode and its diff under in/. The first submit
+# of a range stores its diffs and in/overlay/BASE-TIP.json from CAPTURE_MACHCSL_REPO; later ones read that JSON.
+ocache=$IN/overlay/$overlay_base-$overlay_tip.json
+if exists "$ocache"; then
+  gcloud storage cat "$(gs "$ocache")" > "$work/overlay.json"
+else
+  repo=${CAPTURE_MACHCSL_REPO:-}
+  [ -n "$repo" ] ||
+    die "the overlay $overlay is not stored under $(gs "$IN/overlay/") yet: set CAPTURE_MACHCSL_REPO to a clone of machcsl-riscv that holds it"
+  mgit() {  # GIT-ARGS: git in the clone, with read access to machcsl-riscv for the blobs a blobless clone lacks
+    agent-secrets GITHUB_READ --target theorem-labs/machcsl-riscv \
+      --reason "LINUX-2693 usage capture: the compatibility overlay's diffs" -- sh -c '
+export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1=credential.helper \
+  GIT_CONFIG_VALUE_1="!f() { echo username=x-access-token; echo \"password=\$GITHUB_READ\"; }; f"
+exec git "$@"' sh -C "$repo" "$@" 2> >(grep -v '^agent-secrets: ' >&2)
+  }
+  mgit merge-base --is-ancestor "$overlay_base" "$overlay_tip" ||
+    die "the overlay's base $overlay_base is not an ancestor of its tip $overlay_tip in $repo"
+  [ -z "$(mgit rev-list --merges "$overlay")" ] || die "the overlay $overlay holds a merge"
+  : > "$work/overlay.tsv"
+  for c in $(mgit rev-list --reverse "$overlay"); do
+    # a commit that changes machcsl's own Lean sources (not lakefile.lean, not vendor/) is the checked rewrite
+    # (overlay.py); any other is a patch
+    own=$(mgit diff --no-renames --name-only "$c^" "$c" | awk '{s = /\.lean$/ && !/^vendor\// && $0 != "lakefile.lean"}
+      s {o++} !s {p++} END {print (o && p) ? "mixed" : o ? "rewrite" : "patch"}')
+    [ "$own" != mixed ] || die "the overlay's commit $c changes machcsl's own Lean sources and other files"
+    mgit diff --no-renames --binary --full-index "$c^" "$c" > "$work/overlay-$c.diff"
+    [ "$own" = patch ] || python3 "$HERE/overlay.py" rules "$work/overlay-$c.diff" > /dev/null ||
+      die "the overlay's commit $c is no checked rewrite overlay.py can apply"
+    dsha=$(sha256sum < "$work/overlay-$c.diff" | cut -c1-64)
+    dobj=$IN/patches/$dsha.diff
+    exists "$dobj" || gcloud storage cp -q "$work/overlay-$c.diff" "$(gs "$dobj")"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$c" "$own" "$dobj" "$(describe "$dobj" generation)" "$dsha" \
+      "$(mgit log -n 1 --format=%s "$c")" >> "$work/overlay.tsv"
+  done
+  [ -s "$work/overlay.tsv" ] || die "the overlay $overlay holds no commit"
+  mgit show "$overlay_base:lake-manifest.json" > "$work/overlay-base-manifest.json"
+  python3 - "$overlay_base" "$overlay_tip" "$work/overlay.tsv" "$work/overlay-base-manifest.json" > "$work/overlay.json" <<'PY'
+import json, sys
+base, tip, tsv, manifest = sys.argv[1:]
+pins = [p.get('rev') for p in json.load(open(manifest))['packages'] if p['name'] == 'batteries']
+if len(pins) != 1 or not pins[0]:
+    sys.exit(f'the overlay base {base} pins no Batteries commit in lake-manifest.json')
+commits = [dict(zip(('sha', 'mode', 'object', 'generation', 'sha256', 'subject'), l.split('\t', 5)))
+           for l in open(tsv).read().splitlines()]
+json.dump({'base': base, 'tip': tip, 'batteries_rev': pins[0], 'commits': commits}, sys.stdout, indent=1)
+PY
+  gcloud storage cp -q "$work/overlay.json" "$(gs "$ocache")"
+fi
+# The overlay's identity: of its ordered commit list, each with its mode, the rewrite with the SHA-256 of overlay.py
+python3 - "$work/overlay.json" "$(sha256sum < "$HERE/overlay.py" | cut -c1-64)" > "$work/overlay-full.json" <<'PY'
+import hashlib, json, sys
+o, rewriter = json.load(open(sys.argv[1])), sys.argv[2]
+o['list'] = [f"{c['sha']} {c['mode']}" + (f' overlay.py:{rewriter}' if c['mode'] == 'rewrite' else '') for c in o['commits']]
+o['identity'] = hashlib.sha256(''.join(line + '\n' for line in o['list']).encode()).hexdigest()[:12]
+json.dump(o, sys.stdout, indent=1)
+PY
+overlay12=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["identity"])' "$work/overlay-full.json")
+prefix=$OUTROOT/$corpus/$rev12/$overlay12
+! exists "$prefix/summary.json" ||
+  die "$(gs "$prefix/summary.json") exists: this corpus was captured with $rev12 and overlay $overlay12"
 
 # The toolchain, copied into in/ (a build Job reads no out/ object). Of the toolchains release-integration builds of REV
 # uploaded, a `main` Job's (the one Lean's full suite ran on) comes first, then the newest; with --toolchain-from tree,
@@ -195,7 +265,7 @@ if [ "$kernel_facts" = true ]; then
 fi
 
 mkdir -p "${CAPTURE_RUNS:-${TMPDIR:-/tmp}/usage-capture}"
-RUN_DIR=$(mktemp -d "${CAPTURE_RUNS:-${TMPDIR:-/tmp}/usage-capture}/$corpus-$rev12.XXXXXX")
+RUN_DIR=$(mktemp -d "${CAPTURE_RUNS:-${TMPDIR:-/tmp}/usage-capture}/$corpus-$rev12-$overlay12.XXXXXX")
 printf '%s\n' "${targets[@]}" > "$work/targets.txt"
 printf '%s\n' "${envs[@]}" > "$work/envs.txt"
 env RUN="$run" CORPUS="$corpus" BASE="$base" HEAD="$head" REV="$rev" AA="$aa" EXTS="$exts" TC_OBJ="$tc_obj" \
@@ -203,10 +273,11 @@ env RUN="$run" CORPUS="$corpus" BASE="$base" HEAD="$head" REV="$rev" AA="$aa" EX
   BASE_SIZE="$(describe "$base_obj" size)" HEAD_OBJ="$head_obj" HEAD_GEN="$(describe "$head_obj" generation)" \
   HEAD_SIZE="$(describe "$head_obj" size)" SOURCE_FROM="$source_from" PREFIX="$prefix" SESSION="$session" \
   TITLE="$title" CPU="$cpu" MEMORY="$memory" SCRATCH="$scratch" DEADLINE="$deadline" CLASS="$klass" TC_KIND="$tc_kind" \
-  python3 - "$work/targets.txt" "$work/envs.txt" "$work/patches.tsv" "$work/kernel-facts.tsv" "$RUN_DIR/inputs.json" <<'PY'
+  python3 - "$work/targets.txt" "$work/envs.txt" "$work/patches.tsv" "$work/kernel-facts.tsv" "$work/overlay-full.json" \
+  "$RUN_DIR/inputs.json" <<'PY'
 import json, os, sys
 e = os.environ
-targets, envs, patches, kernel_facts, out = sys.argv[1:]
+targets, envs, patches, kernel_facts, overlay, out = sys.argv[1:]
 inputs = {
     'purpose': "LINUX-2693 usage capture: cold builds of a machcsl-riscv run's base and head (and A/A) with one toolchain",
     'run': e['RUN'] or None, 'corpus': e['CORPUS'], 'base': e['BASE'], 'head': e['HEAD'],
@@ -218,6 +289,7 @@ inputs = {
                 for line in open(patches).read().splitlines() if line],
     'sources': {side: {'object': e[f'{p}_OBJ'], 'generation': e[f'{p}_GEN'], 'size': e[f'{p}_SIZE']}
                 for side, p in (('base', 'BASE'), ('head', 'HEAD'))},
+    'overlay': json.load(open(overlay)),
     'source_from': e['SOURCE_FROM'], 'output_prefix': e['PREFIX'],
     'kernel_facts': {line.split('\t')[0]: dict(zip(('digest', 'object', 'generation', 'sha256'), line.split('\t')[1:]))
                      for line in open(kernel_facts).read().splitlines() if line},
@@ -233,9 +305,9 @@ json.dump(inputs, open(out, 'w'), indent=1, sort_keys=True)
 PY
 
 mkdir "$RUN_DIR/scripts"
-cp "$HERE/job.sh" "$HERE/truth.py" "$HERE/kernel_facts.py" "$RUN_DIR/inputs.json" "$RUN_DIR/scripts/"
+cp "$HERE/job.sh" "$HERE/truth.py" "$HERE/kernel_facts.py" "$HERE/overlay.py" "$RUN_DIR/inputs.json" "$RUN_DIR/scripts/"
 tar -C "$RUN_DIR/scripts" --sort=name --mtime=1970-01-01 --owner=0 --group=0 -cf - job.sh truth.py kernel_facts.py \
-  inputs.json | gzip -n > "$RUN_DIR/scripts.tar.gz"
+  overlay.py inputs.json | gzip -n > "$RUN_DIR/scripts.tar.gz"
 ssha=$(sha256sum "$RUN_DIR/scripts.tar.gz" | cut -c1-64)
 sobj=$IN/scripts/$ssha.tar.gz
 exists "$sobj" || gcloud storage cp -q "$RUN_DIR/scripts.tar.gz" "$(gs "$sobj")"

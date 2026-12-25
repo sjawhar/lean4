@@ -80,7 +80,12 @@ for side in base head; do
   got=$(stat -c %s "$S/in/$side.tar.zst")
   [ "$got" = "$(input sources "$side" size)" ] || { echo "$side source: $got bytes, not $(input sources "$side" size)"; exit 2; }
 done
-# The patches: each applied, in every build, to its directory of the tree once Lake has fetched the dependencies
+# The compatibility overlay's diffs (README.md, "The compatibility overlay"), and the patches: each checked by SHA-256
+noverlay=$(input overlay commits | python3 -c 'import json, sys; print(len(json.load(sys.stdin)))')
+for i in $(seq 0 $((noverlay - 1))); do
+  get "$(input overlay commits "$i" object)" "$(input overlay commits "$i" generation)" "$S/in/overlay-$i.diff" || exit 2
+  echo "$(input overlay commits "$i" sha256)  $S/in/overlay-$i.diff" | sha256sum --check --strict || exit 2
+done
 npatches=$(input patches | python3 -c 'import json, sys; print(len(json.load(sys.stdin)))')
 for i in $(seq 0 $((npatches - 1))); do
   get "$(input patches "$i" object)" "$(input patches "$i" generation)" "$S/in/patch-$i.diff" || exit 2
@@ -122,6 +127,72 @@ benv() {  # CMD...: CMD in the build environment
     ${KF_OFFLINE:+MACHCSL_KERNEL_FACTS_OFFLINE=1} "${BUILD_ENV[@]}" "$@"
 }
 
+# The overlay, applied to TREE before Lake reads it: the tree must pin the Batteries commit the overlay vendors; then
+# each commit in order, a patch by `git apply`, the rewrite of machcsl's own sources by overlay.py, whose record
+# (overlay-rewrite.json) names each site it rewrote and each it cannot place. OVERLAY_STATUS says why it stopped.
+OVERLAY_STATUS=
+apply_overlay() {  # DIR: the phase's output directory
+  local dir=$1 i sha pin want
+  pin=$(python3 -c 'import json, sys
+print(" ".join(p.get("rev") or p.get("type", "?") for p in json.load(open(sys.argv[1]))["packages"] if p["name"] == "batteries"))' \
+    "$TREE/lake-manifest.json" 2> /dev/null) || pin=
+  echo "${pin:-UNKNOWN}" > "$dir/batteries-pin.txt"
+  want=$(input overlay batteries_rev)
+  [ "$pin" = "$want" ] ||
+    { OVERLAY_STATUS="UNKNOWN: the tree pins Batteries ${pin:-UNKNOWN}, the overlay vendors $want"; return 2; }
+  for i in $(seq 0 $((noverlay - 1))); do
+    sha=$(input overlay commits "$i" sha)
+    if [ "$(input overlay commits "$i" mode)" = rewrite ]; then
+      python3 "$S/overlay.py" rewrite "$TREE" "$S/in/overlay-$i.diff" "$dir/overlay-rewrite.json" > "$dir/overlay-$i.log" 2>&1
+      case $? in
+        0) ;;
+        1) OVERLAY_STATUS="unplaced: the rewrite of ${sha:0:12} cannot place a site of the tree"; return 2 ;;
+        *) OVERLAY_STATUS="UNKNOWN: the rewrite of ${sha:0:12} failed"; return 2 ;;
+      esac
+    else
+      (cd "$TREE" && export GIT_CEILING_DIRECTORIES=$S && git apply --check "$S/in/overlay-$i.diff" &&
+        git apply "$S/in/overlay-$i.diff") > "$dir/overlay-$i.log" 2>&1 ||
+        { OVERLAY_STATUS="UNKNOWN: the overlay's commit ${sha:0:12} does not apply"; return 2; }
+    fi
+  done
+  OVERLAY_STATUS=ok
+}
+
+result() {  # DIR NAME SIDE CODE START: the phase's result.json, with what it holds of a build that did not run
+  python3 - "$@" "$(date -u +%FT%TZ)" "$OVERLAY_STATUS" <<'PY'
+import collections, json, os, sys
+d, name, side, code, start, end, overlay_status = sys.argv[1:]
+inputs = json.load(open('/scratch/inputs.json'))
+
+
+def read(f, key=None):
+    if not os.path.exists(f'{d}/{f}'):
+        return 'UNKNOWN: not built'
+    v = json.load(open(f'{d}/{f}'))
+    return v[key] if key else v
+
+
+outputs = read('outputs.json')
+overlay = {'identity': inputs['overlay']['identity'], 'status': overlay_status,
+           'batteries_pin': open(f'{d}/batteries-pin.txt').read().strip() if os.path.exists(f'{d}/batteries-pin.txt')
+           else 'UNKNOWN', 'rewritten': 'UNKNOWN: no rewrite record', 'unplaced': []}
+if os.path.exists(f'{d}/overlay-rewrite.json'):
+    rec = json.load(open(f'{d}/overlay-rewrite.json'))
+    overlay.update(rewritten=rec['rewritten'], unplaced=[u['at'] for u in rec['unplaced']],
+                   sites=dict(collections.Counter(s['status'] for s in rec['sites'])))
+peak = 'UNKNOWN: no /sys/fs/cgroup/memory.peak'
+if os.path.exists('/sys/fs/cgroup/memory.peak'):
+    peak = int(open('/sys/fs/cgroup/memory.peak').read())
+json.dump({'phase': name, 'commit': inputs[side], 'targets': inputs['targets'], 'exit_code': int(code),
+           'status': 'ok' if code == '0' else 'failed', 'start': start, 'end': end,
+           'modules_with_outputs': len(outputs['modules']) if isinstance(outputs, dict) else outputs,
+           'source_manifest': read('manifest.json'), 'pod_memory_peak_bytes': peak, 'overlay': overlay,
+           'records': read('records-count.json', f'{d}/records.tar.zst'), 'store': read('store-count.json'),
+           'decisions': read('decisions-count.json')},
+          open(f'{d}/result.json', 'w'), indent=1, sort_keys=True)
+PY
+}
+
 phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its outputs, records and log
   local name=$1 side=$2 dir=$OUT/$1 code start found
   mkdir -p "$dir"
@@ -142,6 +213,17 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
     tar -x -C "$TREE" -f "$S/in/kernel-facts-$side.tar" || { echo "$name: cannot extract the KernelFacts package"; return 2; }
     KF_OFFLINE=1
     stamp "$name: KernelFacts package of digest $found installed"
+  fi
+  OVERLAY_STATUS=
+  apply_overlay "$dir"
+  code=$?
+  cat "$dir"/overlay-*.log 2> /dev/null
+  stamp "$name: overlay $(input overlay identity): $OVERLAY_STATUS"
+  if [ "$code" -ne 0 ]; then
+    result "$dir" "$name" "$side" "$code" "$start"
+    publish "$name" || failed=1
+    rm -rf "$TREE" "$CACHE"
+    return "$code"
   fi
   # tools/lb.sh puts these first on its PATH: the lean and lake it runs must still be the toolchain's
   found=$(cd "$TREE" && benv bash -c 'PATH="$HOME/.elan/bin:/theorem/llvm-bin:$PATH"; command -v lean; command -v lake')
@@ -183,22 +265,7 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
   [ -f "$dir/decisions.jsonl" ] && zstd -q -T0 --rm -f "$dir/decisions.jsonl"
   tail -n 200 "$dir/build.log" > "$dir/build-tail.log"
   zstd -q -T0 --rm -f "$dir/build.log"
-  python3 - "$dir" "$name" "$side" "$code" "$start" "$(date -u +%FT%TZ)" <<'PY'
-import json, os, sys
-d, name, side, code, start, end = sys.argv[1:]
-inputs = json.load(open('/scratch/inputs.json'))
-modules = len(json.load(open(f'{d}/outputs.json'))['modules'])
-peak = 'UNKNOWN: no /sys/fs/cgroup/memory.peak'
-if os.path.exists('/sys/fs/cgroup/memory.peak'):
-    peak = int(open('/sys/fs/cgroup/memory.peak').read())
-json.dump({'phase': name, 'commit': inputs[side], 'targets': inputs['targets'], 'exit_code': int(code),
-           'status': 'ok' if code == '0' else 'failed', 'start': start, 'end': end, 'modules_with_outputs': modules,
-           'source_manifest': json.load(open(f'{d}/manifest.json')), 'pod_memory_peak_bytes': peak,
-           'records': json.load(open(f'{d}/records-count.json'))[f'{d}/records.tar.zst'],
-           'store': json.load(open(f'{d}/store-count.json')),
-           'decisions': json.load(open(f'{d}/decisions-count.json'))},
-          open(f'{d}/result.json', 'w'), indent=1, sort_keys=True)
-PY
+  result "$dir" "$name" "$side" "$code" "$start"
   publish "$name" || failed=1
   stamp "$name: published"
   rm -rf "$TREE" "$CACHE"
@@ -215,8 +282,10 @@ aa_args=()
 [ -f "$OUT/head-aa/outputs.json" ] && aa_args=(--aa "$OUT/head-aa/outputs.json")
 rec_args=()
 for p in "${phases[@]}"; do rec_args+=(--records "${p%%:*}=$OUT/${p%%:*}/records.tar.zst"); done
-python3 "$S/truth.py" truth --base "$OUT/base/outputs.json" --head "$OUT/head/outputs.json" "${aa_args[@]}" \
-  "${rec_args[@]}" --tsv "$OUT/truth.tsv" --summary "$OUT/truth-summary.json" || failed=1
+if [ -f "$OUT/base/outputs.json" ] && [ -f "$OUT/head/outputs.json" ]; then
+  python3 "$S/truth.py" truth --base "$OUT/base/outputs.json" --head "$OUT/head/outputs.json" "${aa_args[@]}" \
+    "${rec_args[@]}" --tsv "$OUT/truth.tsv" --summary "$OUT/truth-summary.json" || failed=1
+fi
 python3 - "$OUT" <<'PY' || failed=1
 import json, os, sys
 out = sys.argv[1]
@@ -227,16 +296,22 @@ summary = {'inputs': inputs, 'machine': json.load(open(f'{out}/machine.json')),
 for p in ('base', 'head', 'head-aa'):
     if os.path.exists(f'{out}/{p}/result.json'):
         summary['phases'][p] = json.load(open(f'{out}/{p}/result.json'))
-summary['truth'] = json.load(open(f'{out}/truth-summary.json'))
+summary['truth'] = (json.load(open(f'{out}/truth-summary.json')) if os.path.exists(f'{out}/truth-summary.json') else
+                    'UNKNOWN: no truth, the base or the head was not built')
 unknown = [p for p, r in summary['phases'].items() if isinstance(r['records'], str)]
 failed = [p for p, r in summary['phases'].items() if r['status'] != 'ok']
 # every module of a capture's build must be a fresh compile: a keep makes its outputs no truth
 kept = [p for p, r in summary['phases'].items() if isinstance(r['decisions'], dict) and r['decisions']['keep']]
-summary['status'] = 'failed' if failed or unknown or kept or set(summary['phases']) != set(
-    ['base', 'head'] + (['head-aa'] if inputs['aa'] else [])) else 'ok'
+# the overlay's sites per phase: how many lines its rewrite rewrote, and each site it could not place
+summary['overlay'] = {'identity': inputs['overlay']['identity'], 'commits': inputs['overlay']['list'],
+                      'phases': {p: r['overlay'] for p, r in summary['phases'].items()},
+                      'unplaced_sites': sum(len(r['overlay']['unplaced']) for r in summary['phases'].values())}
+summary['status'] = 'failed' if failed or unknown or kept or summary['overlay']['unplaced_sites'] or set(
+    summary['phases']) != set(['base', 'head'] + (['head-aa'] if inputs['aa'] else [])) else 'ok'
 summary['failed_phases'], summary['records_unknown'], summary['phases_with_keeps'] = failed, unknown, kept
 json.dump(summary, open(f'{out}/summary.json', 'w'), indent=1, sort_keys=True)
-print('status', summary['status'], 'failed', failed, 'records unknown', unknown, 'phases with keeps', kept)
+print('status', summary['status'], 'failed', failed, 'records unknown', unknown, 'phases with keeps', kept,
+      'overlay sites not placed', summary['overlay']['unplaced_sites'])
 sys.exit(0 if summary['status'] == 'ok' else 1)
 PY
 stamp "done failed=$failed"
