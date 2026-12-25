@@ -91,13 +91,14 @@ match_text "Replayed T.M" race.log
 match_pat 'closure records taken from earlier reads [1-9]' race.log
 reset_d
 
-# `D` is rewritten in another workspace after this build read it, and before `T.M` is checked: the records of `D` read
-# before the rewrite are not taken, so `T.M` is compiled against the new `D` and its proof fails, as from scratch.
+# `D` is rewritten after the build read it. The in-flight attempt aborts, and on retry the module
+# is checked against the new `D` and its proof fails.
 race 'printf "def sharedValue : Nat := 2\n" > dep/D.lean; (cd b && test_run build D)'
 no_match_pat 'usage cutoff: decision T\.M fact imports .*D' race.log
-test_exp $rc != 0
+test_exp "$rc" = 1
 no_match_text "Replayed T.M" race.log
-match_text "T/M.lean" race.log
+test_cmd grep -Fx 'error: D.lean: source file was modified during the build (build again to compile the current version)' race.log
+test_err 'error: T/M.lean' -d a build T.M
 reset_d
 
 # The same with only `D.olean` rewritten behind Lake's back (`lean -o`), its `.usekey` unchanged: a record of `D` binds its
