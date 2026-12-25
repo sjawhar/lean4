@@ -2114,6 +2114,10 @@ inductive WriteLog where
   /-- Not logged, where no unlogged change can be observed; the call site should state why. -/
   | unlogged
 
+/-- MUTANT (never merge): a new reader of the raw extension states, in no sealed list. -/
+private def newUnsealedReader (env : Environment) : Nat :=
+  env.base.private.extensions.size
+
 /-- The part of `modifyState` kept out of line. -/
 private def modifyStateCore {σ : Type} (ext : EnvExtension σ) (env : Environment) (f : σ → σ)
     (asyncMode : AsyncMode) (asyncDecl : Name) (bumpGen : Bool) : Environment := Id.run do
