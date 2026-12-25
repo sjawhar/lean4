@@ -415,6 +415,10 @@ The decision for one candidate compile (C5), in this order, each failure a `comp
    differs, or the compile's toolchain when it is not the admitted root.
 1. `ctl/cutoff` disabled: `cutoff-disabled`.
 2. `precompile`: `ineligible`.
+   Then step 5's lookup of the identity's entries, before the closure is read: with none, `compile` with
+   `uncacheable:runtime` when no mapping of the runtime was matched, else `no-entry`. Nothing could be kept, so no
+   closure check runs; the self-check after the compile runs steps 3 and 4 over the closure the compile was handed
+   (`SelfCheck.run`), and a fault there is a `selfCheck` record with its closure rule. With entries:
 3. every closure module's record binds the parts the compile loads, and is the one its producer recorded, against the
    admission's manifest (`checkClosure`): `binding`.
 4. no closure module read past the seal or recorded incompletely, and none opens a sealed internal with `import all`:
@@ -451,6 +455,16 @@ public def decide (admission : Except (FilePath × String) Admission) (spec : Co
       return ← finish (.compile {rule := .cutoffDisabled, detail := c.reason.getD "the cutoff is off"})
   if spec.precompile then
     return ← finish (.compile {rule := .ineligible, detail := "the module is precompiled"})
+  let names ← match entries? with
+    | some names => pure names
+    | none =>
+      match ← store.lookup identity with
+      | .ok names => pure names
+      | .error e => return ← finish (.compile {rule := .storeUnreadable, detail := e})
+  if names.isEmpty then
+    if spec.runtimeDigest.isNone then
+      return ← finish (.compile {rule := .uncacheable .runtime, detail := "a mapping of the runtime was not matched"})
+    return ← finish (.compile {rule := .noEntry, detail := "no entry has this identity"})
   let failure ← IO.mkRef none
   let closure ← match ← (Closure.ofSetup spec.setup (contribSource spec store failure) spec.imports
       spec.isModule).toBaseIO with
@@ -461,12 +475,6 @@ public def decide (admission : Except (FilePath × String) Admission) (spec : Co
     return ← finish (.compile r)
   if spec.runtimeDigest.isNone then
     return ← finish (.compile {rule := .uncacheable .runtime, detail := "a mapping of the runtime was not matched"})
-  let names ← match entries? with
-    | some names => pure names
-    | none =>
-      match ← store.lookup identity with
-      | .ok names => pure names
-      | .error e => return ← finish (.compile {rule := .storeUnreadable, detail := e})
   -- each candidate, newest first, read and bound, or the reason it cannot be
   let mut cands : Array (Option Candidate × Option Reason) := #[]
   for name in names do

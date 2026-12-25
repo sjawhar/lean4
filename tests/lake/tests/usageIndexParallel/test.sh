@@ -47,7 +47,8 @@ except OSError as e:
     print(f"UNKNOWN: {e}"); sys.exit(1)
 records = [r for r in records if r.get("v") == 1 and r.get("record") in ("decision", "selfCheck")]
 mods = {r.get("module") for r in records if r["record"] == "decision" and str(r.get("module", "")).startswith("Par.")}
-misses = [r for r in records if r["record"] == "selfCheck"]
+# a self-check miss (rule selfCheckMiss); a selfCheck line with a closure rule is the closure check's refusal, no miss
+misses = [r for r in records if r["record"] == "selfCheck" and r.get("rule") == "selfCheckMiss"]
 if len(mods) < n:
     print(f"UNKNOWN: decisions of {len(mods)} of the {n} modules"); sys.exit(1)
 print(f"misses={len(misses)} of {len(records)} records" + "".join(
