@@ -7,6 +7,7 @@ module
 prelude
 public import Lake.Build.Usage.Store
 import Lean.CompactedRegion
+import Lean.Util.RuntimeDigest
 import Lean.Data.Json
 import Lean.Util.ToolchainDigest
 import Lake.Util.IO
@@ -21,7 +22,8 @@ A build's decisions and self-checks read the records of their closures and index
 imports `Lean`, that is 2,433 records to decode and about 3.2 million items to index, about 27 s, while the toolchain's
 records do not change under one toolchain. So the store keeps the toolchain part of a build's memo, and the next build
 seeds its memo with it (`ToolchainIndex.load`): the decoded records, the index of their items, the names two of them
-declare, and the stamps and SHA-256 of their files. The build's own records go into the memo on top, as before, so
+declare, and the stamps and SHA-256 of their files, by path relative to the toolchain's `lib/lean`, so a toolchain
+moved or linked elsewhere seeds the same entries. The build's own records go into the memo on top, as before, so
 lookups and answers are those of a memo built from the records (C1, C5).
 
 Layout under the store's root:
@@ -30,16 +32,18 @@ Layout under the store's root:
   settled (`sha256FileStamped`).
 - `tci/blobs/<sha256>`, the blob: the `ToolchainIndex`, written as one compacted region (`CompactedRegion.save`), as an
   `.olean` is, and mapped on load, never freed (`mappedIndexes`).
-- `tci/lake/<sha256 of a path>.json`: the SHA-256 and settled stamp of a file mapped into the Lake process, hashed
-  again only when its stamp changes.
+- `tci/lake/<sha256 of a path>.json`: the SHA-256 and settled stamp of a file mapped into the Lake process, as read
+  through a descriptor proved to be the mapped object, hashed again only when that descriptor's stamp changes.
 - `tci/<key>.writing`: made exclusively by the build that saves a new blob, so builds that find no blob at once do not
   each spend the save; one older than five minutes is ignored. No build waits on it.
 
 The key (`keyOf`) is the SHA-256 of the toolchain's compiler digest, of the manifest's projection of its contribution
 records (each `.qcontrib` path with its exact SHA-256: the records are written after the compiler digest, which does not
 bind them), of the bytes of every executable file mapped into the Lake process (the blob's layout is Lake's and
-Lean's code), and of the format number. A mapping whose file is deleted, or whose device and inode are not those of the
-file now at its path, gives no key, and the build uses no stored index.
+Lean's code), and of the format number. Each mapped file is read through a descriptor the runtime proved to be the
+mapped object (`Lean.ModuleUsage.mappedCode`: the same device and inode, or a one-page mapping of the descriptor that
+the kernel names as it names the first); a mapping that no file at its path is (deleted, replaced, bound over), or a
+file that changed while it was hashed, gives no key, and the build uses no stored index.
 
 A build maps the blob only while a stat of it gives the pointer's settled stamp both before and after the mapping: blob
 names are their SHA-256 and a blob is only ever renamed into place, so only a write to the mapped file in place could
@@ -57,7 +61,7 @@ open Lean Lean.ModuleUsage System
 namespace Lake.Usage
 
 /-- The format of the stored toolchain index, raised whenever `ToolchainIndex`, or a type its maps hold, changes. -/
-public def toolchainIndexFormat : Nat := 1
+public def toolchainIndexFormat : Nat := 2
 
 /-- The toolchain part of a build's `Memo` (see the module docstring). -/
 public structure ToolchainIndex where
@@ -74,9 +78,6 @@ public structure ToolchainIndex where
 
 /-- The regions of the toolchain indexes this process mapped. They are never freed: the memo's maps point into them. -/
 builtin_initialize mappedIndexes : IO.Ref (Array CompactedRegion) ← IO.mkRef #[]
-
-/-- The realtime clock when this process initialized Lake's modules, after the loader mapped its executable files. -/
-builtin_initialize lakeStartNs : Int ← do return (← Std.Time.Timestamp.now).toNanosecondsSinceUnixEpoch.val
 
 /-- How a build found the stored index (`ToolchainIndex.load`): the pointer it looked at, and what it seeded. -/
 public structure ToolchainIndexState where
@@ -133,80 +134,57 @@ def readHashRecord? (path : FilePath) : BaseIO (Option HashRecord) := do
   let .ok text ← (IO.FS.readFile path).toBaseIO | return none
   return (Json.parse text >>= HashRecord.ofJson?).toOption
 
-/--
-The SHA-256 of the file at `file`, hashed only when a stat of it does not give the settled stamp that `record` keeps from
-an earlier hash; when it hashed, writes the new record, with the new stamp if it settled (`sha256FileStamped`). `none`
-if the file cannot be read.
--/
-def hashUnderStamp (file record : FilePath) : IO (Option HashRecord) := do
-  let old? ← readHashRecord? record
-  if let some old := old? then
-    if let some s := old.stamp? then
-      if (← fileStamp file) == some s then return some old
-  let .ok (sha, stamp?) ← (sha256FileStamped file).toBaseIO | return none
-  let r : HashRecord := {sha256 := sha.hex, stamp?}
-  unless old?.any (fun o => o.sha256 == r.sha256 && o.stamp? == r.stamp?) do
-    discard <| (writeReplacing record r.json.compress).toBaseIO
-  return some r
-
 /-! ## The key -/
 
-/-- Linux's `makedev`, as `/proc/self/maps` prints a device (`major:minor`, hexadecimal) and `stat` gives it. -/
-def makedev (major minor : Nat) : UInt64 :=
-  (((major % 0x1000) <<< 8) ||| (minor % 0x100) ||| ((minor >>> 8) <<< 20) ||| ((major >>> 12) <<< 44)).toUInt64
-
-def hexNat? (s : String) : Option Nat :=
-  s.foldl (init := some 0) fun acc c => acc.bind fun n =>
-    if '0' ≤ c && c ≤ '9' then some (16 * n + (c.toNat - '0'.toNat))
-    else if 'a' ≤ c && c ≤ 'f' then some (16 * n + (c.toNat - 'a'.toNat + 10))
-    else none
-
-/--
-Whether the file whose stamp is `stamp` is the object a mapping names by device `dev` and inode `ino`: the same device
-and inode; or, where they differ (on overlayfs, as in most containers, the kernel names a mapping by the underlying
-file, which a stat through the overlay does not give), a status-change time settled before this process initialized
-(`lakeStartNs`, `stampSettled`'s general bound): replacing or rewriting the file at the path since sets a later one.
--/
-def isMappedObject (stamp : FileStamp) (dev ino : UInt64) : Bool :=
-  stamp.dev == dev && stamp.ino == ino ||
-    let ctime : Int := stamp.ctimeSec.toNat * 1000000000 + stamp.ctimeNsec.toNat
-    stampSettled false 0 stamp.ctimeNsec 0 (Int64.ofInt (lakeStartNs - ctime))
+/-- A stamp as `Lean.ModuleUsage.mappedCode` gives it: 64 bytes, eight little-endian 64-bit words in the order of
+`FileStamp`'s fields. -/
+def stampOfBytes? (b : ByteArray) : Option FileStamp := do
+  guard (b.size == 64)
+  let w (i : Nat) : UInt64 := (List.range 8).foldl (init := 0) fun acc k =>
+    acc ||| ((b.get! (8 * i + k)).toUInt64 <<< (8 * k).toUInt64)
+  return {
+    dev := w 0
+    ino := w 1
+    size := w 2
+    mtimeSec := w 3
+    mtimeNsec := w 4
+    ctimeSec := w 5
+    ctimeNsec := w 6
+    kind := w 7 }
 
 /--
-The SHA-256 of the bytes of every executable file mapped into this process (`/proc/self/maps`), each hashed under its
-stamp (`tci/lake/`), in the order of their hashes; or why there is none: no map to read, or a mapping whose file is
-deleted, or that is not the file now at its path (`isMappedObject`).
+The SHA-256 of the bytes of every executable file mapped into this process, in the order of their hashes, each read
+through a descriptor the runtime proved to be the mapped object (`Lean.ModuleUsage.mappedCode`), and hashed only when
+that descriptor's stamp is not the settled one its record keeps (`tci/lake/`); or why there is none: a mapping no file
+at its path is, or a file that changed while it was hashed.
 -/
 def mappedCodeDigest (tci : FilePath) : IO (Except String String) := do
-  let .ok maps ← (IO.FS.readFile "/proc/self/maps").toBaseIO | return .error "/proc/self/maps cannot be read"
-  let mut seen : Std.HashSet String := {}
+  -- the realtime clock, read before the descriptors' stamps
+  let start := (← Std.Time.Timestamp.now).toNanosecondsSinceUnixEpoch.val
+  let files ← match ← mappedCode with
+    | .ok fs => pure fs
+    | .error e => return .error e
   let mut hashes : Array String := #[]
-  for line in maps.splitOn "\n" do
-    let fields := (line.splitOn " ").filter (· != "")
-    let [_, perms, _, dev, ino, _] := fields.take 6 | continue
-    unless perms.contains 'x' do continue
-    -- the path is everything after the first `/` of the line
-    let path := match line.splitOn "/" with
-      | _ :: rest@(_ :: _) => some ("/" ++ "/".intercalate rest)
-      | _ => none
-    let some path := path | continue
-    if path.endsWith " (deleted)" then return .error s!"{path}: mapped, and deleted since"
-    if seen.contains path then continue
-    seen := seen.insert path
-    let some devNat := (match dev.splitOn ":" with
-      | [ma, mi] => do let ma ← hexNat? ma; let mi ← hexNat? mi; pure (makedev ma mi)
-      | _ => none) | return .error s!"{path}: an unreadable device in /proc/self/maps"
-    let some inoNat := ino.toNat? | return .error s!"{path}: an unreadable inode in /proc/self/maps"
-    let some stamp ← fileStamp path | return .error s!"{path}: mapped, and cannot be stat'ed"
-    unless isMappedObject stamp devNat inoNat.toUInt64 do
-      return .error s!"{path}: mapped, and another file is at its path now"
-    let some r ← hashUnderStamp path (tci / "lake" / s!"{(sha256Bytes path.toUTF8).hex}.json") |
-      return .error s!"{path}: mapped, and cannot be read"
-    -- the file hashed must still be the one mapped
-    unless (← fileStamp path).any (isMappedObject · devNat inoNat.toUInt64) do
-      return .error s!"{path}: mapped, and another file is at its path now"
-    hashes := hashes.push r.sha256
-  if hashes.isEmpty then return .error "/proc/self/maps lists no executable file"
+  for h : i in [0:files.size] do
+    let (path, bytes) := files[i]
+    let some stamp := stampOfBytes? bytes | return .error s!"{path}: an unreadable stamp"
+    let record := tci / "lake" / s!"{(sha256Bytes path.toUTF8).hex}.json"
+    let old? ← readHashRecord? record
+    if let some old := old? then
+      if old.stamp? == some stamp then
+        hashes := hashes.push old.sha256
+        continue
+    let (sha, after) ← match ← mappedCodeSha256 i with
+      | .ok r => pure r
+      | .error e => return .error s!"{path}: {e}"
+    unless stampOfBytes? after == some stamp do return .error s!"{path}: the mapped file changed while it was hashed"
+    let ctime : Int := stamp.ctimeSec.toNat * 1000000000 + stamp.ctimeNsec.toNat
+    let settled := stampSettled false 0 stamp.ctimeNsec 0 (Int64.ofInt (start - ctime))
+    let r : HashRecord := {sha256 := sha, stamp? := if settled then some stamp else none}
+    unless old?.any (fun o => o.sha256 == r.sha256 && o.stamp? == r.stamp?) do
+      discard <| (writeReplacing record r.json.compress).toBaseIO
+    hashes := hashes.push sha
+  if hashes.isEmpty then return .error "this process maps no executable file"
   return .ok (sha256Bytes (String.join (hashes.qsort (· < ·)).toList).toUTF8).hex
 
 /-- The manifest's projection of the toolchain's contribution records: each `.qcontrib` path it lists, in its order,
@@ -283,14 +261,15 @@ where
     writeReplacing pointer (HashRecord.json {sha256 := sha.hex, stamp? := some stamp}).compress
     return some stamp
 
-/-- Sets `memo`'s maps to `t`'s: the build's own records then go on top, as into an empty memo. -/
-public def ToolchainIndex.seed (memo : Memo) (t : ToolchainIndex) : BaseIO Unit := do
+/-- Sets `memo`'s maps to `t`'s, its record paths under `recordDir` (the toolchain's `lib/lean` with a trailing
+separator): the build's own records then go on top, as into an empty memo. -/
+public def ToolchainIndex.seed (memo : Memo) (t : ToolchainIndex) (recordDir : String) : BaseIO Unit := do
   memo.index.set t.index
   memo.indexed.set t.indexed
   memo.declarers.set t.declarers
   memo.duplicated.set t.duplicated
   memo.contribs.set t.contribs
-  memo.files.set t.files
+  memo.files.set (t.files.foldl (init := {}) fun m rel d => m.insert (recordDir ++ rel) d)
 
 /--
 Seeds `memo` with the stored index of the toolchain at `root` and this Lake process, if the store at `storeRoot` holds a
@@ -311,7 +290,7 @@ public def ToolchainIndex.load (storeRoot root : FilePath) (memo : Memo) : BaseI
   | .ok (.unsettled blob) =>
     return {base with skipSave := true, note := s!"toolchain index: {blob} has not settled; the build indexes the records"}
   | .ok (.ok t blob) =>
-    ToolchainIndex.seed memo t
+    ToolchainIndex.seed memo t recordDir
     let records := t.contribs.foldl (fun n _ _ => n + 1) 0
     let views := t.indexed.fold (fun n _ => n + 1) 0
     return {base with
@@ -337,7 +316,7 @@ public def ToolchainIndex.ofMemo (memo : Memo) (key recordDir : String) : BaseIO
   let files0 ← memo.files.get
   let shas := toolchainShas files0 recordDir
   let files := files0.foldl (init := {}) fun m path d =>
-    if path.startsWith recordDir && path.endsWith ".qcontrib" then m.insert path d else m
+    if path.startsWith recordDir && path.endsWith ".qcontrib" then m.insert (path.drop recordDir.length).copy d else m
   let contribs := (← memo.contribs.get).foldl (init := {}) fun m sha c => if shas.contains sha then m.insert sha c else m
   let indexed := (← memo.indexed.get).fold (init := {}) fun s slot =>
     if shas.contains (slotSha slot) then s.insert slot else s
@@ -460,8 +439,8 @@ public def ToolchainIndex.verify (storeRoot root : FilePath) : IO (Array String 
   let mut differences := 0
   -- each record afresh from its file, by the SHA-256 the stored index holds for it
   let mut fresh : Std.HashMap String Contrib := {}
-  for (path, d) in t.files.toList do
-    unless path.startsWith recordDir && path.endsWith ".qcontrib" do continue
+  for (rel, d) in t.files.toList do
+    let path := recordDir ++ rel
     let bytes ← IO.FS.readBinFile path
     let sha := (sha256Bytes bytes).hex
     if sha != d.sha256.hex then
