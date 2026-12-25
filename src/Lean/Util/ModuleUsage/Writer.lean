@@ -646,21 +646,22 @@ private def exportedState (x : PersistentEnvExtension EnvExtensionEntry EnvExten
 
 /-- The current module's entries of keyed extension `x` with key `k` at `env`, as the private level of its export at
 `env` holds them, read by the registration's keyed reader (`PersistentEnvExtension.privateEntriesOf?`) from the state
-at `env` alone; `none` for an extension whose registration has no keyed reader. -/
-def ownEntriesByKey? (x : PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)
+at `env` alone; `none` for an extension whose registration has no keyed reader. Private, as it reads that state
+unrecorded. -/
+private def ownEntriesByKey? (x : PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)
     (env : Environment) (k : Name) : Option (Array EnvExtensionEntry) :=
   x.privateEntriesOf?.map fun read => read env (exportedState x env) k
 
 /-- The current module's entries of keyed extension `x` with key `k` at `env`, taken from its whole private-level
 export at `env` (`exportedEntriesForOutput`): what `ownEntriesByKey?` must equal. -/
-def ownEntriesByExport (x : PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)
+private def ownEntriesByExport (x : PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)
     (env : Environment) (k : Name) : Array EnvExtensionEntry :=
   match x.entryKey? with
   | some key => ((x.exportedEntriesForOutput env).get .private).filter (key · == k)
   | none => #[]
 
 /-- The local part a key's own entries `group` give an `entry` question (`localPart`): `none` for no entry. -/
-def ownEntriesDigest? (group : Array EnvExtensionEntry) : Option Digest :=
+private def ownEntriesDigest? (group : Array EnvExtensionEntry) : Option Digest :=
   if group.isEmpty then none else some (entryDigest (keyedEntriesValue group))
 
 /-- The local part (C1 R4) of `q`'s answer for a command that started from `env`, in the current module's own data;
