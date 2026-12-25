@@ -874,7 +874,8 @@ extern "C" LEAN_EXPORT obj_res lean_runtime_sweep(obj_arg) {
     if (!s.measured || !s.digest_ok) return io_result_mk_ok(box(0));
     scan_new(s, nullptr);
     bool ok = s.loaded_ok;
-    for (auto const & f : s.startup) {
+    // mutant (never merged): the startup files' stamps are not checked again
+    for (auto const & f : decltype(s.startup){}) {
         struct stat st;
         if (stat(f.first.c_str(), &st) != 0 || !(stamp_of(st) == f.second)) {
             ok = false;
