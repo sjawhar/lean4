@@ -10,7 +10,9 @@
 #   3. T2 changes only `Imp.a` (to 2), the answer T1's compile asked and v2's did not. R.M must compile, and the compile
 #      fails (`rfl`), as a clean build of the same sources does (T1 with the same change). A build that succeeds kept
 #      R.M against v2's questions: the red row.
-# Mutant: a restore or keep that leaves the tree's earlier `.qtrace` (step 2 fails, naming the file).
+#   2b. The same input's restore, as in remoteExec D13-b (see below).
+# Mutants: a restore that leaves the tree's earlier `.qtrace` (`restoreContrib` does not put the recorded one back:
+# step 2b fails on it); a restore that leaves the earlier `.qtimes` (the code before f617cdfc: step 2b fails on it).
 source ../common.sh
 ./clean.sh
 mkdir work
@@ -67,6 +69,23 @@ if [ -f "$TEST/t2v1.qtimes" ]; then
   test_exp -f "$TEST/t1.qtimes"
   test_cmd cmp "$TEST/t1.qtimes" "$TEST/t2v1.qtimes"
 fi
+
+# 2b. The same input's restore, as in remoteExec D13-b: R.M's trace in T2 already has this input, an output is gone, and
+# the build directory holds R.M's records of another compile (v2's question trace and times, planted). The restore,
+# under the input lock (`fetchFromCache?`, its `replayCachedIfUpToDate` branch, which clears nothing first), puts back
+# the outputs, T1's question trace and read record, and leaves no other compile's times.
+test_exp -f "$TEST/t2v2.qtimes"
+cp "$TEST/t2v2.qtrace" "t2/$LIB/M.qtrace"
+cp "$TEST/t2v2.qtimes" "t2/$LIB/M.qtimes"
+rm "t2/$LIB/M.olean"
+cd t2
+test_out "restored artifact from cache to: $PWD/$LIB/M.olean" build R -v
+no_match_text "Built R.M" produced.out
+cd "$TEST"
+save t2 t2same
+test_cmd cmp "$TEST/t1.qtrace" "$TEST/t2same.qtrace"
+test_cmd cmp "$TEST/t1.reads.json" "$TEST/t2same.reads.json"
+test_exp ! -f "$TEST/t2same.qtimes"
 
 # 3.
 for t in t1 t2; do printf 'def Imp.a : Nat := 2\ndef Imp.b : Nat := 1\n' > "$t/R/Imp.lean"; done
