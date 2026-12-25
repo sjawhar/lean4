@@ -259,6 +259,50 @@ std::string sha256_hex(int fd) {
 #endif
 }
 
+/* The executable file-backed mappings of this process (permissions with `x`), each (device, inode, path) once. */
+bool read_exec_maps(std::vector<mapping> & out) {
+    FILE * f = fopen("/proc/self/maps", "re");
+    if (!f) return false;
+    char * line = nullptr;
+    size_t cap = 0;
+    std::set<std::tuple<ull, ull, std::string>> seen;
+    while (getline(&line, &cap, f) > 0) {
+        char perms[8];
+        char devs[32];
+        ull ino = 0;
+        int pos = 0;
+        if (sscanf(line, "%*s %7s %*s %31s %llu %n", perms, devs, &ino, &pos) < 3 || ino == 0 || pos <= 0) continue;
+        if (!strchr(perms, 'x')) continue;
+        std::string path(line + pos);
+        while (!path.empty() && (path.back() == '\n' || path.back() == ' ')) path.pop_back();
+        if (path.empty() || path[0] != '/') continue;
+        unsigned maj = 0, min = 0;
+        if (sscanf(devs, "%x:%x", &maj, &min) != 2) continue;
+        ull dev = static_cast<ull>(makedev(maj, min));
+        if (seen.insert(std::make_tuple(dev, ino, path)).second) out.push_back(mapping{path, dev, ino});
+    }
+    free(line);
+    fclose(f);
+    return true;
+}
+
+/* A `Lean.ModuleUsage.FileStamp`'s fields of `st` as 64 bytes, eight little-endian 64-bit words: device, inode, size,
+modification seconds and nanoseconds, status-change seconds and nanoseconds, kind (`st_mode & S_IFMT`). */
+obj_res stamp_bytes(struct stat const & st) {
+    uint64_t v[8] = {static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
+                     static_cast<uint64_t>(st.st_size), static_cast<uint64_t>(st.st_mtim.tv_sec),
+                     static_cast<uint64_t>(st.st_mtim.tv_nsec), static_cast<uint64_t>(st.st_ctim.tv_sec),
+                     static_cast<uint64_t>(st.st_ctim.tv_nsec), static_cast<uint64_t>(st.st_mode & S_IFMT)};
+    object * r = lean_alloc_sarray(1, sizeof(v), sizeof(v));
+    unsigned char * p = lean_sarray_cptr(r);
+    for (size_t i = 0; i < 8; i++)
+        for (size_t b = 0; b < 8; b++) p[8 * i + b] = static_cast<unsigned char>(v[i] >> (8 * b));
+    return r;
+}
+
+/* The descriptors `lean_runtime_mapped_code` proved to be the mapped objects, by index; replaced by each call. */
+std::vector<int> & mapped_code_fds() { static std::vector<int> v; return v; }
+
 /* The bytes of `fd` from its start as a read record's `read`: `<count>:<FNV-1a 64, 16 hex digits>` (io.cpp's `fnv1a`);
 empty if a read fails. */
 std::string fnv_read(int fd) {
@@ -808,5 +852,67 @@ extern "C" LEAN_EXPORT obj_res lean_runtime_loaded_objects(obj_arg) {
 extern "C" LEAN_EXPORT obj_res lean_runtime_digest_nanos(obj_arg) {
     lock_guard<mutex> lock(state_mutex());
     return io_result_mk_ok(lean_uint64_to_nat(state().nanos));
+}
+
+/*
+`Lean.ModuleUsage.mappedCode : IO (Except String (Array (String × ByteArray)))`: every executable file mapped into this
+process (`/proc/self/maps`), each with the stamp (`stamp_bytes`) of a descriptor opened by its path and proved to be the
+mapped object (`open_matched`: the same device and inode, or a one-page mapping of the descriptor that the kernel names
+as it names the first); or the first mapping no file at its path is (a deleted file, a file replaced or bound over, or
+one that cannot be read). The descriptors stay open, by the returned index, for `mappedCodeSha256`, until the next call.
+*/
+extern "C" LEAN_EXPORT obj_res lean_runtime_mapped_code(obj_arg) {
+#if defined(__linux__)
+    lock_guard<mutex> lock(state_mutex());
+    std::vector<int> & held = mapped_code_fds();
+    for (int fd : held) close(fd);
+    held.clear();
+    std::vector<mapping> maps;
+    if (!read_exec_maps(maps)) return io_result_mk_ok(mk_except_err(mk_string("/proc/self/maps cannot be read")));
+    std::vector<opened> files = open_matched(maps);
+    for (size_t i = 0; i < maps.size(); i++) {
+        if (files[i].fd != -1) continue;
+        for (opened const & o : files)
+            if (o.fd != -1) close(o.fd);
+        return io_result_mk_ok(mk_except_err(mk_string(maps[i].path + ": no file at its path is the mapped object")));
+    }
+    object * arr = array_mk_empty();
+    for (size_t i = 0; i < maps.size(); i++) {
+        held.push_back(files[i].fd);
+        object * p = lean_alloc_ctor(0, 2, 0);
+        lean_ctor_set(p, 0, mk_string(maps[i].path));
+        lean_ctor_set(p, 1, stamp_bytes(files[i].st));
+        arr = lean_array_push(arr, p);
+    }
+    return io_result_mk_ok(mk_except_ok(arr));
+#else
+    return io_result_mk_ok(mk_except_err(mk_string("the mapped code is read only on Linux")));
+#endif
+}
+
+/*
+`Lean.ModuleUsage.mappedCodeSha256 (i : @& Nat) : IO (Except String (String × ByteArray))`: the SHA-256 (64 lowercase
+hex digits) of the bytes of the `i`-th file of the last `mappedCode`, read through its proved descriptor from its
+start, with the descriptor's stamp after the read; or why there is none.
+*/
+extern "C" LEAN_EXPORT obj_res lean_runtime_mapped_code_sha256(b_obj_arg i, obj_arg) {
+#if defined(__linux__)
+    lock_guard<mutex> lock(state_mutex());
+    std::vector<int> & held = mapped_code_fds();
+    if (!lean_is_scalar(i) || lean_unbox(i) >= held.size())
+        return io_result_mk_ok(mk_except_err(mk_string("no such mapped file")));
+    int fd = held[lean_unbox(i)];
+    if (lseek(fd, 0, SEEK_SET) != 0) return io_result_mk_ok(mk_except_err(mk_string("the mapped file cannot be read")));
+    std::string sha = sha256_hex(fd);
+    struct stat st;
+    if (sha.empty() || fstat(fd, &st) != 0)
+        return io_result_mk_ok(mk_except_err(mk_string("the mapped file cannot be read")));
+    object * p = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(p, 0, mk_string(sha));
+    lean_ctor_set(p, 1, stamp_bytes(st));
+    return io_result_mk_ok(mk_except_ok(p));
+#else
+    return io_result_mk_ok(mk_except_err(mk_string("the mapped code is read only on Linux")));
+#endif
 }
 }
