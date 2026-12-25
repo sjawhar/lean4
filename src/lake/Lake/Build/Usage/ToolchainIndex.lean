@@ -202,8 +202,9 @@ def keyOf (tci root : FilePath) (man : Toolchain.Manifest) : IO (Except String S
   let code ← match ← mappedCodeDigest tci with
     | .ok d => pure d
     | .error e => return .error e
-  let text := s!"compiler {compiler}\nrecords {(sha256Bytes (recordsProjection man).toUTF8).hex}\ncode {code}\n\
-    format {toolchainIndexFormat}\n"
+  -- mutant (never merged): the key ignores the manifest's projection of the contribution records
+  let _ := man
+  let text := s!"compiler {compiler}\ncode {code}\nformat {toolchainIndexFormat}\n"
   return .ok (sha256Bytes text.toUTF8).hex
 
 /-! ## Load -/
