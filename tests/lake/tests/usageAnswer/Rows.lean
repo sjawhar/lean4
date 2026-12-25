@@ -1,12 +1,15 @@
 import Lake.Build.Usage.SelfCheck
 import Lean.Util.ToolchainDigest
+import Lake.Build.Usage.ToolchainIndex
 
 /-!
 The decisions of `usageDecide`'s rows (its `cases.json` at `764f1d7a`, which ran fixtures through the deleted decision),
 as inputs of the new one: each row's closure records before and after its edit, the questions the dependent's compile
 asked (answered from the records before the edit), and the verdict `decide` gives after it. Rows whose old verdict
 rested only on the deleted closure check or pin (`modfile_flat_changed`, `modfile_rows_changed`, `module_pin_*_change`)
-and rows that damaged deleted formats are not decisions of the new design; `usageFaults` holds their pairs.
+and rows that damaged deleted formats are not decisions of the new design; `usageFaults` holds their pairs. Each row is
+decided twice after the edit: with a new memo, and with a memo seeded from the one that answered before the edit, saved
+as a stored toolchain index and mapped back (`roundtrip`), which holds the records before the edit; both must agree.
 -/
 
 open Lean Lean.ModuleUsage Lake Lake.Usage System
@@ -139,6 +142,19 @@ def admittedToolchain (root : FilePath) : IO Unit := do
   let sha := Lean.Toolchain.hex (Lean.Toolchain.bytesSha256 manifest.toUTF8)
   IO.FS.writeFile (root / Lean.Toolchain.verifiedFile)
     s!"{Lean.Toolchain.verifiedHeader}\n{stamp}\t{Lean.Toolchain.manifestFile}\t{sha}\n"
+/-- `memo` saved as a stored toolchain index of the records `records` (path and SHA-256, under `recordDir`) and mapped
+back into a new memo (`ToolchainIndex.ofMemo`, `CompactedRegion`, `ToolchainIndex.seed`) through `file`, as a later
+build seeds its memo from the store. Each record's file gets a stamp that no file has, so the later build reads every
+record again. -/
+def roundtrip (memo : Memo) (records : Array (String × Sha256)) (recordDir : String) (file : FilePath) : IO Memo := do
+  for (path, sha256) in records do
+    memo.files.modify (·.insert path {stamp := default, sha256})
+  let t ← ToolchainIndex.ofMemo memo "roundtrip" recordDir
+  discard <| unsafe (CompactedRegion.save file `usageAnswerRoundtrip t #[] none : IO Compactor)
+  let (t', _) ← unsafe (CompactedRegion.read (α := ToolchainIndex) file #[] : IO (ToolchainIndex × CompactedRegion))
+  let seeded ← Memo.new
+  ToolchainIndex.seed seeded t'
+  return seeded
 
 def ruleOf : Verdict → String
   | .keep _ => "keep"
@@ -174,13 +190,19 @@ def runRow (r : Row) : IO (Option String) := IO.FS.withTempDir fun dir => do
   let store1 ← Store.ofDir (dir / "store") dir
   let adm := Admission.ofStart (← Lean.Toolchain.admitPinned spec1.toolchainRoot (dir / "verified") IO.Process.output)
   let (v, _) ← decide adm spec1 store1
+  let reasonOf (v : Verdict) : String := match v with | .keep _ => "keep" | .compile reason => reason.render
+  let records := r.before.filterMap fun c => do
+    return ((← (arts0.find? c.module).bind (·.contrib?)).toString, ← d0.find? c.module)
+  let seeded ← roundtrip store0.memo records (dir.toString ++ "/") (dir / "index.region")
+  let (v', _) ← decide adm spec1 {← Store.ofDir (dir / "store") dir with memo := seeded}
+  unless reasonOf v' == reasonOf v do
+    return some s!"{reasonOf v} from the records, but {reasonOf v'} from the stored toolchain index"
   let got := ruleOf v
   let failingOk := match r.failing?, v with
     | some q, .compile reason => reason.question? == some q
     | _, _ => true
   if got == r.expect && failingOk then return none
-  let reason := match v with | .keep _ => "keep" | .compile reason => reason.render
-  return some reason
+  return some (reasonOf v)
 
 def M : Name := `Fix.M
 
