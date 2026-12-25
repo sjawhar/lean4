@@ -36,13 +36,8 @@ source ../remoteExecLazyReaderReplay/lib.sh
 #     and leaves the file held; `lake env timeout 600 lean T/C.lean` (and `lake env nice lean T/C.lean` where `nice`
 #     exists), whose Lean another program runs, fetches it with no `run` and exits 0.
 
-# A toolchain whose `lean` marks the start of a server (`lean --server`) in the file $SERVE_MARK, then runs the real one
-( with_toolchain serve-toolchain )
-rm "$W/serve-toolchain/bin/lean"
-printf '%s\n' '#!/usr/bin/env bash' 'if [ "${1:-}" = --server ] && [ -n "${SERVE_MARK:-}" ]; then : > "$SERVE_MARK"; fi' \
-  'exec "$REAL_LEAN" "$@"' > "$W/serve-toolchain/bin/lean"
-chmod +x "$W/serve-toolchain/bin/lean"
-export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean" LAKE="$W/serve-toolchain/bin/lake"
+with_toolchain serve-toolchain
+REAL_LEAN="$SERVE_COMPILER"
 echo "INFO: $("$LAKE" --version)"
 
 # plain: unsets this row's service-mode settings (upstream Lake's default)
@@ -82,22 +77,21 @@ unreadable() {
   fi
 }
 
-# serve_at LABEL TREE: `lake serve` in TREE with no input, so that a server it starts ends at once; $W/LABEL.started
-# exists if it started one. Returns Lake's exit code.
+# The start marker records an observed Lean server before its input closes.
 serve_at() {
   local status=0
   echo '$' lake serve "($1)"
-  (cd "$2" && SERVE_MARK="$W/$1.started" timeout 120 "$LAKE" serve < /dev/null > "$W/$1.stdout" 2> "$W/$1.stderr") ||
-    status=$?
+  serve_marked "$1" "$2" || status=$?
   cat "$W/$1.stdout" "$W/$1.stderr"
   echo "INFO: lake serve ($1): exit $status, server started: $([ -e "$W/$1.started" ] && echo yes || echo no)"
   return "$status"
 }
 
 # service_serve_at LABEL TREE: serve_at with LAKE_REMOTE_EXEC, the fake's requests in $W/LABEL.requests
-service_serve_at() {
+service_serve_at() (
+  lake_test_reclient "$W" || return
   LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_LOG="$W/$1.requests" LAKE_REMOTE_EXEC_LOG="$W/$1.jsonl" serve_at "$@"
-}
+)
 
 # serve_starts LABEL TREE [service]: `lake serve` in TREE (with LAKE_REMOTE_EXEC under `service`) starts the server
 serve_starts() {

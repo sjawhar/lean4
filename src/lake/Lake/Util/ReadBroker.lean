@@ -54,11 +54,8 @@ def runSize : Nat := 128
 def maxRuns : Nat := 8
 
 /--
-How long a run that a read starts waits before it takes the reads that wait, in milliseconds. A
-restore reads in bursts, as the jobs of modules whose imports are done start together; without the
-wait, each read of a burst found a run free and started one. Measured on 2026-12-12 in a pod of 2
-CPUs under gVisor: a restore of 22,230 objects took 6,990 `curl` processes, and the median one
-carried one read; Lake starts its processes one at a time (`spawnProc`).
+Once a group of imports finishes, several module jobs can request cache reads together. A short
+wait lets one `curl` process serve that burst, avoiding a series of serialized process starts.
 -/
 def coalesceMs : Nat := 50
 

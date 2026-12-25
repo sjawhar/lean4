@@ -6,40 +6,31 @@ source ../remoteExec/usage-keep.sh
 source ../remoteCache/lib.sh
 source "$HERE/../remoteExec/restore.sh"
 
-# A service-mode restore from the shared Lake cache takes the mapping that it downloaded and checked, also when another
-# Lake process writes the local mapping of the same input first. The local cache keeps the first writer's mapping
-# (`Cache.writeOutputs` with `overwrite := false`), and none of the restore's checks read that mapping's outputs. Here
-# the first writer is a local compile of A with other bytes, and B holds only with the shared cache's A.
-
-# A's compile writes 1 when the environment has RACE_SHARED and 2 otherwise. No input hash takes in the environment, so
-# two compiles of one input write other bytes.
+# The checked shared-cache mapping supplies the build even if a competing
+# local mapping arrives after the local miss. B typechecks only with the
+# shared artifact, and the competing mapping keeps the contested cache slot.
 make_race() {
   make_pkg "$1"
-  cat > "$1/T/A.lean" <<'LEAN'
-import Lean
-/-! A dependency whose compile writes a value that the environment chooses. -/
-elab "raceValue" : term => do
-  let shared ← IO.getEnv "RACE_SHARED"
-  return Lean.mkNatLit (if shared.isSome then 1 else 2)
-def a : Nat := raceValue
-LEAN
+  write_a "$1" "$2"
   printf 'import T.A\n/-! It holds only for the value of `a` that the shared cache holds. -/\nexample : a = 1 := rfl\n' \
     > "$1/T/B.lean"
 }
 
 # A `curl` for the restore: in the run that downloads the shared cache's mapping of input RACE_HASH, it first moves
-# RACE_STASH to RACE_DEST, that input's local mapping, as a writer that comes first does, and logs `installed` (after
-# `present` if RACE_DEST already existed). The move ends before the download starts, so before the restore writes the
-# downloaded mapping: the order does not depend on timing.
+# RACE_STASH to the absent RACE_DEST and logs `installed`. The move ends
+# before the download starts, so the order does not depend on timing.
 REAL_CURL=$(type -P curl)
 cat > "$W/race-curl.sh" <<'EOF'
 #!/usr/bin/env bash
 prev=
 for arg in "$@"; do
   if [ "$prev" = --config ] && [ -e "$RACE_STASH" ] && grep -qF "/in/$RACE_HASH.json\"" "$arg"; then
-    if [ -e "$RACE_DEST" ]; then echo present >> "$RACE_LOG"; fi
-    mkdir -p "$(dirname "$RACE_DEST")"
-    mv "$RACE_STASH" "$RACE_DEST"
+    if [ -e "$RACE_DEST" ] || [ -L "$RACE_DEST" ]; then
+      echo present >> "$RACE_LOG"
+      exit 1
+    fi
+    mkdir -p -- "$(dirname "$RACE_DEST")" || exit
+    mv -- "$RACE_STASH" "$RACE_DEST" || exit
     echo installed >> "$RACE_LOG"
   fi
   prev=$arg
@@ -48,44 +39,72 @@ exec "$REAL_CURL" "$@"
 EOF
 chmod +x "$W/race-curl.sh"
 
-# `s` is the suffix of the trees' and labels' names
-s=c0
+for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
+  unset LAKE_USAGE_CUTOFF
+  RESTORE_TEST_CUTOFF=$cutoff
+  s=c$cutoff
+  echo "# usage cutoff $cutoff"
+  check_restore_cutoff
 
-# The plain route pushes A with the value 1.
-make_race "$W/push-$s"
-RACE_SHARED=1 push_build "push-$s" "$W/push-$s" T.A
-test_exp -f "$(mapping_of "$W/push-$s" T.A)"
-hash=$(dep_hash "$W/push-$s/$OUT/A.trace")
+  push="$W/push-$s" first_tree="$W/first-$s" tree="$W/race-$s"
+  first_cache="$first_tree.cache" race_cache="$tree.cache"
+  make_race "$push" 1
+  push_build "push-$s" "$push" T.A
+  shared=$(mapping_of "$push" T.A)
+  test_exp -s "$shared"
+  hash=$(dep_hash "$push/$OUT/A.trace")
 
-# A local compile of the same input, with a Lake cache of its own, writes the value 2. Its local mapping names no
-# service and has no keep's mark, which would let the downloaded mapping replace it (`Cache.writeOutputsCore`).
-make_race "$W/first-$s"
-LAKE_CACHE_DIR="$W/first-$s.cache" build_at "first-$s" "$W/first-$s" T.A
-test_cmd_eq "$hash" dep_hash "$W/first-$s/$OUT/A.trace"
-test_cmd_fails cmp -s "$W/push-$s/$OUT/A.olean" "$W/first-$s/$OUT/A.olean"
-first=$(find "$W/first-$s.cache/outputs" -name "$hash.json")
-test_exp -f "$first"
-test_cmd "$PYTHON" -c 'import json, sys
-m = json.load(open(sys.argv[1]))
-assert m.get("service") is None and "o" in m["data"] and m.get("usageKeep") is None, m' "$first"
+  # Compile the competing artifact under its own key. Only the fixture's
+  # insertion at the GET places its unmodified mapping at the contested key.
+  make_race "$first_tree" 2
+  LAKE_CACHE_DIR="$first_cache" build_at "first-$s" "$first_tree" T.A
+  first_hash=$(dep_hash "$first_tree/$OUT/A.trace")
+  test_exp -n "$hash" -a -n "$first_hash" -a "$first_hash" != "$hash"
+  test_cmd_fails cmp -s "$push/$OUT/A.olean" "$first_tree/$OUT/A.olean"
+  printf 'import T.A\nexample : a = 2 := rfl\n' > "$first_tree/Read.lean"
+  LAKE_CACHE_DIR="$first_cache" test_cmd "$LAKE" -d "$first_tree" env lean "$first_tree/Read.lean"
+  first=$(find "$first_cache/outputs" -name "$first_hash.json")
+  test_exp -f "$first"
+  mapping_dir=$(dirname "${first#"$first_cache/"}")
+  race_dest="$race_cache/$mapping_dir/$hash.json"
 
-# The restore's Lake cache holds the local compile's outputs, and that compile's mapping takes its name when the
-# restore, which found no local mapping, downloads the shared cache's mapping.
-mkdir -p "$W/race-$s.cache"
-cp -R "$W/first-$s.cache/artifacts" "$W/race-$s.cache/"
-cp "$first" "$W/race-$s.stash"
-make_race "$W/race-$s"
-CURL="$W/race-curl.sh" REAL_CURL="$REAL_CURL" RACE_HASH="$hash" RACE_STASH="$W/race-$s.stash" \
-  RACE_DEST="$W/race-$s.cache/${first#"$W/first-$s.cache/"}" RACE_LOG="$W/race-$s.log" \
-  restore_build "race-$s" "race-$s" "$W/race-$s" T.B
-test_cmd_eq installed cat "$W/race-$s.log"
+  mkdir -p "$race_cache"
+  test_cmd cp -a "$first_cache/artifacts" "$race_cache/"
+  test_cmd "$PYTHON" - "$shared" "$push/$OUT/A.olean" "$hash" \
+    "$first" "$first_tree/$OUT/A.olean" "$race_cache/artifacts" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
 
-# A is restored with the shared cache's bytes: the service gets no request for A, and B's request takes the restored
-# files by path.
-line_result "race-$s" T.A bucket
-test_cmd_eq T.B run_targets "race-$s"
-restore_check untouched "$W/race-$s.requests" "$W/race-$s" T.A
-restore_check by-path "$W/race-$s.requests" T.B "$W/race-$s" "$W/push-$s" T.A
-restore_check mark "$W/race-$s/$OUT/A.trace"
-test_cmd diff <("$PYTHON" "$RESTORE_CHECK" outputs "$W/push-$s" T.A) \
-  <("$PYTHON" "$RESTORE_CHECK" outputs "$W/race-$s" T.A)
+shared, shared_olean, shared_key, local, local_olean, artifacts = sys.argv[1:]
+bucket = json.loads(Path(shared).read_bytes())
+competitor = json.loads(Path(local).read_bytes())
+assert bucket['target'] == 'T.A' and str(bucket['inputHash']) == shared_key, bucket
+assert all(not competitor.get(k) for k in ('service', 'remote', 'usageKeep', 'fromArchive')), competitor
+shared_name, local_name = bucket['data']['o'][0], competitor['data']['o'][0]
+assert shared_name != local_name, (shared_name, local_name)
+left = Path(shared_olean).read_bytes()
+right = Path(local_olean).read_bytes()
+assert bucket['sha256'][shared_name] == hashlib.sha256(left).hexdigest(), bucket
+assert right != left and (Path(artifacts) / local_name).read_bytes() == right, competitor
+print(f'contested key {shared_key}, shared olean {hashlib.sha256(left).hexdigest()}, competing olean {hashlib.sha256(right).hexdigest()}')
+PY
+  test_cmd cp "$first" "$W/race-$s.stash"
+  test_exp ! -e "$race_dest" -a ! -L "$race_dest"
+  make_race "$tree" 1
+  : > "$SERVER_LOG"
+  CURL="$W/race-curl.sh" REAL_CURL="$REAL_CURL" RACE_HASH="$hash" RACE_STASH="$W/race-$s.stash" \
+    RACE_DEST="$race_dest" RACE_LOG="$W/race-$s.log" restore_build "race-$s" "race-$s" "$tree" T.B
+  test_cmd_eq installed cat "$W/race-$s.log"
+  restore_check shared-reads "$SERVER_LOG" "$hash" 1
+  test_cmd cmp "$first" "$race_dest"
+
+  # A is restored with the shared cache's bytes: the service gets no request for A, and B's request takes the restored
+  # files by path.
+  line_result "race-$s" T.A bucket
+  test_cmd_eq T.B run_targets "race-$s"
+  restore_check untouched "$W/race-$s.requests" "$tree" T.A
+  restore_check by-path "$W/race-$s.requests" T.B "$tree" "$push" T.A
+  restore_check mark "$tree/$OUT/A.trace"
+  test_cmd diff <("$PYTHON" "$RESTORE_CHECK" outputs "$push" T.A) \
+    <("$PYTHON" "$RESTORE_CHECK" outputs "$tree" T.A)
+done

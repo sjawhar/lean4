@@ -1,18 +1,7 @@
 # The toolchains remoteExec's cases run (`source`d by remoteExec/test.sh and by sharedToolchainStamps/test.sh).
 #
-# toolchain DIR: DIR becomes a toolchain that holds the test's Lake beside Lean, as a release does: the files of
-# `lean --print-prefix`, with a copy of $LAKE as `bin/lake`. Lean loads Lake's own shared library as a plugin wherever
-# it loads a plugin of the workspace, and a request names that library only under the sysroot: the test's Lake has it
-# in tests/lake/.lake/build, so it sends no request that loads a plugin (`plugin … has no path in the action's input
-# root`). Beside Lean, Lake's library is the sysroot's lib/lean/libLake_shared.so. `bin/lake` is a copy, never a hard
-# link: a link moves the status-change time of the shared toolchain's `bin/lake`, which the admission of every other
-# build compares (`compiler-digest.verified`), so every build that runs beside it would compile with
-# `toolchain-unverified`. `lib/lean` holds copies of the sysroot's entries, for the same reason not hard links, and not
-# symbolic links either: the decision refuses a toolchain module whose record or import file resolves outside the
-# admitted toolchain (`Lake.Usage.checkClosure`), while a copy at another path is admitted. It leaves out the shared
-# `lib/lean/compiler-digest.verified`, which records the stamp of the shared `bin/lake`, not of the copy: so Lake
-# verifies DIR once and writes DIR's own `.verified` (`Lean.Toolchain.admitPinned`) and admits DIR. The other
-# entries of DIR are symbolic links, which change nothing of what they name.
+# Copy Lake without changing the shared executable's status-change time.
+# Copy lib/lean so imported files and records resolve inside the admitted toolchain.
 toolchain() {
   local sysroot f
   sysroot=$(lean --print-prefix)

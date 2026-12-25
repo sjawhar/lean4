@@ -249,14 +249,16 @@ public def Store.casPath (s : Store) (h : Sha256) : FilePath := s.root / "cas" /
 public def Store.idxPath (s : Store) (identity : Sha256) : FilePath := s.root / "idx" / identity.hex
 public def Store.ctlPath (s : Store) : FilePath := s.root / "ctl" / "cutoff"
 
-/-- Writes `bytes` to `path` through a temporary file renamed onto it, named by the process and 8 random bytes so
-that no other writer, thread or process, picks it. -/
+/--
+Writes `bytes` to a private temporary file before renaming it over `path`.
+Flush before the rename so a buffered write failure cannot publish an incomplete blob or index.
+-/
 def writeBinAtomic (path : FilePath) (bytes : ByteArray) : IO Unit := do
   createParentDirs path
   let salt := (← IO.getRandomBytes 8).foldl (init := []) fun s b => s ++ (Nat.toDigits 16 (b.toNat + 256)).drop 1
   let tmp : FilePath := s!"{path}.tmp.{← IO.Process.getPID}.{String.ofList salt}"
   try
-    IO.FS.writeBinFile tmp bytes
+    writeBinFileFlushed tmp bytes
     IO.FS.rename tmp path
   finally
     discard <| (removeFileIfExists tmp).toBaseIO

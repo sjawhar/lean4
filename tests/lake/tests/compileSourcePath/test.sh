@@ -46,9 +46,8 @@ match_text "SRCPATH-CWD: $(cd "$WORK/local" && pwd -P)" "$WORK/local.log"
 
 # On the build service: the compile runs in the action's input root, in the package's directory there
 mkpkg "$WORK/remote"
-export LAKE_REMOTE_EXEC_CLIENT="$TEST_DIR/../remoteExec/fake_lean_remote.py" FAKE_CAS="$WORK/cas" \
-  FAKE_LOG="$WORK/fake.log"
-export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
+lake_test_reclient "$WORK"
+export FAKE_CAS="$WORK/cas" FAKE_LOG="$WORK/fake.log"
 export LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)" LAKE_CACHE_DIR="$WORK/lake-cache"
 (cd "$WORK/remote" && LAKE_REMOTE_EXEC=grpc://fake:1 "$LAKE" build -v T.N) > "$WORK/remote.log" 2>&1 || {
   cat "$WORK/remote.log"; exit 1; }

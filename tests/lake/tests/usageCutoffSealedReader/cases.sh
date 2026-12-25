@@ -224,9 +224,10 @@ sealed_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 CUTOFF_VIA=${CUTOFF_VIA:-local}
 if [ "$CUTOFF_VIA" = service ]; then
-  unset LAKE_REMOTE_EXEC LAKE_REMOTE_EXEC_CLIENT LAKE_REMOTE_EXEC_FALLBACK LAKE_REMOTE_EXEC_LOG LAKE_RESTORE_ARTIFACTS
+  unset LAKE_REMOTE_EXEC LAKE_REMOTE_EXEC_FALLBACK LAKE_REMOTE_EXEC_LOG LAKE_RESTORE_ARTIFACTS
 fi
 rm -rf work && mkdir work && cd work
+if [ "$CUTOFF_VIA" = service ]; then lake_test_reclient "$PWD"; fi
 
 required() {
   case "$1" in elimforms@drop-*) echo UNMARKED; return ;; *@drop-*) echo GAP; return ;; esac
@@ -898,9 +899,7 @@ $header"
 cutoff() {
   local rc=0 w=$PWD vars=(LAKE_USAGE_DECISIONS="$PWD/$2.dec.jsonl")
   if [ "$CUTOFF_VIA" = service ]; then
-    vars+=(LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_CLIENT="$sealed_dir/../remoteExec/fake_lean_remote.py"
-      LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
-      LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)" LAKE_REMOTE_EXEC_FALLBACK=fail
+    vars+=(LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)"
       FAKE_CAS="$w/$1.svc-cas" FAKE_LOG="$w/$2.requests" LAKE_CACHE_DIR="$w/$1.svc-cache")
   fi
   (cd "$1" && env "${vars[@]}" $LAKE build -v T) > "$2" 2>&1 || rc=$?

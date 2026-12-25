@@ -12,7 +12,7 @@ WORK = HERE / "work"
 LAKE = os.environ["LAKE"]
 BASE = {key: value for key, value in os.environ.items()
         if not key.startswith(("LAKE_REMOTE_", "FAKE_"))}
-BASE.update(LAKE_ARTIFACT_CACHE="true", LAKE_RESTORE_ARTIFACTS="true")
+BASE.update(LAKE_USAGE_CUTOFF="false", LAKE_ARTIFACT_CACHE="true", LAKE_RESTORE_ARTIFACTS="true")
 MASK = (1 << 64) - 1
 
 

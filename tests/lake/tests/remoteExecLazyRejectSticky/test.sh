@@ -15,16 +15,15 @@ source ../remoteExecLazyReaderReplay/lib.sh
 #     no `run` and `lake build --no-build` passes. The reader then prints 3; in the first row only once the build it
 #     names has rerun T.B's record. In the second, the reader with T/A.lean edited fetches the held files that the
 #     traces' records name and prints 3 too.
-#   ruled-a-blob-back, ruled-b-blob-lost, probe-FAULT-keeps-marker: T.B's lost olean read by the reader, which writes no
-#     marker, and then by a build of the output's facet, whose replay of T.B from its trace's own inputs is answered
-#     with a misreported digest (FAKE_WRONG_OUTPUT_DIGEST, set for both) and writes T.B's marker. (ruled-a) With the
-#     lost blob put back, the next build sends T.B, whose hash action past the action cache (`T.B:hashes!`) answers for
-#     every output, so the marker goes, with no fetch of T.B's outputs but its records. (ruled-b) With the blob still
-#     lost, each build sends T.B, the hash action answers `missing` and the marker stays; the reader then fails as above
-#     and the build it names remakes the blob by a replay; within one build after it the marker goes. (probe) A hash
-#     action that answers UNAVAILABLE, TIMEOUT or one line short (FAKE_HASH_SHORT) keeps the marker until the next
-#     build. Later builds replay T.B with no `run`. The decision reads T.B's records, which Lake fetches in every mode,
-#     never its olean.
+#   ruled-a-blob-back-cCUTOFF, ruled-b-blob-lost-cCUTOFF, probe-FAULT-keeps-marker: T.B's lost output read at cutoff 0
+#     by the reader, which writes no marker, and then by a build of the output's facet, whose replay of T.B from its
+#     trace's own inputs is answered with a misreported digest (FAKE_WRONG_OUTPUT_DIGEST, set for both) and writes
+#     T.B's marker. (ruled-a) With the lost blob put back, the next build sends T.B, whose hash action past the action
+#     cache (`T.B:hashes!`) answers for every output, so the marker goes, with no fetch of T.B's outputs. (ruled-b) With
+#     the blob still lost, each build sends T.B, the hash action answers `missing` and the marker stays; at cutoff 0
+#     the reader then fails as above and the build it names remakes the blob by a replay (at cutoff 1 that build
+#     alone); within one build after it the marker goes. (probe) A hash action that answers UNAVAILABLE, TIMEOUT or one
+#     line short (FAKE_HASH_SHORT) keeps the marker until the next build. Later builds replay T.B with no `run`.
 export LAKE_REMOTE_EXEC_LAZY=1
 
 sticky() {
@@ -106,15 +105,23 @@ for p in pending:
 PY
 }
 
-# unread_fetches LABEL: T.B's outputs that build LABEL materialized, but for its question records, which Lake fetches
-# in every mode.
+# The new compile's usage records may arrive eagerly; the compiled outputs stay held.
 unread_fetches() {
-  materialized "$1" | grep -F 'T/B.' | grep -Ev 'T/B\.(qtrace|qcontrib|qtimes|service-reads\.json)$' || true
+  materialized "$1" "$2" T.B
 }
 
-# The lost output, read by `lake build +T.B:olean` (and by the reader), and the misreported one.
-LOST=olean MIS=ilean
-READ=(build "+T.B:$LOST")
+# The lost output, the misreported one and the build that reads the lost output, for each cutoff: at cutoff 0, T.B's
+# olean, read by `lake build +T.B:olean` (and by the reader); at cutoff 1, where each build's cutoff-input fetch writes
+# the olean, T.B's `.ilean` (held), read by `lake build +T.B:ilean`. set_cutoff CUTOFF sets them.
+set_cutoff() {
+  cutoff_mode=$1
+  if [ "$cutoff_mode" = 0 ]; then
+    LOST=olean MIS=ilean
+  else
+    LOST=ilean MIS=c
+  fi
+  READ=(build "+T.B:$LOST")
+}
 
 # read_ok TREE: T.B's LOST output is in the tree with the record's digest.
 read_ok() {
@@ -130,20 +137,29 @@ lost_reader() {
   reader_message "$1" "$2" T.B olean
 }
 
-# make_marker NAME: a lazy tree $W/NAME of its own store, T.B's LOST blob deleted from the store, the
+# make_marker NAME: a lazy tree $W/NAME of its own store, T.B's LOST blob deleted from the store, at cutoff 0 the
 # reader, then a build of the LOST output; both with T.B's replay set to answer with a misreported MIS digest, so the
 # build's replay writes the marker. That replay ran T.B past the action cache, which put the LOST blob back, so it is
 # deleted again. The blob's bytes are kept in $W/NAME.blob and its digest in $W/NAME.bdigest.
 make_marker() {
   local name=$1 tree=$W/$1 b status=0
+  if [ "$cutoff_mode" = 0 ]; then
+    LAKE_CACHE_DIR="$W/$name-seed-cache" usage_cutoff_off
+  fi
   seed_in "$name"
-  fresh_chain "$name"
+  new_chain "$name"
+  if [ "$cutoff_mode" = 0 ]; then
+    usage_cutoff_off
+  fi
+  LAKE_REMOTE_EXEC_LAZY=1 remote_build "$name" "$tree" T.C
   make_show "$tree"
   b=$(remote_digest "$tree" T.B "$LOST")
   echo "$b" > "$W/$name.bdigest"
   cp "$(cas_blob "$b")" "$W/$name.blob"
   rm -f "$(cas_blob "$b")"
-  FAKE_WRONG_OUTPUT_DIGEST="T.B:$MIS" lost_reader "$name-reader" "$tree"
+  if [ "$cutoff_mode" = 0 ]; then
+    FAKE_WRONG_OUTPUT_DIGEST="T.B:$MIS" lost_reader "$name-reader" "$tree"
+  fi
   FAKE_WRONG_OUTPUT_DIGEST="T.B:$MIS" service_at "$name-read" "$tree" "${READ[@]}" || status=$?
   echo "INFO: $name: the build ($LOST lost, $MIS misreported) whose replay misreports a digest: exit $status, runs: $(module_runs "$name-read" | tr '\n' ' ')"
   test_exp "$status" != 0
@@ -177,7 +193,7 @@ replays_after() {
 
 # (a) The lost blob is put back in the store.
 blob_back() {
-  local name=back tree=$W/back marker
+  local name=back-c$cutoff_mode tree=$W/back-c$cutoff_mode marker
   make_marker "$name"
   marker=$(cat "$W/$name.marker")
   cp "$W/$name.blob" "$(cas_blob "$(cat "$W/$name.bdigest")")"
@@ -187,13 +203,13 @@ blob_back() {
   match_pat '^T\.B:hashes! ok$' <(hash_answers "$name-b1")
   test_exp ! -e "$marker"
   echo "INFO: $name-b1 materialized: $(materialized "$name-b1" | tr '\n' ' ')"
-  test_cmd_eq '' unread_fetches "$name-b1"
+  test_cmd_eq '' unread_fetches "$name-b1" "$tree"
   replays_after "$name" "$tree" 2 3
 }
 
 # (b) The blob stays lost.
 blob_lost() {
-  local name=lost tree=$W/lost marker b i
+  local name=lost-c$cutoff_mode tree=$W/lost-c$cutoff_mode marker b i
   make_marker "$name"
   marker=$(cat "$W/$name.marker")
   b=$(cat "$W/$name.bdigest")
@@ -205,8 +221,12 @@ blob_lost() {
     match_pat '^T\.B:hashes! missing$' <(hash_answers "$name-b$i")
     test_exp -e "$marker"
   done
-  lost_reader "$name-lost" "$tree"
-  remote_build "$name-show" "$tree" +T.B:olean
+  if [ "$cutoff_mode" = 0 ]; then
+    lost_reader "$name-lost" "$tree"
+    remote_build "$name-show" "$tree" +T.B:olean
+  else
+    service_at "$name-show" "$tree" "${READ[@]}"
+  fi
   echo "INFO: $name-show runs: $(module_runs "$name-show" | tr '\n' ' ')"
   read_ok "$tree"
   echo "INFO: $name-show: the $LOST blob: $([ -e "$(cas_blob "$b")" ] && echo present || echo absent)"
@@ -241,8 +261,12 @@ probe_fault() {
   replays_after "$name" "$tree" 3 4
 }
 
-row ruled-a-blob-back blob_back
-row ruled-b-blob-lost blob_lost
+for cutoff in 0 1; do
+  set_cutoff "$cutoff"
+  row "ruled-a-blob-back-c$cutoff" blob_back
+  row "ruled-b-blob-lost-c$cutoff" blob_lost
+done
+set_cutoff 0
 for fault in unavailable timeout short; do
   row "probe-$fault-keeps-marker" probe_fault "$fault"
 done

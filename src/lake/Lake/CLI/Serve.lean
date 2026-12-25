@@ -12,6 +12,7 @@ public import Lake.Build.Job.Monad
 public import Lake.Util.Exit
 import Lake.Build.Run
 import Lake.Build.Module
+import Lake.Build.Common
 import Lake.Load.Package
 import Lake.Load.Lean.Elab
 import Lake.Load.Workspace
@@ -148,13 +149,14 @@ public def serve (config : LoadConfig) (args : Array String) : IO UInt32 := do
     if let some ws := ws? then
       if ws.lakeEnv.remoteExec?.isSome then
         let cfg : BuildConfig := {verbosity := .quiet, out := .stderr}
+        let records := some (commitRecordsDir ws.lakeCache.dir)
         -- As in `lake env`, a trace or directory that this walk cannot read starts no fetch
         let collect : LogIO (Array Module) := do
           let held ← IO.mkRef (#[] : Array Module)
           for pkg in ws.packages do
             discard <| pkg.anyTracedModuleM (skipUnreadable := true) fun mod => do
               unless (← mod.ileanFile.pathExists) do
-                if (← (mod.hasMissingRecordedOutputs (· == "ilean")).run?' {}).getD false then
+                if (← (mod.hasMissingRecordedOutputs (· == "ilean") records).run?' {}).getD false then
                   held.modify (·.push mod)
               return false
           held.get

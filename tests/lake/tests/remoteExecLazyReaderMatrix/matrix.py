@@ -6,21 +6,26 @@
 message (a) and the faults' traces in the fake's log (e). Paths of the matrix's trees, Lake caches and fake stores are
 replaced by `<tree>`, `<cache>` and `<cas>` wherever bytes are compared, so that copies of one start compare equal."""
 
+import base64
+from functools import lru_cache
 from collections import Counter
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import stat
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
 
 W = os.environ['W']
 ROOTS = sorted({W, os.path.realpath(W)}, key=len, reverse=True)
-OUTPUT_EXTS = ('olean.server', 'olean.private', 'olean', 'ilean', 'ir.sig', 'ir', 'c', 'bc', 'qtrace', 'qcontrib', 'qtimes')
+OUTPUT_EXTS = ('olean.server', 'olean.private', 'olean', 'ilean', 'ir.sig', 'ir', 'c', 'bc',
+               'reads.json', 'qtrace', 'qcontrib', 'qtimes')
 
 
 def sha(data):
@@ -206,6 +211,41 @@ def cmd_absent(listing_file, *paths):
     sys.exit(1 if present else 0)
 
 
+def option_value(options, key):
+    values = [value for option in options if (value := option.removeprefix(key + '=')) != option]
+    assert len(values) <= 1, (key, values)
+    return values[0] if values else None
+
+
+def verified_f15_stat(side, before, after, writes, records, fetched):
+    """Accept only the verified B.olean cache receipt after the reader re-adds that artifact."""
+    trace = json.loads((side / 'tree/.lake/build/lib/lean/T/B.trace').read_bytes())
+    artifact, = trace['outputs']['o']
+    assert re.fullmatch(r'[0-9a-f]{16}\.olean', artifact), artifact
+    stat_path = f'cache/artifact-stats/{artifact}.stat'
+    if stat_path not in writes:
+        return None
+    artifact_path = f'cache/artifacts/{artifact}'
+    checkout = '.lake/build/lib/lean/T/B.olean'
+    assert checkout in fetched and writes[stat_path]['kind'] == 'changed', stat_path
+    assert artifact_path not in before and artifact_path in fetched and writes[artifact_path]['kind'] == 'added', artifact_path
+    assert before[stat_path]['mode'] == after[stat_path]['mode'], stat_path
+    entry = side / artifact_path
+    metadata = entry.lstat()
+    assert stat.S_ISREG(metadata.st_mode), entry
+    data = entry.read_bytes()
+    expected = records['T.B']['outputs']['olean']
+    assert f'{sha(data)}/{len(data)}' == expected and sha(data) == after[artifact_path]['raw'], entry
+    assert (side / 'B-recovery-olean').read_bytes() == data, 'B.olean no longer matches the saved verified cache artifact'
+    materialized = side / 'tree' / checkout
+    assert stat.S_ISREG(materialized.stat().st_mode) and materialized.read_bytes() == data, checkout
+    assert bool(materialized.stat().st_mode & 0o111) == trace['remote']['outputs']['olean']['executable'], checkout
+    seconds, nanoseconds = divmod(metadata.st_mtime_ns, 1_000_000_000)
+    encoded = f'{metadata.st_dev} {metadata.st_ino} file {metadata.st_size} {seconds} {nanoseconds}'.encode()
+    assert (side / stat_path).read_bytes() == encoded and sha(encoded) == after[stat_path]['raw'], stat_path
+    return stat_path
+
+
 def cmd_check_b(on_before, on_after, on_log, off_before, off_after, off_log, records, *opts):
     """(b): the setting-on run's changes are the setting-off run's (`-` for none: the change of no command), plus only
     fetched files with the record's digest, their `.hash` files, cache artifacts with a record's digest and stamp-store
@@ -219,7 +259,8 @@ def cmd_check_b(on_before, on_after, on_log, off_before, off_after, off_log, rec
     archive = '--archive' in opts
     load = lambda p: {} if p == '-' else json.loads(Path(p).read_text())
     on_end, off_end = load(on_after), load(off_after)
-    on = changes(load(on_before), on_end)
+    on_start = load(on_before)
+    on = changes(on_start, on_end)
     off = changes(load(off_before), off_end) if off_before != '-' else {}
     recs = json.loads(Path(records).read_text())
     digests = {d.split('/')[0] for r in recs.values() for d in r['outputs'].values()}
@@ -245,9 +286,25 @@ def cmd_check_b(on_before, on_after, on_log, off_before, off_after, off_log, rec
         m = re.fullmatch(r'\.lake/build/outputs\.stamps#(.+)', path)
         if m and m.group(1) in fetched_mods and path not in allowed:
             allowed[path] = 'stamp of a fetched module'
+    if side := option_value(opts, '--f15-cache-stat'):
+        stat_path = verified_f15_stat(Path(side), on_start, on_end, on, recs, allowed)
+        if stat_path is not None:
+            allowed[stat_path] = "verified B.olean cache stat refresh"
+    archive_case = option_value(opts, '--f15u-archive')
+    archive_group = option_value(opts, '--f15u-group')
+    assert bool(archive_case) == bool(archive_group)
     rest = {p: c for p, c in on.items() if p not in allowed}
     for path in sorted(rest.keys() | off.keys()):
         x, y = rest.get(path), off.get(path)
+        if archive_case and re.fullmatch(r'\.lake/cutoff-[^/]+\.tar\.gz', path):
+            if evidence := os.environ.get('PORTR27_F15U_EVIDENCE'):
+                if x and y:
+                    retain_f15u_archive(Path(archive_case), path, Path(evidence))
+            if (x and y and x['kind'] == y['kind'] == 'added' and x['mode'] == y['mode']
+                    and compare_f15u_archive(Path(archive_case), path, Path(archive_group))):
+                continue
+            bad.append(f'{path}: expected equivalent archives added by both F15u pack commands')
+            continue
         if x and y and same_change(x, y, path):
             continue
         if off_before != '-' and same_end(path, x, y, on_end, off_end):
@@ -275,15 +332,14 @@ def cmd_check_b(on_before, on_after, on_log, off_before, off_after, off_log, rec
 
 
 def cmd_check_c(requests):
-    """(c): a reader sends only `hello` and `materialize`: no `run`, so no replay of a record, no `<module>:hashes` and
-    no promotion."""
+    """A revision probe and verified downloads may precede a reader. A compile may not."""
     reqs = [r for r in rows(requests) if 'method' in r]
     bad = []
     for r in reqs:
         if r['method'] == 'run':
             p = r['params']
             bad.append(f'run {p.get("mnemonic")} {p.get("target")}{"!" if p.get("skipCacheLookup") else ""}')
-        elif r['method'] not in ('hello', 'materialize'):
+        elif r['method'] != 'materialize':
             bad.append(f'method {r["method"]}')
     print('requests:', ' '.join(r['method'] for r in reqs) or 'none')
     for line in bad:
@@ -334,30 +390,184 @@ def cmd_reader_facet(out, *modules):
     print(f'+{found[0]}:{found[1]}' if found else '')
 
 
-def cmd_integrity_message(out, module, *causes):
-    """(a): OUT holds the integrity message of a file of MODULE; with CAUSES, a reader message of MODULE follows it and
-    gives one of them."""
-    lines = norm_text(Path(out).read_text(errors='replace')).splitlines()
-    stem = '<tree>/.lake/build/lib/lean/' + module.replace('.', '/') + '.'
-    i = next((n for n, line in enumerate(lines)
-              if stem in line and "the build service's bytes do not match" in line and module in line), None)
-    if i is None:
-        print(f'(a) no integrity message for {module}')
-        sys.exit(1)
-    print(f'integrity message: {lines[i].strip()}')
-    if not causes:
-        return
-    found = find_reader_message('\n'.join(lines[i + 1:]), [module], [])
-    if not found:
-        print(f'(a) no reader message of {module} after the integrity message')
-        sys.exit(1)
-    print(f'reader message: {found[2].strip()}')
-    if not any(c in found[2] for c in causes):
-        print(f'(a) the reader message after the integrity message gives none of the causes: {" | ".join(causes)}')
-        sys.exit(1)
+def download_failure(fault, parts, text, events, before, after, outputs, cas_digests):
+    """Bind Lake's diagnostic to a held T.B part and its native tool request and reply."""
+    protect = ('olean', 'ilean') if fault == 'F10' else parts
+    stem = '.lake/build/lib/lean/T/B.'
+    timeout = 'fixture withheld the requested blob until its deadline'
+    wrapper = 'error: materializing T.B from the build service failed: '
+    requests = {f['digest'] for r in events if r.get('method') == 'materialize' for f in r['params']['files']}
+    replies = [r for r in events if r.get('answer') == 'download']
+    bad, matched = [], {}
+    for ext in protect:
+        path = stem + ext
+        if any(name in state for name in (path, path + '.hash') for state in (before, after)):
+            bad.append(f'(b) {path} or its hash was present before or after the failed fetch')
+        key = outputs[ext]
+        got = cas_digests[key]
+        expected_hash, expected_size = key.split('/')
+        got_hash, got_size = got.split('/')
+        if fault == 'F4':
+            if got != key:
+                bad.append(f'(e) the timed-out {path} was not backed by its original worker blob')
+        elif got_size != expected_size or got_hash == expected_hash:
+            bad.append(f'(e) {path} did not have a same-size corrupt worker blob')
+        elif any(value['raw'] == got_hash for value in after.values()):
+            bad.append(f'(b) the wrong bytes returned for {path} entered the checkout or Lake cache')
+
+    for ext in parts:
+        key = outputs[ext]
+        if fault == 'F4':
+            diagnostic = wrapper + f'rpc error: code = DeadlineExceeded desc = {timeout}'
+            reported = any(r.get('digest') == key and
+                           r.get('error', {}).get('code') == 'TIMEOUT' and r['error'].get('message') == timeout
+                           for r in replies)
+        else:
+            diagnostic = wrapper + f'downloaded <tree>/{stem}{ext} does not match {key}'
+            reported = any(r.get('digest') == key and r.get('result', {}).get('written') == 1 for r in replies)
+        if key in requests and reported and diagnostic in text.splitlines():
+            matched[ext] = diagnostic
+    if not matched:
+        bad.append(f'(a)(e) no native {fault} download and matching Lake diagnostic for T.B {", ".join(parts)}')
+
+    for path in (stem + 'trace', '.lake/build/outputs.stamps#T.B'):
+        if before.get(path) != after.get(path):
+            bad.append(f'(b) failed download changed {path}')
+    if any(path.startswith('.lake/') and path.endswith('.tar.gz') for path in changes(before, after)):
+        bad.append('(b) failed download changed the package archive')
+    if any(r.get('method') in ('run', 'digest') for r in events):
+        bad.append('(c) failed download sent a compile or hash action')
+    return bad, matched
+
+
+def check_download_failure(fault, parts, text, requests, before, after, records, cas):
+    outputs = json.loads(Path(records).read_text())['T.B']['outputs']
+    protect = ('olean', 'ilean') if fault == 'F10' else parts
+    digests = {}
+    for ext in protect:
+        key = outputs[ext]
+        data = (Path(cas) / key.split('/')[0]).read_bytes()
+        digests[key] = f'{sha(data)}/{len(data)}'
+    return download_failure(fault, parts, text, rows(requests),
+                            json.loads(Path(before).read_text()), json.loads(Path(after).read_text()),
+                            outputs, digests)
+
+
+def cmd_download_failure(fault, facets, out, requests, before, after, records, cas):
+    text = norm_text(Path(out).read_text(errors='replace'))
+    parts = tuple(facets.split(','))
+    bad, matched = check_download_failure(fault, parts, text, requests, before, after, records, cas)
+    cause = 'the build service could not supply it (see the error above); run `lake build +T.B:'
+    if not any((reader := find_reader_message(text, ['T.B'], [ext])) and reader[2].endswith(f'{cause}{ext}`')
+               for ext in matched):
+        bad.append('(a) no reader recovery diagnostic for the failed T.B fetch')
+    print('\n'.join([*matched.values(), *bad]))
+    sys.exit(1 if bad else 0)
+
+
+def cmd_corrupt_blob(cas, key):
+    """Replace valid worker bytes with same-size wrong bytes at the original digest."""
+    path = Path(cas) / key.split('/')[0]
+    data = bytearray(path.read_bytes())
+    assert data and f'{sha(data)}/{len(data)}' == key, (path, key)
+    data[len(data) // 2] ^= 0xff
+    tmp = path.with_name(path.name + '.corrupt')
+    tmp.write_bytes(data)
+    os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
+    tmp.replace(path)
 
 
 VERDICT = re.compile(r'^(?:[✔✖ℹ⚠] )?(?:\[\d+/\d+\] )?([A-Z][a-z]+) (T\.[A-Za-z0-9_.]+)(?=\s|$|:)')
+
+
+def cmd_service_file(source, module, part, file=None):
+    stem = Path('.lake/build/lib/lean') / module.replace('.', '/')
+    trace = Path(source) / stem.with_suffix('.trace') if file is None else Path(source)
+    path = Path(source) / stem.with_suffix('.' + part) if file is None else Path(file)
+    record = json.loads(trace.read_bytes())['remote']
+    data = path.read_bytes()
+    assert record['outputs'][part]['digest'] == f'{sha(data)}/{len(data)}', (path, record)
+
+
+def indexed_service_entry(store, module, name, producer):
+    assert re.fullmatch(r'[0-9a-f]{64}', name), name
+    raw = (store / 'cas' / name).read_bytes()
+    assert sha(raw) == name, f'{module}: usage entry bytes do not match {name}'
+    entry = json.loads(raw)
+    identity = entry['identity']
+    assert entry['module'] == module and re.fullmatch(r'[0-9a-f]{64}', identity), entry
+    entries = json.loads((store / 'idx' / identity).read_bytes())
+    assert isinstance(entries, list) and name in entries, f'{module}: entry {name} is no longer indexed'
+    marker = store / 'service-retired' / name
+    assert not marker.exists() and not marker.is_symlink(), f'{module}: entry {name} is retired'
+    service = json.loads((store / 'service' / name).read_bytes())
+    assert service['record'] == producer['remote'], f'{module}: service entry differs from the original producer'
+    assert re.fullmatch(r'[0-9a-f]{64}/[0-9]+', service['record']['action']), service['record']
+    for ext, field in (('c', 'c'), ('ilean', 'i'), ('olean', 'o')):
+        output = producer['remote']['outputs'][ext]
+        assert entry['outputs'][ext] == output['digest'].split('/')[0], (module, ext, entry, output)
+        assert service['outputs'][field] == producer['outputs'][field], (module, field, service)
+    return identity
+
+
+def cmd_kept_service(before, after, entry, decisions, store=None):
+    seed = json.loads(Path(before).read_bytes())
+    kept = json.loads(Path(after).read_bytes())
+    decision = [r for r in rows(decisions) if r.get('record') == 'decision' and r.get('module') == 'T.B'][-1]
+    assert decision['verdict'] == 'keep' and decision['entry'] == entry, decision
+    assert kept['outputs']['he'] == entry and kept['usageKeep']['generation'] == decision['generation'], kept
+    assert seed['depHash'] != kept['depHash'] and seed['remote'] == kept['remote'], (seed, kept)
+    if store is not None:
+        identity = indexed_service_entry(Path(store), 'T.B', entry, seed)
+        witness = {'entry': entry, 'identity': identity, 'seed': seed, 'depHash': kept['depHash'],
+                   'decision': decision['verdict'], 'generation': decision['generation']}
+        Path(before).with_name('B-keep-publication.json').write_text(json.dumps(witness, sort_keys=True))
+
+
+def cmd_held_presence(log, key):
+    events = rows(log)
+    request, = [r['params'] for r in events if r.get('method') == 'run' and r['params']['target'] == 'T.B:hashes']
+    assert request['skipCacheLookup'] and any(i.get('digest') == key for i in request['inputs']), request
+    result, = [r['result'] for r in events if r.get('answer') == 'run' and r.get('target') == 'T.B:hashes']
+    assert result['exitCode'] == 0 and not result['cached'], result
+    assert not any(f['digest'] == key for r in events if r.get('method') == 'materialize'
+                   for f in r['params']['files']), events
+
+
+def cmd_held_download_retry(log, key):
+    events = rows(log)
+    assert not any(r.get('method') == 'run' for r in events), events
+    steps = []
+    for r in events:
+        if r.get('method') == 'materialize' and any(f['digest'] == key for f in r['params']['files']):
+            steps.append('request')
+        elif r.get('answer') == 'download' and r.get('digest') == key:
+            steps.append(r.get('error', {}).get('code') or ('read' if r.get('result', {}).get('written') == 1 else 'other'))
+        elif r.get('answer') == 'probe':
+            if r.get('reachable') is False:
+                steps.append('down')
+            elif r.get('reachable') and r.get('exitCode') == 0:
+                steps.append('ready')
+    # There may be an initial probe and several failed probes before the retry.
+    i = steps.index('request')
+    assert steps[i + 1] == 'UNAVAILABLE', steps
+    down = steps.index('down', i + 2)
+    ready = steps.index('ready', down + 1)
+    assert steps[ready + 1:] == ['request', 'read'], steps
+    print(f'{key}: {" -> ".join(steps[i:])}')
+
+
+def cmd_replacement_producer(log, before, after, input_key):
+    events = rows(log)
+    run, = [r for r in events if r.get('method') == 'run' and r['params']['mnemonic'] == 'LeanModule']
+    assert run['params']['target'] == 'T.B', run
+    item, = [i for i in run['params']['inputs'] if i['rel'].endswith('/T/A.olean')]
+    staged = run.get('staging', {}).get('inputs', {})
+    assert (item.get('digest') or staged.get(f'w/{item["rel"]}', {}).get('digest')) == input_key, item
+    result, = [r['result'] for r in events if r.get('answer') == 'run' and r.get('target') == 'T.B']
+    old, new = (json.loads(Path(path).read_bytes()) for path in (before, after))
+    assert result['exitCode'] == 0 and result['action'] == new['remote']['action'] != old['remote']['action'], new
+    assert not new.get('usageKeep') and not new['outputs'].get('he'), new
 
 
 WAIT_NOTICE = re.compile(r'waiting for the build service at \S+ since \S+')
@@ -396,15 +606,492 @@ def cmd_facts(out, requests, status, dest):
     Path(dest).write_text(json.dumps(build_facts(out, requests, status), sort_keys=True, indent=1))
 
 
+def sidecar_bytes(cas, descriptor):
+    """Bind a final trace's sidecar descriptor to the bytes that the worker produced."""
+    key = descriptor['digest']
+    assert re.fullmatch(r'[0-9a-f]{64}/[1-9][0-9]*', key), key
+    digest, size = key.split('/')
+    data = (cas / digest).read_bytes()
+    assert len(data) == int(size) and sha(data) == digest, key
+    assert type(descriptor['executable']) is bool, descriptor
+    return data
+
+
+def timing_shape(data):
+    rows = [json.loads(line) for line in data.splitlines()]
+    assert rows, 'missing compile timing row'
+    shape = []
+    for i, row in enumerate(rows):
+        assert all(type(row.get(k)) is int and row[k] >= 0 for k in ('cpuNs', 'heartbeats')), row
+        event = {k: v for k, v in row.items() if k not in ('cpuNs', 'heartbeats')}
+        assert event == ({'phase': 'compile'} if i == 0 else {'command': i - 1}), row
+        if i:
+            assert type(event['command']) is int, row
+        shape.append(event)
+    return shape
+
+
+def final_reads(data, module):
+    receipt = json.loads(data)
+    cwd = receipt['cwd']
+    assert isinstance(cwd, str) and os.path.isabs(cwd) and os.path.normpath(cwd) == cwd, cwd
+    receipt['cwd'] = '<worker>'
+    assert isinstance(receipt['reads'], list), receipt
+    output = re.compile(r'(?:ir|lib)/[^/]+/' + re.escape(module.replace('.', '/')) +
+                        r'\.(?:c\.tmp[0-9]+|olean|ilean)')
+    inode_ids = {}
+    for row in receipt['reads']:
+        assert len(row) == 8 and isinstance(row, list) and all(isinstance(v, str) for v in row), row
+        path = row[0]
+        if path == cwd:
+            row[0] = '<worker>'
+        elif path.startswith(cwd + '/'):
+            relative = path[len(cwd) + 1:]
+            row[0] = '<worker>/' + relative
+            # Only compiler output creates/renames have per-run file IDs and timestamps.
+            if row[1] in ('create', 'rename') and row[2] == 'c' and output.fullmatch(relative):
+                stat_fields = re.fullmatch(r'(file:[0-9]+):[0-9]+\.[0-9]+:[0-9]+\.[0-9]+', row[3])
+                assert stat_fields and row[5].isdigit(), row
+                row[0] = re.sub(r'(?<=\.c\.tmp)[0-9]+$', '<pid>', row[0])
+                row[3] = f'{stat_fields[1]}:<time>:<time>'
+                identity = (row[4], row[5])
+                row[5] = str(inode_ids.setdefault(identity, len(inode_ids)))
+    return receipt
+
+
+def final_sidecar(cas, descriptor, kind, module):
+    data = sidecar_bytes(cas, descriptor)
+    record = final_reads(data, module) if kind == 'reads' else timing_shape(data)
+    return {k: v for k, v in descriptor.items() if k != 'digest'} | {'record': record}
+
+
+def final_sidecar_selftest():
+    left = {'cwd': '/worker-old', 'version': 1, 'filtered': ['handed'], 'libDir': '/lib', 'sysroot': '/lean',
+            'reads': [['/worker-old/ir/test/T/A.c.tmp123', 'create', 'c', 'file:0:12.1:12.1', '8', '100', '1', ''],
+                      ['/worker-old/ir/test/T/A.c.tmp123', 'rename', 'c', 'file:25:12.2:12.2', '8', '100', '0', ''],
+                      ['/worker-old/T/A.lean', 'read', 'r', 'file:5:3.1:3.1', '8', '7', '0', 'receipt']]}
+    right = json.loads(json.dumps(left).replace('/worker-old', '/worker-new').replace('.tmp123', '.tmp456'))
+    right['reads'][0][3:6] = ['file:0:23.1:23.1', '8', '200']
+    right['reads'][1][3:6] = ['file:25:23.2:23.2', '8', '200']
+    encode = lambda value: json.dumps(value).encode()
+    with tempfile.TemporaryDirectory(dir=W) as temp:
+        cas = Path(temp)
+
+        def descriptor(data):
+            digest = sha(data)
+            (cas / digest).write_bytes(data)
+            return {'digest': f'{digest}/{len(data)}', 'executable': False}
+
+        off = final_sidecar(cas, descriptor(encode(left)), 'reads', 'T.A')
+        on = final_sidecar(cas, descriptor(encode(right)), 'reads', 'T.A')
+        assert off == on, 'per-run output encoding changed the cross-run receipt'
+        right['reads'][2][-1] = 'different-input-receipt'
+        assert off != final_sidecar(cas, descriptor(encode(right)), 'reads', 'T.A'), 'input evidence change was ignored'
+        right['reads'][2][-1] = 'receipt'
+        right['reads'][1][0] = '/worker-new/ir/test/T/other.c.tmp456'
+        assert off != final_sidecar(cas, descriptor(encode(right)), 'reads', 'T.A'), 'logical output path change was ignored'
+        qtimes = b'{"phase":"compile","cpuNs":10,"heartbeats":12}\n{"command":0,"cpuNs":2,"heartbeats":3}\n'
+        before = descriptor(qtimes)
+        after = descriptor(qtimes.replace(b'"cpuNs":10', b'"cpuNs":14').replace(b'"heartbeats":12', b'"heartbeats":13'))
+        assert final_sidecar(cas, before, 'qtimes', 'T.A') == final_sidecar(cas, after, 'qtimes', 'T.A')
+        (cas / after['digest'].split('/')[0]).unlink()
+        try:
+            final_sidecar(cas, after, 'qtimes', 'T.A')
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError('missing timing receipt was accepted')
+    print('final sidecar control: volatile output data matches; altered input evidence, output path and missing blob are rejected')
+
+
+def final_trace(trace, side, module, require_keep=False):
+    """Compare a published keep by its independently bound entry, not the cross-run entry filename."""
+    witness = side / 'B-keep-publication.json'
+    if module == 'T.B' and (require_keep or witness.is_file()):
+        publication = json.loads(witness.read_bytes())
+        name = trace['outputs']['he']
+        assert name == publication['entry'] and publication['decision'] == 'keep', publication
+        assert trace['usageKeep']['generation'] == publication['generation'], (trace, publication)
+        assert trace['depHash'] == publication['depHash'] and trace['remote'] == publication['seed']['remote'], trace
+        identity = indexed_service_entry(side / 'cache/usage/v1', module, name, publication['seed'])
+        assert identity == publication['identity'], (identity, publication)
+        trace['outputs']['he'] = {'identity': identity, 'decision': 'keep'}
+    if trace.get('remote') is not None:
+        outputs = trace['remote']['outputs']
+        for kind in ('reads', 'qtimes'):
+            if kind in outputs:
+                outputs[kind] = final_sidecar(side / 'cas', outputs[kind], kind, module)
+    return trace
+
+
+def retain_f15u_archive(case, relative, evidence):
+    """Retain actual pack trace and source stamp bytes before the worker exits."""
+    actual = {}
+    for arm in ('on', 'off'):
+        side = case / arm
+        path = side / 'tree' / relative
+        with tarfile.open(path) as archive:
+            members = {}
+            for member in archive:
+                name = member.name.removeprefix('./')
+                if member.isfile() and (name.endswith('.trace') or name == 'source.stamps'):
+                    assert name not in members, name
+                    body = archive.extractfile(member).read()
+                    members[name] = {'mode': member.mode, 'sha256': sha(body),
+                                     'bytes': base64.b64encode(body).decode('ascii')}
+        sources = {str(source.relative_to(side / 'tree')): {
+            'sha256': sha(source.read_bytes()), 'size': source.stat().st_size,
+            'device': source.stat().st_dev, 'inode': source.stat().st_ino,
+            'mtimeNs': source.stat().st_mtime_ns, 'ctimeNs': source.stat().st_ctime_ns,
+        } for source in sorted((side / 'tree/T').glob('*.lean'))}
+        actual[arm] = {'members': members, 'sources': sources, 'archiveSHA256': sha(path.read_bytes())}
+    with evidence.open('x') as stream:
+        json.dump(actual, stream, indent=2, sort_keys=True)
+        stream.write('\n')
+
+
+@lru_cache(maxsize=8)
+def lean_source_facts(paths, digests):
+    # Use the packaged compiler's actual Hash.ofText and import parser.
+    program = r'''import Lake
+
+def main (paths : List String) : IO Unit := do
+  for path in paths do
+    let contents ← IO.FS.readFile path
+    let header ← Lean.parseImports' contents path
+    let encoded := header.imports.foldl (init := if header.isModule then "module\n" else "\n") fun text imp =>
+      let flag (b : Bool) (c : String) := if b then c else "-"
+      text ++ s!"{flag imp.importAll "a"}{flag imp.isExported "e"}{flag imp.isMeta "m"} {imp.module}\n"
+    let json := Lean.Json.mkObj [("path", Lean.toJson path),
+      ("hash", Lean.toJson (Lake.Hash.ofText contents).hex), ("header", Lean.toJson encoded)]
+    IO.println json.compress
+'''
+    with tempfile.TemporaryDirectory(dir=W) as d:
+        script = Path(d) / 'Sources.lean'
+        script.write_text(program)
+        lean = Path(os.environ['LEAN_SYSROOT']) / 'bin/lean'
+        text = subprocess.check_output([str(lean), '--run', str(script), *map(str, paths)], text=True)
+    facts = [json.loads(line) for line in text.splitlines()]
+    assert [record['path'] for record in facts] == list(map(str, paths)), facts
+    assert tuple(sha(path.read_bytes()) for path in paths) == digests, 'source changed during Lean hash probe'
+    return {path: fact for path, fact in zip(paths, facts)}
+
+
+def fixture_source_facts(tree):
+    paths = tuple(tree / 'T' / f'{mod}.lean' for mod in ('A', 'B', 'C'))
+    return lean_source_facts(paths, tuple(sha(path.read_bytes()) for path in paths))
+
+
+def source_stamp_records(data, tree):
+    assert len(data) >= 24 and data[:8] == b'LKSTAMP1', 'bad source stamp header'
+    count, size = struct.unpack_from('<QQ', data, 8)
+    cursor = 24 + 16 * count
+    expected = {'T.A', 'T.B', 'T.C'}
+    assert count == len(expected) and cursor <= size == len(data), 'source stamp inventory or length differs'
+    records, last_hash = {}, 0
+    facts = fixture_source_facts(tree)
+    for index in range(count):
+        key_hash, offset = struct.unpack_from('<QQ', data, 24 + 16 * index)
+        assert last_hash <= key_hash and offset == cursor and offset + 16 <= size, 'bad source stamp index'
+        key_size, value_size = struct.unpack_from('<QQ', data, offset)
+        start = offset + 16
+        cursor = start + key_size + value_size
+        assert key_size > 0 and value_size > 0 and cursor <= size, 'bad source stamp record boundaries'
+        module = data[start:start + key_size].decode('utf-8')
+        assert module in expected and module not in records, module
+        first, header = data[start + key_size:cursor].decode('utf-8').split('\n', 1)
+        match = re.fullmatch(r'([0-9a-f]{16}) (\d+) (\d+) (\d+) (-?\d+) (\d+) (-?\d+) (\d+)', first)
+        assert match and int(match[6]) < 10**9 and int(match[8]) < 10**9, (module, first)
+        assert header.endswith('\n'), (module, header)
+        kind, *imports = header[:-1].split('\n')
+        assert kind in ('', 'module'), (module, kind)
+        assert all(re.fullmatch(r'[a-][e-][m-] [^\s]+', line) for line in imports), (module, imports)
+        path = tree / (module.replace('.', '/') + '.lean')
+        source = path.read_bytes()
+        assert path.stat().st_dev == int(match[2]) and len(source) == int(match[4]), (module, first)
+        assert facts[path]['hash'] == match[1] and facts[path]['header'] == header, (module, first, header)
+        records[module] = {'keyHash': key_hash, 'sourceHash': match[1], 'sourceSHA256': sha(source),
+                           'device': int(match[2]), 'size': int(match[4]), 'header': header}
+        last_hash = key_hash
+    assert cursor == size and records.keys() == expected, 'missing source stamp records'
+    return records
+
+
+def archive_trace(trace, side, group, module):
+    seed = group / side.name / 'tree'
+    leaf = Path(module.replace('.', '/') + '.lean')
+    caption = str(seed / leaf)
+    source_rows = [row for row in trace['inputs'] if row[0] == caption]
+    assert len(source_rows) == 1, (module, caption, trace['inputs'])
+    original, = source_rows
+    assert re.fullmatch(r'[0-9a-f]{16}', original[1]), (module, original)
+    original[0] = f'<seed-tree>/{leaf.as_posix()}'
+    if module == 'T.C':
+        relative = '.lake/build/lib/lean/T/B.olean'
+        quoted = re.escape(str(seed / relative))
+        for row in trace['log']:
+            row['message'] = re.sub(r'(?<![\w/.-])' + quoted + r'(?=$|[\s:])',
+                                    f'<seed-tree>/{relative}', row['message'])
+    return final_trace(trace, side, module, require_keep=True)
+
+
+def f15u_archive(side, relative, group):
+    """Verify stable package outputs, then compare only permissible archive metadata variation."""
+    members = {}
+    with tarfile.open(side / 'tree' / relative) as archive:
+        for member in archive:
+            name = member.name.removeprefix('./')
+            assert not name.startswith('/') and '..' not in name.split('/') and name not in members, member.name
+            data = archive.extractfile(member).read() if member.isfile() else b''
+            members[name] = (member.type, member.mode, member.linkname, data)
+
+    snapshots, hashes = {}, {}
+    for module in ('A', 'B', 'C'):
+        mod = f'T.{module}'
+        lib, ir = f'lib/lean/T/{module}', f'ir/T/{module}'
+        trace_name = f'{lib}.trace'
+        kind, mode, link, body = members.pop(trace_name)
+        assert kind == tarfile.REGTYPE, trace_name
+        trace = json.loads(body)
+        assert body == (side / 'tree/.lake/build' / trace_name).read_bytes(), trace_name
+        remote = trace['remote']['outputs']
+        for name, ext, field in ((f'{ir}.c', 'c', 'c'), (f'{lib}.ilean', 'ilean', 'i'), (f'{lib}.olean', 'olean', 'o')):
+            record = remote[ext]
+            typ, rights, _, content = members[name]
+            assert typ == tarfile.REGTYPE and f'{sha(content)}/{len(content)}' == record['digest'], name
+            assert bool(rights & 0o111) == record['executable'], name
+            hash_name = f'{name}.hash'
+            if hash_name in members:
+                hash_type, hash_mode, _, hash_body = members.pop(hash_name)
+                descr = trace['outputs'][field]
+                if field == 'o':
+                    descr, = descr
+                expected = descr.removesuffix(f'.{ext}').encode('ascii')
+                assert (hash_type == tarfile.REGTYPE and re.fullmatch(rb'[0-9a-f]{16}', expected)
+                        and hash_body == expected), hash_name
+                hashes[hash_name] = (hash_mode, sha(hash_body))
+        timing = f'{lib}.qtimes'
+        assert (timing in members) == (module != 'B'), timing
+        if timing in members:
+            time_type, time_mode, time_link, payload = members.pop(timing)
+            assert time_type == tarfile.REGTYPE and f'{sha(payload)}/{len(payload)}' == remote['qtimes']['digest'], timing
+            snapshots[timing] = (time_type, time_mode, time_link, timing_shape(payload))
+        snapshots[trace_name] = (kind, mode, link, archive_trace(trace, side, group, mod))
+    kind, mode, link, stamp = members.pop('source.stamps')
+    assert kind == tarfile.REGTYPE, 'source.stamps must be a regular archive member'
+    snapshots['source.stamps'] = (kind, mode, link, source_stamp_records(stamp, side / 'tree'))
+    for name, (kind, mode, link, data) in members.items():
+        snapshots[name] = (kind, mode, link, sha(data))
+    return snapshots, hashes
+
+
+def compare_f15u_archive(case, relative, group):
+    on, on_hashes = f15u_archive(case / 'on', relative, group)
+    off, off_hashes = f15u_archive(case / 'off', relative, group)
+    mismatches = sorted(name for name in on.keys() | off.keys() if on.get(name) != off.get(name))
+    mismatches.extend(name for name in sorted(on_hashes.keys() & off_hashes.keys())
+                      if on_hashes[name] != off_hashes[name])
+    eager_hashes = {
+        'ir/T/A.c.hash', 'ir/T/B.c.hash', 'ir/T/C.c.hash',
+        'lib/lean/T/A.ilean.hash', 'lib/lean/T/B.ilean.hash', 'lib/lean/T/C.ilean.hash',
+        'lib/lean/T/C.olean.hash',
+    }
+    mismatches.extend(sorted((on_hashes.keys() - off_hashes.keys()) | (off_hashes.keys() - on_hashes.keys() - eager_hashes)))
+    if mismatches:
+        print(f'(b) differing verified archive members: {", ".join(mismatches)}')
+        return False
+    print(f'(b) verified {len(on)} stable archive members and {len(on_hashes)} on / {len(off_hashes)} off hash sidecars')
+    return True
+
+
+def f15_selftest():
+    def put(path, payload):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+
+    def put_json(path, value):
+        put(path, json.dumps(value).encode())
+
+    def rejects(check, problem):
+        try:
+            check()
+        except (AssertionError, FileNotFoundError, KeyError):
+            return
+        raise AssertionError(f'F15 control accepted {problem}')
+
+    def source_stamps(side, measured):
+        index = bytearray()
+        values = bytearray()
+        for module in ('A', 'B', 'C'):
+            put(side / 'tree/T' / f'{module}.lean', f'def {module.lower()} : Nat := 0\n'.encode())
+        for key_hash, (path, fact) in enumerate(fixture_source_facts(side / 'tree').items(), 1):
+            module = path.stem
+            content = path.read_bytes()
+            key = f'T.{module}'.encode()
+            value = (f'{fact["hash"]} {path.stat().st_dev} {measured} {len(content)} '
+                     f'{measured} 0 {measured} 0\n{fact["header"]}').encode()
+            index += struct.pack('<QQ', key_hash, 24 + 16 * 3 + len(values))
+            values += struct.pack('<QQ', len(key), len(value)) + key + value
+        return b'LKSTAMP1' + struct.pack('<QQ', 3, 24 + len(index) + len(values)) + index + values
+
+    b_artifact = '0123456789abcdef.olean'
+    identity = 'e' * 64
+    output = {'c': b'compiled C', 'ilean': b'compiled interface', 'olean': b'compiled object'}
+    compiled = {ext: {'digest': f'{sha(body)}/{len(body)}', 'executable': False}
+                for ext, body in output.items()}
+    paths = {'c': 'ir/T/B.c', 'ilean': 'lib/lean/T/B.ilean', 'olean': 'lib/lean/T/B.olean'}
+    target = '.lake/cutoff-test.tar.gz'
+    with tempfile.TemporaryDirectory(dir=W) as temp:
+        case = Path(temp)
+        group = case / 'seed'
+        witnesses, archives = {}, {}
+        for arm, measured in (('on', 10), ('off', 12)):
+            side = case / arm
+            archive_rows = {}
+            for module in ('A', 'B', 'C'):
+                outputs = {'c': '0123456789abcdef.c', 'i': '0123456789abcdef.ilean', 'o': [b_artifact]}
+                remote = {'action': '2' * 64 + '/1', 'outputs': dict(compiled)}
+                if module in ('A', 'C'):
+                    timing = f'{{"phase":"compile","cpuNs":{measured},"heartbeats":4}}\n'.encode()
+                    put(side / 'cas' / sha(timing), timing)
+                    remote['outputs']['qtimes'] = {'digest': f'{sha(timing)}/{len(timing)}', 'executable': False}
+                    archive_rows[f'lib/lean/T/{module}.qtimes'] = timing
+                seed = group / arm / 'tree'
+                trace = {'depHash': 'test-dep', 'outputs': outputs, 'remote': remote,
+                         'inputs': [[str(seed / f'T/{module}.lean'), '0123456789abcdef']],
+                         'log': [{'level': 'trace', 'message': f'failed: {seed}/.lake/build/lib/lean/T/B.olean'}]
+                                if module == 'C' else []}
+                if module == 'B':
+                    store = side / 'cache/usage/v1'
+                    raw = json.dumps({'module': 'T.B', 'identity': identity, 'createdAt': measured,
+                                      'outputs': {k: sha(v) for k, v in output.items()}}).encode()
+                    key = sha(raw)
+                    put(store / 'cas' / key, raw)
+                    put_json(store / 'idx' / identity, [key])
+                    put_json(store / 'service' / key, {'record': remote, 'outputs': outputs})
+                    publication = {'entry': key, 'identity': identity, 'seed': trace, 'depHash': trace['depHash'],
+                                   'decision': 'keep', 'generation': 3}
+                    put_json(side / 'B-keep-publication.json', publication)
+                    trace = trace | {'outputs': outputs | {'he': key}, 'usageKeep': {'generation': 3}}
+                    witnesses[arm] = trace
+                trace_file = f'lib/lean/T/{module}.trace'
+                archive_rows[trace_file] = json.dumps(trace).encode()
+                put(side / 'tree/.lake/build' / trace_file, archive_rows[trace_file])
+                archive_rows.update({p.replace('/B.', f'/{module}.'): output[ext] for ext, p in paths.items()})
+            archive_rows['source.stamps'] = source_stamps(side, measured)
+            if arm == 'off':
+                archive_rows['ir/T/A.c.hash'] = b'0123456789abcdef'
+            archives[arm] = archive_rows
+
+        def pack(arm, files):
+            archive_path = case / arm / 'tree' / target
+            archive_path.parent.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(archive_path, 'w:gz') as archive:
+                for name, body in sorted(files.items()):
+                    member = tarfile.TarInfo(name)
+                    member.size = len(body)
+                    archive.addfile(member, io.BytesIO(body))
+
+        on = case / 'on'
+        trace = witnesses['on']
+        def project(arm='on'):
+            return archive_trace(json.loads(json.dumps(witnesses[arm])), case / arm, group, 'T.B')
+
+        assert trace['outputs']['he'] != witnesses['off']['outputs']['he']
+        assert project() == project('off')
+        key = trace['outputs']['he']
+        store = on / 'cache/usage/v1'
+        index = store / 'idx' / identity
+        put_json(index, ['0' * 64])
+        rejects(project, 'an unindexed held entry')
+        put_json(index, [key])
+        retired = store / 'service-retired' / key
+        put(retired, b'retired')
+        rejects(project, 'a retired held entry')
+        retired.unlink()
+        bad_action = '3' * 64 + '/1'
+        put_json(store / 'service' / key, {'record': trace['remote'] | {'action': bad_action},
+                                            'outputs': trace['outputs']})
+        rejects(project, 'a service entry from a different producer')
+        put_json(store / 'service' / key, {'record': trace['remote'], 'outputs': trace['outputs']})
+        assert project()['outputs']['he']['decision'] == 'keep'
+
+        checkout = '.lake/build/lib/lean/T/B.olean'
+        artifact = f'cache/artifacts/{b_artifact}'
+        stats = f'cache/artifact-stats/{b_artifact}.stat'
+        unrelated = 'cache/artifact-stats/1111111111111111.olean.stat'
+        put(on / stats, b'stale')
+        put(on / unrelated, b'unrelated prior stat')
+        before = listing(on / 'tree', on / 'cache')
+        for name in ('B-recovery-olean', f'tree/{checkout}', artifact):
+            put(on / name, output['olean'])
+        meta = (on / artifact).stat()
+        sec, nsec = divmod(meta.st_mtime_ns, 1_000_000_000)
+        payload = f'{meta.st_dev} {meta.st_ino} file {meta.st_size} {sec} {nsec}'.encode()
+        put(on / stats, payload)
+        put(on / unrelated, b'unrelated replacement')
+        facts = {'T.B': {'outputs': {'olean': compiled['olean']['digest']}}}
+
+        def stat_receipt():
+            after = listing(on / 'tree', on / 'cache')
+            return verified_f15_stat(on, before, after, changes(before, after), facts, {checkout, artifact})
+
+        assert stat_receipt() == stats and stats != unrelated
+        put(on / stats, b'wrong opaque stat')
+        rejects(stat_receipt, 'a stat that does not describe the restored artifact')
+        put(on / stats, payload)
+        put(on / 'B-recovery-olean', b'different verified witness')
+        rejects(stat_receipt, 'a changed pre-reader artifact witness')
+
+        for arm, files in archives.items():
+            pack(arm, files)
+        def archives_match():
+            assert compare_f15u_archive(case, target, group)
+
+        archives_match()
+        trace_name = 'lib/lean/T/C.trace'
+        path = on / 'tree/.lake/build' / trace_name
+        raw_trace = archives['on'][trace_name]
+        for before, after in ((b'failed: ', b'wrong failure: '), (b'T/C.lean', b'T/D.lean'),
+                              (b'\"0123456789abcdef\"', b'\"1123456789abcdef\"')):
+            changed_trace = raw_trace.replace(before, after, 1)
+            assert changed_trace != raw_trace
+            put(path, changed_trace)
+            pack('on', archives['on'] | {trace_name: changed_trace})
+            rejects(archives_match, 'changed log, logical path, or input hash')
+            put(path, raw_trace)
+        altered = archives['on'] | {'lib/lean/T/B.olean': b'other object'}
+        pack('on', altered)
+        rejects(archives_match, 'changed stable archive bytes')
+        pack('on', {k: v for k, v in archives['on'].items() if k != 'lib/lean/T/B.olean'})
+        rejects(archives_match, 'a missing stable archive member')
+        pack('on', archives['on'] | {'ir/T/A.c.hash': b'ffffffffffffffff'})
+        rejects(archives_match, 'a false archive output hash')
+        changed_stamp = archives['on']['source.stamps'].replace(b'-e- Init\n', b'-e- Else\n', 1)
+        assert changed_stamp != archives['on']['source.stamps']
+        pack('on', archives['on'] | {'source.stamps': changed_stamp})
+        rejects(archives_match, 'different stamped source header')
+        pack('on', {k: v for k, v in archives['on'].items() if k != 'source.stamps'})
+        rejects(archives_match, 'a missing source stamp archive member')
+    print('F15 controls: verified keeps, stat refresh and archives match; false entries, stats, bytes and missing outputs rejected')
+
+
 def cmd_final(tree, dest, *modules):
     facts = {}
+    side = Path(tree).parent
+    require_keep = modules[:1] == ('--kept-b',)
+    if require_keep:
+        modules = modules[1:]
     for mod in modules:
         p = Path(tree) / '.lake/build/lib/lean' / (mod.replace('.', '/') + '.trace')
         try:
             t = json.loads(norm_text(p.read_text()))
         except (OSError, ValueError):
+            if require_keep:
+                raise
             facts[mod] = None
             continue
+        t = final_trace(t, side, mod, require_keep=require_keep)
         facts[mod] = {k: t.get(k) for k in ('depHash', 'outputs', 'remote')}
     Path(dest).write_text(json.dumps(facts, sort_keys=True, indent=1))
 
@@ -423,47 +1110,41 @@ def cmd_compare(what, ref, got, *fields):
 def cmd_fault(kind, requests, *args):
     """(e): the fake's log shows the fault."""
     rs = rows(requests)
-    answers = [r for r in rs if r.get('answer') == 'materialize']
-    hellos = [r for r in rs if r.get('answer') == 'hello']
+    answers = [r for r in rs if r.get('answer') == 'download']
+    probes = [r for r in rs if r.get('answer') == 'probe']
     ok = False
     if kind == 'down':
-        ok = any(h.get('reachable') is False for h in hellos)
+        ok = any(p.get('reachable') is False for p in probes)
     elif kind == 'back':
-        i = next((n for n, r in enumerate(rs) if r.get('answer') == 'hello' and r.get('reachable') is False), None)
-        ok = i is not None and any((r.get('answer') == 'hello' and r.get('reachable')) or
-                                   (r.get('answer') == 'materialize' and 'result' in r) for r in rs[i + 1:])
-    elif kind == 'timeout':
-        ok = any((a.get('error') or {}).get('code') == 'TIMEOUT' for a in answers)
+        i = next((n for n, r in enumerate(rs) if r.get('answer') == 'probe' and r.get('reachable') is False), None)
+        ok = i is not None and any((r.get('answer') == 'probe' and r.get('reachable') and r.get('exitCode') == 0) or
+                                   (r.get('answer') == 'download' and 'result' in r) for r in rs[i + 1:])
     elif kind == 'lost':
-        want = {d.split('/')[0] for d in args}
-        ok = any(want & {d.split('/')[0] for d in (a.get('error') or {}).get('missing', [])} for a in answers)
+        assert args and all('/' in d for d in args), args
+        ok = any(a['digest'] in args and (a.get('error') or {}).get('code') == 'NOT_FOUND' for a in answers)
     elif kind == 'mismatch':
-        # A hello that the service answered with ARGS[0]'s toolchain, another Lean than the client's, so unverified
-        ok = any(h.get('reachable') and h.get('toolchainVerified') is False and h.get('toolchainGithash') == args[0]
-                 for h in hellos)
+        ok = any(p.get('reachable') and p.get('exitCode') == 0 and p.get('revision') == args[0] for p in probes)
     elif kind == 'fetched':
-        ok = any('result' in a and a['result'].get('written', 0) > 0 for a in answers)
+        ok = any(a.get('result', {}).get('written', 0) > 0 for a in answers)
     elif kind == 'no-fetch':
         ok = not any(r.get('method') == 'materialize' for r in rs)
+    elif kind == 'no-record-fetch':
+        assert len(args) == 2 and all('/' in d for d in args), args
+        ok = not any(f['digest'] in args for r in rs if r.get('method') == 'materialize' for f in r['params']['files'])
     elif kind == 'refused':
-        # A hello that the service answered with the client's own Lean but did not verify
-        clients = {r['params'].get('leanGithash') for r in rs if r.get('method') == 'hello'}
-        ok = any(h.get('reachable') and h.get('toolchainVerified') is False and h.get('toolchainGithash') in clients
-                 for h in hellos)
-    elif kind == 'hello-only':
-        # A guard of the client, which refuses every request after a refused or mismatched hello before it writes it
-        methods = [r['method'] for r in rs if 'method' in r]
-        ok = bool(methods) and set(methods) == {'hello'}
+        ok = any(p.get('reachable') and p.get('exitCode') != 0 and p.get('revision') == args[0] for p in probes)
+    elif kind == 'probe-only':
+        work = [r for r in rs if r.get('method') in ('run', 'materialize', 'digest')]
+        ok = bool(probes) and not work
         if not ok:
-            print('requests:', ' '.join(methods) or 'none')
+            print('revision probes and unexpected work:', probes, work)
     else:
         print(f'unknown fault check {kind}')
         sys.exit(2)
     if not ok:
         print(f'(e) the fake\'s log does not show: {kind} {" ".join(args)}')
-        for h in hellos:
-            print(f'hello answer: reachable {h.get("reachable")}, toolchainVerified {h.get("toolchainVerified")}, '
-                  f'toolchainGithash {h.get("toolchainGithash")}')
+        for probe in probes:
+            print('native probe receipt:', probe)
         sys.exit(1)
     print(f'fault shown: {kind}')
 
@@ -509,15 +1190,20 @@ def baseline_diff(want, got, want_names=None, got_names=None):
         if k == 'writes':
             a = sorted(host_free(w, want_names) for w in a or [])
             b = sorted(host_free(w, got_names) for w in b or [])
+        elif k == 'requests':
+            a = ['probe' if item == 'hello' else item for item in a or []]
+            b = b or []
         if a != b:
             bad.append(k)
     return bad
 
 
 def request_list(requests):
-    """The fake's requests, sorted: `hello`, `materialize` with the paths it asks for, `run <mnemonic> <target>`."""
+    """Native revision probes, compile requests and downloads."""
     out = []
     for r in rows(requests):
+        if r.get('answer') == 'probe':
+            out.append('probe')
         m = r.get('method')
         if not m:
             continue
@@ -529,6 +1215,56 @@ def request_list(requests):
         else:
             out.append(m)
     return sorted(out)
+
+
+def no_build_failures(fault, status, text, events, before, after, records):
+    """Check the native refusal and the no-build checkout and cache invariants."""
+    bad = []
+    if status not in (1, 3, 75):
+        bad.append(f'(a) expected a Lake failure without rebuilding, got exit {status}')
+    changed = changes(before, after)
+    if changed:
+        bad.append(f'(b) no-build changed {", ".join(describe(p, c) for p, c in changed.items())}')
+    work = [r for r in events if r.get('method') in ('run', 'digest')]
+    if work:
+        bad.append(f'(c) no-build sent a compilation or hash action: {work}')
+    held = set()
+    for mod, record in records.items():
+        stem = mod.replace('.', '/')
+        for ext, key in record['outputs'].items():
+            directory = 'ir' if ext in ('c', 'bc') else 'lib/lean'
+            path = f'.lake/build/{directory}/{stem}.{ext}'
+            if ext in OUTPUT_EXTS and path not in before:
+                held.add(key)
+    if not held:
+        bad.append('(e) the start has no recorded held output')
+    probes = [r for r in events if r.get('answer') == 'probe']
+    downloads = [r for r in events if r.get('answer') == 'download']
+    if fault == 'F9':
+        revision = '0' * 40
+        if not any(p.get('reachable') and p.get('exitCode') == 0 and p.get('revision') == revision for p in probes):
+            bad.append('(e) no native probe returned the planted revision')
+        if any(r.get('method') == 'materialize' for r in events):
+            bad.append('(c) the mismatched worker was asked to supply a blob')
+        if f'runs Lean {revision}' not in text and 'runs another Lean' not in text:
+            bad.append('(a) Lake did not report the worker revision mismatch')
+    else:
+        unavailable = any(p.get('reachable') is False and
+                          (p.get('error') or {}).get('code') == 'UNAVAILABLE' for p in probes)
+        missing = any(r.get('digest') in held and
+                      (r.get('error') or {}).get('code') == 'NOT_FOUND' for r in downloads)
+        if not (unavailable or missing):
+            bad.append('(e) no native unavailable probe or missing held digest')
+        if not ((unavailable and 'did not answer' in text) or
+                (missing and ('is missing from the build service' in text or 'the build service lost it' in text))):
+            bad.append('(a) Lake did not report the observed outage or missing output')
+    return bad
+
+
+def recorded_no_build_outage(cell, record):
+    return '-nobuild:' in cell and any('did not answer' in e for e in record['errors'])
+
+
 
 
 def cmd_baseline(cell, baseline_file, status, out, requests, on_before, on_after, *opts):
@@ -552,6 +1288,43 @@ def cmd_baseline(cell, baseline_file, status, out, requests, on_before, on_after
     if want is None:
         print(f'(a) no record at c180a1e4 of {cell} in {Path(baseline_file).name}')
         sys.exit(1)
+    if recorded_no_build_outage(cell, want):
+        assert not want['writes'] and want['exit'] != 0, (cell, want)
+        assert '--records' in opts, f'{cell}: missing pre-command service records'
+        records_file = opts[opts.index('--records') + 1]
+        bad = no_build_failures(cell.split(':')[1], got['exit'], text, rows(requests),
+                                json.loads(Path(on_before).read_text()),
+                                json.loads(Path(on_after).read_text()),
+                                json.loads(Path(records_file).read_text()))
+        if bad:
+            print('\n'.join(bad))
+            sys.exit(1)
+        print('native no-build refusal: observed fault, no action and no checkout or cache changes')
+        return
+    command, fault, _ = cell.split(':', 2)
+    if command.endswith('-nobuild') and fault in ('F4', 'F10'):
+        timeout = ' answers TIMEOUT'
+        integrity = ": the build service's bytes do not match the digest or hash recorded for T.?"
+        if fault == 'F4':
+            original = [e for e in want['errors'] if e.endswith(timeout)]
+            assert len(original) == 1 and original[0].endswith('/T/B.olean' + timeout), (cell, want)
+            parts = ('olean',)
+        else:
+            original = [e for e in want['errors'] if e.endswith(integrity)]
+            parts = ('olean', 'ilean') if command == 'pack-nobuild' else ('olean',)
+            assert len(original) == len(parts) and all(any(e.endswith(f'/T/B.{p}' + integrity) for e in original)
+                                                        for p in parts), (cell, want)
+        assert want['exit'] == 1 and not want['writes'], (cell, want)
+        bad, matched = check_download_failure(fault, parts, text, requests, on_before, on_after,
+                                             opts[opts.index('--records') + 1], opts[opts.index('--cas') + 1])
+        if bad:
+            print('\n'.join(bad))
+            sys.exit(1)
+        print('\n'.join(matched.values()))
+        # Keep comparing the exact exit, unrelated errors and archive/cache writes.
+        want = dict(want, errors=[e for e in want['errors'] if e not in original])
+        recognized = set(map(baseline_error, matched.values()))
+        got['errors'] = [e for e in got['errors'] if e not in recognized]
     want_names = json.loads(Path(baseline_file).with_name('baseline-names.json').read_text())['names']
     bad = baseline_diff(want, got, want_names)
     for k in bad:
@@ -567,6 +1340,8 @@ def cmd_baseline_selftest():
     more, one write fewer, a write of another path class or of another kind, another exit or another error line does
     not; nor does the entry of another module's output, an entry that the run's traces do not name where the record names
     it, one mapping write more or fewer, or one of another scope or kind."""
+    final_sidecar_selftest()
+    f15_selftest()
     want = {'exit': 1, 'errors': ['error: build failed'], 'writes': [
         'added .lake/cutoff-x86_64-pc-linux-gnu.tar.gz', 'added cache/artifacts/0123456789abcdef.olean',
         'added cache/artifacts/fedcba9876543210.ilean', 'added cache/outputs/cutoff/0123456789abcdef.json']}
@@ -600,7 +1375,63 @@ def cmd_baseline_selftest():
          dict(host, writes=plain + ['added cache/outputs/other/4444444444444444.json']), names, False),
         ('a mapping write of another kind',
          dict(host, writes=plain + ['changed cache/outputs/cutoff/4444444444444444.json']), names, False),
+        ('an extra probe', dict(host, requests=['probe']), names, False),
+        ('an unexpected download', dict(host, requests=['materialize']), names, False),
     ]
+    if baseline_diff(dict(want, requests=['hello']), dict(host, requests=['probe']), want_names, names):
+        print('baseline control: the revision probe did not replace hello')
+        sys.exit(1)
+    key = '1' * 64 + '/12'
+    records = {'T.B': {'outputs': {'olean': key}}}
+    trace = '.lake/build/lib/lean/T/B.trace'
+    original = {'sha': 'original', 'raw': 'original', 'mode': '0o644'}
+    before = {trace: original}
+    outage = {'answer': 'probe', 'reachable': False, 'error': {'code': 'UNAVAILABLE'}}
+    lost = {'answer': 'download', 'digest': key, 'error': {'code': 'NOT_FOUND'}}
+    down = 'build service did not answer'
+    missing = 'the build service lost it'
+    controls = [
+        (down, [outage], before, False),
+        (down, [], before, True),
+        (down, [outage, {'method': 'run'}], before, True),
+        (down, [outage], {trace: dict(original, sha='changed', raw='changed')}, True),
+        (missing, [lost], before, False),
+        (missing, [dict(lost, digest='2' * 64 + '/12')], before, True),
+    ]
+    for text, events, after, should_fail in controls:
+        faults = no_build_failures('F1', 75, text, events, before, after, records)
+        if bool(faults) != should_fail:
+            print(f'native no-build control failed: {events}, {after}, {faults}')
+            sys.exit(1)
+    # A native diagnostic alone cannot satisfy either download check.
+    ilean = '2' * 64 + '/9'
+    wrong = '3' * 64 + '/12'
+    output = {'olean': key, 'ilean': ilean}
+    path = '.lake/build/lib/lean/T/B.olean'
+    request = {'method': 'materialize', 'params': {'files': [{'digest': key}]}}
+    timed_out = {'answer': 'download', 'digest': key, 'error': {
+        'code': 'TIMEOUT', 'message': 'fixture withheld the requested blob until its deadline'}}
+    downloaded = {'answer': 'download', 'digest': key, 'result': {'written': 1}}
+    timeout_msg = ('error: materializing T.B from the build service failed: rpc error: code = DeadlineExceeded'
+                   ' desc = fixture withheld the requested blob until its deadline')
+    bad_hash_msg = f'error: materializing T.B from the build service failed: downloaded <tree>/{path} does not match {key}'
+    wrong_bytes = {key: wrong, ilean: '4' * 64 + '/9'}
+    download_controls = [
+        ('F4 timeout', 'F4', timeout_msg, [request, timed_out], before, {key: key}, False),
+        ('F4 unrelated timeout', 'F4', timeout_msg, [request, dict(timed_out, digest=ilean)], before, {key: key}, True),
+        ('F10 corrupt bytes', 'F10', bad_hash_msg, [request, downloaded], before, wrong_bytes, False),
+        ('F10 wrong reported digest', 'F10', bad_hash_msg.replace(key, ilean), [request, downloaded], before, wrong_bytes,
+         True),
+        ('F10 missing download', 'F10', bad_hash_msg, [downloaded], before, wrong_bytes, True),
+        ('F10 intact blob', 'F10', bad_hash_msg, [request, downloaded], before, {**wrong_bytes, key: key}, True),
+        ('F10 published hash', 'F10', bad_hash_msg, [request, downloaded], {**before, path + '.hash': original},
+         wrong_bytes, True),
+    ]
+    for name, fault, text, events, after, blobs, should_fail in download_controls:
+        faults, _ = download_failure(fault, ('olean',), text, events, before, after, output, blobs)
+        if bool(faults) != should_fail:
+            print(f'native download control failed: {name}: {faults}')
+            sys.exit(1)
     bad = []
     for name, got, got_names, same, *record in cases:
         diff = baseline_diff(want, got, record[0] if record else want_names, got_names)
@@ -790,6 +1621,16 @@ def json_data(p):
     return out.get('data', out) if isinstance(out, dict) else None
 
 
+def usage_entries(cache):
+    store = cache / 'usage' / 'v1'
+    for listing in sorted((store / 'idx').glob('*')):
+        if '.tmp.' in listing.name:
+            continue
+        ids = json.loads(listing.read_text())
+        entries = [(name, json.loads((store / 'cas' / name).read_text())) for name in ids]
+        assert ids and all(e['identity'] == listing.name for _, e in entries), (listing, ids)
+        yield listing, entries
+
 def cmd_drop_module(tree, cache, module, input_hash):
     """Removes MODULE from TREE's build directory (each `<Module/Path>.*` under `lib/lean` and `ir`) and from the Lake
     cache CACHE: its mappings of INPUT_HASH and of its saved trace's input hash, each entry that they or the trace name
@@ -805,10 +1646,14 @@ def cmd_drop_module(tree, cache, module, input_hash):
         if other != module:
             descrs -= descrs_in((saved_trace(tree, other) or {}).get('outputs'))
     gone += [cache / 'artifacts' / d for d in sorted(descrs)]
-    index = cache / 'usage-index'
-    for p in sorted(index.rglob('*.json')) if index.is_dir() else []:
-        if descrs_in(json_data(p)) & descrs:
-            gone += [p, p.with_suffix('.pre')]
+    for listing, entries in usage_entries(cache):
+        left = [name for name, entry in entries if entry['module'] != module]
+        if len(left) == len(entries):
+            continue
+        if left:
+            listing.write_text(json.dumps(left))
+        else:
+            gone.append(listing)
     for sub in ('lib/lean', 'ir'):
         gone += sorted((build / sub).glob(module.replace('.', '/') + '.*'))
     for p in gone:
@@ -827,10 +1672,9 @@ def cmd_shared_only(tree, cache, mappings, input_hash, module):
     found += [f'cache/{p.relative_to(cache)}' for p in sorted((cache / 'outputs').glob(f'*/{input_hash}.json'))]
     shared = descrs_in(json_data(Path(mappings) / f'{input_hash}.json'))
     found += [f'cache/artifacts/{d}' for d in sorted(shared) if (cache / 'artifacts' / d).exists()]
-    index = cache / 'usage-index'
-    for p in sorted(index.rglob('*.json')) if index.is_dir() else []:
-        if descrs_in(json_data(p)) & shared:
-            found.append(f'cache/{p.relative_to(cache)}')
+    for listing, entries in usage_entries(cache):
+        if any(entry['module'] == module for _, entry in entries):
+            found.append(f'cache/{listing.relative_to(cache)}')
     print(f'{module} of input hash {input_hash} outside the mock shared cache (whose mapping names {len(shared)} '
           f'outputs): {", ".join(found) or "nothing"}', file=sys.stderr)
     print('elsewhere' if found or not shared else 'only')
@@ -1059,7 +1903,11 @@ def cmd_facets(tree, *exclude):
 COMMANDS = {
     'list': cmd_list, 'records': cmd_records, 'check-b': cmd_check_b, 'check-c': cmd_check_c,
     'reader-message': cmd_reader_message, 'reader-facet': cmd_reader_facet,
-    'integrity-message': cmd_integrity_message, 'facts': cmd_facts, 'final': cmd_final, 'compare': cmd_compare,
+    'download-failure': cmd_download_failure, 'corrupt-blob': cmd_corrupt_blob,
+    'service-file': cmd_service_file, 'kept-service': cmd_kept_service,
+    'held-presence': cmd_held_presence, 'held-download-retry': cmd_held_download_retry,
+    'replacement-producer': cmd_replacement_producer,
+    'facts': cmd_facts, 'final': cmd_final, 'compare': cmd_compare,
     'fault': cmd_fault, 'baseline': cmd_baseline, 'facets': cmd_facets,
     'run-keys': cmd_run_keys, 'absent': cmd_absent, 'record-has': cmd_record_has, 'own-entry': cmd_own_entry,
     'restored': cmd_restored, 'own-files': cmd_own_files, 'runs': cmd_runs, 'change-byte': cmd_change_byte,
