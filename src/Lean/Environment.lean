@@ -1798,7 +1798,7 @@ def getModuleHandle? (env : Environment) (moduleName : Name) : Option ModuleHand
 /-- The position of the imported module `moduleName`, as a number (r25's API): `getModuleHandle?`, whose read records
 the module's membership, then the handle's position, which records a `moduleIdx` question for the module. -/
 def getModuleIdx? (env : Environment) (moduleName : Name) : Option ModuleIdx :=
-  (env.getModuleHandle? moduleName).map (·.toNat)
+  (env.header.moduleIdxRaw? moduleName).map (·.idx)
 
 end Environment
 
