@@ -15,6 +15,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <set>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <fcntl.h>
@@ -92,7 +93,7 @@ struct runtime_state {
     std::set<std::pair<std::string, uintptr_t>> objects;
     /* The start addresses of the module data the import loader mapped and has not unmapped
        (`lean_runtime_module_data`). */
-    std::set<ull> module_starts;
+    std::unordered_set<ull> module_starts;
 };
 
 mutex & state_mutex() { static mutex m; return m; }
@@ -690,18 +691,73 @@ void bind_searches(runtime_state & s, std::map<std::pair<ull, ull>, std::string>
     }
 }
 
-/* Binds each object mapped since the last scan, and the searches that loaded them, with the state's mutex held;
-`requested` is the library the scan follows the load of, if any. */
+/*
+The file-backed mappings that are new since the last scan: each line of `/proc/self/maps` whose start address is not
+module data the import loader mapped (`module_starts`; the read record binds that as an `mmap`) and whose file (device,
+inode) no scan or the startup measurement has seen (`known`), with its path. The text is read whole into one buffer and
+parsed in place: a module-data line, most lines of a compile that imports much, is passed over by its start address
+alone, so the scan builds a string and a set entry only for a file it has not seen.
+*/
+bool read_new_maps(runtime_state & s, std::vector<mapping> & out) {
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd == -1) return false;
+    std::string text;
+    std::vector<char> chunk(1 << 16);
+    ssize_t n;
+    while ((n = read(fd, chunk.data(), chunk.size())) > 0) text.append(chunk.data(), static_cast<size_t>(n));
+    close(fd);
+    if (n < 0) return false;
+    auto hex = [](char c, unsigned & v) {
+        if (c >= '0' && c <= '9') v = static_cast<unsigned>(c - '0');
+        else if (c >= 'a' && c <= 'f') v = static_cast<unsigned>(c - 'a' + 10);
+        else return false;
+        return true;
+    };
+    char const * p = text.data();
+    char const * end = p + text.size();
+    while (p < end) {
+        char const * eol = static_cast<char const *>(memchr(p, '\n', static_cast<size_t>(end - p)));
+        if (!eol) eol = end;
+        char const * q = p;
+        p = eol + 1;
+        // `start-end perms offset dev inode path`
+        ull start = 0;
+        unsigned v;
+        while (q < eol && hex(*q, v)) start = start * 16 + v, q++;
+        if (s.module_starts.count(start)) continue;
+        auto next = [&]() {
+            while (q < eol && *q != ' ') q++;
+            while (q < eol && *q == ' ') q++;
+        };
+        next();  // past `-end`
+        next();  // past the permissions
+        next();  // past the offset
+        unsigned maj = 0, min = 0;
+        while (q < eol && hex(*q, v)) maj = maj * 16 + v, q++;
+        if (q >= eol || *q != ':') continue;
+        q++;
+        while (q < eol && hex(*q, v)) min = min * 16 + v, q++;
+        while (q < eol && *q == ' ') q++;
+        ull ino = 0;
+        while (q < eol && *q >= '0' && *q <= '9') ino = ino * 10 + static_cast<ull>(*q - '0'), q++;
+        while (q < eol && *q == ' ') q++;
+        char const * pe = eol;
+        while (pe > q && pe[-1] == ' ') pe--;
+        if (ino == 0 || q >= pe || *q != '/') continue;
+        ull dev = static_cast<ull>(makedev(maj, min));
+        if (s.known.insert(std::make_pair(dev, ino)).second) out.push_back(mapping{std::string(q, pe), dev, ino, start});
+    }
+    return true;
+}
+
+/* Binds each object mapped since the last scan (`read_new_maps`), and the searches that loaded them, with the state's
+mutex held; `requested` is the library the scan follows the load of, if any. */
 void scan_new(runtime_state & s, char const * requested) {
-    std::vector<mapping> maps;
-    if (!read_maps(maps)) {
+    std::vector<mapping> fresh;
+    if (!read_new_maps(s, fresh)) {
         s.loaded_ok = false;
         return;
     }
-    // Module data the import loader mapped is known without opening its file: the read record binds it as an `mmap`
-    std::vector<mapping> fresh;
-    for (mapping const & m : maps)
-        if (s.known.insert(std::make_pair(m.dev, m.ino)).second && !s.module_starts.count(m.start)) fresh.push_back(m);
     std::vector<opened> files = open_matched(fresh);
     std::map<std::pair<ull, ull>, std::string> bytes;
     for (size_t i = 0; i < fresh.size(); i++) {
