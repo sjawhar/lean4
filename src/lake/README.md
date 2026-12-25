@@ -952,6 +952,11 @@ caches. See `lake cache help evict`.
 The `remote` field in the trace and local cache mapping records the action digest and the digest
 and executable bit of each output.
 
+A service compile's key binds the runtime the build pinned and the SHA-256 of Lake's launcher, and an ordinary build's
+key binds the runtime that runs its own compiles. So a Lake cache entry or `-o` archive of a service build does not
+restore in an ordinary build of the same tree, and an entry of an ordinary build does not restore in a service build:
+each compiles the module under its own runtime. One tree never mixes results of two runtimes.
+
 With `LAKE_REMOTE_CACHE` set, Lake can look up the module by input hash before sending it to the
 service. It checks the mapping and the downloaded files before restoring an entry as `bucket`.
 Native lookups use the key of a build outside service mode.

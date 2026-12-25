@@ -718,11 +718,17 @@ func TestServiceCutoffArchiveExportsRestoreInOrdinaryMode(t *testing.T) {
 			c.cache = archiveOnly
 			fresh := writeCacheTestTree(t, archivePromotionPackage, files)
 			archivePromotionRun(t, c, fresh, false, nil, "cache", "add", mappings)
+			// The exports' keys bind the runtime that compiled them and Lake's launcher; an ordinary build keys under its
+			// own runtime, so it restores none of them and compiles each module itself, to the same bytes (task 4.21: one
+			// tree never mixes the two; an accepted loss of remote reuse)
 			out, err := c.run(t, fresh, false, nil, "build", "-v", "+P.Root")
-			if err != nil || strings.Contains(out, "Built P.") {
-				t.Fatalf("ordinary build did not restore the archive-only export: %v\n%s", err, out)
+			if err != nil {
+				t.Fatalf("the ordinary build failed: %v\n%s", err, out)
 			}
 			for _, stem := range stems {
+				if !strings.Contains(out, "Built P."+stem) {
+					t.Errorf("the ordinary build did not compile P.%s itself:\n%s", stem, out)
+				}
 				integrityEqual(t, archivePromotionOutput(fresh, stem, "olean"), archivePromotionRead(t, archivePromotionOutput(root, stem, "olean")))
 			}
 		})

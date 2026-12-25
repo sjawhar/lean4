@@ -163,8 +163,10 @@ func TestNativeObjectDeadlineBlocksPluginAndImporter(t *testing.T) {
 	requests := calls()
 	failed := nativeRouteAction(t, requests, object.wire)
 	nativeRouteAction(t, requests, "src/Nat0/Tac.lean")
-	if len(requests) != 3 || failed.action.GetTimeout().AsDuration() != time.Minute {
-		t.Errorf("want only the probe, producer, and one 60s object action; got %d calls\n%s", len(requests), out)
+	// Besides the revision probe, the producer and the object action, the build sends one runtime probe (task 4.21)
+	if rest := withoutRuntimeProbes(requests); len(rest) != 3 || len(requests) != 4 ||
+		failed.action.GetTimeout().AsDuration() != time.Minute {
+		t.Errorf("want only the probe, one runtime probe, the producer and one 60s object action; got %d calls (%d without the runtime probe)\n%s", len(requests), len(rest), out)
 	}
 	rows := nativeRouteLog(t, log)
 	if row := rows[object.target]; row.Kind != "c" || row.Result != "timeout" || row.Action == nil ||

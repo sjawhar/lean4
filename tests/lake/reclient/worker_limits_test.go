@@ -56,7 +56,8 @@ func TestLakeReportsWorkerKillsWithoutChangingPools(t *testing.T) {
 				if err := c.fake.object(action.GetCommandDigest(), command); err != nil {
 					return nil, err
 				}
-				if len(command.GetArguments()) == 2 && command.GetArguments()[1] == "--githash" {
+				// The revision check and Lake's runtime probe (task 4.21) run on the worker as usual: only the compile is killed
+				if args := command.GetArguments(); (len(args) == 2 && args[1] == "--githash") || isRuntimeProbe(args) {
 					return worker(req)
 				}
 				mu.Lock()
@@ -104,8 +105,8 @@ func TestLakeReportsWorkerKillsWithoutChangingPools(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if !slices.Equal(pools, []string{tc.pool}) || c.fake.executeCount.Load() != 2 {
-				t.Errorf("expected one uncached revision check and one compile on %s, got pools %v and %d Execute calls", tc.pool, pools, c.fake.executeCount.Load())
+			if !slices.Equal(pools, []string{tc.pool}) || c.fake.executeCount.Load() != 3 {
+				t.Errorf("expected one uncached revision check, one runtime probe and one compile on %s, got pools %v and %d Execute calls", tc.pool, pools, c.fake.executeCount.Load())
 			}
 			if history.Hash == "" || c.fake.CAS.BlobReads(history) != 0 {
 				t.Error("Lake did not leave the worker's historical record unread")

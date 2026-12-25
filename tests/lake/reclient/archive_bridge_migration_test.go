@@ -376,6 +376,9 @@ func TestServiceArchiveOnlyRestoreAndPromotion(t *testing.T) {
 		})
 	}
 
+	// The archive was staged from a service build, whose key binds the runtime that compiled it and Lake's launcher; an
+	// ordinary build keys under its own runtime, so it restores nothing of the archive and compiles P itself, leaving the
+	// archive-only cache as it was (task 4.21: one tree never mixes the two; an accepted loss of remote reuse)
 	t.Run("local-question-trace-write-refusal", func(t *testing.T) {
 		c.cache = filepath.Join(t.TempDir(), "cache")
 		root := archiveBridgeTree(t)
@@ -386,38 +389,18 @@ func TestServiceArchiveOnlyRestoreAndPromotion(t *testing.T) {
 		archiveInfo := integrityStat(t, archive)
 		archiveBytes := integrityRead(t, archives[0])
 		mappingBytes := integrityRead(t, mapping)
-		integrityEqual(t, archive, archiveBytes)
-		qtraceBlob := filepath.Join(usageStore(c.cache), "cas", qts)
-		integrityAbsent(t, qtraceBlob)
-		// The store can create its temporary file, but cannot rename a file over this directory.
-		integrityOK(t, os.MkdirAll(qtraceBlob, 0755))
 		before, beforeExec := c.compiles.Load(), c.fake.executeCount.Load()
 		out, err := c.run(t, root, false, nil, "build", "-v", "+P")
-		if err == nil || !strings.Contains(out, "could not install the archived question trace locally") {
-			t.Fatalf("want a local installation failure from a valid archive: %v\n%s", err, out)
-		}
-		for _, path := range []string{archiveBridgeOlean, archiveBridgeTrace, checkoutQTrace,
-			".lake/build/lib/lean/P.ilean", ".lake/build/ir/P.c"} {
-			integrityAbsent(t, filepath.Join(root, path))
+		if err != nil || strings.Contains(out, "archived question trace") || !strings.Contains(out, "Built P") {
+			t.Fatalf("want an ordinary compile of P that takes nothing of the service archive: %v\n%s", err, out)
 		}
 		if !os.SameFile(archiveInfo, integrityStat(t, archive)) {
-			t.Fatal("a local installation failure replaced the valid archive")
+			t.Fatal("the ordinary build replaced the service archive")
 		}
 		integrityEqual(t, archive, archiveBytes)
 		integrityEqual(t, mapping, mappingBytes)
-		entries, err := os.ReadDir(filepath.Dir(archive))
-		integrityOK(t, err)
-		if len(entries) != 1 || entries[0].Name() != name {
-			t.Fatalf("a local installation failure changed the archive-only cache: %v", entries)
-		}
-		integrityOK(t, os.Remove(qtraceBlob))
-		integrityAbsent(t, qtraceBlob)
-		archiveBridgeCommand(t, c, root, false, nil, "build", "--no-build", "+P")
-		integrityEqual(t, filepath.Join(root, archiveBridgeOlean), good)
-		integrityEqual(t, filepath.Join(root, checkoutQTrace), qtrace)
-		integrityEqual(t, qtraceBlob, qtrace)
 		if c.compiles.Load() != before || c.fake.executeCount.Load() != beforeExec {
-			t.Fatal("write refusal or archive retry sent work to the compiler service")
+			t.Fatal("the ordinary build sent work to the compiler service")
 		}
 	})
 
@@ -488,10 +471,13 @@ def main (args : List String) : IO Unit := do
 		qtraceBlob := filepath.Join(usageStore(c.cache), "cas", qts)
 		integrityAbsent(t, qtraceBlob)
 		before, beforeExec := c.compiles.Load(), c.fake.executeCount.Load()
+		// The mapping is under the service build's key, which binds the runtime that compiled it and Lake's launcher; an
+		// ordinary `--no-build` build keys under its own runtime, finds no archive there, and stops out of date before any
+		// archived question trace is read (task 4.21: an accepted loss of remote reuse)
 		buildOut, buildErr := c.run(t, root, false, nil, "build", "-v", "--no-build", "+P")
 		nativeRouteExit(t, buildOut, buildErr, 3)
-		if !strings.Contains(buildOut, "archived question trace") || !strings.Contains(buildOut, qts) {
-			t.Fatalf("no rejection of the inner question-trace digest:\n%s", buildOut)
+		if !strings.Contains(buildOut, "out-of-date") || strings.Contains(buildOut, "archived question trace") {
+			t.Fatalf("want an out-of-date stop that reads nothing of the service archive:\n%s", buildOut)
 		}
 		for _, path := range []string{archiveBridgeOlean, archiveBridgeTrace, checkoutQTrace} {
 			integrityAbsent(t, filepath.Join(root, path))

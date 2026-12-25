@@ -148,6 +148,18 @@ func nativeRouteProbe(cmd *repb.Command) bool {
 	return len(args) == 2 && args[1] == "--githash"
 }
 
+// withoutRuntimeProbes is calls without Lake's runtime probe (`lean --runtime-digest` through the launcher), which a
+// build that can probe sends once per worker selector before any reuse route (task 4.21).
+func withoutRuntimeProbes(calls []nativeRouteCall) []nativeRouteCall {
+	var out []nativeRouteCall
+	for _, call := range calls {
+		if !isRuntimeProbe(call.command.GetArguments()) {
+			out = append(out, call)
+		}
+	}
+	return out
+}
+
 func observeNativeRoute(c *cachePolicyCase, refuse func(*repb.Command) *repb.ExecuteResponse) func() []nativeRouteCall {
 	var mu sync.Mutex
 	var calls []nativeRouteCall
