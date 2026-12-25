@@ -4,8 +4,10 @@
 # tests do not try, and is built alone (`lake build +Esc.M`). A module of class `escape` makes a read of a kind strict
 # mode forbids, so its build must fail with a `usage.strict:` error: one that builds is an escape. Class `control-error`
 # is a forbidden read through a path strict mode is known to judge (the check can fail); `control-ok` is an allowed read
-# (the check does not fail everything); `info` is printed only. A build that fails with no `usage.strict:` line is a
-# broken fixture, never a pass.
+# (the check does not fail everything); `info` is printed only; `unreachable` is an attack the interpreter cannot run
+# (the private projection has no code to evaluate; an `@[extern]` symbol is looked up under the declaration's own name),
+# which must keep failing before it reads. A build that fails with no `usage.strict:` line is a broken fixture, never a
+# pass, except for `unreachable`.
 source ../common.sh
 
 ./clean.sh
@@ -103,7 +105,11 @@ attack() {
   echo "ATTACK $m class=$class exit=$rc outcome=$outcome"
   grep -E 'usage\.strict:|error:' "$m.out" | head -n 8 | sed 's/^/  /' || true
   case $class:$outcome in
-    escape:strict|control-error:strict|control-ok:built|info:strict|info:built) ;;
+    escape:strict|control-error:strict|control-ok:built|info:strict|info:built|unreachable:strict) ;;
+    unreachable:broken)
+      if grep -qF "$3" "$m.out"; then echo "  (the attack cannot run, as expected: $3)"
+      else echo "FAILURE: FIXTURE: $m fails, but not with '$3'"; tail -n 20 "$m.out"; failures=$((failures + 1)); fi ;;
+    unreachable:built) echo "FAILURE: ESCAPE: $m, which could not run, now builds"; failures=$((failures + 1)) ;;
     escape:built) echo "FAILURE: ESCAPE: $m builds in strict mode"; failures=$((failures + 1)) ;;
     control-error:built) echo "FAILURE: CONTROL: $m builds"; failures=$((failures + 1)) ;;
     control-ok:strict) echo "FAILURE: CONTROL: $m fails strict mode"; failures=$((failures + 1)) ;;
@@ -119,9 +125,9 @@ attack RawWhole control-error
 attack IncludeOutside control-error
 attack Keyed control-ok
 attack Mirror escape
-attack EvalProj escape
+attack EvalProj unreachable "unknown declaration '_private.Lean.Environment.0.Lean.EnvironmentHeader.moduleNamesRaw'"
 attack EvalRaw escape
-attack Extern escape
+attack Extern unreachable "Could not find native implementation of external declaration 'modsRaw'"
 attack TaskClock escape
 attack TaskEnv escape
 attack TaskConsts escape
