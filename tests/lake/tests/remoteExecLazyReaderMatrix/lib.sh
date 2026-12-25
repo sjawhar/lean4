@@ -860,6 +860,11 @@ assert_command() {
       if [ -d "$C/off/tree" ]; then names+=(--names "$C/off/tree"); fi
       check_py '(a)(b) the record at c180a1e4' baseline "$id" "$BASELINE" "$on.status" "$on.all" "$on.requests" \
         "$C/on/before.json" "$C/on/after.json" "${full[@]}" "${names[@]}"
+      case $id in
+        setup-file-nobuild:F13:c1:missing | setup-file-nobuild:F13:c1:missing.rc)
+          check_py '(b) retained T.A usage pack matches the selected cache mapping' retained-pack \
+            "$C/on/tree" "$C/on/cache" "$(cat "$C/on/A.input")" ;;
+      esac
       # The setting changes nothing of a restore from the mock with --no-build, so F14's native records hold for both
       if [ "$fault:$cmd" = F14:setup-file-nobuild ] && [[ $var == native* ]]; then
         check_py '(a)(b) the record at c180a1e4, setting off' baseline "$id" "$BASELINE" "$W/$L/off-cmd.status" \
