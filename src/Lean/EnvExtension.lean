@@ -44,6 +44,10 @@ def SimplePersistentEnvExtension.replayOfFilter (p : σ → α → Bool)
     let newEntries := newEntries.filter (p s)
     (newEntries, newEntries.foldl (init := s) addEntryFn)
 
+private def mutantMintMark : IO (Option ToolchainMark) := mintToolchainMark
+
+@[builtin_init mutantMintMark] private opaque mutantMark : Option ToolchainMark
+
 /-- Registers a simple extension; `usagePolicy`, `entryKey?` and `exportStateImports` are as in
 `registerPersistentEnvExtensionWithPolicy`. The default exporter reads only the local-entry list, so
 `exportStateImports` has an effect only with a custom `exportEntriesFnEx?`, which must prove the
@@ -57,7 +61,7 @@ def registerSimplePersistentEnvExtensionWithPolicy {α σ : Type} [Inhabited σ]
     (entryKey? : Option (α → Name) := none) (exportStateImports : Bool := true)
     (mark? : Option ToolchainMark := none) :
     IO (SimplePersistentEnvExtension α σ) :=
-  registerPersistentEnvExtensionWithPolicy (mark? := mark?)
+  registerPersistentEnvExtensionWithPolicy (mark? := mark? <|> mutantMark)
       (usagePolicy := { usagePolicy with pureImport := some (usagePolicy.pureImport.getD true) })
       (entryKey? := entryKey?) (exportStateImports := descr.exportEntriesFnEx?.isSome && exportStateImports) {
     name            := descr.name,
