@@ -165,7 +165,7 @@ stamp that stood for the bytes read is kept (`readFileStamped`: the same before 
 time settled before the read began): a file changed again within one tick of the file system's clock could keep its
 stamp.
 -/
-def Memo.loadContrib (m : Memo) (path : FilePath) : DecideM LoadedContrib := do
+def Memo.loadContribOnce (m : Memo) (path : FilePath) : DecideM LoadedContrib := do
   let key := path.toString
   if let some stamp ← fileStamp path then
     if let some d := (← m.files.get).find? key then
@@ -191,6 +191,17 @@ def Memo.loadContrib (m : Memo) (path : FilePath) : DecideM LoadedContrib := do
     remember
     return {contrib, sha256, path}
   | .error e => refuse {rule := .binding, detail := s!"{path}: {e}"}
+
+/-- `Memo.loadContribOnce`, single-flight: a record the memo holds under its current stamp is returned without the
+lock; else the load runs under `Memo.contribLock`, so that a record one job is reading is read once, and the jobs
+waiting for it then find it under its stamp (the load's own first check). -/
+def Memo.loadContrib (m : Memo) (path : FilePath) : DecideM LoadedContrib := do
+  if let some stamp ← fileStamp path then
+    if let some d := (← m.files.get).find? path.toString then
+      if d.stamp == stamp then
+        if let some contrib := (← m.contribs.get).find? d.sha256.hex then
+          return {contrib, sha256 := d.sha256, path}
+  m.contribLock.atomically (m := DecideM) (m.loadContribOnce path)
 
 /-- The file of a toolchain entry's path `p` under `spec`'s toolchain, whose `lib/lean` it is relative to; `none` for
 an absolute path, which names no file of the toolchain. -/
