@@ -6,6 +6,8 @@
 # - two runs in one environment print one digest, and an `LD_LIBRARY_PATH` of an empty directory changes nothing;
 # - a copy of the host's `libm.so.6` that `LD_LIBRARY_PATH` makes the loader map gives another digest, and the copy's
 #   bytes changed in place, with its path, inode, size and modification time kept, another again;
+# - `lean --require-runtime=HEX` compiles under the runtime HEX names and exits with 78, writing no output, under another,
+#   with the record of its refusal in the file `LEAN_RUNTIME_REFUSAL` names; a compile's own exit with 78 writes none;
 # - a plugin A whose `DT_NEEDED` dependency B the loader pulls in: the record holds a `dlopen` of each with all its
 #   bytes; B rebuilt with other bytes changes B's row only; a library A's initializer loads past any recorded load
 #   (`RUNTIME_TEST_LAZY`) is found by the end-of-compile sweep with its bytes, and one it loads and then removes
@@ -41,6 +43,34 @@ D2=$(LD_LIBRARY_PATH=$PWD/lib digest)
 echo "with the copy: $D2"
 test_exp "$D2" != "$D1"
 test_exp "$(LD_LIBRARY_PATH=$PWD/lib digest)" = "$D2"
+# `--require-runtime`: under the runtime it names a compile runs and writes its output and no refusal; under another
+# one (the copy of libm) it exits with 78, writes nothing, and records its refusal where `LEAN_RUNTIME_REFUSAL` says;
+# with a malformed digest it exits with 1; a compile that exits with 78 itself, past the check, records no refusal
+printf 'def required : Nat := 1\n' > Req.lean
+LEAN_RUNTIME_REFUSAL=$PWD/refusal.json lean --require-runtime="$D1" -o Req.olean Req.lean
+test_exp -s Req.olean
+test_exp ! -e refusal.json
+rm -f Req.olean
+rc=0
+LD_LIBRARY_PATH=$PWD/lib LEAN_RUNTIME_REFUSAL=$PWD/refusal.json lean --require-runtime="$D1" -o Req.olean Req.lean \
+  || rc=$?
+test_exp "$rc" = 78
+test_exp ! -e Req.olean
+test_exp "$(cat refusal.json)" = "{\"required\": \"$D1\", \"measured\": \"$D2\"}"
+rm -f refusal.json
+rc=0
+LD_LIBRARY_PATH=$PWD/lib lean --require-runtime="$D1" -o Req.olean Req.lean || rc=$?
+test_exp "$rc" = 78
+test_exp ! -e refusal.json
+printf '#eval (IO.Process.exit 78 : IO Unit)\n' > Exit78.lean
+rc=0
+LEAN_RUNTIME_REFUSAL=$PWD/refusal.json lean --require-runtime="$D1" Exit78.lean || rc=$?
+test_exp "$rc" = 78
+test_exp ! -e refusal.json
+rc=0
+lean --require-runtime=xyz -o Req.olean Req.lean || rc=$?
+test_exp "$rc" = 1
+test_exp ! -e Req.olean
 # The copy is mapped, by its real path, only under that `LD_LIBRARY_PATH`
 printf '#eval show IO Unit from do\n  IO.println s!"MAPPED {((← IO.FS.readFile "/proc/self/maps").splitOn "%s").length != 1}"\n' \
   "$(realpath lib/libm.so.6)" > Maps.lean

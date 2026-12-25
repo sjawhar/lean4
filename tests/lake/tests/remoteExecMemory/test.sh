@@ -9,11 +9,10 @@ source ../common.sh
 # three places, in a service-mode build against ../remoteExec/fake_lean_remote.py run under peak_rss.py. Per build it
 # prints (a) Lake's highest thread count and checks (e) that count, (c) the fake's highest count in flight of the case's
 # wait (the fix must not narrow it) and (d) the wall time; from N1 to N2 modules, (b) the slope of Lake's peak anonymous
-# memory. Every build runs the usage decision, which is on unless the store turns it off. Each case runs again at N2
-# with a writable artifact cache, which adds per-module work and waits; to keep within the suite's time this variant
-# checks only the per-build bounds (e) and (c), and the slope is read in the base variant. The `failfast` case checks
-# that a failure under --fail-fast, while the other modules wait, ends the build in time and leaves the package
-# buildable.
+# memory. Each case runs again at N2 with the usage cutoff on and with a writable artifact cache, which add per-module
+# work and waits; to keep within the suite's time these variants check only the per-build bounds (e) and (c), and the
+# slope is read in the base variant. The `failfast` case checks that a failure under --fail-fast, while the other
+# modules wait, ends the build in time and leaves the package buildable.
 #
 # This also covers a native action's build on the service (`NativeAction.buildRemote`, a C object or a shared
 # library): its waits for its `run` answer and for its `materialize` answer hold no worker. It takes no build slot, so
@@ -25,6 +24,22 @@ source ../common.sh
 #
 # The read broker's wait has no case here: that wait still lends its worker.
 #
+# With the usage cutoff on, the first read of an importee's `.usekey` parses the whole key and the build keeps its
+# binding to its end (`BuildContext.sidecarCache`, `usageViews`), though most checks read only its head; a binding keeps
+# no body, but the key's path and digest (or its bytes, while a promotion can still rewrite the key), and a check that
+# reads the body parses the key then (`UsageImport.body`). The `views` case counts the bodies a build parses: with
+# `LAKE_USAGE_CUTOFF_TRACE` and `-v`, `UsageImport.body` logs `usage cutoff: body <digest> <form>` at each call, and a
+# binding parses its body at most once, so the count is the number of distinct digests in those lines. Its builds, with
+# the cutoff on and through the fake, are of a chain of N modules (`gen.py --chain`), each importing its predecessor and
+# declaring VIEWS_DECLS constants that the next one uses: cold builds of N1 and N2 modules, then a warm build of the N2
+# package after an edit of one constant's value in the middle of the chain. Rule 1: the cold build of N2 modules parses
+# no body. Rule 2: the warm build parses VIEWS_WARM_BODIES bodies, derived below. Each digest of a build's lines must be
+# an importee's of a module the build decided. Per build it checks (e) and prints (d) for the cold builds; after the
+# seed and after each build it prints the disk that the case's directories take; from N1 to N2 modules it prints (b),
+# unbounded. With the trace, each closure read also logs a line for each module it takes from the build's earlier
+# reads (`bindFacts`), and a build keeps its log to its end, so the case's peaks, its (b) and its wall times include
+# those lines. It checks neither (a) nor (c): no module waits.
+#
 # The code after a module's waits runs as a task once the wait ends, one priority above its job (`JobK.resumePrio`): at
 # its job's priority it would queue behind the request builds of every module that became ready before its answer came
 # (Lean's pool runs the tasks of one priority first in, first out), so that modules that had their answer would pile up
@@ -34,8 +49,13 @@ source ../common.sh
 # LAKE_REMOTE_EXEC_LOG), and (e). `fan-cache` does the same with a writable artifact cache, whose copy of a module's
 # outputs into the cache waits for a build slot.
 #
+# The `kept` case measures what the bindings keep: cold builds of N1 and N2 modules of a chain (`gen.py --chain`) whose
+# constants have long names (`--pad`), so that the body of each `.usekey` is large against its head, with the usage
+# cutoff on and its trace off (no log line counts in the peak), through the fake. It checks (b) against its bound, which
+# fails a build whose bindings keep each key's bytes, and (e), and prints (d) beside the `views` case's references.
+#
 # REMOTE_EXEC_MEMORY_CASES, if set, names the groups of cases to run, of `d1` (`run`, `materialize` and `slot`),
-# `native`, `failfast` and `fan`; unset, every group runs.
+# `native`, `failfast`, `views`, `fan` and `kept`; unset, every group runs.
 
 if [ "$UNAME" != Linux ]; then
   echo "SKIP: remoteExecMemory reads /proc"
@@ -54,7 +74,7 @@ trap 'rm -rf "$WORK"' EXIT
 # No __pycache__ in the source tree
 export PYTHONDONTWRITEBYTECODE=1
 # Settings that change what is measured; `LAKE_REMOTE_EXEC_SKIP_CACHE` would make the fake run every action at once
-unset LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS LAKE_REMOTE_EXEC_SKIP_CACHE \
+unset LAKE_USAGE_CUTOFF LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS LAKE_REMOTE_EXEC_SKIP_CACHE \
   LAKE_TASK_POOL_SPAWN_DELAY_US
 
 # The two workers and two build slots of an issue pod
@@ -71,30 +91,66 @@ RUN_INFLIGHT_REF_128=${RUN_INFLIGHT_REF_128:-128}
 RUN_INFLIGHT_REF_512=${RUN_INFLIGHT_REF_512:-298}
 RUN_WALL_REF_S_128=${RUN_WALL_REF_S_128:-1.572}
 RUN_WALL_REF_S_512=${RUN_WALL_REF_S_512:-2.902}
+RUN_CUTOFF_INFLIGHT_REF_512=${RUN_CUTOFF_INFLIGHT_REF_512:-296}
 RUN_CACHE_INFLIGHT_REF_512=${RUN_CACHE_INFLIGHT_REF_512:-298}
 MATERIALIZE_SLOPE_BOUND_KIB=${MATERIALIZE_SLOPE_BOUND_KIB:-100.0}
 MATERIALIZE_INFLIGHT_REF_128=${MATERIALIZE_INFLIGHT_REF_128:-128}
 MATERIALIZE_INFLIGHT_REF_512=${MATERIALIZE_INFLIGHT_REF_512:-296}
 MATERIALIZE_WALL_REF_S_128=${MATERIALIZE_WALL_REF_S_128:-1.572}
 MATERIALIZE_WALL_REF_S_512=${MATERIALIZE_WALL_REF_S_512:-2.911}
+MATERIALIZE_CUTOFF_INFLIGHT_REF_512=${MATERIALIZE_CUTOFF_INFLIGHT_REF_512:-294}
 MATERIALIZE_CACHE_INFLIGHT_REF_512=${MATERIALIZE_CACHE_INFLIGHT_REF_512:-297}
 SLOT_SLOPE_BOUND_KIB=${SLOT_SLOPE_BOUND_KIB:-139.2}
 SLOT_INFLIGHT_REF_128=${SLOT_INFLIGHT_REF_128:-128}
 SLOT_INFLIGHT_REF_512=${SLOT_INFLIGHT_REF_512:-512}
 SLOT_WALL_REF_S_128=${SLOT_WALL_REF_S_128:-0.726}
 SLOT_WALL_REF_S_512=${SLOT_WALL_REF_S_512:-2.418}
+SLOT_CUTOFF_INFLIGHT_REF_512=${SLOT_CUTOFF_INFLIGHT_REF_512:-512}
 SLOT_CACHE_INFLIGHT_REF_512=${SLOT_CACHE_INFLIGHT_REF_512:-512}
 # The native cases' references are each one's count in flight in one pool-Job run of a Lake whose service waits hold a
 # worker, where all N1 native requests of each case were in flight at once
 NATIVE_RUN_INFLIGHT_REF_128=${NATIVE_RUN_INFLIGHT_REF_128:-128}
 NATIVE_MATERIALIZE_INFLIGHT_REF_128=${NATIVE_MATERIALIZE_INFLIGHT_REF_128:-128}
+# The `views` case's wall references, for its cold builds, are the medians of six pool-Job runs of a Lake whose service
+# waits hold a worker. Its (d) is printed and never asserted: the case's cold build sits at its reference, and a pool
+# Job's first run is slower than its others. Rule 1 is what fails a build that parses every body.
+VIEWS_WALL_REF_S_128=${VIEWS_WALL_REF_S_128:-0.886}
+VIEWS_WALL_REF_S_512=${VIEWS_WALL_REF_S_512:-7.334}
+# The `views` case's D, the constants that each module of its chain declares (`gen.py --decls`). Its counts of bodies
+# do not depend on D, which is small so that the case takes little disk and time.
+VIEWS_DECLS=16
+# K, the module `Mx.M<K>` of the chain whose constant `m<K>_0` the warm build's edit gives another value
+VIEWS_EDITED=$((N2 / 2))
+# Rule 2's count, the bodies that the warm build parses, by the readers of a body (`UsageImport.body`'s callers:
+# `UsageSidecar.specProvidersUnchanged`, `UsageSidecar.kernelDisjoint`, `UsageSidecar.resolvedUnchanged`,
+# `Module.usageVerdict` and `usagePrefilter`). A digest is Merkle-closed over the constants it refers to
+# (`Lean.ModuleUsage`), so the edit changes the digest of each `m<i>_0` from i = K on, and M<K> to M<N2-1> get new
+# `.olean`s; the modules before M<K> keep their traces and are replayed. Each of M<K> to M<N2-1> is decided once
+# (`usage cutoff: decision`) and compiles, in chain order. M<K>'s decision ends at its changed local inputs, before any
+# reader. For i > K, the edit changes no name, compiler table or import, so M<i>'s closure digest, its imports'
+# recorded closures and every closure module's provides digest are unchanged, and its decision reaches the loop over
+# the constants it used (`Module.usageVerdict`): it reads the body of M<i-1>, the only workspace module it used
+# constants of, finds `m<i-1>_0`'s digest changed and decides `recheck`. No other reader runs: `resolvedUnchanged` reads
+# a body only for a closure module whose provides digest changed, and `kernelDisjoint` only after it;
+# `specProvidersUnchanged` comes after the `recheck`; `usagePrefilter`, the usage index's pre-filter, needs a writable
+# artifact cache, which the case does not set. So the build reads the bodies of M<K> to M<N2-2>, each the binding that
+# its compile in this build wrote, with a digest of its own, and no other body of a decided module's closure.
+VIEWS_WARM_BODIES=$((N2 - 1 - VIEWS_EDITED))
 # (f)'s bound for the fan cases: the geometric mean of the medians of (f) over six pool-Job runs of a Lake whose service
 # waits hold a worker (median 510, in each reading of both cases) and six of one whose waits hold none (median 62, from
 # 58 to 65)
 FAN_AHEAD_BOUND=${FAN_AHEAD_BOUND:-177}
+# The `kept` case's chain: D constants per module, each name ending with P letters (`gen.py --decls --pad`), so that a
+# module's `.usekey` takes 135.5 KB on average, nearly all of it its body
+KEPT_DECLS=64 KEPT_PAD=1024
+# (b)'s bound for the `kept` case: the geometric mean of the medians of (b) over six pool-Job runs whose bindings keep
+# each key's bytes (median 226.05, from 193.5 to 232.7) and six whose bindings keep its path and digest (median 28.9,
+# from 13.3 to 55.0)
+KEPT_SLOPE_BOUND_KIB=${KEPT_SLOPE_BOUND_KIB:-80.8}
 for v in THREADS_BOUND \
     {RUN,MATERIALIZE,SLOT}_{SLOPE_BOUND_KIB,INFLIGHT_REF_$N1,INFLIGHT_REF_$N2,WALL_REF_S_$N1,WALL_REF_S_$N2} \
-    {RUN,MATERIALIZE,SLOT}_CACHE_INFLIGHT_REF_$N2 NATIVE_{RUN,MATERIALIZE}_INFLIGHT_REF_$N1 FAN_AHEAD_BOUND; do
+    {RUN,MATERIALIZE,SLOT}_{CUTOFF,CACHE}_INFLIGHT_REF_$N2 NATIVE_{RUN,MATERIALIZE}_INFLIGHT_REF_$N1 \
+    VIEWS_{WALL_REF_S_$N1,WALL_REF_S_$N2,DECLS,EDITED,WARM_BODIES} FAN_AHEAD_BOUND KEPT_{DECLS,PAD,SLOPE_BOUND_KIB}; do
   echo "remoteExecMemory: $v=${!v}"
 done
 echo "remoteExecMemory: REMOTE_EXEC_MEMORY_WALL=${REMOTE_EXEC_MEMORY_WALL:-} ((d) is checked only if it is 1)"
@@ -143,10 +199,11 @@ check_wall() {
 }
 # field FILE KEY: KEY's value in the JSON object in FILE (peak_rss.py's line, or ahead.py's)
 field() { "$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"; }
-# variant_env VARIANT: the settings of VARIANT (base or cache, those cases', or fan-cache, the `fan-cache` case's
-# seed), as VAR=VALUE words
+# variant_env VARIANT: the settings of VARIANT (base, cutoff, cache, views or kept, those cases', or fan-cache, the
+# `fan-cache` case's seed), as VAR=VALUE words
 variant_env() {
   case $1 in
+    cutoff | views | kept) echo LAKE_USAGE_CUTOFF=1 ;;
     cache | fan-cache) echo LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true ;;
   esac
 }
@@ -154,7 +211,7 @@ variant_env() {
 # seed VARIANT [GEN_ARG...]: a build of the N2 package that gen.py writes with GEN_ARGs, in VARIANT, through the fake,
 # one action at a time (FAKE_CONCURRENT unset, so that at most one `lean` runs at once), fills the fake's action cache
 # with the variant's actions. Every module of a package below is one of a seed's, so the fake runs no `lean` while a
-# case is measured.
+# case is measured, but for the modules that the `views` case's warm build compiles after its edit.
 seed() {
   local variant=$1 dir="$WORK/seed-$1"; shift
   "$PYTHON" "$TEST_DIR/gen.py" "$dir" "$N2" "$@"
@@ -301,6 +358,113 @@ native_case() {
   case_figures "$label" "$n" "$dir" "NATIVE_${method^^}_INFLIGHT_REF_$n"
 }
 
+# usekey_bytes DIR: the bytes of the `.usekey` records of the package DIR, the `k` parts of its packs
+usekey_bytes() {
+  { find "$1/.lake/build/lib/lean" -name '*.usepack' -exec head -q -n 1 {} + 2> /dev/null || true; } | awk '
+    { for (i = 1; i <= NF; i++) if ($i ~ /^k=[0-9]/) { split(substr($i, 3), p, ":"); s += p[1] } }
+    END { print s + 0 }'
+}
+
+# views_bodies DIR: what the log DIR.log of a `views` build of the package DIR shows of the bodies it parsed, as
+# `COUNT DECIDED STRAYS`: the number of distinct digests in its `usage cutoff: body` lines, the number of modules in its
+# `usage cutoff: decision` lines, and how many of those digests are not the digest of an importee of one of these
+# modules. A module's importees are the modules its source imports, directly or not, each with the digest of its key
+# after the build (`importer.moduleDigest` of the `k` part of its pack).
+views_bodies() {
+  "$PYTHON" - "$1" << 'EOF'
+import json, os, re, sys
+pkg = sys.argv[1]
+with open(pkg + ".log", errors="replace") as f:
+    log = f.read()
+bodies = set(re.findall(r"usage cutoff: body ([0-9a-f]{32}) (?:kept|record)$", log, re.M))
+decided = set(re.findall(r"usage cutoff: decision (\S+)$", log, re.M))
+imports = {}
+for name in os.listdir(os.path.join(pkg, "Mx")):
+    with open(os.path.join(pkg, "Mx", name)) as f:
+        imports["Mx." + os.path.splitext(name)[0]] = [l.split()[1] for l in f if l.startswith("import ")]
+# The key is the pack's first part, after its header line (`Lake/Build/UsagePack.lean`)
+def key_digest(m):
+    with open(os.path.join(pkg, ".lake", "build", "lib", "lean", *m.split(".")) + ".usepack", "rb") as f:
+        k = next(w for w in f.readline().split() if w.startswith(b"k="))[2:]
+        if k == b"-":
+            return None
+        return json.loads(f.read(int(k.split(b":")[0])))["importer"]["moduleDigest"]
+seen, todo = set(), [i for m in decided for i in imports.get(m, [])]
+while todo:
+    m = todo.pop()
+    if m in imports and m not in seen:
+        seen.add(m)
+        todo.extend(imports[m])
+print(len(bodies), len(decided), len(bodies - {key_digest(m) for m in seen}))
+EOF
+}
+
+# views_disk AFTER PKG...: prints the KiB (`du -sk`) of each of the `views` case's directories after AFTER, its seed or
+# a build: the fake's content store and per-action roots (FAKE_CAS, TMPDIR), and the `.lake` and the Lake cache
+# (PKG.cache) of each package PKG; then their total, whose highest is the case's peak (views_peak_kib)
+views_peak_kib=0
+views_disk() {
+  local after=$1 dirs=("$FAKE_CAS" "$TMPDIR") total=0 line="" d kib; shift
+  for d in "$@"; do dirs+=("$d/.lake" "$d.cache"); done
+  for d in "${dirs[@]}"; do
+    kib=0; [ ! -e "$d" ] || kib=$(du -sk "$d" | cut -f1)
+    line+=" ${d#"$TEST_DIR"/}=$kib"; total=$((total + kib))
+  done
+  [ "$total" -le "$views_peak_kib" ] || views_peak_kib=$total
+  echo "remoteExecMemory: case=views disk after=$after kib:$line total=$total"
+}
+
+# views_build LABEL N [SUMMARY]: `lake build -v Mx` of the chain package work/views-N of N modules, with the usage
+# cutoff and its trace on, through the fake; prints its figures, the bytes of its keys, the size of its package, its
+# disk, its count of bodies (body_count) and its decisions, (d) for a cold build (LABEL `views`), printed only, and
+# checks (e) and that each digest of its body lines is an importee's of a module it decided. SUMMARY is finish_build's.
+# A build that fails counts a failure and returns 1.
+views_build() {
+  local label=$1 n=$2 dir="$WORK/views-$2" anon threads wall reading res decided strays
+  echo "\$ lake -d work/views-$n build -v Mx"
+  start_build "$dir" $(variant_env views) LAKE_USAGE_CUTOFF_TRACE=1 -v
+  finish_build "$label" "$n" "$dir" "${@:3}" || return 1
+  echo "remoteExecMemory: case=$label n=$n peak_anon_kib=$anon peak_threads=$threads wall_s=$wall reading=$reading" \
+    "usekey_bytes=$(usekey_bytes "$dir") decls=$VIEWS_DECLS package_kib=$(du -sk "$dir" | cut -f1)"
+  check "case=$label n=$n (e) peak_threads" "$threads" "<=" "$THREADS_BOUND" "LEAN_NUM_THREADS + 16"
+  if [ "$label" = views ]; then wall_line "case=$label n=$n" "$wall" "VIEWS_WALL_REF_S_$n"; fi
+  views_disk "$label-$n" "$dir"
+  if ! res=$(views_bodies "$dir") || ! [[ $res =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]]; then
+    echo "remoteExecMemory: case=$label n=$n: its body lines could not be read: FAIL"
+    failures=$((failures + 1)); return 1
+  fi
+  read -r body_count decided strays <<< "$res"
+  echo "remoteExecMemory: case=$label n=$n body_digests=$body_count decided=$decided"
+  check "case=$label n=$n stray_digests" "$strays" "=" 0 "body digests not of an importee of a decided module"
+}
+
+# views_cold N: a cold build of a new chain of N modules of VIEWS_DECLS constants each (`gen.py --chain`), whose
+# actions the `views` seed left in the fake's action cache, and for N2 modules rule 1. The package of N2 modules stays
+# for views_warm; another goes, as the seed's does. A build that fails counts a failure and returns 1.
+views_cold() {
+  local n=$1 dir="$WORK/views-$1" body_count
+  "$PYTHON" "$TEST_DIR/gen.py" "$dir" "$n" --chain --decls "$VIEWS_DECLS"
+  views_build views "$n" || return 1
+  if [ "$n" = "$N2" ]; then
+    check "case=views n=$n rule 1 body_digests" "$body_count" "=" 0 "a cold build parses no body"
+  else
+    rm -rf "$dir" "$dir.cache"
+  fi
+}
+
+# views_warm: gives `m<K>_0` (K = VIEWS_EDITED) of the package that views_cold left the value `m<K-1>_0 + 1`, builds
+# the package again with its Lake cache, in which M<K> to M<N2-1> compile through the fake, which runs them, and checks
+# rule 2. A build that fails counts a failure and returns 1.
+views_warm() {
+  local dir="$WORK/views-$N2" k=$VIEWS_EDITED def body_count
+  def="noncomputable def m${k}_0 : Nat := m$((k - 1))_0"
+  echo "\$ sed -i 's/^$def\$/& + 1/' work/views-$N2/Mx/M$k.lean"
+  sed_i "s/^$def\$/& + 1/" "$dir/Mx/M$k.lean"
+  match_text "$def + 1" "$dir/Mx/M$k.lean" || { failures=$((failures + 1)); return 1; }
+  views_build views-warm "$N2" "0 cached (0 from manifest), $((N2 - k)) executed, 0 local;" || return 1
+  check "case=views-warm n=$N2 rule 2 body_digests" "$body_count" "=" "$VIEWS_WARM_BODIES" "VIEWS_WARM_BODIES"
+}
+
 # fail_fast: under --fail-fast, one module's `run` fails at once (FAKE_ERROR_TARGET) while the other modules' answers
 # wait (FAKE_SLEEP_MS) and then queue for the build slots, two per module with a writable artifact cache (its writes
 # take one). The build must end with that failure (exit 1) within `timeout`'s 600 s; then a build of the same package
@@ -362,11 +526,32 @@ fan_case() {
   check "case=$label n=$n (f) ahead" "$(field "$dir.ahead.json" ahead)" "<=" "$FAN_AHEAD_BOUND" "FAN_AHEAD_BOUND"
 }
 
+# kept_cold N: a cold build of a new chain of N modules of KEPT_DECLS constants with names padded by KEPT_PAD letters
+# (`gen.py --chain --pad`), whose actions the `kept` seed left in the fake's action cache, with the usage cutoff on and
+# its trace off, through the fake; prints its figures and the mean bytes of its keys, prints (d) beside the `views`
+# case's reference, and checks (e). The package goes; DIR.json stays for (b). A build that fails counts a failure and
+# returns 1.
+kept_cold() {
+  local n=$1 dir="$WORK/kept-$1" anon threads wall reading keys
+  "$PYTHON" "$TEST_DIR/gen.py" "$dir" "$n" --chain --decls "$KEPT_DECLS" --pad "$KEPT_PAD"
+  echo "\$ lake -d work/kept-$n build Mx"
+  start_build "$dir" $(variant_env kept)
+  finish_build kept "$n" "$dir" || return 1
+  keys=$(usekey_bytes "$dir")
+  echo "remoteExecMemory: case=kept n=$n peak_anon_kib=$anon peak_threads=$threads wall_s=$wall reading=$reading" \
+    "usekey_bytes=$keys mean_usekey_bytes=$((keys / n)) package_kib=$(du -sk "$dir" | cut -f1)"
+  check "case=kept n=$n (e) peak_threads" "$threads" "<=" "$THREADS_BOUND" "LEAN_NUM_THREADS + 16"
+  wall_line "case=kept n=$n" "$wall" "VIEWS_WALL_REF_S_$n"
+  rm -rf "$dir" "$dir.cache"
+}
+
 if want d1; then
   seed base
+  seed cutoff
   seed cache
   for name in run materialize slot; do
     if build_case "$name" base "$N1" && build_case "$name" base "$N2"; then slope "$name"; fi
+    build_case "$name" cutoff "$N2" || true
     build_case "$name" cache "$N2" || true
   done
 fi
@@ -380,5 +565,28 @@ if want fan; then
   seed fan-cache --fan
   fan_case base || true
   fan_case cache || true
+fi
+if want views; then
+  # The chain's seed, whose package is the largest of the test: once its outputs are in the fake's CAS, which is all
+  # that a case reads of a seed, the package goes
+  views_start=$SECONDS
+  seed views --chain --decls "$VIEWS_DECLS"
+  echo "remoteExecMemory: case=views seed n=$N2 wall_s=$((SECONDS - views_start))" \
+    "package_kib=$(du -sk "$WORK/seed-views" | cut -f1)"
+  views_disk seed "$WORK/seed-views"
+  rm -rf "$WORK/seed-views" "$WORK/seed-views.cache"
+  if views_cold "$N1" && views_cold "$N2"; then
+    echo "remoteExecMemory: case=views (b) slope_kib_per_module=$(slope_kib views): printed only"
+    views_warm || true
+  fi
+  echo "remoteExecMemory: case=views disk peak_kib=$views_peak_kib peak_bytes=$((views_peak_kib * 1024))"
+fi
+if want kept; then
+  kept_start=$SECONDS
+  seed kept --chain --decls "$KEPT_DECLS" --pad "$KEPT_PAD"
+  echo "remoteExecMemory: case=kept seed n=$N2 wall_s=$((SECONDS - kept_start))" \
+    "package_kib=$(du -sk "$WORK/seed-kept" | cut -f1)"
+  rm -rf "$WORK/seed-kept" "$WORK/seed-kept.cache"
+  if kept_cold "$N1" && kept_cold "$N2"; then slope kept; fi
 fi
 test_exp "$failures" = 0

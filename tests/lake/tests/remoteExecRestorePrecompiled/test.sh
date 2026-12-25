@@ -18,8 +18,8 @@ wrap_base_lake
 # makes the lookup a miss, and a process that a call of the compiler leaves holding the call's output delays neither the
 # build nor Lake's exit (case 4). A PATH without `sh` does not make the lookup a miss (`case_native_no_sh`). Case 9 also
 # checks that the plain route rejects those older entries but keeps record-free local restores. Each case runs with the
-# usage decision on (Lake's default); `REMOTE_CACHE_CASES` selects cases (`run_cases`), and `RESTORE_PLAIN_RUNS` case
-# 9's `cache`, `trace` and `genuine` runs.
+# usage cutoff off and on; `REMOTE_CACHE_CASES` selects cases (`run_cases`), `RESTORE_CUTOFFS` the cutoffs, and
+# `RESTORE_PLAIN_RUNS` case 9's `cache`, `trace` and `genuine` runs.
 
 # The client's C compiler runs the service's (LAKE_REMOTE_EXEC_CC) as the fake does, with only
 # PATH=$LAKE_REMOTE_EXEC_PATH (as in remoteExecUsagePrecompiled), so that both write the same bytes.
@@ -212,7 +212,7 @@ case_module_only() {
 # the content hash, name and mode that the plain route gave it, and the service gets no request. A second build on the
 # same tree replays them, with no request to the service or the shared cache.
 case_native_hit() {
-  local pkg=hit push="$W/hit-push-$s" tree="$W/hit-$s"
+  local pkg=hit$cutoff push="$W/hit-push-$s" tree="$W/hit-$s"
   make_precompiled "$push" "$pkg" own
   push_build "hit-push-$s" "$push" "${NATIVE_TARGETS[@]}"
   native_mapped "$pkg"
@@ -233,7 +233,7 @@ case_native_hit() {
 # `sh` that PATH names: with no `sh` on PATH, a service-mode build from a fresh tree restores each of P's native outputs
 # from the plain route's entries, as case_native_hit does, and the service gets no request.
 case_native_no_sh() {
-  local pkg=nosh push="$W/nosh-push-$s" tree="$W/nosh-$s" bin="$W/nosh-bin" dir entry
+  local pkg=nosh$cutoff push="$W/nosh-push-$s" tree="$W/nosh-$s" bin="$W/nosh-bin" dir entry
   local -a dirs
   make_precompiled "$push" "$pkg" own
   push_build "nosh-push-$s" "$push" "${NATIVE_TARGETS[@]}"
@@ -265,7 +265,7 @@ case_native_no_sh() {
 # path, and the service gets no request for P's native outputs: P.Own, of P's own library, loads P's dynamic library,
 # and T.B, of another library, loads P's library's shared library.
 case_native_bytes() {
-  local pkg=bytes push="$W/bytes-push-$s" tree own="$W/bytes-own-$s" cross="$W/bytes-cross-$s" own_libs lib_libs
+  local pkg=bytes$cutoff push="$W/bytes-push-$s" tree own="$W/bytes-own-$s" cross="$W/bytes-cross-$s" own_libs lib_libs
   local runs=0
   make_precompiled "$push" "$pkg" own
   push_build "bytes-push-$s" "$push" T.B:elabArts "${NATIVE_TARGETS[@]}"
@@ -314,7 +314,7 @@ case_native_bytes() {
 # service or the shared cache, and one on a fresh tree with the same Lake cache sends the service none. A later
 # plain-route build on the tree gives them the bytes of the client's compiler.
 case_native_miss() {
-  local pkg=miss push="$W/miss-push-$s" tree="$W/miss-$s" fresh="$W/miss-fresh-$s" lib_libs
+  local pkg=miss$cutoff push="$W/miss-push-$s" tree="$W/miss-$s" fresh="$W/miss-fresh-$s" lib_libs
   make_precompiled "$push" "$pkg" own
   push_build "miss-push-$s" "$push" "${NATIVE_TARGETS[@]}"
   native_mapped "$pkg"
@@ -509,7 +509,7 @@ fallback_link() {
 # the run `fallback` (`fallback_link`), the service does not answer, and Lake records the library that its local
 # fallback links under service mode's key alone. `RESTORE_PARTIAL_RUNS` selects runs.
 case_native_partial() {
-  local pkg=part push="$W/part-push-$s" dynlib shared part
+  local pkg=part$cutoff push="$W/part-push-$s" dynlib shared part
   make_precompiled "$push" "$pkg" own
   push_build "part-push-$s" "$push" "${NATIVE_TARGETS[@]}"
   native_mapped "$pkg"
@@ -589,7 +589,7 @@ escape_build() {
 # that never answers is a miss, and Lake takes the whole output of one that answers at once, so it identifies that
 # compiler and restores P's native outputs from the plain route's entries that the same compiler wrote.
 case_native_unrunnable() {
-  local pkg=cc esc=ccesc label
+  local pkg=cc$cutoff esc=ccesc$cutoff label
   test_exp ! -e "$(pkg_mappings "$pkg")"
   for label in "cc-ref-$s" "cc-unset-$s"; do
     make_precompiled "$W/$label" "$pkg" own
@@ -652,7 +652,7 @@ case_native_plain_route() (
   local route pkg label push tree dir seed dynlib plain key mapping run name
   local -a found
   for route in ${RESTORE_PLAIN_RUNS:-cache trace genuine}; do
-    pkg=plain$route
+    pkg=plain$route$cutoff
     label="plain-$route-$s"
     push="$W/$label-push"
     make_precompiled "$push" "$pkg" own
@@ -721,7 +721,10 @@ case_native_plain_route() (
   done
 )
 
-# `s` is the suffix of the cases' tree and label names
-s=c0
-run_cases case_module_only case_native_hit case_native_no_sh case_native_bytes case_native_miss case_native_partial \
-  case_native_unrunnable case_native_plain_route
+for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
+  export LAKE_USAGE_CUTOFF=$cutoff
+  s=c$cutoff
+  echo "# usage cutoff $cutoff"
+  run_cases case_module_only case_native_hit case_native_no_sh case_native_bytes case_native_miss case_native_partial \
+    case_native_unrunnable case_native_plain_route
+done

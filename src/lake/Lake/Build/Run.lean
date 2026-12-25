@@ -355,7 +355,6 @@ def BuildContext.saveOutputs
     | print! out "Build missing input-to-output mappings. (This is likely a bug in Lake.)\n"
       return
   let ws := bctx.workspace
-  -- TODO: Carry proof index is in bounds in `BuildContext` when its workspace is non-opaque.
   let some pkg := ws.packages[bctx.outputsIdx]?
     | print! out "Tracked package not found. (This is likely a bug in Lake.)\n"
       return
@@ -454,7 +453,6 @@ def mkBuildContext
         match cfg.macosxDeploymentTarget? with
         | some ver => return some ver
         | none =>
-          -- TODO: Consider adding `MACOSX_DEPLOYMENT_TARGET` to `Lake.Env`
           return some <| (← IO.getEnv "MACOSX_DEPLOYMENT_TARGET").getD "99.0"
       else
         return cfg.macosxDeploymentTarget?
@@ -551,9 +549,7 @@ def runQueuedPush (ws : Workspace) (logger : MonadLog BaseIO) : BaseIO Unit := d
   | .error e => logger.logEntry (.warning s!"could not run `lake cache push`: {e}")
 
 def failedOnlyForService (bctx : BuildContext) (result : MonitorResult) : BaseIO Bool := do
-  let some rcfg := bctx.workspace.lakeEnv.remoteExec?
-    | return false
-  if rcfg.fallback == .compileLocally then return false
+  if bctx.workspace.lakeEnv.remoteExec?.isNone then return false
   return result.failures.size > 0 && result.failures.size == (← bctx.remoteStats.get).unavailableFailures
 
 /--
@@ -612,12 +608,12 @@ def finalizeBuild
     | .error e =>
       mctx.logger.logEntry (.warning s!"{mt.path}: failed to save module compile times: {e}")
   if showRemote then
+    -- `idle` means Lake did not need to check a worker.
     let state ← remoteDecisionState
     print! mctx.out s!"{({stats with state}).line}\n"
     print! mctx.out s!"{stats.usageLine}\n"
     flush mctx.out
-  -- The build is done with the service; stop the re-probe timer and the bridge before Lake goes on
-  -- (e.g. `lake exe` runs).
+  -- A command such as `lake exe` can continue after the build ends.
   shutdownRemote
   let remoteStatus ← bctx.remoteReadStatus.get
   -- What a probe did after the last read of the build, which no job logged
@@ -724,7 +720,6 @@ public def Workspace.checkNoBuild
   let bctx ← mkBuildContext ws cfg jobs
   let job ← startBuild bctx build
   let result ← monitorBuild mctx job
-  -- No `finalizeBuild` writes this check's deferred module lines
   let logOk ← flushModuleLines bctx.deferredModuleLines mctx.logger
   -- Ends the stamp writes that `startBuild` started (a check sets no stamps)
   writeStamps

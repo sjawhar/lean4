@@ -13,8 +13,7 @@ PYTHON="${PYTHON:-python3}"
 TEST_DIR="$(norm_path "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)")"
 WORK="$TEST_DIR/work"; mkdir -p "$WORK"
 
-# The fake and the checkers first, so that the cases below test Lake and not them.
-test_cmd bash "$TEST_DIR/fake_selftest.sh"
+# Check the log assertions before using them below.
 test_cmd "$PYTHON" "$TEST_DIR/lines_check.py" --self-test
 test_cmd "$PYTHON" "$TEST_DIR/probe_check.py" --self-test
 
@@ -25,8 +24,8 @@ for d in local remote remote2 failed timeout unreach later later-local later2 la
     cf-seed cf-restore cf-svc cf-svc2; do
   mkdir -p "$WORK/$d"; cp -r lakefile.toml Rx.lean Rx "$WORK/$d/"; chmod -R u+w "$WORK/$d"
 done
-export LAKE_REMOTE_EXEC_CLIENT="$TEST_DIR/fake_lean_remote.py" FAKE_CAS="$WORK/cas" FAKE_LOG="$WORK/fake.log"
-export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
+lake_test_reclient "$WORK"
+export FAKE_CAS="$WORK/cas" FAKE_LOG="$WORK/fake.log"
 export LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)"
 export LAKE_CACHE_DIR="$WORK/lake-cache"
 # count_method METHOD: how many requests of METHOD the fake logged (0 if the fake never ran)
@@ -702,7 +701,7 @@ run_rows() {
   done
 }
 
-ALL_GROUPS="base lines timeout probe native digests session nativetools"
+ALL_GROUPS="policy base lines timeout probe native digests session nativetools"
 selected=${REMOTE_EXEC_CASES:-$ALL_GROUPS}
 failed=0
 for g in ${selected//,/ }; do

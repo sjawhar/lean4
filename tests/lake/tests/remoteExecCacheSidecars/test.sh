@@ -29,8 +29,7 @@ mapping = json.load(open(sys.argv[1]))['data']
 assert not any(key in mapping for key in ('p', 'u', 'v', 'k')), mapping
 PY
 export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_FALLBACK=fail
-export LAKE_REMOTE_EXEC_CLIENT="$HERE/../remoteExec/fake_lean_remote.py"
-export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
+lake_test_reclient "$W"
 export LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)" FAKE_CAS="$W/cas"
 
 # Force the trace-based cache path. The service does not answer, so only a restore builds the tree.

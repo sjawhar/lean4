@@ -13,8 +13,7 @@ export TMPDIR="$W/tmp" FAKE_CAS="$W/cas" LAKE_CACHE_DIR="$W/cache"
 source ./lib.sh
 
 # The reader matrix: every command that reads a held output and starts no build, against every fault, each with the
-# usage decision on (Lake's default; cell ids keep `c0`), with the setting LAKE_REMOTE_EXEC_LAZY on against off from the
-# same start. A reader
+# usage cutoff off (c0) and on (c1), with the setting LAKE_REMOTE_EXEC_LAZY on against off from the same start. A reader
 # fetches held files and checks each against its record's digest, and does nothing else: no compile, no service action
 # (no `run` at all: a lost blob is not replayed), no trace, record, `.nobuild` or marker written, no restore from a
 # cache. Every reader failure gives the reader message: `<module>: `, then the held file's absolute path under the
@@ -41,14 +40,17 @@ source ./lib.sh
 # cells' records are those of e572c22d, the head of the shared cache's restore before this change. A record's `note`
 # says why it is this change's result rather than the base's (a base result that came from a defect the change fixes),
 # or which run showed a name that the comparison replaces.
-# Two build rows run against their records at c180a1e4 too, requests and fetched outputs included: `build-file-off`
+# Three build rows run against their records at c180a1e4 too, requests and fetched outputs included: `build-file-off`
 # (`lake build +T.B:olean`) and `setup-file-off` (`lake setup-file T/C.lean` with LAKE_RESTORE_ARTIFACTS=true), both
-# with the setting off and under F11 `cache` only.
+# with the setting off and under F11 `cache` only, and `build-file-nobuild` (`lake build --no-build +T.B:olean`, F16
+# `rst.lost.lac-t.pac-u` only, also with no run and no marker).
 #
 # Fixtures: the chain T.A <- T.B <- T.C of ../remoteExec/usage-cutoff.sh; the shake rows take the same chain of
-# module-system files, which Shake needs. "Own blob": T.B's `.olean` and `.ilean`, which some reader reads. With the
-# setting on, every start but `pack:F2:c0:cfile` has them deleted from the tree with their `.hash` files, and the cell
-# asserts them absent before the command, so that the reader must fetch them.
+# module-system files, which Shake needs, except under F15 and F17, whose keeps need plain files (a `lake shake` of plain
+# files fetches its imports, then Shake refuses them: that is its success there). "Own blob": T.B's `.olean` and
+# `.ilean`, which some reader reads. With the setting on, every start but F15u's, F16u's and `pack:F2:c0:cfile` has
+# them deleted from the tree with their `.hash` files (with the cutoff on, T.B's own compile fetched its `.olean`), and
+# the cell asserts them absent before the command, so that the reader must fetch them.
 #
 # Faults (the variant, if any, after the cutoff in the cell id):
 #   F0 none: success.
@@ -69,8 +71,8 @@ source ./lib.sh
 #      fetches; no F9 reader prints "falling back to local compilation". (e): the fake's log has a hello answer that
 #      names that toolchain (the other Lean's githash, or the client's) and does not verify it, and, a guard of the
 #      client rather than of the reader (`hello-only`), no request but hello: the client refuses every request after
-#      such a hello before it writes it. The `--no-build` rows run F9 under `local` only (`c0`), as their records at
-#      c180a1e4.
+#      such a hello before it writes it. The `--no-build` rows run F9 under `local` only (`c0`, `c1`), as their records
+#      at c180a1e4.
 #   F10 the service's bytes of the own blob are not the record's: exit 1, the integrity message, then T.B's reader
 #      message with the cause of an error above.
 #   F11 a tree built with the setting off, T.B's .olean and .ilean deleted from it; service up (`up`: success) and
@@ -85,8 +87,8 @@ source ./lib.sh
 #      executed and cached counts.
 #   F13 own blob lost and the Lake cache (LAKE_ARTIFACT_CACHE=true) holding T.A's entry of its current source, while
 #      T.A's trace is `missing`, `stale` (an edit built and reverted), current with no record and its outputs deleted
-#      (`nrec`), or T.A precompiled with its native file up to date (`native`). The cell asserts before the command that
-#      the cache holds
+#      (`nrec`), current with its usage pack deleted (`usepack`), or T.A precompiled with its native file up to date
+#      (`native`); `.ac` adds LAKE_RESTORE_ARTIFACTS=true. The cell asserts before the command that the cache holds
 #      T.A's mapping of its current source's input hash and, readable, each entry that it names but those that its
 #      service record holds (a lazy start keeps no file of those), so that a restore would find them. F5's message, and
 #      (b) compares with no change: the setting off restores from the cache, a
@@ -96,8 +98,8 @@ source ./lib.sh
 #      after the plain route's pushes of the chain, every mapping and alias of another target is removed, so that no
 #      runner's inputs of T.B can restore T.B's lost blob from it), with LAKE_ARTIFACT_CACHE=true as F13. The start
 #      puts the mapping that the push of the same source made under the cell's input hash, which a restore of the
-#      cell's T.A looks up. `absent` then removes T.A from the build directory and from the
-#      Lake cache (its trace, outputs, mappings and entries), so that only a restore from the mock
+#      cell's T.A looks up. `absent` (c0, c1, and c1 with `.ac`) then removes T.A from the build directory and from the
+#      Lake cache (its trace, outputs, mappings, entries and usage-index files), so that only a restore from the mock
 #      could supply it; that leaves nothing of F13's trace states, which would all start alike. `native` (c0) is F13's
 #      `native`, whose precompiled outputs the mock supplies: their keys in the Lake cache do not mix in the setting.
 #      Its push alone compiles T.A's object and module library; the service gives its start those very files, copied
@@ -124,19 +126,36 @@ source ./lib.sh
 #      later and curl with --aws-sigv4, which the mock shared cache needs; there every other cell also runs again with
 #      that setting (variant `rc`), against a mock of its own that holds nothing: the setting changes no result, and no
 #      `rc` cell restores from the mock. Elsewhere the matrix prints `NOT RUN:` and what is missing.
+#   F15 (c1) the usage cutoff keeps T.B, as in kept_case (../remoteExecLazyLost): `def unused : Nat := 0` in T/A.lean
+#      from the first build, then 1, and the build executes T.A and keeps T.B (with LAKE_ARTIFACT_CACHE=true and
+#      LAKE_RESTORE_ARTIFACTS=true when the combination turns the artifact cache on, whose cells then run with
+#      LAKE_RESTORE_ARTIFACTS=true). `present`: success, the files fetched by digest, no run. `lost` (own blob lost):
+#      F5's message, and after (d) the recovery below, whose build without a cache entry sends T.B's action of today,
+#      exits 1, retires the record and names `lake build T.B`, which then compiles T.B on the service.
 #   F16 a trace that a Lake without this change wrote (`rel`: a tree built by C_SOURCE_REFERENCE_LAKE, else the release
 #      Lake `$BUILD_DIR/bin/lake`) or that a restore from the Lake cache wrote (`rst`). Where no Lake other than the
 #      tested one exists, as in the repository's CI (C_SOURCE_REFERENCE_LAKE unset, `$BUILD_DIR/bin/lake` the tested
 #      Lake), the `rel` cells print `REFERENCE NOT RUN` and do not fail; a C_SOURCE_REFERENCE_LAKE that is not an
-#      executable or is the tested Lake fails them. `present`: success, the files fetched by digest, no run. `lost`: F5's
-#      message, and after (d) the recovery below, whose build without a cache entry recovers alone with one run of
-#      T.B's action of today, the record's.
-#   F16 runs in every combination of LAKE_ARTIFACT_CACHE (`lac-`) unset, true and false and the package's
-#      `enableArtifactCache` (`pac-`) unset, true and false. Each start of F16 has a service record in T.B's trace.
-#   The route-lake r25 line's F15, F15u, F16u, F17 and F18 kept T.B under the old usage cutoff (usage records, a
-#   kept-module check); keeps of lazy service compiles under the decision are LINUX-2693 plan Task 4.10's.
+#      executable or is the tested Lake fails them. `present`: as F15's. `lost`: F5's message, and after (d) the
+#      recovery below, whose build without a cache entry recovers alone with one run of T.B's action of today, the
+#      record's. The cell
+#      `env:F16:c1:rst.lost.lac-t.pac-u.changedentry` changes one byte of T.B's `.olean` entry, at the same size,
+#      before the recovery: the named build warns and fetches the file instead, so it sends one run of T.B's action of
+#      today, and leaves no file with the changed bytes in the build directory.
+#   F15u, F16u (pack, upload; c1) F15's and F16's starts with T.B's `.usage` blob lost and its `.olean` on disk:
+#      success, no materialize of a usage record, and (b): the archive's members equal with the setting off. F16u has
+#      no `rel` variant: a release Lake's record holds no usage output to lose.
+#   F15, F16, F15u and F16u run in every combination of LAKE_ARTIFACT_CACHE (`lac-`) unset, true and false and the
+#      package's `enableArtifactCache` (`pac-`) unset, true and false. Each start of F15 to F17 has a service record in
+#      T.B's trace.
+#   F17 (c1) a kept-module check's accept (`acceptKept`) under `local`, then F15's `present` and `lost`.
+#   F18 (serve; c1) F15's unused definition in T/A.lean from the first build, then 1 (reverted before (d)'s three
+#      builds), T.B's blob kept: success. (d) also runs F12's builds with the edit kept under
+#      LAKE_REMOTE_EXEC_FALLBACK=wait, where the service goes down at the first materialize of T.B's `.olean` (T.B's
+#      usage cutoff decision, since `lake serve` fetches only `.ilean` files and the Lake cache holds no entry of the
+#      `.olean`, both asserted) and comes back 5 s later: each build keeps T.B with no run of it, as the setting off.
 #
-# The recovery of F5 and F16 after (d): `lake build +T.B:<facet>`, as the reader message names it. Whether the
+# The recovery of F5, F15, F16 and F17 after (d): `lake build +T.B:<facet>`, as the reader message names it. Whether the
 # Lake cache holds that file's entry follows from the cell's settings and start, and the cell asserts it before the
 # build: an entry in a cache that the package reads (its `enableArtifactCache`, else LAKE_ARTIFACT_CACHE, else yes) makes
 # the build send no run and link the entry into the build directory with its `.hash` and the record's digest; without

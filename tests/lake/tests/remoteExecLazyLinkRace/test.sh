@@ -2,11 +2,11 @@
 source ../common.sh
 ./clean.sh
 source ../remoteExec/lazy.sh
-# A plain importer fetches its module-system import's held files while its request is prepared.
+# With the cutoff on, a plain importer fetches its module-system import's held files while its request is prepared.
 # Another writer of the same file, such as another Lake process on the tree,
 # can rename its copy over the path while Lake hard-links the file it found there; LinkRace.c makes that link lose as
 # Linux makes it lose, with ENOENT while the path holds the copy.
-export LAKE_REMOTE_EXEC_LAZY=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+export LAKE_USAGE_CUTOFF=1 LAKE_REMOTE_EXEC_LAZY=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 test_cmd cc -shared -fPIC -o "$W/link-race.so" "$HERE/LinkRace.c"
 RACED=/lib/lean/M.olean.private
 

@@ -5,7 +5,7 @@ source ../remoteExec/usage-cutoff.sh
 source ../remoteExec/usage-keep.sh
 REMOTE_FIXTURES="$HERE/../remoteExec"
 LAZY_CHECK="$REMOTE_FIXTURES/lazy_check.py"
-export PYTHONDONTWRITEBYTECODE=1
+export PYTHONDONTWRITEBYTECODE=1 LAKE_USAGE_CUTOFF=0
 unset LAKE_REMOTE_EXEC_LAZY
 
 chain=(T.A T.B T.C)
@@ -43,9 +43,10 @@ lake_at() (
   return "$status"
 )
 
-service_at() {
+service_at() (
+  lake_test_reclient "$W" || return
   LAKE_REMOTE_EXEC=grpc://fake:1 lake_at "$@"
-}
+)
 
 status_is() {
   local expected=$1 status=0

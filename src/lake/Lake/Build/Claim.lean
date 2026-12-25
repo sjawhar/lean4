@@ -836,21 +836,8 @@ is detached: the build runs the push in the foreground at its end instead (see
 -/
 def detachedPushShell (env : Env) : FilePath := env.pushShell
 
-/--
-The script that starts a detached `lake cache push`: `bash -c <script> sh <log> <lake> cache push …`.
-It closes every descriptor above 2 that Lake inherited (for example the lock of a wrapper such as
-`lbq.sh`, which the push would otherwise hold until it ends; Lean closes none of them when it starts
-a process), sends its output to the log, starts the push in the background, writes a line that
-names it, and ends. So the push is no child of Lake (which reaps the shell at once) and no zombie
-stays behind.
--/
-def detachedPushScript : String :=
-  "log=$1; shift; " ++
-  "for fd in /proc/$$/fd/* /dev/fd/*; do n=${fd##*/}; case $n in " ++
-  "\"\"|*[!0-9]*|0|1|2) ;; *) eval \"exec $n>&-\" ;; esac; done; " ++
-  "exec >>\"$log\" 2>&1 </dev/null; " ++
-  "\"$@\" & " ++
-  "echo \"lake cache push: started, pid $!, by pid $PPID, at $(date -u +%Y-%m-%dT%H:%M:%SZ)\""
+/-- The script that starts a detached `lake cache push` (see `detachedScript`). -/
+def detachedPushScript : String := detachedScript "lake cache push"
 
 /-- Moves `Cache.pushLogFile` to `push.log.1` once it is larger than `pushLogMaxBytes`. -/
 def rotatePushLog (cache : Cache) : BaseIO Unit := do

@@ -70,12 +70,23 @@ public def sourceStampIdentity (m : IO.FS.Metadata) : String :=
   s!"{m.device} {m.inode} {m.byteSize} {m.modified.sec} {m.modified.nsec} \
     {m.statusChanged.sec} {m.statusChanged.nsec}"
 
+/--
+The source's own metadata for its usage-key stamp, if it is a regular file. A symbolic link gets
+`none`: the target's metadata cannot identify every link in its chain. Links in parent directories
+are not seen, and on Windows `symlinkMetadata` follows links.
+-/
+@[inline] public def sourceKeyMetadata? (path : FilePath) : BaseIO (Option IO.FS.Metadata) := do
+  let .ok mdata ← path.symlinkMetadata.toBaseIO | return none
+  return if mdata.type == .file then some mdata else none
+
 /-- A module's source file path plus its parsed header. -/
 public structure ModuleInput where
   path : FilePath
   trace : BuildTrace
   header : ModuleHeader
   imports : Array ModuleImport
+  /-- The source identity before hashing, if available for the usage key. -/
+  srcStamp? : Option String := none
 
 /--
 The module's processed Lean source file.
@@ -98,6 +109,8 @@ public structure ModulePreSetup where
   were produced against.
   -/
   localTrace : BuildTrace
+  /-- Typed action inputs are carried by the library's `needs` trace. -/
+  needsTrace : BuildTrace := .nil
   srcMTime : MTime
   /-- The hash of the source's contents as Lake read them (see `Module.recFetchInput`). -/
   srcHash : Hash
@@ -105,6 +118,8 @@ public structure ModulePreSetup where
   when the module's setup was made, before any compile read it; `none` when it could not be read. -/
   srcStamp? : Option String := none
   srcFile : FilePath
+  /-- The source identity from `ModuleInput`; without it a compile cannot write a usage key. -/
+  srcStamp? : Option String := none
   isModule : Bool
   directImports : Array ModuleImport
   plugins : Array Dynlib

@@ -542,6 +542,13 @@ LAKE_TESTS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # qtrace_dump FILE: the `.qtrace` FILE as `lake usage dump` prints it (`qtrace.lean`): `flag <flag>[: <detail>]`,
 # `sealed reader <name>`, `question <id>: <question> [<selector>] = <answer>`. Fails when FILE cannot be read or decoded.
 qtrace_dump() { lean --run "$LAKE_TESTS_DIR/qtrace.lean" "$1"; }
+
+lake_test_reclient() {
+  local settings
+  settings=$(python3 "$LAKE_TESTS_DIR/remoteExec/fake_reclient.py" "$1" --shell) || return
+  eval "$settings"
+}
+
 # lake_plugin: sets the array LAKE_PLUGIN_ARGS to the `lean` arguments that load the shared library of the Lake under
 # test and initialize every Lake module. The library is found beside the Lake binary (in `lib/lean`, where a toolchain
 # has it, or `lib`, where a package's build puts its shared libraries) as the one whose file's stem, less `lib` and

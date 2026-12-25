@@ -96,11 +96,10 @@ kill_compile() {
   fi
 }
 
-# local_a TREE LABEL: T.A built in TREE on this machine (the service unreachable, the `local` fallback): no record
+# The promotion starts with a local trace without a service record.
 local_a() {
-  echo "\$ lake -d $1 build T.A (service unreachable)"
-  FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local FAKE_LOG="$W/$2.requests" LAKE_REMOTE_EXEC_LOG="$W/$2.jsonl" \
-    "$LAKE" -d "$1" build T.A > "$W/$2.out" 2>&1
+  echo "\$ lake -d $1 build T.A (local seed)"
+  env -u LAKE_REMOTE_EXEC "$LAKE" -d "$1" build T.A > "$W/$2.out" 2>&1
 }
 
 kill_promote() {

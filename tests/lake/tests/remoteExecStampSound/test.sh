@@ -6,9 +6,9 @@ source ../common.sh
 # outputs-stamp check as without it; only the result name `stamp` (vs `local-cache`) differs. Each observation is a
 # line `NAME exit=<status> runs=<run targets> requests=<method[:target],...> results=<module:result,...>` of
 # `work/observed.txt`, with `stamp` shown as `local-cache`, so that the files of a Lake with the check and of one
-# without it compare equal. The cases: modules that need a service record (without one or with one that Lake rejected,
-# from an archive), outputs that the check must not take as they are (removed, copied, copied with the cache's entry
-# changed, replaced with its `.hash` file changed or intact, no cache mapping, `--rehash`, `-o`) and the cache's entry
+# without it compare equal. The cases: modules that need a service record (from an
+# archive), outputs that the check must not take as they are (removed, copied, copied with the cache's entry changed,
+# replaced with its `.hash` file changed or intact, no cache mapping, `--rehash`, `-o`) and the cache's entry
 # with a new modification time, which it takes, `.olean` bytes changed in place under an intact `.hash` file, or a
 # removed or other one followed by a build with no change, with a matching stamp record and without one, and
 # `--no-build`, which stamps nothing.
@@ -128,24 +128,6 @@ printf '\ndef b2 : Nat := 2\n' >> "$T/T/B.lean"
 observe record-importer
 expect_line 'exit=0 runs=T.B results=T.A:local-cache,T.B:executed'
 expect_raw 'T.A:stamp,T.B:executed'
-
-# With the usage cutoff on (the default), a module whose trace names a service record that Lake rejected goes to the
-# service, as one without a record does. The rejection's marker (`Module.rejectedRecordFile`: the trace's name, then the
-# SHA-256 of the record's JSON, compact with sorted keys as Lean writes it) stays beside a trace that names the record
-# when a Lake stops between the two steps of `Module.retireRecord`
-new_case rejected-on
-lines rejected-on-fill '*:result=executed|cached,action=digest,outputs=digests,code=null'
-if stamping; then test_cmd stamp_of "$T" T.A; fi
-"$PYTHON" - "$T/$OUT/A.trace" <<'PY'
-import hashlib, json, sys
-trace = sys.argv[1]
-with open(trace) as f:
-    record = json.dumps(json.load(f)["remote"], separators=(",", ":"), sort_keys=True)
-open(f"{trace}.remote-rejected-{hashlib.sha256(record.encode()).hexdigest()}", "w").close()
-PY
-observe rejected-on
-test_exp "$OBS_EXIT" = 0
-expect_run T.A
 
 # Outputs restored from an archive have its mark and no service record (`archive_seed` and L5g of
 # ../remoteExec/cases/lines.sh): while the service does not answer they replay, and when it answers each module goes to

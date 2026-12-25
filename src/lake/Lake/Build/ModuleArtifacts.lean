@@ -47,7 +47,6 @@ public def ModuleOutputDescrs.oleanParts (self : ModuleOutputDescrs) : Array Art
     descrs := descrs.push hash
   return descrs
 
-/-- A descriptor selected by the output's extension. -/
 public def ModuleOutputDescrs.find? (self : ModuleOutputDescrs) : String → Option ArtifactDescr
   | "olean" => some self.olean
   | "olean.server" => self.oleanServer?
@@ -127,14 +126,15 @@ public structure ModuleOutputArtifacts where
   and writes no trace, cache mapping, archive or `-o` entry.
   -/
   untraced : Bool := false
+  /-- The selected output record remains bound to these artifacts if another build replaces the trace. -/
+  remote? : Option RemoteExec.Record := none
+  fromRemoteCache : Bool := false
   /-- The module's read record (`ModuleOutputDescrs.reads?`). -/
   reads? : Option Artifact := none
   /-- The module's contribution record (`ModuleOutputDescrs.qcontrib?`). -/
   qcontrib? : Option Artifact := none
   /-- The SHA-256 of the module's contribution record (`ModuleOutputDescrs.contribSha256?`). -/
   contribSha256? : Option String := none
-  /-- The service record selected together with these outputs, not a later read of their trace. -/
-  remote? : Option RemoteExec.Record := none
 
 /-- Content hashes of the artifacts. -/
 public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleOutputDescrs where
@@ -152,7 +152,6 @@ public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleO
   qcontrib? := arts.qcontrib?.map (·.descr)
   contribSha256? := arts.contribSha256?
 
-/-- An artifact selected by the output's extension. -/
 public def ModuleOutputArtifacts.find? (self : ModuleOutputArtifacts) : String → Option Artifact
   | "olean" => some self.olean
   | "olean.server" => self.oleanServer?

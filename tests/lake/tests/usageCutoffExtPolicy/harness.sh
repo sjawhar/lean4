@@ -20,14 +20,11 @@
 # build prints where the case requires NO GAP, or a build through the route failed), UNKNOWN (anything else). A value
 # case (`VALUE <v>`) builds state 0 once and prints `RESULT[CASE]: VALUE <value>`. The test fails unless every case
 # gives the outcome it requires, and when it ran no case.
-unset LAKE_REMOTE_EXEC LAKE_REMOTE_EXEC_CLIENT LAKE_REMOTE_EXEC_FALLBACK LAKE_REMOTE_EXEC_LOG LAKE_RESTORE_ARTIFACTS
+unset LAKE_REMOTE_EXEC LAKE_REMOTE_EXEC_FALLBACK LAKE_REMOTE_EXEC_LOG LAKE_RESTORE_ARTIFACTS
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 MOD=T.N
 HARNESS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-# CUTOFF_VIA=service (default local): the route under test compiles through Lake's service mode against the local fake
-# service of the remoteExec tests (remoteExec/fake_lean_remote.py), with no local fallback, as LINUX-2390's U1 runs its
-# cases; the other fresh builds stay local. A case whose fresh reference build, or whose state 0, compiled N anywhere
-# but in the service is INVALID.
+# Through the service, the reference build and state 0 must each compile N on the worker.
 CUTOFF_VIA=${CUTOFF_VIA:-local}
 # MODULE_FIXTURES=1: every Lean file of a case's packages is made a `module` file (usageCutoffCompiled/modulize.py)
 # after state 0's files are written and again after the edit, as usageCutoffCompiled's harness does, so that a file the
@@ -79,10 +76,9 @@ token() { grep -oE 'value=[^;]*;' | tail -n 1; }
 build() {
   local rc=0 w=$PWD
   if [ "$2" = true ] && [ "$CUTOFF_VIA" = service ]; then
-    (cd "$1" && LAKE_USAGE_DECISIONS="$w/$3.dec.jsonl" LAKE_REMOTE_EXEC=grpc://fake:1 \
-      LAKE_REMOTE_EXEC_CLIENT="$HARNESS_DIR/../remoteExec/fake_lean_remote.py" \
-      LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001 \
-      LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)" LAKE_REMOTE_EXEC_FALLBACK=fail \
+    (lake_test_reclient "$w" && cd "$1" &&
+      LAKE_USAGE_DECISIONS="$w/$3.dec.jsonl" LAKE_REMOTE_EXEC=grpc://fake:1 \
+      LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)" \
       FAKE_CAS="$w/$1.svc-cas" FAKE_LOG="$w/$3.requests" LAKE_CACHE_DIR="$w/$1.svc-cache" \
       $LAKE build -v "$MOD") > "$3" 2>&1 || rc=$?
   else

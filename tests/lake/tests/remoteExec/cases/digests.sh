@@ -400,7 +400,7 @@ row_D12() (
   test_run build --no-build Rx
   test_cmd_eq 0 count_method run
   check_lines "$DW/D12-no-build.jsonl" --modules "$RX_MODS" \
-    --expect '*:result=stamp,action=digest,outputs=digests,code=null'
+    --expect '*:result=local-cache,action=digest,outputs=digests,code=null'
   logs D12-again
   test_run build Rx
   test_cmd_eq 0 count_method run
@@ -411,7 +411,7 @@ row_D12() (
 # promotes Rx.A holding Rx.A's input lock, its run held at the fake's barrier until the second waits for that lock;
 # the second then restores the first's promotion from the Lake cache and sends no request for Rx.A. Rx.A's action runs
 # once, both builds succeed, both trees end with the service's bytes and Rx.A's trace has the service's record, and
-# each Rx.A keeps the line `stamp` of its outputs-stamp check (its files are the cache's entries) with no record
+# each Rx.A keeps the line `local-cache` of its replay with no record
 row_D13() (
   local dep lock pa pb rca rcb
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -460,9 +460,9 @@ row_D13() (
   test_cmd record_of "$DW/D13-b/.lake/build/lib/lean/Rx/A.trace" Rx.A
   test_cmd "$PYTHON" "$TEST_DIR/probe_check.py" --fake "$DW/D13-b.fake.log" "inputs=$FAKE_CAS"
   check_lines "$DW/D13-a.jsonl" --modules Rx.A,Rx.B \
-    --expect 'Rx.A:result=stamp,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed|cached'
+    --expect 'Rx.A:result=local-cache,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed|cached'
   check_lines "$DW/D13-b.jsonl" --modules Rx.A,Rx.B \
-    --expect 'Rx.A:result=stamp,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed|cached'
+    --expect 'Rx.A:result=local-cache,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed|cached'
 )
 
 # D14: a tree built through the service (artifact cache on), then Rx.B changed: Rx.B's request takes each file of

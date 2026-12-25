@@ -13,7 +13,7 @@ LAKE = os.environ["LAKE"]
 N = 16
 TARGETS = [f"T.A{i}" for i in range(N)] + ["T.Left", "T.Right", "T.Z", "T.Root"]
 BASE = {k: v for k, v in os.environ.items() if not k.startswith(("LAKE_REMOTE_", "FAKE_"))}
-BASE.update(LAKE_ARTIFACT_CACHE="true", LAKE_RESTORE_ARTIFACTS="true")
+BASE.update(LAKE_USAGE_CUTOFF="false", LAKE_ARTIFACT_CACHE="true", LAKE_RESTORE_ARTIFACTS="true")
 REMOTE = dict(LAKE_REMOTE_EXEC="grpc://fake:1", LAKE_REMOTE_EXEC_FALLBACK="fail",
               LAKE_REMOTE_EXEC_CLIENT=str(HERE.parent / "remoteExec" / "fake_lean_remote.py"),
               LAKE_REMOTE_EXEC_TOOLCHAIN="sha256:" + "0" * 63 + "1",

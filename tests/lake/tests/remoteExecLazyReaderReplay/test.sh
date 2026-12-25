@@ -305,6 +305,7 @@ if want rc-env || want rc-pack || want rc-upload || want rc-shake; then
   else
     source ../remoteCache/lib.sh
     source "$HERE/../remoteExec/restore.sh"
+    export LAKE_USAGE_CUTOFF=0
     new_chain rc-push
     push_build rc-push "$W/rc-push" T.C
     for rd in env pack upload shake; do

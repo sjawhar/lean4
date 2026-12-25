@@ -171,8 +171,8 @@ olean_state() {
   local tree=$W/$1 record
   held_seed "$1" "${3:-$OUT/B.olean}" "${4:-}"
   record=$(remote_digest "$tree" T.B olean)
-  # A seed can hold T.B's `.olean` as a read-only link to its Lake cache entry, which keeps its bytes; the state writes a
-  # file of its own.
+  # With the usage cutoff the seed fetches T.B's `.olean` as a read-only link to its Lake cache entry, which keeps its
+  # bytes.
   rm -f "$tree/$OUT/B.olean" "$tree/$OUT/B.olean.hash"
   if [ "$2" = other ]; then
     local_skew "$1"
@@ -190,10 +190,10 @@ present_olean() {
   match_pat '^[0-9a-f]{16} ' "$W/$1-on.facts"
 }
 
-# Row olean-other-cache: olean-other with the artifact cache on and LAKE_RESTORE_ARTIFACTS=false, the seed holding T.B's
-# `.c`; then `lake build T.C`
+# Row olean-other-cache: olean-other on the usage cutoff's cache-first path (the cutoff on, the artifact cache on,
+# LAKE_RESTORE_ARTIFACTS=false), where the seed fetches T.B's `.olean` and holds its `.c`; then `lake build T.C`
 present_olean_cache() {
-  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=false
+  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=false
   olean_state "$1" other .lake/build/ir/T/B.c
   on_off "$1" present_facts 'build T.C'
   match_pat '^[0-9a-f]{16} ' "$W/$1-on.facts"
@@ -208,13 +208,14 @@ held_steps() {
   on_off "$name" held_facts "$@"
 }
 
-# A present `.c` (rows c-*): the held chain built with an artifact cache that the build directory does not mirror
-# (LAKE_RESTORE_ARTIFACTS=false), so that a build takes T.B from the cache's mapping without reading T.B's files in the
-# build directory; T.B's `.c` there with the bytes of the local compile (c-other) or of the record (c-record); then
-# `lake build +T.B:c.o.export`, whose C compile takes that file.
+# A present `.c` (rows c-*): the held chain built with the usage cutoff and an artifact cache that the build directory does
+# not mirror (LAKE_RESTORE_ARTIFACTS=false), so that a build takes T.B from the cache's mapping without reading T.B's
+# files in the build directory; T.B's `.c` there with the bytes of the local compile (c-other) or of the record
+# (c-record); then `lake build +T.B:c.o.export`, whose C compile takes that file. The usage cutoff fetches T.B's
+# `.olean`; its `.c` stays held.
 present_c() {
   local name=$1 tree=$W/$1 record
-  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=false
+  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=false
   held_seed "$name" .lake/build/ir/T/B.c
   record=$(remote_digest "$tree" T.B c)
   mkdir -p "$tree/.lake/build/ir/T"

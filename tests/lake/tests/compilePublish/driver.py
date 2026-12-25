@@ -49,12 +49,11 @@ Two environment variables give the other forms of the cases (the sibling tests `
 `compilePublishService`):
   MODULE_FIXTURES=1   every Lean file of `dep` is a `module` file (`usageCutoffCompiled/modulize.py`), so the decision
                       judges module files
-  CUTOFF_VIA=service  every build compiles through Lake's service mode against the local fake service of the remoteExec
-                      tests (`remoteExec/fake_lean_remote.py`), one service per case, with no local fallback, as
-                      LINUX-2390's U1 runs its cases. The service's compile writes no file of the tree: Lake
-                      materializes its outputs and records into the build directory, where it reads the contribution
-                      record, so the gate stops there. The interposer stops Lake only: the service's processes run
-                      without it. A case whose first compile of `T.N` did not go through the service is INVALID.
+  CUTOFF_VIA=service  every build compiles through the reclient tool fixture, with one worker CAS per case and
+                      no local fallback. Lake materializes the worker's outputs and records into the build
+                      directory, where it reads the contribution record, so the gate stops there. The fixture's
+                      processes receive no gate.
+                      A case whose first compile of `T.N` did not go through the service is INVALID.
 Cases are the arguments, else `CASES`, else every case.
 """
 import importlib.util, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
@@ -67,22 +66,17 @@ GATE_LIB = str(Path("stall-compile.so").resolve())
 MODULES = os.environ.get("MODULE_FIXTURES") == "1"
 VIA = os.environ.get("CUTOFF_VIA") or "local"
 ENV = os.environ.copy()
-for k in ["LAKE_REMOTE_EXEC", "LAKE_REMOTE_EXEC_CLIENT", "LAKE_REMOTE_EXEC_FALLBACK", "LAKE_REMOTE_EXEC_LOG",
+for k in ["LAKE_REMOTE_EXEC", "LAKE_REMOTE_EXEC_FALLBACK", "LAKE_REMOTE_EXEC_LOG",
           "LAKE_REMOTE_CACHE", "LD_PRELOAD", "COMPILE_GATE", "COMPILE_GATE_AT", "COMPILE_GATE_WRITE", "LAKE_LEAN_ENV",
           "LAKE_USAGE_DECISIONS", "MODULE_FIXTURES", "CUTOFF_VIA", "CASES"]:
     ENV.pop(k, None)
 ENV.update(LAKE_ARTIFACT_CACHE="false", LAKE_RESTORE_ARTIFACTS="false")
 GATE_AT = "N.qcontrib"
 if VIA == "service":
-    # The fake service's client, which Lake starts, without the interposer
-    CLIENT = ROOT / "fake-client"
-    CLIENT.write_text('#!/bin/sh\nunset LD_PRELOAD COMPILE_GATE COMPILE_GATE_AT COMPILE_GATE_WRITE\n'
-                      f'exec {shlex.quote(str(HERE.parent / "remoteExec/fake_lean_remote.py"))} "$@"\n')
-    CLIENT.chmod(0o755)
-    ENV.update(LAKE_REMOTE_EXEC="grpc://fake:1", LAKE_REMOTE_EXEC_CLIENT=str(CLIENT),
-               LAKE_REMOTE_EXEC_TOOLCHAIN="sha256:" + "0" * 63 + "1", LAKE_REMOTE_EXEC_FALLBACK="fail",
-               LAKE_REMOTE_EXEC_SYSROOT=subprocess.run(["lean", "--print-prefix"], stdout=subprocess.PIPE, text=True,
-                                                       check=True).stdout.strip())
+    ENV.update(json.loads(subprocess.check_output(
+        [sys.executable, str(HERE.parent / "remoteExec/fake_reclient.py"), str(ROOT)], text=True)))
+    ENV.update(LAKE_REMOTE_EXEC="grpc://fake:1",
+               LAKE_REMOTE_EXEC_SYSROOT=subprocess.check_output(["lean", "--print-prefix"], text=True).strip())
 if MODULES:
     # loaded from the checked-in tree, which gets no `__pycache__`
     sys.dont_write_bytecode = True
