@@ -29,5 +29,22 @@ def main : IO UInt32 := do
       failures := failures + 1
     else
       IO.println s!"ok: linked between plan and removal = {linked}: the blob {if stays then "stayed" else "went"}"
+  -- A blob that no index entry names (as a compile refused an entry leaves its question trace), with one link: the
+  -- whole trim removes it at age 0, and keeps one that a build directory still links
+  IO.FS.createDirAll (store.root / "idx")
+  let unnamed := store.root / "cas" / "unnamed"
+  let held := store.root / "cas" / "held"
+  IO.FS.writeFile unnamed "an unnamed blob"
+  IO.FS.writeFile held "a blob a build directory links"
+  IO.FS.hardLink held (dir / "still-in-a-build-dir")
+  let now := (← unnamed.metadata).statusChanged
+  let r ← store.trim now {age := 0, heldAge := 0}
+  let u ← unnamed.pathExists
+  let h ← held.pathExists
+  if u || !h then
+    IO.eprintln s!"FAILURE: trim at age 0: unnamed blob stayed = {u}, linked blob stayed = {h} ({r.blobs} removed)"
+    failures := failures + 1
+  else
+    IO.println s!"ok: trim removed the unnamed blob and kept the linked one ({r.blobs} removed)"
   IO.FS.removeDirAll dir
   return (if failures == 0 then 0 else 1)
