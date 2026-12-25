@@ -487,6 +487,26 @@ public def lockHeld? (lockFile : FilePath) : BaseIO (Option Bool) := do
     let ws := (line.splitOn " ").filter (· != "")
     ws.contains "FLOCK" && ws.any fun w => w.endsWith suffix && (w.splitOn ":").length == 3
 
+/--
+Whether `lockHeld?` can see a build's lock at all, by a control that fails as it would: this process takes the `flock`
+of `probe` (a file of its own on the file system of the build's lock) and looks for it in `/proc/locks`. `false` where
+`/proc/locks` is missing or does not list it (no `/proc`, or a file system whose locks it does not show): the audit then
+could not yield to a build, so it does not run. Even when it is `true`, Linux lists only the locks of processes in the
+reader's process ID namespace, so a build in another one is not seen; the audit's report says so (`yieldsTo`).
+-/
+public def lockVisible (probe : FilePath) : IO Bool := do
+  createParentDirs probe
+  let h ← IO.FS.Handle.mk probe .append
+  h.lock (exclusive := true)
+  try return (← lockHeld? probe) == some true
+  finally
+    h.unlock
+    discard <| (removeFileIfExists probe).toBaseIO
+
+/-- What a sampled audit yields to, as its report says: the builds whose lock `lockHeld?` can see. -/
+public def yieldsTo : String :=
+  "a lake build of this workspace in this process ID namespace (its flock of .lake/build.lock, as /proc/locks lists it)"
+
 /-- `src` at `dst`, its parents created: a hard link, else a copy. Either keeps the bytes `src` has now, also when a
 build later replaces `src` (a build publishes an output by renaming a new file into place, which a link does not
 follow). -/

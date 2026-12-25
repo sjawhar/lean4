@@ -3195,8 +3195,11 @@ def Module.usageDecision (mod : Module) (presetup : ModulePreSetup) :
 
 /--
 The decision record of the keep that wrote the module's outputs, beside its trace (`Module.decideModule`): `lake usage
-audit sample` reports it with a wrong keep. A later compile leaves it in place; the audit takes it only while the
-trace's keep (`SavedTrace.usageKeep?`) has its generation.
+audit sample` reports it with a wrong keep. Every decision removes it first, and only a keep writes it again, so a
+module that compiled has none, and a keep whose record could not be written has none either. It is the build's file:
+`lake clean` removes it with the rest, and no cache archive or store entry holds it. The audit takes it only while the
+trace's keep (`SavedTrace.usageKeep?`) has its generation and the module's compile still has its identity, so a record a
+later restore by input hash outlived names an entry of that same compile, which the audit may check.
 -/
 public def Module.keepRecordFile (mod : Module) : FilePath := mod.leanLibPath "keep.json"
 
@@ -3208,6 +3211,7 @@ restored compiles, recorded as `store-unreadable`.
 def Module.decideModule (mod : Module) (presetup : ModulePreSetup) (depTrace : BuildTrace) : JobM DecideOutcome := do
   let (spec?, verdict, record) ← mod.usageDecision presetup
   (← getBuildContext).usage.store.memo.decisions.modify (· + 1)
+  discard <| (removeFileIfExists mod.keepRecordFile).toBaseIO
   match verdict with
   | .keep name =>
     let keep? ← currentUsageKeep?

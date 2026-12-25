@@ -268,20 +268,26 @@ public def auditSampleCli (ws : Workspace) (sel : StoreSelection) (args : CliArg
     IO.println j.compress
     if let some f := args.report? then appendLine f j.compress
   let finish (counts : SampleCounts) (extra : List (String × Json)) (code : UInt32) : IO UInt32 := do
-    let summary := (counts.toJson seed).mergeObj (Json.mkObj extra)
+    let summary := (counts.toJson seed).mergeObj (Json.mkObj (("yieldsTo", .str yieldsTo) :: extra))
     if json then emit summary
     else
       if let some f := args.report? then appendLine f summary.compress
-      IO.println <| match counts.verdict with
-        | "UNKNOWN" =>
+      let detail? := extra.lookup "detail" |>.bind (·.getStr?.toOption)
+      IO.println <| match counts.verdict, detail? with
+        | "UNKNOWN", some d => s!"audit: UNKNOWN: {d}"
+        | "UNKNOWN", none =>
           if counts.kept == 0 then "audit: UNKNOWN: no kept module to sample"
           else s!"audit: UNKNOWN: none of the {counts.sampled} sampled modules could be compared"
-        | _ => s!"audit: sampled {counts.sampled} of {counts.kept} kept modules: {counts.same} same, \
+        | _, _ => s!"audit: sampled {counts.sampled} of {counts.kept} kept modules: {counts.same} same, \
           {counts.confirmed} confirmed, {counts.nondeterministic} nondeterministic, {counts.notComparable} not \
           comparable, {counts.interrupted} interrupted"
     return code
   let none' : SampleCounts := {kept := 0, sampled := 0, same := 0, confirmed := 0, nondeterministic := 0,
     notComparable := 0, interrupted := 0}
+  -- the control of the yield: a lock this process holds must show in /proc/locks, else it could not yield to a build
+  unless ← lockVisible (ws.root.lakeDir / "audit" / "probe.lock") do
+    return ← finish none' [("detail", .str "this process cannot see a build's lock (/proc/locks does not list a lock \
+      it holds), so it could not yield to a build: the audit did not run")] 2
   if ← building then
     unless json do IO.println "audit: interrupted: a build of the workspace runs"
     let counts := {none' with interrupted := 1}
