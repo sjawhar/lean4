@@ -763,7 +763,7 @@ def wrong_output_digest():
 @case
 def usage_output_projection():
     module = "MachCSLMeta/CodeK"
-    paths = {k: f"lib/pkg/{module}.{k}" for k in ("olean", "ilean", "usage", "resolved")}
+    paths = {k: f"lib/pkg/{module}.{k}" for k in ("olean", "ilean", "qtrace", "qcontrib", "qtimes")}
     paths["c"] = f"ir/pkg/{module}.c"
     script = "; ".join(f"printf %s {kind} > {path}" for kind, path in paths.items())
     b = greeted()
@@ -771,7 +771,7 @@ def usage_output_projection():
     b.close()
     kinds = {path: kind for kind, path in paths.items()}
     outputs = {kinds[o["rel"]]: o["digest"] for o in r["outputs"]}
-    check("a successful run projects to the live Lake log's output kinds, including usage and resolved",
+    check("a successful run projects to the live Lake log's output kinds, including the question records",
           r["exitCode"] == 0 and not r["cached"] and outputs == {k: digest_of(k.encode("ascii")) for k in paths},
           json.dumps(outputs))
 
