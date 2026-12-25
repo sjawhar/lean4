@@ -263,8 +263,8 @@ def allowed : List (Name × String) := [
   (`Lean.EnvironmentHeader.anyRuntimeIRUnder, "records noteModulesUnderAnyRuntimeIR of its prefix, \
     Environment.lean:336-340"),
   (`Lean.Environment.getModuleIdx?, "records noteModuleMember of the module it looks up, Environment.lean:1722-1725"),
-  (`Lean.Environment.getModuleIdxFor?, "records noteResolved of the name, whose answer names the providing module, \
-    Environment.lean:493-497"),
+  (`Lean.allIndirectModUseIdxs, "records getState of indirectModUseExt and hands its positions out as handles, which \
+    record a moduleIdx question when read (ModuleIdx.toNat), ExtraModUses.lean:63-66"),
   (`Lean.ModuleData.entries, "records noteModuleEntries, Environment.lean:169-170"),
   (`Lean.Environment.allImportedConsts, "records noteFoundAll, Environment.lean:338-339"),
   (`Lean.Environment.const2ModIdx, "records noteAllResolved, Environment.lean:1141-1144"),
