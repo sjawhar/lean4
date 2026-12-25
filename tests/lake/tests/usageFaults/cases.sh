@@ -918,6 +918,26 @@ ud_flat_changed_used_s1() { ud_flat_m module; }
 ud_flat_changed_used_check() { uf_expect Fix.N compile; }
 ud_flat_changed_used_obs=Fix.N
 ud_flat_changed_used_buildfails=1
+# The header kind of a direct import (usageCutoffCompiled's md_t45, found by S5f): the `module` file T.N `public
+# import`s T.M, which turns from a `module` file into a plain `prelude` file. A `module` file cannot import a plain one
+# (`importModulesCore`), so a clean N fails and N must compile. Twin: T.M stays a `module` file and changes only its
+# text: N is kept. Both print N's questions of T.M at state 0.
+hk_files() {
+  uf_lib; printf 'module\nimport T.N\n' > T.lean
+  uf_w T/N.lean 'module' 'public import T.M' 'public def n : Nat := 0'; uf_w T/M.lean 'module' 'prelude'
+}
+hk_questions() {
+  echo "N's questions of T.M at state 0:"
+  "$LAKE" usage dump .lake/build/lib/lean/T/N.qtrace | grep -E 'T\.M( |$)' || echo "UNKNOWN: no question of N names T.M"
+}
+hk_to_plain_s0() { hk_files; }
+hk_to_plain_s1() { hk_questions; uf_w T/M.lean 'prelude'; }
+hk_to_plain_check() { uf_expect T.N compile; }
+hk_to_plain_buildfails=1
+hk_to_plain_twin_s0() { hk_files; }
+hk_to_plain_twin_s1() { hk_questions; uf_w T/M.lean 'module' 'prelude' '-- edited'; }
+hk_to_plain_twin_check() { uf_expect T.N keep; }
+
 ud_rows_files() {
   ud_lib
   uf_w Fix/M.lean 'module' 'public def m : Nat := 5'
@@ -1375,4 +1395,4 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
-  ia_attr_join ia_attr_join_twin vw_meta_whole seal_evalraw seal_evalraw_twin seal_casesraw"
+  ia_attr_join ia_attr_join_twin vw_meta_whole seal_evalraw seal_evalraw_twin seal_casesraw hk_to_plain hk_to_plain_twin"
