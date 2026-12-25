@@ -2261,7 +2261,7 @@ public def hashHeldFiles [MonadJobK m] (s : RemoteSession) (target : String)
   let byDigest := files.map fun (_, file, o) => (o.digest, file)
   let ran : Except PromotionError (Nat × Except RemoteExec.Error RemoteExec.RunResult) ← if skipCacheLookup then
       Except.ok <$> runPreparedAction (m := JobK _) s (params.setObjVal! "skipCacheLookup" (true : Json))
-        (byDigest.map (·.1)) none (noteOutage := false)
+        (byDigest.map (·.1)) (noteOutage := false)
     else runRetryingLost (m := JobK _) s (fun _ => pure (.ok (params, byDigest))) (noteOutage := false)
   let (_, answer) ← match ran with
     | .ok answer => pure answer

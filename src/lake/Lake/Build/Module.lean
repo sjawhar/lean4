@@ -1747,7 +1747,8 @@ def Module.outputArtifacts (mod : Module) (descrs : ModuleOutputDescrs) (mtime :
     ModuleOutputArtifacts × Array (ArtifactDescr × FilePath) := Id.run do
   let art (descr : ArtifactDescr) (path : FilePath) : StateM (Array (ArtifactDescr × FilePath)) Artifact :=
     modifyGet fun files =>
-      let a : Artifact := {descr, name := path.toString, path, mtime := mtime files.size,
+      let a : Artifact := {
+        descr, name := path.toString, path, mtime := mtime files.size
         held? := remote?.bind (·.outputs.get? descr.ext)}
       ({a with id? := (obj files.size).map (·.1), state? := (obj files.size).map (·.2)}, files.push (descr, path))
   StateT.run (s := #[]) do return {
@@ -4326,7 +4327,7 @@ partial def Module.remoteRunRequest [Monad m] [MonadJobK m] (mod : Module) (pres
     | .error e => return .error e
   checkPromotionCanceled
   -- In `JobM`: a loop in `JobK` nests a continuation for each import
-  let (serviceArts, importArts, importPaths, importDigests, importDigestJson) ← (do
+  let (_, importArts, importPaths, importDigests, importDigestJson) ← (do
     let mut serviceArts := setup.importArts
     for (n, a) in setup.importArts do
       let some service := services.find? n | continue

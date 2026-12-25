@@ -49,7 +49,7 @@ the task pool from other jobs: the wait and the command (`Lake.outputLending`) e
 worker. So while every slot is busy and jobs wait for one, the pool still starts the jobs that become
 ready (the reads of a module whose imports are done, a job on the critical path), and such a job asks
 for a slot at its own priority. The slots bound the commands; the pool's workers bound Lake's own
-work in jobs (trace checks, hashing, usage-cutoff checks), which runs beside the commands. Two waits
+work in jobs (trace checks, hashing, usage decisions), which runs beside the commands. Two waits
 keep their worker: a blocking slot wait beyond `maxLentSlotWaits`, and the hashing of a downloaded
 artifact, which holds a slot without a command. A build that does neither lends no worker for slots:
 its commands run on the calling thread and its blocking slot waits keep their worker, so the pool's

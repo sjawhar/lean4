@@ -47,8 +47,6 @@ deliver, and that the fallback then compiled, counts as `local`. Two cases count
 module's action that Lake sends again past the service's action cache for a lost output counts, and
 in lazy mode a module whose service run was counted, by its own job or as such a run that another
 job sent, and that the fallback then compiles for an importer counts that run and `local`.
-The usage-cutoff summary also counts modules that the cutoff or kept-module checker kept instead
-of compiling.
 `retried` (on a separate `lake: retries:` line) counts job restarts of build-service actions after
 unavailable-service attempts, for Lean modules and other actions together (`retryWhileUnavailable`).
 It does not count the individual requests within an attempt: promotions and lost-input recovery

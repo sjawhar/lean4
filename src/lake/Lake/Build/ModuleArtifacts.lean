@@ -133,6 +133,8 @@ public structure ModuleOutputArtifacts where
   qcontrib? : Option Artifact := none
   /-- The SHA-256 of the module's contribution record (`ModuleOutputDescrs.contribSha256?`). -/
   contribSha256? : Option String := none
+  /-- The service record selected together with these outputs, not a later read of their trace. -/
+  remote? : Option RemoteExec.Record := none
 
 /-- Content hashes of the artifacts. -/
 public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleOutputDescrs where
