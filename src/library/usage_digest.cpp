@@ -1703,8 +1703,8 @@ extern "C" LEAN_EXPORT uint8 lean_usage_registered_descriptor(b_obj_arg idx, uin
     if (i >= g_ext_names_capacity) return false;
     return g_descriptors[kind * g_ext_names_capacity + i].load(std::memory_order_acquire) == d;
 }
-/* Records that a reader refused a descriptor of extension `n` (`Lean.EnvExtension.refuseDescriptor`); the usage writer
-names it in the record's `sealedReads`. */
+/* Records a refusal under its `sealedReads` name `n` (`Lean.EnvExtension.refuseDescriptor`, `refusedDescriptor.<ext>`;
+`Lean.EnvExtension.refuseEntry`, `refusedEntry.<ext>`); the usage writer names it in the record's `sealedReads`. */
 extern "C" LEAN_EXPORT obj_res lean_usage_note_refused(b_obj_arg n, obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
     compile_heap_keep(x);

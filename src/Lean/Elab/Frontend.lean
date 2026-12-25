@@ -610,7 +610,7 @@ def runFrontend
       let usedAll := cmdUsed.foldl (fun acc u => u.foldl (·.insert ·) acc) snapshot.interpreted
       let usedAll := recordNames.foldl (·.insert ·) usedAll
       let sealedReaders := (ModuleUsage.sealedReadsOf env nodes usedAll (drop := ← ModuleUsage.sealedDropTest) ++
-        (← usageRefusedNames).map (`refusedDescriptor ++ ·)).qsort Name.quickLt |>.eraseReps
+        (← usageRefusedNames)).qsort Name.quickLt |>.eraseReps
       if let (some path, some identity) := (qtraceFileName?, qtraceIdentity?) then
         -- the sweep binds what mapped since the last load, so it runs after every other output
         let runtimeSweepOk ← ModuleUsage.runtimeSweepOk

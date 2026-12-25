@@ -318,6 +318,7 @@ def stateStackModify (ext : ScopedEnvExtension α β σ) (states : List (State �
 def ScopedEnvExtension.addLocalEntry (ext : ScopedEnvExtension α β σ) (env : Environment) (b : β) : Environment :=
   -- adds `b` through the extension's own `addEntry` and hands no caller the state: no read to record
   if ext.refused then EnvExtension.refuseDescriptor ext.ext.name env else
+  if let some why := ext.ext.entryRefusal? env (.global b) then EnvExtension.refuseEntry ext.ext.name why env else
   ext.ext.modifyStateRaw (asyncMode := .local) (log := ext.writeLog b) env fun s =>
     {s with stateStack := stateStackModify ext s.stateStack b}
 
@@ -402,10 +403,11 @@ def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env :
     { s with stateStack := top :: stack }
 
 /-- Applies `f` to the state in effect. `f` receives that state, imported entries included, so this records a read of
-the extension's imported state (`PersistentEnvExtension.modifyState`). -/
+the extension's imported state (`PersistentEnvExtension.recordStateRead`). `f` never sees the entries the module
+exports (`newEntries`), so it is allowed where an insertion check refuses `PersistentEnvExtension.modifyState`. -/
 def ScopedEnvExtension.modifyState (ext : ScopedEnvExtension α β σ) (env : Environment) (f : σ → σ) : Environment :=
   if ext.refused then EnvExtension.refuseDescriptor ext.ext.name env else
-  ext.ext.modifyState env fun s =>
+  ext.ext.modifyStateRaw (ext.ext.recordStateRead env) fun s =>
     match s.stateStack with
     | top :: stack =>
       let scopeChanged := top.scopeChanged || ext.descr.tracksScopes

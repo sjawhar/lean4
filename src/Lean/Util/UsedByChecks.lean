@@ -303,16 +303,17 @@ def usageRegisteredDescriptor {α : Type u} (extIdx : @& Nat) (kind : UInt8) (d 
 @[never_extract, extern "lean_usage_note_refused"]
 def noteUsageRefusedNative {α : Type u} (ext : @& Name) (x : α) : α := x
 
-/-- Records that a reader refused a descriptor of extension `ext` (`EnvExtension.refuseDescriptor`). The usage writer
-names each refusal in the record's `sealedReads` (`refusedDescriptor.<ext>`), so that no module whose compile was
-refused a read is kept, nor any importer of it (LINUX-2693). -/
+/-- Records a refusal under the name the usage writer gives it in the record's `sealedReads`: a reader's refusal of a
+descriptor (`EnvExtension.refuseDescriptor`, `refusedDescriptor.<ext>`) or a writer's refusal of an entry or a state
+replacement (`EnvExtension.refuseEntry`, `refusedEntry.<ext>`), so that no module whose compile was refused is kept,
+nor any importer of it (LINUX-2693). -/
 @[inline, never_extract]
-def noteUsageRefused {α : Type u} (ext : @& Name) (x : α) : α :=
-  if Internal.isStage0 () then x else noteUsageRefusedNative ext x
+def noteUsageRefused {α : Type u} (name : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageRefusedNative name x
 
 @[extern "lean_usage_refused_names"]
 private def usageRefusedNamesNative : BaseIO (Array Name) := pure #[]
-/-- The extensions whose descriptor a reader refused in this process (`noteUsageRefused`). -/
+/-- The refusals recorded in this process (`noteUsageRefused`), each under its `sealedReads` name. -/
 @[inline] def usageRefusedNames : BaseIO (Array Name) :=
   if Internal.isStage0 () then pure #[] else usageRefusedNamesNative
 
