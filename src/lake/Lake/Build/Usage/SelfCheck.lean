@@ -42,12 +42,14 @@ public def SelfCheck.compare (trace : Trace) (answerer : Answerer) : BaseIO Self
 
 /--
 The self-check of a fresh compile of `spec` that wrote `trace`, over the closure `decide` would read for it, its parts'
-digests from `files`. A closure whose records do not bind is a reason not to write the entry either (`.error`).
+digests from `files` and its records from `source` (`contribSource`, the files `importArts` names). A closure whose
+records do not bind is a reason not to write the entry either (`.error`).
 -/
-public def SelfCheck.run (spec : CompileSpec) (store : Store) (trace : Trace) (files : DecideFiles := .disk) :
+public def SelfCheck.run (spec : CompileSpec) (store : Store) (trace : Trace) (files : DecideFiles := .disk)
+    (source : CompileSpec → Store → IO.Ref (Option Reason) → ContribSource := contribSource) :
     IO (Except Reason SelfCheck) := do
   let failure ← IO.mkRef none
-  let closure ← match ← (Closure.ofSetup spec.setup (contribSource spec store failure) spec.imports
+  let closure ← match ← (Closure.ofSetup spec.setup (source spec store failure) spec.imports
       spec.isModule).toBaseIO with
     | .ok c => pure c
     | .error e => return .error ((← failure.get).getD {rule := .binding, detail := toString e})

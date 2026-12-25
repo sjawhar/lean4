@@ -2053,21 +2053,59 @@ def Module.remoteOutputFiles (mod : Module) : List (String × String × FilePath
 
 /--
 The read record of the module's compile on the build service (`Module.serviceReadsFile`, as the service returned it), in
-Lake's terms (`ModuleReads.ofServiceRecord`), with what its request handed the action (`handed`). The service's file
-goes once read: the module's own record (`Module.readsFile`) is the one the outputs carry.
+Lake's terms (`ModuleReads.ofServiceRecordWith`), with what its request handed the action (`handed`), and the checks a
+later decision makes again of what it observed of the files the request handed by path whose bytes the key holds. A read
+of `PATH`, which the request does not fix (`serviceUnfixedEnv`), gives no key. The service's file goes once read: the
+module's own record (`Module.readsFile`) is the one the outputs carry.
+
+The service's client reads a file the request hands by path (`ServiceHanded.byPath`) when it uploads the action's
+inputs, so the compile can have read other bytes than the key holds, put back before the response. The record is not
+known when it did, or may have: a file whose bytes it read gives the digest of those bytes (the record's `read`), which
+must be the file's now, whose hash must be the key's (`ReadVerdict.check`); a file it observed through no handle, and
+each part of an import (whose loads the record leaves out), must be the object it was at rest as the request was made,
+with the bytes the key holds. Such a file read through no handle gets a check of its whole bytes now.
 -/
-def Module.serviceReads (mod : Module) (handed : ServiceHanded) : JobM ModuleReads := do
+def Module.serviceReads (mod : Module) (handed : ServiceHanded) : JobM (ModuleReads × Array ReadCheck) := do
+  let leanEnv := (← getLakeEnv).leanEnv
+  let keyedFiles := handed.byPath.filter fun b => !b.isImport && b.keyHash?.isSome
   -- The files whose raw bytes the key holds: the request's names but its declared outputs, the source's names and the
   -- imports' artifacts
-  let reads ← ModuleReads.ofServiceRecord mod.serviceReadsFile (handed.names.map (·.1)) handed.imports handed.outputs
-    handed.sysroot (keyedEnvNames (← getLakeEnv).leanEnv)
+  let r ← ModuleReads.ofServiceRecordWith mod.serviceReadsFile (handed.names.map (·.1)) handed.imports handed.outputs
+    handed.sysroot (keyedEnvNames leanEnv)
     (notRaw := handed.outputs ++ handed.sources ++ handed.imports) (plain := handed.plain)
+    (unfixedEnv := serviceUnfixedEnv leanEnv) (byPath := keyedFiles.map fun b => (b.rel, b.file))
   removeFileIfExists mod.serviceReadsFile
   -- As for a local compile (`Module.buildLean`): the first observation the key does not determine, by its spelling
-  if let some (p, op) := reads.first? then
+  if let some (p, op) := r.reads.first? then
     logWarning s!"{mod.name}: its compile observed '{p}' ({op}), which its key does not determine, so it gets no key \
       and compiles on every build; to key a file it reads, declare it in the library's `needs`"
-  return reads
+  unless r.reads.known do return (r.reads, #[])
+  let byFile : Std.HashMap String HandedByPath := keyedFiles.foldl (init := {}) fun m b => m.insert b.file.toString b
+  let handedNow (b : HandedByPath) : BaseIO Bool := do
+    return b.keyed && b.obj?.isSome && (← fileObj? b.file) == b.obj?
+  let changed? : Option FilePath ← id do
+    for b in handed.byPath do
+      if b.isImport && !(← handedNow b) then return some b.file
+    let digests := r.observed.filterMap fun (f, _, read) => if read.isEmpty then none else some (f.toString, read)
+    let verdict : ReadVerdict := {reads := r.reads, changed? := none, rehash := digests}
+    if let some p ← verdict.check (fun p => byFile[p]?.bind (·.keyHash?)) then return some (FilePath.mk p)
+    for (f, _, read) in r.observed do
+      if read.isEmpty then
+        let some b := byFile[f.toString]? | return some f
+        unless (← handedNow b) do return some f
+    return none
+  if let some p := changed? then
+    logVerbose s!"{mod.name}: its compile read '{p}', which its request handed by path, other than the file its key \
+      holds (it changed while the request was made or ran), so its outputs get no cache entry and the next build \
+      compiles it again"
+    return ({r.reads with known := false}, #[])
+  let mut checks := r.checks
+  for (f, op, read) in r.observed do
+    if read.isEmpty then
+      match ← (sha256File f).toBaseIO with
+      | .ok sha => checks := checks.push {path := f.toString, op, expect := s!"sha256:{sha.hex}"}
+      | .error _ => return ({r.reads with known := false}, #[])
+  return (r.reads, ReadCheck.canonical checks)
 
 /-- `arts` with no Lake cache entry, unless `reads` is known: the key of the outputs of a compile whose record is not
 known covers nothing another build computes (`ModuleReads.trace?`). -/
@@ -3028,13 +3066,16 @@ The entry of a fresh compile of `spec` whose outputs are the files `files` (each
 trace and contribution record are at `qtrace` and `qcontrib`: each blob goes into the store's `cas/` now, and the entry
 to the build's list (`UsageContext.entries`), which the build writes at its end, after it admits the toolchain again.
 First the self-check (`Lake.Usage.SelfCheck`): a compile whose recorded answers the closure's records do not give
-writes no entry, and its record (rule `selfCheckMiss`) goes to `LAKE_USAGE_DECISIONS`. `checks` are the checks of the
+writes no entry, and its record (rule `selfCheckMiss`) goes to `LAKE_USAGE_DECISIONS`. The self-check takes the closure
+parts' digests from `selfFiles`, and with `byDigest` each workspace module's record by the digest `spec` gives it
+(`Lake.Usage.contribSourceByDigest`); one that cannot run writes no entry. `checks` are the checks of the
 files the compile read that its identity does not hold (`ReadVerdict.checks`), stored rooted
 (`Lake.Usage.Store.readRoots`) so that they hold on a machine with the same files at another place; an entry with none
 stores no `reads` blob.
 -/
 def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : Array (String × FilePath)) (log : Log)
-    (qtrace qcontrib : FilePath) (qtimes? : Option FilePath) (checks : Array ReadCheck) : JobM Unit := do
+    (qtrace qcontrib : FilePath) (qtimes? : Option FilePath) (checks : Array ReadCheck)
+    (selfFiles : Lake.Usage.DecideFiles := .disk) (byDigest := false) : JobM Unit := do
   let ctx ← getBuildContext
   let store := ctx.usage.store
   let bytes ← IO.FS.readBinFile qtrace
@@ -3043,11 +3084,15 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
     | .error e =>
       logWarning s!"{mod.name}: its compile wrote a question trace that does not decode ({e}), so it gets no store entry"
       return
-  match ← Lake.Usage.SelfCheck.run spec store trace with
-  | .error reason =>
+  let source := if byDigest then Lake.Usage.contribSourceByDigest else Lake.Usage.contribSource
+  match ← (Lake.Usage.SelfCheck.run spec store trace selfFiles source).toBaseIO with
+  | .error e =>
+    logVerbose s!"{mod.name}: no store entry: its self-check could not run: {e}"
+    return
+  | .ok (.error reason) =>
     logVerbose s!"{mod.name}: no store entry: {reason.render}"
     return
-  | .ok check =>
+  | .ok (.ok check) =>
     if let some (q, recorded, computed) := check.misses[0]? then
       if let some record := check.record? spec then appendDecision record
       logWarning s!"{mod.name}: its compile recorded {recorded.text} for {q.render}, where its closure's records \
@@ -3409,18 +3454,21 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
   return (arts, ← mod.retrace presetup s)
 
 /--
-The question records of a service compile, as a local compile's (`Module.buildLean`): the SHA-256 of the contribution
-record it returned, which an importer's decision takes the record with, goes into `arts`; and a compile whose read
-record `reads` is known gets a store entry with the log `log` (`Module.recordEntry`), only if each materialized output
-holds the bytes the service's digest names (`served`): else the entry would bind files the service did not certify.
-Used by the module's own service compile (`Module.buildRemote`) and by its promotion (`Module.promote`), whose outputs
-replace the module's.
+The question records of a service compile, as a local compile's (`Module.buildLean`), bound by digest as its other
+outputs are: the SHA-256 the service gave the contribution record it returned (`served`), with which an importer's
+decision takes the record, goes into `arts`; and a compile whose read record `reads` is known gets a store entry with
+the log `log` (`Module.recordEntry`), only if each materialized output holds the bytes the service's digest names: else
+the entry would bind files the service did not certify. The entry is of the COMPILE.json the request named
+(`ServiceHanded.spec?`), whose identity the trace holds, and its self-check answers from the records and parts the
+request handed (`ServiceHanded.parts`, the COMPILE.json's `contrib_digests`), never from the files here after the
+response, which another build can have replaced since. Its file checks are the record's (`reads`) and those of the
+files the request handed by path (`checks`, `Module.serviceReads`). Used by the module's own service compile
+(`Module.buildRemote`) and by its promotion (`Module.promote`), whose outputs replace the module's.
 -/
-def Module.noteServiceRecords (mod : Module) (presetup : ModulePreSetup) (setup? : Option ModuleSetup)
-    (reads : ModuleReads) (log : Log) (served : Array (RemoteExec.Digest × FilePath)) (arts : ModuleOutputArtifacts) :
+def Module.noteServiceRecords (mod : Module) (reads : ModuleReads) (handed : ServiceHanded) (checks : Array ReadCheck)
+    (log : Log) (served : Array (RemoteExec.Digest × FilePath)) (arts : ModuleOutputArtifacts) :
     JobM ModuleOutputArtifacts := do
-  let contribSha? : Option Sha256 ←
-    if ← mod.qcontribFile.pathExists then some <$> sha256File mod.qcontribFile else pure none
+  let contribSha? := (served.find? (·.2 == mod.qcontribFile)).bind fun (d, _) => Sha256.ofHex? d.hash
   -- The module's output parts only: the service's read record (`serviceReadsFile`) is consumed and removed by
   -- `Module.serviceReads` before this runs. A part is hashed only if it exists.
   let mismatch? ← served.findM? fun (d, file) => do
@@ -3434,14 +3482,20 @@ def Module.noteServiceRecords (mod : Module) (presetup : ModulePreSetup) (setup?
   else if contribSha?.isNone || !(← mod.qtraceFile.pathExists) then
     logVerbose s!"{mod.name}: no store entry: the service returned no question trace or contribution record"
   else
-    match ← mod.usageSpec presetup (← setup?.getDM (mkModuleSetup mod presetup)) with
-    | .error e => logVerbose s!"{mod.name}: no store entry: {e}"
-    | .ok spec =>
+    match handed.spec? with
+    | none => logVerbose s!"{mod.name}: no store entry: its request named no compile identity"
+    | some spec =>
       let files ← Lake.Usage.outputParts.filterMapM fun part => do
         let some file := mod.outputPartFile? part | return none
         return if ← file.pathExists then some (part, file) else none
       let qtimes? := if ← mod.qtimesFile.pathExists then some mod.qtimesFile else none
-      mod.recordEntry spec files log mod.qtraceFile mod.qcontribFile qtimes? reads.checks
+      let parts : Std.HashMap String String := handed.parts.foldl (init := {}) fun m (p, h) => m.insert p.toString h
+      let handedParts : Lake.Usage.DecideFiles := {Lake.Usage.DecideFiles.disk with
+        partSha256 := fun _ path => match parts[path.toString]? >>= Sha256.ofHex? with
+          | some sha => pure sha
+          | none => throw <| IO.userError s!"{path}: the request handed no such part"}
+      mod.recordEntry spec files log mod.qtraceFile mod.qcontribFile qtimes? (reads.checks ++ checks)
+        (selfFiles := handedParts) (byDigest := true)
   return {arts with contribSha256? := contribSha?.map Sha256.hex}
 
 mutual
@@ -3524,12 +3578,14 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   let hadLtar ← mod.ltarFile.pathExists
   removeFileIfExists mod.ltarFile
   -- The compile's read record in Lake's terms, as `Module.buildRemote` reads it
-  let reads ← mod.withHandedUnchanged presetup changedBefore? (← mod.serviceReads (← handed.get)) (libs := false)
+  let handedNow ← handed.get
+  let (reads, handedChecks) ← mod.serviceReads handedNow
+  let reads ← mod.withHandedUnchanged presetup changedBefore? reads (libs := false)
   reads.save mod.readsFile
   let promoted := presetup.withReads reads (← reads.trace? (← usageReadRoots))
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
   let (arts, depTrace) ← mod.finishRemoteArtifacts promoted s
-  let arts ← mod.noteServiceRecords promoted incompatibleSetup? reads oldLog (found.map fun (_, d, file, _) => (d, file))
+  let arts ← mod.noteServiceRecords reads handedNow handedChecks oldLog (found.map fun (_, d, file, _) => (d, file))
     (arts.cacheIfKnown reads)
   let arts ← if arts.untraced then pure arts else do
     writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) oldLog
@@ -3590,12 +3646,21 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   let mut serviceArts := setup.importArts
   -- The output on the service of each import file, by the file's name in the input root (`rewriteImportArts`)
   let mut serviceOutputs : Std.HashMap String RemoteExec.RecordOutput := {}
+  -- The hash of each import part that the module's key holds, by the part's local path: its promoted output's, else
+  -- its job's
+  let mut partHashes : Std.HashMap String Hash := {}
   for (n, a) in setup.importArts do
     let some imp ← findModule? n | continue
     match ← imp.serviceFor s with
     | .ok service =>
+      let arts? ← match service.promoted? with
+        | some arts => pure (some arts)
+        | none => (← imp.elabArts.fetch).wait?
       if let some arts := service.promoted? then
         serviceArts := serviceArts.insert n (arts.importArtifacts a)
+      if let some arts := arts? then
+        for art in #[some arts.olean, arts.oleanServer?, arts.oleanPrivate?, arts.irSig?, arts.ir?].filterMap id do
+          partHashes := partHashes.insert art.path.toString art.descr.hash
       for ext in importArtExts.flatten do
         if let some o := service.record.outputs.get? ext then
           serviceOutputs := serviceOutputs.insert (remoteLibPath imp ext) o
@@ -3667,8 +3732,11 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   -- directory) finds it in the input root
   let needed := presetup.neededFiles.filterMap fun (p, h?) =>
     let rel := remoteSrcPath mod p
-    if h?.isNone || (FilePath.mk rel).isAbsolute || rel.startsWith ".." then none else some (p, rel)
-  let inputs := srcRels.map (presetup.srcFile, ·) ++ importPaths ++ head.inputFiles ++ needed
+    match h? with
+    | some h => if (FilePath.mk rel).isAbsolute || rel.startsWith ".." then none else some (p, rel, h)
+    | none => none
+  let inputs := srcRels.map (presetup.srcFile, ·) ++ importPaths ++ head.inputFiles ++
+    needed.map fun (p, rel, _) => (p, rel)
   let digestInputs := importDigests ++ head.digestInputs
   let names := inputs.map (·.2) ++ digestInputs.map (·.2.1) ++ outs
   -- whether every name the request hands is in normal form (`ServiceHanded.plain`); `LEAN_PATH` is split as the
@@ -3679,8 +3747,40 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     | .ok plain, .ok _ => pure plain
   let inputsJson := inputs.map (fun (path, rel) => remoteInputByPath rel path) ++
     digestInputs.map fun (_, rel, o) => remoteInputByDigest rel o
-  -- What the request hands the action, by its name in the input root (`Module.serviceReads`)
+  -- What the request hands the action, by its name in the input root (`Module.serviceReads`), and what binds the
+  -- compile's records to it (`Module.noteServiceRecords`): each file it takes by path but the source as it is at rest
+  -- now, before the client reads it, with whether its bytes are the ones the key holds
   if let some ref := handed? then
+    let atRest (rel : String) (file : FilePath) (keyHash? : Option Hash) (isImport : Bool) :
+        JobM (HandedByPath × Option Sha256) := do
+      let (bytes?, obj?) ← withFileObj file (IO.FS.readBinFile file).toBaseIO
+      let bytes? := bytes?.toOption
+      let keyed := match bytes?, keyHash? with
+        | some bytes, some h => Hash.ofByteArray bytes == h
+        | _, _ => false
+      return ({rel, file, keyHash?, isImport, obj?, keyed}, bytes?.map sha256Bytes)
+    let mut byPathFiles : Array HandedByPath := #[]
+    -- The SHA-256 of each import file the request hands, by its name in the input root
+    let mut relSha : Std.HashMap String String :=
+      importDigests.foldl (init := {}) fun m (_, rel, o) => m.insert rel o.digest.hash
+    for (path, rel) in importPaths do
+      let (b, sha?) ← atRest rel path partHashes[path.toString]? true
+      byPathFiles := byPathFiles.push b
+      if let some sha := sha? then relSha := relSha.insert rel sha.hex
+    for (path, rel) in head.inputFiles do
+      let keyHash? := (presetup.libFiles.find? (·.1 == path)).bind (·.2)
+      byPathFiles := byPathFiles.push (← atRest rel path keyHash? false).1
+    for (path, rel, h) in needed do
+      byPathFiles := byPathFiles.push (← atRest rel path (some h) false).1
+    -- Each import file's SHA-256 by the path the module's setup names it at (its COMPILE.json's `importArts`), which a
+    -- promotion can have moved
+    let mut parts : Array (FilePath × String) := #[]
+    for (n, a) in setup.importArts do
+      let some imp ← findModule? n | continue
+      for h : i in [0:a.toArrays.size] do
+        for h' : j in [0:a.toArrays[i].size] do
+          if let some sha := relSha[remoteLibPath imp importArtExts[i]![j]!]? then
+            parts := parts.push (a.toArrays[i][j], sha)
     ref.set {
       names := inputs.map (fun (path, rel) => (rel, path)) ++
         digestInputs.map (fun (path, rel, _) => (rel, path)) ++ #[("setup.json", mod.setupFile)] ++
@@ -3690,6 +3790,8 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
       outputs := outs
       sysroot := head.sysroot
       plain := plain && mod.remoteOutputFiles.toArray.all fun (rel, _, _) => inputRootNameKind rel == .plain
+      byPath := byPathFiles
+      parts, spec?
     }
   let files := #[Json.mkObj [("rel", "setup.json"), ("contents", setupJson)]]
   -- As a local compile's (`compileEnv`): on Linux the toolchain's library directory first on `LD_LIBRARY_PATH`, where
@@ -3799,15 +3901,18 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   outcome.set (run.asError "materialize")
   -- The compile's read record in Lake's terms (`Module.serviceReads`): with only handed inputs read, a known record,
   -- which keys the module as a local compile's does; with a file of the input root that Lake did not hand (one the
-  -- client staged), a record that is not known, whose key no other build computes: the next build in service mode
-  -- sends the request again and the service's action digest decides, a tree outside service mode compiles the module,
-  -- and the outputs get no Lake cache entry (`ModulePreSetup.readsKnown`, `ModuleOutputArtifacts.cacheIfKnown`)
-  let reads ← mod.withHandedUnchanged presetup changedBefore? (← mod.serviceReads (← handed.get))
+  -- client staged), or a file handed by path that may not have held the bytes the key holds when the client read it, a
+  -- record that is not known, whose key no other build computes: the next build in service mode sends the request
+  -- again and the service's action digest decides, a tree outside service mode compiles the module, and the outputs get
+  -- no Lake cache entry (`ModulePreSetup.readsKnown`, `ModuleOutputArtifacts.cacheIfKnown`)
+  let handedNow ← handed.get
+  let (reads, handedChecks) ← mod.serviceReads handedNow
+  let reads ← mod.withHandedUnchanged presetup changedBefore? reads
   reads.save mod.readsFile
   let presetup := presetup.withReads reads (← reads.trace? (← usageReadRoots))
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
   let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s
-  let arts ← mod.noteServiceRecords presetup setup? reads ((← getLog).takeFrom pos)
+  let arts ← mod.noteServiceRecords reads handedNow handedChecks ((← getLog).takeFrom pos)
     (found.map fun (_, d, file, _) => (d, file)) arts
   return {arts := arts.cacheIfKnown reads, record, outcome := run, depTrace}
 

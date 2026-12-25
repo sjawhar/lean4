@@ -222,14 +222,22 @@ public def usageKeyedTestEnv : BaseIO (Array (String × String)) :=
   usageKeyedTestVars.filterMapM fun name => return (← IO.getEnv name).map (name, ·)
 
 /--
-The variables of a compile's environment whose value its key holds, or stands for: `PATH` (Lake's own, a constant of
-the machine), those `leanEnv` names (`LAKE_LEAN_ENV`), and Lean's runtime variables and the usage recorders' test
-switches the key holds (`leanRuntimeVars`, `usageKeyedTestVars`), each in the key when set. A compile's read of any
-other variable is keyed only where the fixed environment left it unset (`Lake.ModuleReads.classify`): `LEAN_PATH` names
-the tree's own paths.
+The variables of a compile's environment whose value its key holds, or stands for: `PATH`, which a local compile gets
+fixed (`leanCompilePath`, unless `leanEnv` names it), those `leanEnv` names (`LAKE_LEAN_ENV`), and Lean's runtime
+variables and the usage recorders' test switches the key holds (`leanRuntimeVars`, `usageKeyedTestVars`), each in the
+key when set. A compile's read of any other variable is keyed only where the fixed environment left it unset
+(`Lake.ModuleReads.classify`): `LEAN_PATH` names the tree's own paths.
 -/
 public def keyedEnvNames (leanEnv : Array (String × String)) : Std.HashSet String :=
   (#["PATH"] ++ leanEnv.map (·.1) ++ leanRuntimeVars ++ usageKeyedTestVars).foldl (·.insert ·) {}
+
+/--
+The variables a module's compile on the build service gets no fixed value of (`Lake.ReadInputs.unfixedEnv`): `PATH`,
+unless `leanEnv` names it, since the request (`Module.remoteRunRequest`) sets no `PATH` of its own, so the action sees
+the worker's or none.
+-/
+public def serviceUnfixedEnv (leanEnv : Array (String × String)) : Std.HashSet String :=
+  if leanEnv.any (·.1 == "PATH") then {} else ({} : Std.HashSet String).insert "PATH"
 
 /--
 `args` with the environment of a native compile or link, and of the C compiler's identity probe (`Lake.CcIdentity`),

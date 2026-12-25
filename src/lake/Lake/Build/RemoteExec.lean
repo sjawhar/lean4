@@ -13,6 +13,7 @@ public import Lake.Build.Job.Monad
 public import Lake.Config.Monad
 public import Lake.Config.Module
 public import Lean.Setup
+public import Lake.Build.Usage.Contracts
 import Lake.Build.InputLock
 import Lake.Util.Proc
 import Lake.Util.FilePath
@@ -911,12 +912,32 @@ every module compile on the service: fixed, so that every machine sends the same
 public def serviceReadsName : String := "reads.json"
 
 /--
+A file a module's `run` request hands by path, which the service's client reads on this machine as it uploads the
+action's inputs (`ServiceHanded.byPath`): its name in the input root and its local file; the hash the module's key holds
+of its bytes, where the key holds them (a `needs` file, a plugin or a dynlib: `keyHash?`), or, for a part of an import
+(`isImport`), the hash of that part's output that the key holds; the object it was at rest when the request was made
+(`withFileObj`); and whether the bytes it held then are the ones of that hash (`keyed`). No read record observes the
+loads of an import's parts (`lean --reads-handed`).
+-/
+public structure HandedByPath where
+  rel : String
+  file : FilePath
+  keyHash? : Option Hash := none
+  isImport : Bool := false
+  obj? : Option FileObj := none
+  keyed : Bool := false
+
+/--
 What a module's `run` request hands the action, for reading its compile's read record (`ModuleReads.ofServiceRecord`):
 each name in the input root that the request takes as an input, writes inline or declares as an output, with its local
 file; the names of the imports' artifacts among them; the names of the module's source, which Lake's key holds without
 its line endings, so that a compile-time read of it is not keyed (as locally); the action's declared outputs; the
 toolchain directory the request names (the action's key holds that toolchain by its digest); and whether every name
-here is a relative path in normal form (`inputRootNameKind`), which the record's reader then need not normalize.
+here is a relative path in normal form (`inputRootNameKind`), which the record's reader then need not normalize. Also
+what binds the compile's records to what it was handed (`Module.noteServiceRecords`): each file it takes by path but the
+source, which `Module.checkSourceUnchanged` compares (`byPath`); the SHA-256 (hex) of each import part it hands, by the
+part's local path (`parts`: the output's digest for a part taken by digest, the bytes at rest for one taken by path);
+and the COMPILE.json whose identity its `--qtrace-identity` names (`spec?`).
 -/
 public structure ServiceHanded where
   names : Array (String × FilePath) := #[]
@@ -925,6 +946,9 @@ public structure ServiceHanded where
   outputs : Array String := #[]
   sysroot : String := ""
   plain : Bool := false
+  byPath : Array HandedByPath := #[]
+  parts : Array (FilePath × String) := #[]
+  spec? : Option Lake.Usage.CompileSpec := none
 
 /--
 The module's source in the action's input root: its path relative to its package's directory. The compiler gets

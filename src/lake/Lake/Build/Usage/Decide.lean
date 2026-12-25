@@ -151,11 +151,8 @@ public abbrev DecideM := ExceptT Reason IO
 
 def refuse (r : Reason) : DecideM α := throw r
 
-/-- Reads a record (a `.qcontrib`), once per build per content. -/
-def Memo.loadContrib (m : Memo) (path : FilePath) : DecideM LoadedContrib := do
-  let bytes ← match ← (IO.FS.readBinFile path).toBaseIO with
-    | .ok b => pure b
-    | .error e => refuse {rule := .binding, detail := s!"{path}: {e}"}
+/-- Decodes the record `bytes`, read from `path`, once per build per content. -/
+def Memo.contribOfBytes (m : Memo) (bytes : ByteArray) (path : FilePath) : DecideM LoadedContrib := do
   let sha256 := sha256Bytes bytes
   if let some contrib := (← m.contribs.get).find? sha256.hex then return {contrib, sha256, path}
   match Contrib.version? bytes with
@@ -166,6 +163,13 @@ def Memo.loadContrib (m : Memo) (path : FilePath) : DecideM LoadedContrib := do
     m.contribs.modify (·.insert sha256.hex contrib)
     return {contrib, sha256, path}
   | .error e => refuse {rule := .binding, detail := s!"{path}: {e}"}
+
+/-- Reads a record (a `.qcontrib`), once per build per content. -/
+def Memo.loadContrib (m : Memo) (path : FilePath) : DecideM LoadedContrib := do
+  let bytes ← match ← (IO.FS.readBinFile path).toBaseIO with
+    | .ok b => pure b
+    | .error e => refuse {rule := .binding, detail := s!"{path}: {e}"}
+  m.contribOfBytes bytes path
 
 /-- C5 steps 3 and 4 over a closure: each module's record binds the parts the compile loads and is the record its
 producer wrote, and no module read past the seal, recorded incompletely, or opens a sealed internal with `import all`. -/
@@ -221,6 +225,33 @@ public def contribSource (spec : CompileSpec) (store : Store) (failure : IO.Ref 
     | .error r =>
       failure.set (some {r with provider? := r.provider?.getD m})
       throw <| IO.userError r.render
+
+/--
+`contribSource`, but a workspace module's record is the one of the SHA-256 that COMPILE.json's `contrib_digests` gives
+it, whatever the file `importArts` names holds now: the build's copy of those bytes (`Memo.contribs`), else that file
+where it still has them, else the store's blob of them. For a compile that was handed its closure by digest, on the
+build service, whose records the files here need not hold any longer once it returns.
+-/
+public def contribSourceByDigest (spec : CompileSpec) (store : Store) (failure : IO.Ref (Option Reason)) :
+    ContribSource := fun m => do
+  let some arts := spec.setup.importArts.find? m | contribSource spec store failure m
+  let fail (r : Reason) : IO LoadedContrib := do
+    failure.set (some {r with provider? := r.provider?.getD m})
+    throw <| IO.userError r.render
+  let some sha := spec.contribDigests.find? m
+    | fail {rule := .binding, detail := s!"no producer recorded {m}'s record"}
+  let path := arts.contrib?.getD (modToFilePath "." m "qcontrib")
+  if let some contrib := (← store.memo.contribs.get).find? sha.hex then return {contrib, sha256 := sha, path}
+  if let some p := arts.contrib? then
+    if let .ok loaded ← (store.memo.loadContrib p).run then
+      if loaded.sha256 == sha then return loaded
+  match ← store.readBlob sha with
+  | .ok bytes =>
+    match ← (store.memo.contribOfBytes bytes path).run with
+    | .ok loaded => if loaded.sha256 == sha then return loaded else fail {rule := .binding, detail := s!"{path}: \
+        the store's blob {sha.hex} has other bytes"}
+    | .error r => fail r
+  | .error e => fail {rule := .binding, detail := s!"{m}'s record {sha.hex} is in neither {path} nor the store: {e}"}
 
 /-- The roots of the file checks of `spec`'s entries in `store` (`ReadCheck.rooted` when an entry is written,
 `ReadCheck.check` when one is decided): the store's workspace and the compile's toolchain. -/
