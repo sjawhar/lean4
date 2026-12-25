@@ -176,13 +176,23 @@ of single commands needs it.
 each record's fields is in the module documentation of `src/Lean/Util/ModuleUsage/Trace.lean` and `Contrib.lean`;
 this section says what each holds.
 
-`.qtrace`, version 1 (magic `QTRC`):
+`.qtrace`, version 2 (magic `QTRC`):
 
 - The header: the module name; the compile identity (32 bytes, from `--qtrace-identity`); the toolchain githash; the
-  `runtimeDigest` (C3) measured at the compile's start, or none; the trace flags (C1), each with its detail; the
-  sealed readers behind the `sealed` flag (`refusedDescriptor.<ext>` names included), sorted by `Name.quickLt`, each
-  once, so that traversal order, thread order and duplicates never reach the bytes; the question count and the SHA-256
-  of the question table. The decoder refuses a trace whose question table does not match its count or its digest.
+  `runtimeDigest` (C3) measured at the compile's start, or none; `searchFree` and the search loads (below); the trace
+  flags (C1), each with its detail; the sealed readers behind the `sealed` flag (`refusedDescriptor.<ext>` names
+  included), sorted by `Name.quickLt`, each once, so that traversal order, thread order and duplicates never reach the
+  bytes; the question count and the SHA-256 of the question table. The decoder refuses a trace whose question table
+  does not match its count or its digest. The header up to the search loads reads alone, from a prefix of the record
+  (`Trace.decodeHead?`), as each reuse route reads it.
+- `searchFree`: the compile itself writes it, only when it ran with the setup's `importArtsComplete` (C3) and its header
+  phase (the process's first `importModules`, which loads the module's imports) found no module through the search
+  path. The search loads: each module whose files that phase found through the search path (`findOLean`) because the
+  setup's `importArts` named none, sorted by `Name.quickLt`, each once; never beside `searchFree`. Every reuse route
+  (decide's keep, Lake's saved trace, its local and remote artifact cache, the store's keep) requires `searchFree` of
+  the trace stored with the outputs it would reuse, never of the current setup or COMPILE.json: a result whose compile
+  could have loaded an import through the search path, which a library directory of the build can shadow, is reused by
+  no route. The self-check (D8) fails a fresh compile with search loads.
 - The name table: each name once, sorted by `Name.quickLt`.
 - The question table: per question, its kind tag, its key (name ids, then words), its selector (R6), its field and its
   answer digest; sorted by (tag, key bytes, selector, field), with no duplicate.
@@ -240,8 +250,17 @@ COMPILE.json describes one candidate compile as the module's `lean` run gets it:
   relative to its package's directory, `/`-separated, as Lake passes it (`Module.sourceName`, with `lean` run in the
   package's directory);
 - the module's header facts: name and components, `is_module`, `prelude`, `precompile`, and `imports` verbatim;
-- the `--setup` file: module name, options, package, plugins, loaded shared libraries, and `importArts`, each closure
-  module's files by level, its `.qcontrib` included;
+- the `--setup` file: module name, options, package, plugins, loaded shared libraries, `importArts` and
+  `importArtsComplete`. With `importArtsComplete`, `importArts` names every module the compile loads (the transitive
+  closure of its imports, the toolchain's modules and `Init`'s implicit import included), each entry
+  `{"arts": <parts by level>, "contrib": <.qcontrib>, "origin": "workspace" | "toolchain"}`: a `workspace` entry names
+  its files at their build paths, a `toolchain` entry at their paths relative to the toolchain's `lib/lean`, which
+  `lean` resolves under its own, so that a setup and COMPILE.json name a toolchain module the same way wherever the
+  toolchain is installed. `lean` then loads no module through the search path: one the setup does not name fails the
+  compile, naming it. Lake gives every build and `leanir` setup the flag; it lists each toolchain module's imports from
+  its `.qcontrib`, else, for a toolchain built without records, from its `.olean`'s header, read only if the
+  manifest's exact SHA-256 binds that file, else it gives the setup no flag. COMPILE.json's reader refuses a setup
+  without the key `importArtsComplete`, an entry key it does not read, and, with the flag, an entry without its origin;
 - `LEAN_PATH`;
 - the `lean` flags, as strings;
 - the environment variables the compile receives;
@@ -256,12 +275,13 @@ COMPILE.json describes one candidate compile as the module's `lean` run gets it:
   an action in the compile worker image, keyed by that image's digest);
 - `contrib_digests`: the SHA-256 of each closure module's `.qcontrib` as its producer recorded it (Lake: the entry of a
   kept module, the Lake trace of a freshly compiled one; Buck: bound in `importArts`; a toolchain module: the
-  manifest's exact projection). C5 step 3 checks them; the identity leaves them out.
+  manifest's exact projection of `lib/lean/<module>.qcontrib`, and none for a toolchain module without a record). C5
+  step 3 checks them; the identity leaves them out.
 
 Lake writes it from its build; Buck writes it from `rules/lean/library.bzl` `_module_actions` and the module's
 OneGraph record (C6).
 
-The compile identity is the SHA-256 of canonical JSON (keys sorted, no whitespace) of: `v` 1; the module name
+The compile identity is the SHA-256 of canonical JSON (keys sorted, no whitespace) of: `v` 2; the module name
 components; the source digest; the source name; `compilerDigest`; `coreContribDigest`; `runtimeDigest`; `is_module`;
 `prelude`; the imports
 verbatim (order, repeats and the implicit `Init` pair kept); the options; the setup's `package`, which prefixes the
@@ -269,9 +289,10 @@ native symbols of the module's C output; the digests of plugins and loaded share
 with its effective initializer symbol (`Lean.pluginInitFnName`: one library can export two initializers with different
 effects); the `lean` flags with output paths replaced by their kind; the environment variables except `LEAN_PATH` and
 `PATH`, and with the toolchain's `lib/lean` entry dropped from `LD_LIBRARY_PATH`; the platform; and the record format
-versions. It leaves out every import's files and digests (`contrib_digests` included), `LEAN_PATH`, the working
-directory and every machine path, and the githash and the release name. One function computes it:
-`Lake.Usage.compileIdentity`.
+versions. It leaves out every import's files and digests (`contrib_digests` included), the setup's `importArts` and
+`importArtsComplete` (whether a compile loaded through the search path is its trace's to say, `searchFree`, C2),
+`LEAN_PATH`, the working directory and every machine path, and the githash and the release name. One function computes
+it: `Lake.Usage.compileIdentity`.
 
 The githash and the release name can stay out because the `.olean` header stamps the first 40 hex digits of
 `compilerDigest`, not the githash. Every toolchain binary carries a 40-byte stamp after the marker
@@ -398,7 +419,8 @@ cost a compile, never a wrong keep.
 
 Toolchain admission, before every reuse route. `lean --verify-toolchain` hashes every file the manifest lists against
 the manifest's exact projection, checks that `lib/lean/compiler-digest` holds the manifest's digest, and writes
-`lib/lean/compiler-digest.verified` with each file's stamp while it was read. At build start and again before it
+`lib/lean/compiler-digest.verified` (format 2) with each file's stamp while it was read, and on the manifest's line
+the SHA-256 of the manifest's bytes it read once, its stamp unchanged across the read. At build start and again before it
 writes entries, Lake calls `Lean.Toolchain.admitVerifying root fallback`, with `fallback` =
 `<Lake cache>/usage/toolchain-verified`. It takes the toolchain's own `.verified` file, else the file
 `<fallback>/<hash of the toolchain's real path>.verified`; when neither was written after the manifest (a new install:
@@ -417,6 +439,49 @@ again. A copy of a toolchain (`cp -a`, `tar`) gets new inodes, so it must be ver
 hard link to a toolchain file moves that file's status-change time, so a hard-linked copy unverifies the toolchain it
 links. Buck runs the same comparison in an admission action whose output every decision action takes; a failure makes
 every decision `compile`.
+
+Admission for decisions. A decision takes a toolchain admission and refuses without one. `Lake.Usage.decide`'s first
+argument is `Except (FilePath × String) Admission`, and `Admission`'s constructor is private to
+src/lake/Lake/Build/Usage/Store.lean: only `Memo.admit root fallback` makes one. It runs `admitVerifying`, which compares
+the stamp of every file `compiler-digest.verified` lists, the manifest included, with that file (verifying the
+toolchain first when no `.verified` file of format 2 is newer than the manifest). Then `admit` reads the manifest's
+bytes once, requires the SHA-256 the `.verified` file binds for them (the bytes verification read), and returns the
+manifest parsed from those bytes. The `Admission` holds the admitted root and that manifest's exact projection, and
+nothing reads the manifest again: a manifest replaced between the stamp comparison and the read is refused
+(`toolchain-unverified`, naming the manifest), never taken, also by a standalone `lake decide`, which has no later
+check. Row (`usageContracts`): the shipped `lake decide`, held from outside the binary by an `LD_PRELOAD` interposer
+(`hold.c`) at its first open of the manifest, which admission makes only to read its bytes after the stamp comparison
+(the row first checks with `ldd` that `lake` loads the C library dynamically); the fixture toolchain's manifest is
+replaced while it is held, and the decision is `toolchain-unverified`. Controls: unheld, and held and released with no
+replacement, the decision gets past admission. The mutant `linux-2693/s1-mutant-admit-reopen` reads the manifest
+without binding it to the verification's SHA-256 and fails the row. Two conditions follow:
+
+1. Admission and decision use one bound manifest. `checkClosure` (C5 step 3) and the answerer's outside projection
+   read `Admission.exact?`, never another read of the manifest. A toolchain module's record must have the SHA-256 that
+   manifest lists, besides its producer digest in COMPILE.json. `decide` refuses with `toolchain-unverified` when the
+   compile's `toolchain_root` is not the admitted root, so a COMPILE.json cannot point the decision at a toolchain other
+   than the one admitted.
+2. Every caller admits first, since none can decide without an `Admission`:
+   - Lake's build: `Lake.usageAdmitted` (src/lake/Lake/Build/Module.lean) admits once per build, on the build's store
+     memo under `UsageContext.admission`. It hands that admission to every decision (`Module.usageDecision`) and every
+     self-check (`Module.recordEntry`, through `SelfCheck.run`, which refuses in the same way). Every reuse route asks
+     `usageAdmission` before it reuses anything: the saved trace (`usableTrace`), the artifact cache
+     (`fetchFromCache?`) and the build service.
+   - `lake explain` decides through `Module.usageDecision`, so it admits the same way.
+   - `lake decide` (src/lake/Lake/CLI/Usage.lean, `decideCli`) admits the COMPILE.json's `toolchain_root` itself, with
+     `<store>/../toolchain-verified` as the fallback.
+   - Buck's decision action runs `lake decide`, so it admits as well. Its admission action (C3) stays the gate that
+     every decision action takes.
+   Rows: `usageAnswer`'s "a toolchain that is not admitted" (the manifest edited after its verification) and "an
+   admission of another toolchain" each refuse an entry that otherwise keeps, with `toolchain-unverified`.
+   `usageContracts`' `lake decide` row gets `toolchain-unverified` for a COMPILE.json whose toolchain has no manifest.
+
+The decision checks no toolchain part's bytes (C5 step 3): the admission binds them, through the stamp of every file the
+manifest lists, and C2's write discipline keeps them, the toolchain installation being inside it, each manifest-listed
+file's resolved target included: its installers (the toolchain build's install, and `compiler-digest.py build`, which
+stamps each file through a temporary file renamed over it; a copy or extraction into a new directory) and Lake's
+toolchain copies preserve published inodes. PC14 r9's build-start snapshot and durable admission record are the defense
+in depth against a swap after admission.
 
 Lake's shared library on Linux is found by the loader, not preloaded. Lake and Buck put the toolchain's `lib/lean` on
 the compile's `LD_LIBRARY_PATH`, so a plugin and its whole dependency chain (A, then B, then `libLake_shared`) load
@@ -571,8 +636,11 @@ decision and keep-bind actions change with it and no cached decision survives a 
 
 The decision code is in `src/lake/Lake/Build/Usage/`, namespace `Lake.Usage`:
 
-- `Closure.ofSetup`: the closure's modules (the keys of `importArts`), each with its effective import (C1), and the
-  import order, computed from the contribs' direct imports only for an ordered question with two or more contributors.
+- `Closure.ofSetup`: the closure's modules, each with its effective import (C1) and the origin its `importArts` entry
+  names, and the import order, computed from the contribs' direct imports only for an ordered question with two or more
+  contributors. A module the walk visits with no entry, or with an entry without its origin, gives `binding`; a
+  toolchain module whose entry names no record (a toolchain built without records) gives `incomplete-closure`: no
+  question about it can be answered, so none holds (C1 R2), where taking it as contributing nothing would let one hold.
   Which parts `importArts` names must agree with the effective import, else `binding`.
 - `Answerer.ofClosure` and `Answerer.answer`: the answer to a question from the closure's contribs and the toolchain's,
   memoized per decision.
@@ -586,9 +654,9 @@ The decision code is in `src/lake/Lake/Build/Usage/`, namespace `Lake.Usage`:
 | --- | --- | --- |
 | 1 | `ctl/cutoff` says enabled | `cutoff-disabled`, with the file's reason |
 | 2 | the module is not `precompile` | `ineligible` |
-| 3 | before any keep, for every closure module: its `.qcontrib` output binding equals the digests of every part of that module that `importArts` names (`olean`, `olean.server`, `olean.private`, `ir.sig`, `ir`; Lake hashes them, Buck has them bound by digest), and the `.qcontrib`'s own SHA-256 equals its producer's digest in COMPILE.json's `contrib_digests` (C3); a closure module with no expected digest, or one that differs, fails | `binding` |
+| 3 | before any keep, for every closure module: its `.qcontrib` names the module and its own SHA-256 equals its digest in COMPILE.json's `contrib_digests` (C3: a workspace module's as its producer recorded it, a toolchain module's as the manifest lists it); a `workspace` module's output binding equals the digests of every part of it that `importArts` names (`olean`, `olean.server`, `olean.private`, `ir.sig`, `ir`; Lake hashes them, Buck has them bound by digest); a `toolchain` module's entry names every part and its record at that module's own path relative to the toolchain's `lib/lean`, each resolving, with its symbolic links, inside the admitted root, and the admission's manifest lists the record with its SHA-256 and each part, with the record's output binding equal to its lines; no toolchain part is hashed per decision: the bytes at those paths are the manifest's exact SHA-256 by the admission the decision takes ("Admission for decisions": one bound manifest, every caller admits first) and by C2's write discipline, which covers the toolchain installation and its files' resolved targets (PC14 r9's build-start snapshot and durable admission record are the defense in depth against a swap); a module is checked as its origin says, never by whether `importArts` names it | `binding` |
 | 4 | no `compiled` closure module has `sealedRead` or `complete = false`; no `reconstructed` closure module has `complete = false` (its items are rebuilt from bytes that `compilerDigest` or the manifest's exact projection binds, so its absent seal names keep nothing); and no closure module imports with `all` a module whose contrib has `sealedInternals` | `sealed-closure`, `incomplete-closure`, `seal-breach` |
-| 5 | the identity's entries are looked up (local store, then shared); each entry's trace decodes (version, count, table digest), names the entry's identity and carries its `runtimeDigest` | `binding` or `store-unreadable` |
+| 5 | the identity's entries are looked up (local store, then shared); each entry's trace decodes (version, count, table digest), names the entry's identity, carries its `runtimeDigest` and has `searchFree` (C2), never taken from the current setup or COMPILE.json | `binding`, `store-unreadable` or `version` |
 | 6 | `decidePure`: the newest candidate with no flag whose questions all hold and whose `io` checks hold gives `keep` | the newest candidate's first failure: `uncacheable`, `question` or `io`; with no candidate, `no-entry` |
 
 Two more rules come from outside these steps: `toolchain-unverified`, from the build's toolchain admission (C3), and
@@ -666,8 +734,10 @@ graph. Lake builds take the same fields from Lake's own module graph, the one th
 
 ## Format versions
 
-`.qtrace` 1, `.qcontrib` 1, ENTRY 1, DECISION 1, store layout `usage/v1`. A reader refuses any other version, and the
-decision then compiles the module with the rule `version`. The other formats the decision reads:
+`.qtrace` 2, `.qcontrib` 1, COMPILE.json 2, ENTRY 1, DECISION 1, store layout `usage/v1`. A reader refuses any other
+version, and the decision then compiles the module with the rule `version`: a trace written before `searchFree` was
+(version 1) is refused so. Lake's cache mapping names the trace stored with the outputs (`qts`, its SHA-256 in the
+store), and a mapping that names none is not restored. The other formats the decision reads:
 
 | Format | Version | Reader that refuses another |
 | --- | --- | --- |

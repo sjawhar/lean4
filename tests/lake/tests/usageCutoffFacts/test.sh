@@ -238,7 +238,10 @@ python3 - c/.lake/build/ir/C/M.setup.json > setup.out <<'EOF'
 import json, sys
 arts = json.load(open(sys.argv[1]))["importArts"]
 for m in sorted(arts):
-    # an entry is the parts' arrays, or an object with them as `arts` beside the contribution record `contrib`
+    # an entry is the parts' arrays, or an object with them as `arts` beside its record `contrib` and its `origin`; a
+    # toolchain module's entry (origin `toolchain`) is not one of the workspace's this counts
+    if isinstance(arts[m], dict) and arts[m].get("origin") == "toolchain":
+        continue
     parts = arts[m]["arts"] if isinstance(arts[m], dict) else arts[m]
     print(m, sum(len(part) for part in parts))
 EOF

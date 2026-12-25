@@ -86,9 +86,14 @@ structure TraceInputs where
   /-- The imported names the module's outputs depend on beside its commands' reads: the references of its digest
   nodes and the names its table record asked about. -/
   outputNames : Array Name := #[]
-  /-- The closure's toolchain modules (`OwnData`): those the setup gave no artifacts of, or without a setup those
-  whose `.olean` is in the toolchain's `lib/lean`. -/
+  /-- The closure's toolchain modules (`OwnData`): those the setup gave with origin `toolchain` or gave no artifacts
+  of, or without a setup those whose `.olean` is in the toolchain's `lib/lean`. -/
   toolchainModules : NameSet := {}
+  /-- Whether the compile ran with `importArtsComplete` and its header phase loaded nothing through the search path
+  (`Trace.searchFree`). -/
+  searchFree : Bool := false
+  /-- What the header phase loaded through the search path (`Trace.searchLoads`), sorted, each once. -/
+  searchLoads : Array Name := #[]
 
 /-- How a recorded read attributes the questions it asks (`Lean.usageCommand`): 0 to no command, 1 to the compile
 outside its commands, `k + 2` to command `k`. -/
@@ -664,7 +669,8 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     if as.any fun a => a == 0 || (a ≥ 2 && a - 2 ≥ commandCount) then some ids[q]! else none
   return {
     module := env.mainModule, identity := inputs.identity, githash := inputs.githash
-    runtimeDigest := inputs.runtimeDigest?, flags := traceFlags snap inputs (io.qsort (· < ·)).eraseReps
+    runtimeDigest := inputs.runtimeDigest?, searchFree := inputs.searchFree && inputs.searchLoads.isEmpty
+    searchLoads := inputs.searchLoads, flags := traceFlags snap inputs (io.qsort (· < ·)).eraseReps
     sealedReaders := inputs.sealedReaders, questions := table, commands, unattributed }
 
 /-- Writes `traceOf env snap cmds inputs` to `path` (`Trace.encode`). Its only output is the file. -/
