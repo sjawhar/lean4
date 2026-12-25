@@ -8,6 +8,8 @@ module
 prelude
 public import Init.System.IO
 import Init.Data.ToString.Macro
+import Init.System.Platform
+import Init.While
 import Std.Time.DateTime.Timestamp
 
 open System
@@ -49,6 +51,38 @@ followed by {lean}`uniqueTmpSuffix`, with the same uniqueness.
 -/
 public def uniqueTmpPath (path : FilePath) : IO FilePath :=
   return path.toString ++ (← uniqueTmpSuffix)
+
+/-- Publishes a completed output from its private path. -/
+public def publishStagedFile (tmp file : FilePath) : IO Unit := do
+  try
+    IO.FS.rename tmp file
+  catch e =>
+    unless Platform.isWindows && (← tmp.pathExists) && (← file.pathExists) do throw e
+    if (← (tmp.isSameFile file).toBaseIO) matches .ok true then return
+    -- MoveFileEx cannot replace a read-only target. Libuv's unlink can remove that cache link.
+    removeFileIfExists file
+    IO.FS.rename tmp file
+
+public def withStagedFile [Monad m] [MonadFinally m] [MonadLiftT IO m] [MonadLiftT BaseIO m]
+    (file : FilePath) (act : FilePath → m α) : m α := do
+  createParentDirs file
+  let tmp ← uniqueTmpPath file
+  try act tmp finally
+    discard <| (removeFileIfExists tmp).toBaseIO
+
+/-- Stage files next to their destinations, keeping their basenames for tools that derive other paths from them. -/
+public def withStagedFiles [Monad m] [MonadFinally m] [MonadLiftT IO m] [MonadLiftT BaseIO m]
+    (files : Array FilePath) (act : (FilePath → FilePath) → m α) : m α := do
+  let dirName := ".lake-output" ++ (← uniqueTmpSuffix)
+  let dir (file : FilePath) := file.parent.getD "." / dirName
+  let dirs := files.foldl (fun ds file => if ds.contains (dir file) then ds else ds.push (dir file)) #[]
+  try
+    for d in dirs do
+      IO.FS.createDirAll d
+    act fun file => dir file / file.fileName.getD file.toString
+  finally
+    for d in dirs do
+      discard <| (IO.FS.removeDirAll d).toBaseIO
 
 /-- Writes {lean}`content` to a new temporary file next to {lean}`path`, then releases its handle. -/
 partial def writeBinFileToNewTmp (path : FilePath) (content : ByteArray) : IO FilePath := do
@@ -248,3 +282,66 @@ public def resolvePath (path : FilePath) : BaseIO FilePath := do
 @[inline] public def resolvePath? (path : FilePath) : BaseIO (Option FilePath) := do
   let path ← resolvePath path
   return if path.toString.isEmpty then none else some path
+
+def checkStagingRename (parent stageDir : FilePath) : IO Unit := do
+  -- Distinct bind mounts can have the same device number but still reject a rename.
+  let probe ← uniqueTmpPath (parent / ".lake-rename")
+  let stagedProbe := stageDir / "rename-check.tmp"
+  discard <| IO.FS.Handle.mk probe .writeNew
+  try
+    try IO.FS.rename probe stagedProbe catch e =>
+      throw <| IO.userError s!"{parent}: cannot stage outputs at {stageDir}: {e}"
+    IO.FS.removeFile stagedProbe
+  finally
+    discard <| (removeFileIfExists probe).toBaseIO
+
+def stagingBase (parent : FilePath) (roots : SearchPath) : IO FilePath := do
+  let mut base := parent
+  let mut dir? := some parent
+  while let some dir := dir? do
+    dir? := dir.parent
+    if roots.contains dir then
+      let some outside := dir?
+        | throw <| IO.userError s!"{parent}: no directory outside the Lean search roots"
+      base := outside
+  return base
+
+/--
+Stage files outside {lean}`roots` on the destination filesystem. The caller may also stage
+implicit outputs in the same destination directories. Their basenames are preserved.
+-/
+public def withStagedFilesOutside [Monad m] [MonadFinally m] [MonadLiftT IO m] [MonadLiftT BaseIO m]
+    (files : Array FilePath) (roots : SearchPath) (act : (FilePath → FilePath) → m α) : m α := do
+  if roots.isEmpty then return ← withStagedFiles files act
+  let parentOf (file : FilePath) := file.parent.getD "."
+  let mut parents := #[]
+  for file in files do
+    if file.fileName.isNone then
+      liftM (throw (IO.userError s!"{file}: expected an output filename") : IO Unit)
+    let parent := parentOf file
+    unless parents.contains parent do
+      IO.FS.createDirAll parent
+      parents := parents.push parent
+  let roots ← liftM (m := BaseIO) <| roots.filterMapM resolvePath?
+  let owned ← IO.mkRef (#[] : Array FilePath)
+  try
+    let mut stages : Array (FilePath × FilePath × FilePath) := #[]
+    for parent in parents do
+      let realParent := (← IO.FS.realPath parent).normalize
+      if let some (_, _, stageDir) := stages.find? (·.2.1 == realParent) then
+        stages := stages.push (parent, realParent, stageDir)
+        continue
+      let base ← stagingBase realParent roots
+      let stageDir ← uniqueTmpPath (base / ".lake-output")
+      IO.FS.createDir stageDir
+      liftM (m := BaseIO) <| owned.modify (·.push stageDir)
+      if base != realParent then
+        checkStagingRename realParent stageDir
+      stages := stages.push (parent, realParent, stageDir)
+    act fun file =>
+      match stages.find? (·.1 == parentOf file), file.fileName with
+      | some (_, _, stageDir), some name => stageDir / name
+      | _, _ => panic! s!"no staging directory for {file}"
+  finally
+    for dir in ← liftM (m := BaseIO) owned.get do
+      discard <| (IO.FS.removeDirAll dir).toBaseIO
