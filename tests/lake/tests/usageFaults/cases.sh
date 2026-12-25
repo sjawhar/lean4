@@ -584,8 +584,8 @@ idx_moduse_twin_check() { uf_keep_bc; }
 # uses it as one, and E joining before A in X moves it. `nat_idx`: B prints `getModuleIdx?`'s number for A, which
 # records A's position (`moduleIdx`). `nat_c2m`: B prints `const2ModIdx`'s number for `myF`, which records the
 # closure's order (`modules`). `nat_entries`: B scans literal positions for X's indirect use of `myF`
-# (`getIndirectModUses`), each read recording the closure's order. B must compile on each. Twin: B prints whether A is
-# imported, and keeps.
+# (`getIndirectModUses`), each read recording the closure's order. B must compile on each. Twin: B asks only whether A
+# is imported (`getModuleHandle?`: membership), and keeps; `getModuleIdx?` records the number as well, as it hands it out.
 nat_b() {
   jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  let env ← Lean.getEnv\n  Lean.logInfo m!"nat: {'"$1"'}"'
   uf_w T/E.lean '-- no declarations'
@@ -605,7 +605,7 @@ nat_entries_s0() {
 nat_entries_s1() { idx_moduse_x 'import T.E'; }
 nat_entries_check() { uf_expect T.B compile question '^modules( |$)'; }
 nat_entries_obs=T.B
-nat_twin_s0() { nat_b 'repr (env.getModuleIdx? `T.A).isSome'; }
+nat_twin_s0() { nat_b 'repr (env.getModuleHandle? `T.A).isSome'; }
 nat_twin_s1() { idx_moduse_x 'import T.E'; }
 nat_twin_check() { uf_keep_bc; }
 

@@ -1534,8 +1534,10 @@ def siteGroups : List (SiteClass × String × List Name) := [
   (.usageInternal, "raw metadata snapshots after output and complete cross-table export probes", [
     `Lean.declMetaEntriesRaw, `Lean.declMetaExportedEntries,
     `Lean.getRegularInitAttrModIdxsRaw, `Lean.ModuleUsage.ownHeaderDigest]),
-  (.usageInternal, "Lake checks on-disk toolchain module data, not a compiling module's environment", [
-    `Lake.readKernelProvides, `Lake.readKernelProvides.go]),
+  (.usageInternal, "Lake checks on-disk toolchain module data, not a compiling module's environment. \
+      Memo.toolchainModule?.importsOf (src/lake/Lake/Build/Usage/Store.lean:202-215) reads a toolchain module's imports \
+      in Lake's own process, from its record or else from its `.olean` whose SHA-256 the toolchain manifest binds", [
+    `Lake.readKernelProvides, `Lake.readKernelProvides.go, `Lake.Usage.Memo.toolchainModule?.importsOf]),
   (.usageInternal, "the question-trace and contribution writers (src/Lean/Util/ModuleUsage/Writer.lean, \
       ContribWriter.lean, Contrib.lean, Closure.lean): after the compile they read the imported and own data to write \
       `.qtrace` and `.qcontrib` (the answers the compile saw, its own items, the closure's digests); the records are \
@@ -1547,7 +1549,10 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ModuleUsage.OwnData.specKeys, `Lean.ModuleUsage.importedModuleDigest?, `Lean.ModuleUsage.setModuleDigests,
     `Lean.ModuleUsage.localNamespaces, `Lean.ModuleUsage.ownTableNames, `Lean.ModuleUsage.irRows,
     `Lean.ModuleUsage.commandDeltas, `Lean.ModuleUsage.ownInits, `Lean.ModuleUsage.localPart,
-    `Lean.ModuleUsage.traceOf]),
+    `Lean.ModuleUsage.traceOf,
+    -- the writer's own-entry readers' state of the current module (Writer.lean:677-681, ownEntriesByKey? :687-689 and
+    -- the local parts :750-751): the module's own export, read after the compile
+    `Lean.ModuleUsage.exportedState]),
   (.outputCallbacks, "runFrontend drives the compile and then its outputs: after the last command it hands the \
       environment to the `.olean`, `.qtrace` and `.qcontrib` writers (the table records' names among them); the \
       compile's own reads happen in the commands it elaborates, each recorded at its site", [
@@ -1578,8 +1583,10 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ImportedConsts.mkMerged, `Lean.ImportedConsts.mergeModuleTreesLazy,
     `Lean.ImportedConsts.node, `Lean.ImportedConsts.ofNode]),
   (.noImportedData, "Environment.lean modifyStateImpl only applies f, as the state writers' row says. \
-      Import setup also calls this raw transformer, to install imported entries and states", [
-    `Lean.EnvExtension.modifyStateImpl]),
+      Import setup also calls this raw transformer, to install imported entries and states. modifyStateExts \
+      (Environment.lean:2087-2092) is its named private opaque (implemented_by modifyStateImpl), which modifyStateCore \
+      calls in its place", [
+    `Lean.EnvExtension.modifyStateImpl, `Lean.EnvExtension.modifyStateExts]),
   (.noImportedData, "Environment.lean EnvExtension.setState replaces the entire state with a supplied value", [
     `Lean.EnvExtension.setState]),
   (.noImportedData, "EnvExtension.lean:102,160 drops imported state at registration; tag/insert inspect only \
@@ -1621,8 +1628,9 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.registerPersistentEnvExtensionWithPolicyUnsafe, `Lean.registerPersistentEnvExtensionUnsafe]),
   (.noImportedData, "Environment.lean replayConsts.replayKernel replays the extension states between environment \
       branches: the replay callback's only result is the next state, as for the state writers, and the \
-      structure update copies the imported view", [
-    `Lean.Environment.replayConsts.replayKernel]),
+      structure update copies the imported view. getStateExts (Environment.lean:2094-2096, implemented_by \
+      getStateImpl) is how replayKernel reads the old and new branch states it hands that callback", [
+    `Lean.Environment.replayConsts.replayKernel, `Lean.EnvExtension.getStateExts]),
   (.noImportedData, "CoreM.lean recordExtGenAccess records the extension's generation for elaboration reuse \
       and reads no entry", [
     `Lean.recordExtGenAccess]),

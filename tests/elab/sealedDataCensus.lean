@@ -1429,9 +1429,10 @@ run_cmd do
       changed := false
       for (n, ci) in typeFormers do
         if s.contains n then continue
-        let holds := match ci with
-          | .defnInfo dv => dv.value.getUsedConstants.any s.contains
-          | .inductInfo iv => iv.ctors.any fun c => (env.find? c).any fun cc => cc.type.getUsedConstants.any s.contains
+        let holds : Bool := match ci with
+          | .defnInfo dv => dv.value.getUsedConstants.any (s.contains ·)
+          | .inductInfo iv => iv.ctors.any fun c =>
+            (env.find? c).any fun cc => cc.type.getUsedConstants.any (s.contains ·)
           | _ => false
         if holds then
           s := s.insert n
