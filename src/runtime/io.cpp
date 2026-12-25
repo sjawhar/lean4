@@ -2133,18 +2133,6 @@ extern "C" LEAN_EXPORT obj_res lean_io_current_dir() {
     }
 }
 
-/* IO.currentDirUnobserved : IO FilePath: `lean_io_current_dir` without its observation, for the toolchain's own path
-   checks (`include_str`'s containment in the package, LINUX-2693). */
-extern "C" LEAN_EXPORT obj_res lean_io_current_dir_unobserved() {
-    char buffer[PATH_MAX];
-    char * cwd = getcwd(buffer, sizeof(buffer));
-    if (cwd) {
-        return io_result_mk_ok(mk_string(cwd));
-    } else {
-        return io_result_mk_error("failed to retrieve current working directory");
-    }
-}
-
 // =======================================
 // ST ref primitives
 
