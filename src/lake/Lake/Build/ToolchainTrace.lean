@@ -8,7 +8,7 @@ prelude
 public import Lake.Build.Facets
 public import Lake.Build.Fetch
 public import Lake.Config.InstallPath
-import Lean.Util.ToolchainDigest
+public import Lean.Util.ToolchainDigest
 
 /-! # The toolchain's files in a module's and a native artifact's trace
 
@@ -127,7 +127,10 @@ public def toolchainTraces (lean : LeanInstall) (admitted? : Option Lean.Toolcha
   }
   let manifest? ← match admitted? with
     | some m => pure (some m)
-    | none => pure (match ← (Lean.Toolchain.readManifest lean.sysroot).toBaseIO with | .ok (.ok m) => some m | _ => none)
+    | none => do
+      match ← (Lean.Toolchain.readManifest lean.sysroot).toBaseIO with
+      | .ok (.ok m) => pure (some m)
+      | _ => pure none
   match manifest? with
   | some m =>
     unless m.digest == lean.compilerDigest do return fallbacks

@@ -541,7 +541,7 @@ public def readOutputs? (cache : Cache) (scope : String) (inputHash : Hash) : Lo
   | .ok contents =>
     match Json.parse contents with
     | .ok json =>
-      match fromJson? json with
+      match (fromJson? json : Except String CacheOutput) with
       | .ok out => return some out
       | .error e =>
         unless CacheOutput.isCurrent json do
@@ -1698,7 +1698,7 @@ public def downloadRevisionOutputs?
       logWarning s!"{localScope}: the build outputs for revision {rev} are of format {line.trimAscii.copy}, which a \
         Lake before the build commit (PC14 r11) wrote; Lake uses none of them\n  local path: {path}"
       return none
-    some <$> CacheMap.load path platform.isNone
+    return some (← CacheMap.load path platform.isNone)
   if (← path.pathExists) && !force then
     return ← loadCurrent
   let url := service.revisionUrl rev remoteScope platform toolchain
