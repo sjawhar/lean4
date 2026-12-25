@@ -535,8 +535,9 @@ def wsImportsOf (st : PlanState) (m : Name) : Array Name :=
 def dynlibNameOf (st : PlanState) (i : Name) : String :=
   mkModuleInitializationStem i ((st.libConfig (st.libOf i)).bind (·.1.id?))
 
-def toRef (st : PlanState) (i : Name) : LibRef :=
-  .module i (st.dynlibNameOf i)
+def toRef (st : PlanState) : ImportLib Name → LibRef
+  | .module i => .module i (st.dynlibNameOf i)
+  | .library i => .shared (st.libOf i)
 
 /-- The shared libraries through which a module's precompiled imports load (`Module.fetchImportLibs`). -/
 def importLibsOf (st : PlanState) (m : Name) : Array LibRef :=

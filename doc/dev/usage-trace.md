@@ -460,20 +460,17 @@ check of what it saw (`Lake.searchCheck`: `absent`, `names:`, `kind:`, `bytes:`)
 `dlsearch` row on the build service, gives no key. Test: `tests/lake/tests/dynlibSearch` (a library put in an earlier
 `RUNPATH` directory recompiles the module; one put in a later directory, or another name in the earlier one, keeps it).
 
-The native code of imports. A compile loads, and its identity binds, the module shared library (`Module.dynlib`) of
-each module in its native import closure, never a library's whole shared library (`LeanLib.shared`): its precompiled
-imports, and transitively every import of each, since a module's shared library links no dependency on Linux and
-calls its imports' code. A library's `moreLinkObjs`, which module shared libraries leave out, are linked alone into
-its foreign-object shared library (the facet `foreignShared`, `lib<libName>-foreign`), a dependency of each of the
-library's module shared libraries. Each module shared library has as dependencies (`Dynlib.deps`) its imports'
-module shared libraries, its library's foreign-object library, `moreLinkLibs` and the package's external libraries,
-and Lake loads all of them in one order, each after its dependencies (`mkLoadOrder`). The module's Lake trace holds
-the bytes of every library it loads, in that order (`loadedLibsTrace`), and its COMPILE.json the digest of each; the
-`dlopen` observations bind them again. So a change to a module of a library outside the compile's import closure
-changes nothing the compile loads or binds: the importer's Lake trace still matches. Only closure modules'
-initializers run: a module's shared library runs its own initializers and calls its imports' entries. On Windows,
-where module shared libraries link their dependencies, a dependency's change can change a closure library's bytes and
-cost a compile, never a wrong keep.
+The native code of imports (D22). A compile loads what upstream Lake loads: the module shared library
+(`Module.dynlib`) of each precompiled import of its own library, and the whole shared library (`LeanLib.shared`) of
+each other library in its native closure (`UsagePlan.importLibs`, `Module.fetchImportLibs`), with their dependencies
+(`moreLinkLibs`, the package's external libraries, the libraries a whole library links), each after its dependencies
+(`mkLoadOrder`). Loading a whole library runs the initializers of every module in it, which can register options,
+linters, attributes, extensions and parsers that the compile reads without importing their modules (a plain file's
+`set_option linter.unreachableTactic` works because a precompiled import's package depends on Batteries, whose whole
+library registers it). So the module's Lake trace mixes each loaded library's trace, its COMPILE.json holds the digest
+of each (`ModulePreSetup.libFiles`), and the `dlopen` observations bind them again: an edit to any module of a loaded
+library, inside the import closure or not, makes the importer compile. Tests: `tests/lake/tests/usageImportedOption`
+(`plugin_only`) and `usageFaults` slice `s9`.
 
 Toolchain admission, before every reuse route. `lean --verify-toolchain` hashes every file the manifest lists against
 the manifest's exact projection, checks that `lib/lean/compiler-digest` holds the manifest's digest, and writes

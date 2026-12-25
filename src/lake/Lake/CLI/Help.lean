@@ -143,8 +143,6 @@ LIBRARY FACETS:         build the library's ...
   irArts (default)      compilation artifacts (*.ir, *.ir.sig, *.c files)
   static                static artifact (*.a file)
   shared                shared artifact (*.so, *.dll, or *.dylib file)
-  foreignShared         its `moreLinkObjs` linked alone (lib<name>-foreign.so),
-                        which each of its modules' shared libraries loads
 
 MODULE FACETS:          build the module's ...
   deps                  dependencies (e.g., imports, shared libraries, etc.)
