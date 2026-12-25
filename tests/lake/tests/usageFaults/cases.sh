@@ -903,6 +903,44 @@ hk_to_module_module_s0fails=1
 hk_to_module_module_s1() { uf_w T/M.lean 'module' 'prelude'; }
 hk_to_module_module_check() { uf_expect T.N compile no-entry; }
 
+# A parser's closed terms (S5Lead's `xd_unused`, found by S5k's probe, pair by S1AttrJoin; LINUX-2693): A defines a
+# term parser `aUsedP` whose descriptor holds the token `tokStr ()` gives. Importing A builds its parsers, which runs
+# `aUsedP`'s compiled code and its closed terms in the interpreter, so B and C ask about them. An edit of `aOther`, which
+# nothing uses or references, must keep B and C: the closed-term decls the compiler saves for later declarations must
+# not depend on how many unique names the earlier commands used.
+cl_a() {
+  uf_w T/A.lean 'namespace T' '@[noinline] def aRef (n : Nat) : Nat := n + 1' 'def aUsed (n : Nat) : Nat := aRef n' \
+    "def aOther : Nat := ${1:-1}" 'def tokStr (_ : Unit) : String := "aused!"' \
+    "@[term_parser] def aUsedP : Lean.ParserDescr := Lean.ParserDescr.node \`T.aUsedP ${2:-1024} (Lean.ParserDescr.symbol (tokStr ()))" \
+    'macro_rules | `(aused!) => `(7)' 'end T'
+}
+cl_files() {
+  uf_lib
+  cl_a
+  uf_w T/B.lean 'import T.A' 'def b0 : Lean.Name := ``T.aUsed'
+  uf_w T/C.lean 'import T.B' '#check b0'
+  uf_w T.lean 'import T.C'
+}
+# cl_rows: A's record rows of the nodes after `aOther` (tokStr's, with its closed term, and aUsedP's).
+cl_rows() {
+  "$LAKE" usage dump .lake/build/lib/lean/T/A.qcontrib | grep -E '^const \[plain\] T\.(tokStr|aUsedP)( |\.)' || :
+}
+cl_parser_s0() { cl_files; }
+cl_parser_s1() { cl_rows > "$UF_OUT.cl.rows.0"; cl_a 2; }
+cl_parser_check() {
+  local before after
+  before=$(cat "$UF_OUT.cl.rows.0" 2>/dev/null)
+  after=$(cl_rows)
+  if [ -z "$before" ]; then uf_fail "UNKNOWN: no row of tokStr or aUsedP in A's record at state 0"
+  elif [ "$before" = "$after" ]; then echo "EXPECT ok: A's rows of tokStr and aUsedP are the same in both states"
+  else uf_fail "EXPECT A's rows of tokStr and aUsedP are the same in both states: $(diff <(echo "$before") <(echo "$after"))"; fi
+  uf_expect T.B keep; uf_expect T.C keep
+}
+# Twin: the parser's precedence changes, which its compiled descriptor holds, so B compiles on a question about it.
+cl_parser_twin_s0() { cl_files; }
+cl_parser_twin_s1() { cl_a '' 1000; }
+cl_parser_twin_check() { uf_expect T.B compile question '^const T\.aUsedP'; }
+
 ud_rows_files() {
   ud_lib
   uf_w Fix/M.lean 'module' 'public def m : Nat := 5'
@@ -1384,4 +1422,5 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
   ia_attr_join ia_attr_join_twin ek_map_nondecl ek_map_nondecl_twin io_unrelated io_unrelated_twin seal_evalraw
-  seal_evalraw_twin seal_casesraw hk_to_plain hk_to_plain_twin hk_to_module_plain hk_to_module_module"
+  seal_evalraw_twin seal_casesraw hk_to_plain hk_to_plain_twin hk_to_module_plain hk_to_module_module cl_parser
+  cl_parser_twin"
