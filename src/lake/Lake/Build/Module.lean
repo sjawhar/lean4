@@ -5998,7 +5998,8 @@ where
       -- under another runtime or through another launcher is replayed or restored. A build that pins none keeps the
       -- local key, under which no service compile was made, and `Module.fetchRemote` refuses or waits as its fallback
       -- says
-      let presetup ← match ← mod.pinnedRuntime s with
+      let inUse ← if (← getNoBuild) then pure false else buildUsesService s
+      let presetup ← if !inUse then pure presetup else match ← mod.pinnedRuntime s with
         | .ok pin =>
           let keyed := presetup.withRuntime (some pin.runtime.hex) (some pin.launcher.sha256.hex)
           setTrace (s.mixTimeout keyed.trace)
