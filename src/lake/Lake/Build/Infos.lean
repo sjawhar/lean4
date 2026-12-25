@@ -440,6 +440,10 @@ public abbrev staticExport (self : LeanLib) : BuildInfo :=
 public abbrev shared (self : LeanLib) : BuildInfo :=
   self.facetCore sharedFacet
 
+@[inherit_doc foreignSharedFacet]
+public abbrev foreignShared (self : LeanLib) : BuildInfo :=
+  self.facetCore foreignSharedFacet
+
 @[inherit_doc extraDepFacet]
 public abbrev extraDep (self : LeanLib) : BuildInfo :=
   self.facetCore extraDepFacet

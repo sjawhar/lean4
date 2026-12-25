@@ -303,30 +303,26 @@ public def Module.precompileImportsFacetConfig : ModuleFacetConfig precompileImp
   mkFacetJobConfig recComputePrecompileImports (buildable := false)
 
 /--
-Computes the transitive dynamic libraries of a module's imports (`UsagePlan.importLibs`).
-Modules from the same library are loaded individually, while modules
-from other libraries are loaded as part of the whole library.
+The shared libraries of the imports among `imps` whose code the module loads (`UsagePlan.importLibs`): each import's
+own module library, which brings its imports' and its library's foreign-object library as dependencies.
 -/
 def Module.fetchImportLibs
   (self : Module) (imps : Array Module)
   (precompileModules : Bool) (precompileImports : Bool)
 : FetchM (Array (Job Dynlib)) := do
-  let libs := UsagePlan.importLibs (some self.lib.name) imps (·.lib.name) (·.lib.shouldPrecompile)
+  let imps := UsagePlan.importLibs (some self.lib.name) imps (·.lib.name) (·.lib.shouldPrecompile)
     precompileModules precompileImports
-  libs.mapM fun
-    | .module imp => imp.dynlib.fetch
-    | .library imp => imp.lib.shared.fetch
+  imps.mapM (·.dynlib.fetch)
 
 /--
-Fetches the library dynlibs of a list of non-local imports (`UsagePlan.importLibs`).
-Modules are loaded as part of their whole library.
+The shared libraries of the precompiled modules among the non-local imports `mods` (`UsagePlan.importLibs`), each its
+own module library.
 -/
 def fetchImportLibs
   (mods : Array Module) : FetchM (Job (Array Dynlib))
 := do
-  let libs := UsagePlan.importLibs none mods (·.lib.name) (·.lib.shouldPrecompile) false false
-  let jobs ← libs.mapM fun
-    | .module imp | .library imp => imp.lib.shared.fetch
+  let mods := UsagePlan.importLibs none mods (·.lib.name) (·.lib.shouldPrecompile) false false
+  let jobs ← mods.mapM (·.dynlib.fetch)
   return Job.collectArray jobs "import dynlibs"
 
 /--
@@ -5201,16 +5197,17 @@ def Module.recBuildDynlib (mod : Module) : FetchM (Job Dynlib) :=
   /-
   Fetch the module's object files.
 
-  NOTE: The `moreLinkObjs` of the module's library are not included
-  here because they would then be linked to the dynlib of each module of the library.
-  On Windows, were module dynlibs must be linked with those of their imports, this would
-  result in duplicate symbols when one library module imports another of the same library.
+  NOTE: The `moreLinkObjs` of the module's library are not included here, since every module library of the library
+  would then hold a copy (on Windows, where module libraries link those of their imports, duplicate symbols). They are
+  the library's foreign-object library (`LeanLib.foreignShared`), a dependency of each of its module libraries.
   -/
   let objJobs ← (mod.nativeFacets true).mapM (·.fetch mod)
   -- Fetch dependencies' dynlibs
   let libJobs ← id do
     let imps ← (← mod.imports.fetch).await
     let libJobs ← mod.fetchImportLibs imps true true
+    let libJobs ← if mod.lib.moreLinkObjs.isEmpty then pure libJobs
+      else libJobs.push <$> mod.lib.foreignShared.fetch
     let libJobs ← mod.lib.moreLinkLibs.foldlM
       (·.push <$> ·.fetchIn mod.pkg) libJobs
     let libJobs ← mod.pkg.externLibs.foldlM

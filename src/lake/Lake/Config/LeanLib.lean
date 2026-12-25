@@ -87,6 +87,17 @@ public def libName (self : LeanLib) : String :=
 @[inline] public def sharedLibFile (self : LeanLib) : FilePath :=
   self.pkg.sharedLibDir / self.sharedLibFileName
 
+/--
+The name of the library's foreign-object shared library (`LeanLib.foreignShared`). The `-` keeps it apart from the name
+of every module's shared library (`Module.dynlibName`), whose mangled names hold no `-`.
+-/
+@[inline] public def foreignLibName (self : LeanLib) : String :=
+  s!"{self.libName}-foreign"
+
+/-- The path to the foreign-object shared library in the package's `libDir`. -/
+@[inline] public def foreignSharedLibFile (self : LeanLib) : FilePath :=
+  self.pkg.sharedLibDir / nameToSharedLib self.foreignLibName
+
 /-- Whether the shared binary of this library is a valid plugin. -/
 public def isPlugin (self : LeanLib) : Bool :=
   if h : self.roots.size = 1 then
