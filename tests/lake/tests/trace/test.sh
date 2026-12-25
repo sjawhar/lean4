@@ -38,12 +38,12 @@ fi
 
 # Tests that removal of the trace makes Foo out of date without `--old`, and that the next build makes it up to date
 # from its source: by a compile, or by a keep from the usage store, whose entry the first build wrote for the same
-# source (`Kept Foo (N questions hold)`), never by a replay of the old outputs. Either way the outputs are the clean
-# build's. The keep then also restores an output that is gone: the store's bytes, not the build directory's
+# source (`Kept Foo (N questions hold)`), never by a plain replay of the old outputs. A keep's job is labeled
+# `Replayed Foo`, so the `Kept Foo (` line is what tells it from a replay. Either way the outputs are the clean build's.
+# The keep then also restores an output that is gone: the store's bytes, not the build directory's
 test_cmd rm .lake/build/lib/lean/Foo.trace
 test_run build --old --no-build
 test_out_pat '(Built Foo|Kept Foo \()' build -v
-no_match_pat 'Replayed Foo$' produced.out
 same_as_clean
 test_run build --no-build
 test_cmd rm .lake/build/lib/lean/Foo.trace .lake/build/lib/lean/Foo.olean
