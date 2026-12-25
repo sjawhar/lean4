@@ -84,9 +84,11 @@ remote is back costs more than all the probes of such a build (about 1,200, 7 CP
 -/
 public def remoteReadProbeSecs : Nat := 2
 
-/-- The namespace of a package's input-hash mappings in the shared remote cache. -/
-public def remoteCacheScope (githash packageScope : String) : String :=
-  s!"v1/{githash}/{System.Platform.target}/{packageScope}"
+/-- The namespace of a package's input-hash mappings in the shared remote cache, for the compiler that `stamp`
+identifies (`Env.toolchainStamp`). `v2` is the namespace that only a build's commit writes (PC14 r11): the mappings and
+claims under `v1`, which a Lake before it wrote, are never read. -/
+public def remoteCacheScope (stamp packageScope : String) : String :=
+  s!"v2/{stamp}/{System.Platform.target}/{packageScope}"
 
 /--
 The outputs of a target for one input, as a remote mapping (`RemoteCacheMapping`) and an entry of
@@ -103,6 +105,22 @@ public structure RemoteOutputs where
   data : Json
   /-- The log of the build that produced the outputs. -/
   log : Log
+  /--
+  For outputs that the usage decision kept from its store (`Lake.Usage.decide`), not compiled: the control generation of
+  the build that kept them (C4, `usageKeep`). A build whose control generation is another one treats them as stale and
+  sends the module to the decision (`usageKeepCurrent`).
+  -/
+  usageKeep? : Option Nat := none
+
+/-- The JSON of a keep's generation as a mapping and a queue line record it (`RemoteOutputs.usageKeep?`). -/
+public def usageKeepJson (g : Nat) : Json := Json.mkObj [("generation", toJson g)]
+
+/-- A keep's generation from a mapping or a queue line (`json`, its whole object); one that does not parse makes the whole
+record unreadable. -/
+public def usageKeepOfJson? (json : Json) : Except String (Option Nat) :=
+  match json.getObjVal? "usageKeep" with
+  | .error _ => .ok none
+  | .ok j => some <$> j.getObjValAs? Nat "generation"
 
 /-- An input-to-output mapping of the shared remote cache. -/
 public structure RemoteCacheMapping extends RemoteOutputs where
@@ -123,6 +141,7 @@ public protected def fromJson? (json : Json) : Except String RemoteCacheMapping 
     data := ← obj.get "data"
     sha256 := ← obj.get "sha256"
     log := ← obj.get "log"
+    usageKeep? := ← usageKeepOfJson? json
   }
 
 public instance : FromJson RemoteCacheMapping := ⟨RemoteCacheMapping.fromJson?⟩
@@ -137,6 +156,7 @@ public protected def toJson (mapping : RemoteCacheMapping) : Json :=
   |>.insert "data" mapping.data
   |>.insert "sha256" mapping.sha256
   |>.insert "log" mapping.log
+  |>.insertSome "usageKeep" (mapping.usageKeep?.map usageKeepJson)
 
 public instance : ToJson RemoteCacheMapping := ⟨RemoteCacheMapping.toJson⟩
 
@@ -165,52 +185,6 @@ public structure RemoteUpload where
   url : String
   /-- The Lake content hash that names the file in messages (for a mapping, its input hash). -/
   hash : Hash
-
-/-! ## Aliases -/
-
-/--
-An alias of the shared remote cache: for an input hash with no mapping of its own, the input hash
-of the compile whose outputs a build with usage cutoff kept for it (see `queueRemoteAlias`). It
-names no outputs, and nothing trusts it: a reader restores the compile's own mapping and runs the
-cutoff's check on it before it uses it (see `readRemoteAlias?`).
--/
-public structure RemoteAlias where
-  /-- The input hash that the alias is for. -/
-  inputHash : Hash
-  /-- The build key of the module. -/
-  target : String
-  /-- The hash of the module's source. -/
-  srcHash : Hash
-  /-- The input hash of the compile whose outputs the build kept. -/
-  compiledFor : Hash
-
-namespace RemoteAlias
-
-public protected def toJson (alias : RemoteAlias) : Json :=
-  JsonObject.empty
-  |>.insert "schemaVersion" remoteCacheSchemaVersion
-  |>.insert "inputHash" alias.inputHash
-  |>.insert "target" alias.target
-  |>.insert "srcHash" alias.srcHash
-  |>.insert "compiledFor" alias.compiledFor
-
-public instance : ToJson RemoteAlias := ⟨RemoteAlias.toJson⟩
-
-public protected def fromJson? (json : Json) : Except String RemoteAlias := do
-  let obj ← JsonObject.fromJson? json
-  let schemaVersion : String ← obj.get "schemaVersion"
-  unless schemaVersion == remoteCacheSchemaVersion do
-    throw s!"unknown remote cache schema version: {schemaVersion}"
-  return {
-    inputHash := ← obj.get "inputHash"
-    target := ← obj.get "target"
-    srcHash := ← obj.get "srcHash"
-    compiledFor := ← obj.get "compiledFor"
-  }
-
-public instance : FromJson RemoteAlias := ⟨RemoteAlias.fromJson?⟩
-
-end RemoteAlias
 
 /-! ## Claims -/
 

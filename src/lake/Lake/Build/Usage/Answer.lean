@@ -1,0 +1,271 @@
+/-
+Copyright (c) 2026 Theorem Labs. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+-/
+module
+
+prelude
+public import Lean.Util.ModuleUsage.Question
+public import Lean.Util.ModuleUsage.Contrib
+public import Lean.Util.ModuleUsage.Trace
+public import Lake.Build.Usage.Closure
+public import Lake.Build.Usage.Store
+import Init.Data.Array.QSort.Basic
+
+/-!
+# Answers from contribution records
+
+Lake answers each recorded question from the closure's `.qcontrib` records, never from an `.olean` (D8). One
+definition per answer kind is shared with the compile's writer: what a module holds under a question in one of its
+views (`Contrib.items`, `Contrib.initsItem?`) and how the holders fold into an answer (`Question.combine`,
+`Question.closureAnswer`), so that the self-check compares like with like.
+
+A question's selector, the accessor class its read went through, chooses each closure module's view first (C1 R6):
+`publicConst` the public constants, which only modules with an exported import give; `privateConst`, `provider` and
+`loaded` the view the loader builds the module's constants and extension arrays from; `ir` the view its IR comes from.
+Then the module's item under the question's key in that view alone counts: a view without the key gives nothing (R2),
+and no other view's item stands in for it. The holders fold in the closure's import order (R3: only their relative
+order counts). The build keeps one index from item key to holders over every record view it has read (`Memo.index`);
+a decision filters it by its closure (the module, the record it reads, the view the selector chooses) and memoizes its
+answers.
+-/
+
+open Lean Lean.ModuleUsage System
+
+namespace Lake.Usage
+
+/-- An answer: its digest, which alone is compared, and what people read. -/
+public structure Answer where
+  digest : Digest
+  /-- The answer as a reason prints it. -/
+  text : String
+  /-- The module that gives this answer, if one does. -/
+  provider? : Option Name := none
+
+/-- `d` as people read it when nothing else is known of it: `absent`, or its hex. -/
+public def Answer.ofDigest (d : Digest) : Answer :=
+  {digest := d, text := if d == Digest.absent then "absent" else d.hex}
+
+/-- Whether a current answer holds a recorded one. The unvouched marker never holds, on either side. -/
+public def Answer.holds (now : Answer) (recorded : Digest) : Bool := now.digest.vouchedEq recorded
+
+/-- An answer this Lake cannot compute: it holds no recorded answer. -/
+public def Answer.unanswered (why : String) : Answer :=
+  {digest := unvouchedDigest, text := s!"unanswered ({why})"}
+
+/-- A closure module's whole `EffectiveImport` as people read it (C1 row 19): each modifier that holds, then its IR
+phases, such as `exported, data, IR, runtime`. -/
+public def entryText (e : ClosureEntry) : String :=
+  let flags := (if e.importAll then ["all"] else []) ++ (if e.isExported then ["exported"] else []) ++
+    (if e.isMeta then ["meta"] else []) ++ (if e.hasData then ["data"] else []) ++ (if e.hasIR then ["IR"] else [])
+  let phases := match e.irPhases with | .runtime => "runtime" | .comptime => "comptime" | .all => "all phases"
+  ", ".intercalate (flags ++ [phases])
+
+/-- The `EffectiveImport` of module `m` whose `module` answer (`Answer.closureEntry`) is `d`, found among every
+combination of its fields (96); `none` when none gives `d`, such as an answer with another digest mixed in
+(`Answer.mixOutside`). -/
+public def entryOfAnswer? (m : Name) (d : Digest) : Option ClosureEntry := Id.run do
+  for importAll in [false, true] do
+    for isExported in [false, true] do
+      for isMeta in [false, true] do
+        for hasData in [false, true] do
+          for hasIR in [false, true] do
+            for irPhases in [IRPhases.runtime, .comptime, .all] do
+              let e : ClosureEntry := {module := m, importAll, isExported, isMeta, irPhases, hasData, hasIR}
+              if Lean.ModuleUsage.Answer.closureEntry e == d then return some e
+  return none
+
+/-- A recorded answer `d` to `q` as people read it: for a `module` question, the `EffectiveImport` it answers
+(`entryOfAnswer?`), so that a reason names the modifier that changed; else `Answer.ofDigest`. -/
+public def Answer.ofRecorded (q : Question) (d : Digest) : Answer :=
+  if q.kind != .module || d == Digest.absent then Answer.ofDigest d else
+    match entryOfAnswer? q.names[0]! d with
+    | some e => {digest := d, text := s!"({entryText e})"}
+    | none => Answer.ofDigest d
+
+/-- Whether `cm` runs the initializers of its non-`meta` declarations (`runInitAttrForMod`'s `initRuntime`). -/
+def ClosureModule.initRuntime (cm : ClosureModule) (inServer : Bool) : Bool :=
+  inServer || cm.irPhases != .runtime
+
+/-- How the index names the items of a record at view `v` for an importer whose import of it is exported or not. -/
+def itemsKey (v : View) (isExported : Bool) : String := s!"{v.tag}:{isExported}"
+
+/-- How the index names a record's `inits` item for its loaded view, its IR view and whether its non-`meta`
+initializers run. -/
+def initsKey (loaded irView : View) (initRuntime : Bool) : String :=
+  s!"inits:{loaded.tag}:{irView.tag}:{initRuntime}"
+
+/-- The index's name for the item `cm` gives to `q`, or `none` when `cm` gives `q` nothing. -/
+def ClosureModule.keyFor (cm : ClosureModule) (inServer : Bool) (q : Question) : Option String :=
+  if q.kind == .inits && q.selector == .ir then
+    some (initsKey cm.loadedView cm.irView (cm.initRuntime inServer))
+  else
+    (cm.viewFor q.selector).map (itemsKey · cm.isExported)
+
+/-- The question whose holders are a name's declarers, through each one's loaded view: their exact digests are what
+`closureLoads` compares. -/
+def declarerQuestion (n : Name) : Question :=
+  {kind := .const, names := #[n], selector := .loaded, field := .exact}
+
+/--
+Adds one record view's items to the index, once per record and view, in one update of each shared map. The view's
+items (`items ()`) are made only when the view is not indexed yet, and under the memo's index lock, so one job of the
+build makes them: every decision and self-check of a build indexes its closure again, and making the items of every
+record of `Lean`'s closure (about 3.2 million) took about 20 s per module job, made again by each job that started
+before the index existed. The check that the view is not indexed yet and its insertion hold the lock too: without it,
+two jobs that index one view at once both added it (each contributor twice, so an ordered answer and a declarer count
+changed with the jobs' timing), and a job that skipped a view another job was adding answered from a part of it.
+-/
+def Memo.indexItems (m : Memo) (cm : ClosureModule) (key : String) (items : Unit → Array (Question × Digest))
+    (countDeclarers : Bool) : BaseIO Unit := do
+  let contrib := cm.loaded.sha256.hex
+  let slot := s!"{contrib}:{key}"
+  -- A view that is indexed stays indexed, so a hit without the lock is final
+  if (← m.indexed.get).contains slot then return
+  m.indexLock.atomically (m := BaseIO) do
+    if (← m.indexed.get).contains slot then return
+    let items := items ()
+    m.index.modify fun idx => items.foldl (init := idx) fun idx (q, d) =>
+      let c : Contributor := {module := cm.name, contrib, view := key, digest := d}
+      idx.insert q (((idx.find? q).getD #[]).push c)
+    if countDeclarers then
+      let names := items.filterMap fun (q, _) =>
+        if q.kind == .const && q.field == .exact then q.names[0]? else none
+      let dups ← m.declarers.modifyGet fun ds =>
+        names.foldl (init := (#[], ds)) fun (dups, ds) n =>
+          let count := (ds.find? n).getD 0 + 1
+          (if count ≥ 2 then dups.push n else dups, ds.insert n count)
+      unless dups.isEmpty do m.duplicated.modify fun s => dups.foldl (·.insert ·) s
+    m.indexed.modify (·.insert slot)
+
+/--
+Adds each closure module's record to the build's index, at every view a selector can choose for it here (its loaded
+view, its public view when its import is exported, its IR view, and its `inits` item), and counts each name's
+declarers in loaded views, so that `closureLoads` looks only at names that two record views declare.
+-/
+def Memo.indexClosure (m : Memo) (c : Closure) : BaseIO Unit := do
+  for cm in c.modules do
+    let contrib := cm.loaded.contrib
+    m.indexItems cm (itemsKey cm.loadedView cm.isExported) (fun _ => contrib.items cm.loadedView cm.isExported) true
+    if let some v := cm.viewFor .publicConst then
+      m.indexItems cm (itemsKey v cm.isExported) (fun _ => contrib.items v cm.isExported) false
+    m.indexItems cm (itemsKey cm.irView cm.isExported) (fun _ => contrib.items cm.irView cm.isExported) false
+    let initRuntime := cm.initRuntime c.inServer
+    m.indexItems cm (initsKey cm.loadedView cm.irView initRuntime) (fun _ =>
+      (contrib.initsItem? cm.loadedView cm.irView initRuntime).toArray.map fun d =>
+        (({kind := .inits} : Question).itemKey, d)) false
+
+/-- The closure's `Answer.outside` digest (C1 R2): its toolchain modules (origin `toolchain`) outside the compiler's
+identity (`isCompilerModule`) that the toolchain's manifest (`exact?`) lists, in import order, each with its row
+(`outsideRow?`: the exact SHA-256 the manifest lists for each of its parts and for its contribution record).
+`checkClosure` refuses a closure with a toolchain module the manifest does not list, so no decided closure leaves one
+out. -/
+public def Closure.outside? (c : Closure) (exact? : String → Option String) : Option Digest :=
+  Lean.ModuleUsage.Answer.outside <| c.modules.filterMap fun cm => do
+    guard (cm.origin == .toolchain && !isCompilerModule cm.name)
+    outsideRow? exact? cm.name
+
+/-- What answers one decision's questions over one closure. -/
+public structure Answerer where
+  closure : Closure
+  /-- The build githash the compile would read (COMPILE.json's `toolchain_githash`), for `toolchainInfo`. -/
+  githash : String
+  memo : Memo
+  answers : IO.Ref (Std.HashMap Question Answer)
+  /-- The closure's `Closure.outside?`, which every answer mixes. -/
+  outside? : Option Digest
+
+/-- The answerer of closure `c`, whose toolchain's manifest lists the exact SHA-256 `exact?` of each file. -/
+public def Answerer.ofClosure (c : Closure) (githash : String) (memo : Memo) (exact? : String → Option String) :
+    BaseIO Answerer := do
+  memo.indexClosure c
+  return {closure := c, githash, memo, answers := ← IO.mkRef {}, outside? := c.outside? exact?}
+
+/-- The holders of an item under `q` in this closure, each through the view `q`'s selector chooses, in import order. -/
+def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Digest)) := do
+  let some cs := (← a.memo.index.get).find? q.itemKey | return #[]
+  let held := cs.filterMap fun c => do
+    let i ← a.closure.position[c.module]?
+    let cm ← a.closure.modules[i]?
+    guard (cm.loaded.sha256.hex == c.contrib && cm.keyFor a.closure.inServer q == some c.view)
+    return (i, c.module, c.digest)
+  let held := if held.size ≥ 2 then held.qsort (fun x y => x.1 < y.1) else held
+  return held.map fun (_, m, d) => (m, d)
+
+/-- The holders `held` of an `entry` question `q` that its reader read (C1 row 4): with field `providers` all of them;
+with field `none` only the key's declaring module, the module the key's `resolve` answer names (the one
+`getModuleHandleFor?` gives the compile), so that another module's entries under the key never count. -/
+def Answerer.readHolders (a : Answerer) (q : Question) (held : Array (Name × Digest)) :
+    BaseIO (Array (Name × Digest)) := do
+  if q.kind != .entry || q.field == .providers then return held
+  let some (declarer, _) := (← a.holders {kind := .resolve, names := #[q.names[1]!], selector := .provider})[0]?
+    | return #[]
+  return held.filter (·.1 == declarer)
+
+/-- The closure as `Question.closureAnswer` reads it: each module's `EffectiveImport`, in import order. -/
+public def Closure.entries (c : Closure) : Array ClosureEntry := c.modules.map (·.entry)
+
+/-- `cm`'s constant row of `n` in view `v`, if that view has one. -/
+def ClosureModule.constRow? (cm : ClosureModule) (v : View) (n : Name) : Option ConstRow :=
+  cm.loaded.contrib.consts.find? fun r => r.view == v && r.name == n
+
+/-- C1 row 18 (`Answer.closureLoadsOf`): each declaration of a kernel constant in a closure module's loaded view,
+with its exact digest, declarers in import order. Only names that two indexed record views declare can have two
+declarers. -/
+def Answerer.closureLoads (a : Answerer) : BaseIO Digest := do
+  let mut rows := #[]
+  for n in (← a.memo.duplicated.get).fold (·.push ·) #[] do
+    for (m, d) in ← a.holders (declarerQuestion n) do
+      let some cm := a.closure.find? m | continue
+      if (cm.constRow? cm.loadedView n).any (·.kinds &&& 1 != 0) then rows := rows.push (n, m, d)
+  return Lean.ModuleUsage.Answer.closureLoadsOf rows
+
+/-- A view as people read it. -/
+def viewText : View → String
+  | .plain => "plain" | .exported => "exported" | .private => "private" | .ir => "IR only"
+
+/-- What people read for an answer `d` to `q` that module `provider?` gives. -/
+def Answerer.text (a : Answerer) (q : Question) (d : Digest) (provider? : Option Name) : String := Id.run do
+  if let some label := q.answerLabel? d then return label
+  match q.kind, provider? with
+  | .resolve, some m =>
+    let some cm := a.closure.find? m | return m.toString
+    let row? := (cm.viewFor q.selector).bind (cm.constRow? · q.names[0]!)
+    return row?.elim m.toString fun r => s!"{m} ({kindsLabel r.kinds})"
+  | .module, _ =>
+    return (a.closure.find? q.names[0]!).elim d.hex fun cm => s!"{viewText cm.loadedView} ({entryText cm.entry})"
+  | .moduleIdx, _ => return (a.closure.position[q.names[0]!]?).elim d.hex toString
+  | .toolchainInfo, _ => return a.githash
+  | _, some m => return s!"{d.hex} ({m})"
+  | _, none => return d.hex
+
+def Answerer.compute (a : Answerer) (q : Question) : BaseIO Answer := do
+  let (digest, provider?) ← match q.kind with
+    | .closureLoads => pure (← a.closureLoads, none)
+    | .toolchainInfo => pure (Lean.ModuleUsage.Answer.toolchainInfo a.githash, none)
+    | kind =>
+      if kind.ofClosure then
+        pure ((Question.closureAnswer q a.closure.entries).getD Digest.absent, none)
+      else if q.selector == .closure then
+        return Answer.unanswered "an item question with no selector"
+      else
+        let held ← a.readHolders q (← a.holders q)
+        pure (Question.combine q held, held[0]?.map (·.1))
+  -- what people read is the answer itself; what is compared is the answer with the closure's `outside` digest mixed in
+  return {digest := Lean.ModuleUsage.Answer.mixOutside digest a.outside?, provider?, text := a.text q digest provider?}
+
+/-- The answer to `q` in this decision's closure, computed once per decision. -/
+public def Answerer.answer (a : Answerer) (q : Question) : BaseIO Answer := do
+  if let some ans := (← a.answers.get)[q]? then return ans
+  let ans ← a.compute q
+  a.answers.modify (·.insert q ans)
+  return ans
+
+/-- The first question of `t`'s table (canonical order) whose answer does not hold the one `t` recorded, with the
+recorded and the current answer. -/
+public def firstChanged (t : Trace) (answer : Question → Answer) : Option (Question × Answer × Answer) :=
+  t.questions.findSome? fun (q, d) =>
+    let new := answer q
+    if new.holds d then none else some (q, Answer.ofRecorded q d, new)
+
+end Lake.Usage

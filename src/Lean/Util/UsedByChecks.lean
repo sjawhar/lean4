@@ -14,16 +14,16 @@ namespace Lean
 
 -- The recorders below that are new in this fork take any `Type u`, so that a generic function that wraps a value of
 -- its own type parameter in one keeps the universe parameters it has without them (`ImportedConsts.foldlM`'s `σ`).
-universe u
+universe u v
 
 /-!
-Process state the usage data reads (`runFrontend`, `ModuleUsage.writeUsage`). The references are private, and the
+Process state the usage data reads (`runFrontend`, `ModuleUsage.writeTrace`). The references are private, and the
 public functions only switch recording on, add to what is recorded, or read it, so code that a module runs while
 it is elaborated cannot clear or switch off what its usage data will say.
 -/
 
-/-- Whether this process records usage: switched on by `runFrontend` when it will write an `.olean` and its
-`.usage` (`--usage`), never off. Off in the language server, which writes neither. -/
+/-- Whether this process records usage: switched on by `runFrontend` when it will write an `.olean` and its question
+trace or contribution record (`--qtrace`, `--qcontrib`), never off. Off in the language server, which writes neither. -/
 private builtin_initialize usageRecordingRef : IO.Ref Bool ← IO.mkRef false
 /-- Constants of every declaration given to `addDecl` in this process, including those elaborated in an
 environment that is then discarded (`example`, `#eval`, `#guard`), and the names `recordUsedName` adds. -/
@@ -110,7 +110,7 @@ def usedNames : BaseIO NameSet :=
 /--
 Records a lookup of `key` in the specialization cache when recording is on: whether an imported module provides
 the key, and which one, decides whether the module's compile reuses another module's specialization or makes its
-own, so the module's usage data records the key (`ModuleUsage.writeUsage`).
+own, so the module's question trace asks the key's `spec` question (`ModuleUsage.writeTrace`).
 -/
 def recordSpecLookup (key : Expr) : BaseIO Unit := do
   if (← usageRecordingRef.get) then recordUncounted (fun key => specLookupsRef.modify (key :: ·)) key
@@ -121,15 +121,25 @@ def lookedUpSpecKeys : BaseIO (Array Expr) := do
 
 /--
 Returns `x`, recording `n` when usage recording is on as a name whose defining module was looked up
-(`Environment.getModuleIdxFor?`, which wraps its answer in it), hits and misses alike. The names are kept in
+(`Environment.getModuleHandleFor?`, which wraps its answer in it), hits and misses alike. The names are kept in
 `src/library/usage_digest.cpp`, where code can only add to them; the recording, which no result depends on, cannot be
 optimized away.
 -/
 @[never_extract, extern "lean_usage_note_resolved"]
 def noteResolved {α : Type} (n : @& Name) (x : α) : α := x
 
+@[never_extract, extern "lean_usage_note_resolved_in"]
+def noteResolvedInNative {α : Type u} {β : Type} (root : @& α) (n : @& Name) (x : β) : β := x
+
+/-- `noteResolved` for a lookup of `n` in the imported-constants view `root`, `contains`'s: recorded with the selector
+of the view it is (`noteConstViews`), `publicConst` for the public base's, `privateConst` for the private base's, and
+as `noteResolved` (`provider`) when it is neither. -/
+@[inline, never_extract]
+def noteResolvedIn {α : Type u} {β : Type} (root : @& α) (n : @& Name) (x : β) : β :=
+  if Internal.isStage0 () then x else noteResolvedInNative root n x
+
 /-- Returns `x`, recording when usage recording is on that the defining module of every name was read at once
-(`Environment.const2ModIdx`). -/
+(`Environment.const2ModHandle`). -/
 @[never_extract, extern "lean_usage_note_all_resolved"]
 def noteAllResolved {α : Type} (x : α) : α := x
 
@@ -163,10 +173,68 @@ hooks make are recorded. Never switches it off. -/
 @[never_extract, extern "lean_usage_note_found"]
 def noteFoundNative {α : Type u} (n : @& Name) (x : α) : α := x
 
-/-- Marks a declaration's kernel data as read, independently of term uses. -/
+/-- Marks a declaration's kernel data as read, independently of term uses, through an accessor the recorder cannot
+name: the trace asks it under every selector that could have served it (R6). A reader that knows its accessor calls
+`noteFoundIn`, `noteFoundPrivate` or `noteFoundProvider` instead. -/
 @[inline, never_extract]
 def noteFound {α : Type u} (n : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteFoundNative n x
+
+@[never_extract, extern "lean_usage_note_const_views"]
+private def noteConstViewsNative {α : Type u} (priv pub : @& α) : BaseIO Unit := pure ()
+
+/-- Registers the roots of the compile's two imported-constants views, the private base's and the public base's
+(`finalizeImport`), so that a by-name read through either is recorded with its selector (`noteFoundIn`). Only the first
+registration while imported reads are recorded counts: that is the compile's own import. -/
+@[inline] def noteConstViews {α : Type u} (priv pub : @& α) : BaseIO Unit :=
+  unless Internal.isStage0 () do noteConstViewsNative priv pub
+
+@[never_extract, extern "lean_usage_note_found_in"]
+def noteFoundInNative {α : Type u} {β : Type v} (root : @& α) (n : @& Name) (x : β) : β := x
+
+/-- `noteFound` for a lookup of `n` in the imported-constants view `root`: the selector of the view it is
+(`noteConstViews`), `publicConst` for the public base's, `privateConst` for the private base's; under every selector
+when it is neither. -/
+@[inline, never_extract]
+def noteFoundIn {α : Type u} {β : Type v} (root : @& α) (n : @& Name) (x : β) : β :=
+  if Internal.isStage0 () then x else noteFoundInNative root n x
+
+@[never_extract, extern "lean_usage_note_found_private"]
+def noteFoundPrivateNative {α : Type u} (n : @& Name) (x : α) : α := x
+
+/-- `noteFound` for a read of `n`'s entry in an own table through the loaded state whatever the exporting scope, such
+as an extension's imported state keyed by declaration: selector `privateConst`, its own read kind (precision class
+`coarsePending(const sig, S5h)`, `ModuleUsage.classOfRead`). -/
+@[inline, never_extract]
+def noteFoundPrivate {α : Type u} (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteFoundPrivateNative n x
+
+@[never_extract, extern "lean_usage_note_found_provider"]
+def noteFoundProviderNative {α : Type u} (n : @& Name) (x : α) : α := x
+
+/-- `noteFound` for a read of `n` through the module that provides it (`getModuleHandleFor?`): selector `provider`. -/
+@[inline, never_extract]
+def noteFoundProvider {α : Type u} (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteFoundProviderNative n x
+
+@[never_extract, extern "lean_usage_note_own_table_provider"]
+def noteOwnTableProviderNative {α : Type u} (n : @& Name) (x : α) : α := x
+
+/-- `noteFoundProvider` for a read of `n`'s entry in an own table through the module that provides it (a structure's
+info, a reducibility status): its own read kind, as `noteFoundPrivate` has (precision class
+`coarsePending(const sig, S5h)`). -/
+@[inline, never_extract]
+def noteOwnTableProvider {α : Type u} (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteOwnTableProviderNative n x
+
+@[never_extract, extern "lean_usage_note_axioms_provider"]
+def noteAxiomsProviderNative {α : Type u} (n : @& Name) (x : α) : α := x
+
+/-- `noteFoundProvider` for a read of the axioms stored for `n` through the module that provides it: its own read kind
+(precision class `coarsePending(entry, S5h)`). -/
+@[inline, never_extract]
+def noteAxiomsProvider {α : Type u} (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteAxiomsProviderNative n x
 
 @[never_extract, extern "lean_usage_note_found_all"]
 def noteFoundAllNative {α : Type u} (x : α) : α := x
@@ -209,10 +277,20 @@ def usageDeclKeyed (extIdx : @& Nat) : Bool :=
 @[never_extract, extern "lean_usage_note_decl"]
 def noteUsageDeclNative {α : Type u} (ext n : @& Name) (x : α) : α := x
 
-/-- Records a declaration-extension lookup, using K1 for the own-digest tables. -/
+/-- Records a lookup of extension `ext`'s entries under key `n` that reads only the array of the module that declares
+`n` (`getModuleHandleFor?`): the `entry` question with field `none` (C1 row 4). The own-digest tables record K1 instead. -/
 @[inline, never_extract]
 def noteUsageDecl {α : Type u} (ext n : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageDeclNative ext n x
+
+@[never_extract, extern "lean_usage_note_decl_providers"]
+def noteUsageDeclProvidersNative {α : Type u} (ext n : @& Name) (x : α) : α := x
+
+/-- Records a lookup of extension `ext`'s entries under key `n` that reads every closure module's array: the `entry`
+question with field `providers` (C1 row 4), whose answer is every module that holds entries under `n`. -/
+@[inline, never_extract]
+def noteUsageDeclProviders {α : Type u} (ext n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageDeclProvidersNative ext n x
 
 @[never_extract, extern "lean_usage_note_module"]
 def noteUsageModuleNative {α : Type u} (ext mod : @& Name) (x : α) : α := x
@@ -221,6 +299,15 @@ def noteUsageModuleNative {α : Type u} (ext mod : @& Name) (x : α) : α := x
 @[inline, never_extract]
 def noteUsageModule {α : Type u} (ext mod : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageModuleNative ext mod x
+
+@[never_extract, extern "lean_usage_note_module_ir"]
+def noteUsageModuleIRNative {α : Type u} (ext mod : @& Name) (x : α) : α := x
+
+/-- `noteUsageModule` for a read of the module's IR array (`getModuleIREntries`): a read kind of its own, so that the
+trace asks it through the `ir` selector, and a read of the module's loaded array only through `loaded`. -/
+@[inline, never_extract]
+def noteUsageModuleIR {α : Type u} (ext mod : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageModuleIRNative ext mod x
 
 @[never_extract, extern "lean_usage_note_headers"]
 def noteUsageHeadersNative {α : Type u} (modules : @& Array Name) (x : α) : α := x
@@ -239,6 +326,16 @@ def noteUsageStateNative {α : Type u} (extIdx : @& Nat) (ext : @& Name) (kind :
 @[inline, never_extract]
 def noteUsageState {α : Type u} (extIdx : @& Nat) (ext : @& Name) (kind : UInt8) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageStateNative extIdx ext kind x
+
+@[never_extract, extern "lean_usage_note_state_ir"]
+def noteUsageStateIRNative {α : Type u} (ext : @& Name) (x : α) : α := x
+
+/-- Records a read of an extension's imported state through every module's IR array, as the import's run of the
+initializers does beside its read of the loaded arrays (`noteUsageState`): the trace asks it through the `ir` selector
+alone. -/
+@[inline, never_extract]
+def noteUsageStateIR {α : Type u} (ext : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageStateIRNative ext x
 
 @[never_extract, extern "lean_usage_registered_descriptor"]
 def usageRegisteredDescriptorNative {α : Type u} (extIdx : @& Nat) (kind : UInt8) (d : @& α) : Bool := true
@@ -284,6 +381,74 @@ def noteUsageInstanceNative {α : Type u} (cls : @& Name) (x : α) : α := x
 def noteUsageInstance {α : Type u} (cls : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageInstanceNative cls x
 
+@[never_extract, extern "lean_usage_note_module_member"]
+def noteModuleMemberNative {α : Type u} (mod : @& Name) (x : α) : α := x
+
+/-- Records the `module` question (C1 row 19): whether `mod` is in the closure, and at which level. -/
+@[inline, never_extract]
+def noteModuleMember {α : Type u} (mod : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteModuleMemberNative mod x
+
+@[never_extract, extern "lean_usage_note_module_header_kind"]
+def noteModuleHeaderKindNative {α : Type u} (mod : @& Name) (x : α) : α := x
+
+/-- Records the `module` question's field `isModule` (C1 row 19): the header kind of `mod`, a direct import, which
+decides whether a `module` root may import it and whether it imported everything privately. -/
+@[inline, never_extract]
+def noteModuleHeaderKind {α : Type u} (mod : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteModuleHeaderKindNative mod x
+
+@[never_extract, extern "lean_usage_note_module_list"]
+def noteModuleListNative {α : Type u} (x : α) : α := x
+
+/-- Records the `modules` question (C1 row 20): a read of the closure's module names with their levels. -/
+@[inline, never_extract]
+def noteModuleList {α : Type u} (x : α) : α :=
+  if Internal.isStage0 () then x else noteModuleListNative x
+
+@[never_extract, extern "lean_usage_note_import_all_modules"]
+def noteImportAllModulesNative {α : Type u} (x : α) : α := x
+
+/-- Records the `modules` question's `importAll` field (C1 row 20): a read of the closure modules whose effective import
+has `importAll` (`EnvironmentHeader.importAllModules`), with their levels. -/
+@[inline, never_extract]
+def noteImportAllModules {α : Type u} (x : α) : α :=
+  if Internal.isStage0 () then x else noteImportAllModulesNative x
+
+@[never_extract, extern "lean_usage_note_module_idx"]
+def noteModuleIdxNative {α : Type u} (mod : @& Name) (x : α) : α := x
+
+/-- Records the `moduleIdx` question (C1 row 21): a read of `mod`'s position in the import order as a number. -/
+@[inline, never_extract]
+def noteModuleIdx {α : Type u} (mod : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteModuleIdxNative mod x
+
+@[never_extract, extern "lean_usage_note_module_order"]
+def noteModuleOrderNative {α : Type u} (a b : @& Name) (x : α) : α := x
+
+/-- Records the `moduleOrder` question (C1 row 22): which of `a` and `b` comes first in the import order. -/
+@[inline, never_extract]
+def noteModuleOrder {α : Type u} (a b : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteModuleOrderNative a b x
+
+@[never_extract, extern "lean_usage_note_toolchain_info"]
+def noteToolchainInfoNative {α : Type u} (x : α) : α := x
+
+/-- Records the `toolchainInfo` question (C1 row 23): a read of the toolchain's githash. Native readers call
+`lean_usage_note_toolchain_info` (`src/library/usage_digest.cpp`). -/
+@[inline, never_extract]
+def noteToolchainInfo {α : Type u} (x : α) : α :=
+  if Internal.isStage0 () then x else noteToolchainInfoNative x
+
+@[never_extract, extern "lean_usage_note_modules_under_any_runtime_ir"]
+def noteModulesUnderAnyRuntimeIRNative {α : Type u} (pfx : @& Name) (x : α) : α := x
+
+/-- Records the `modulesUnder` question of prefix `pfx` with field `anyRuntimeIR` (C1 row 24): whether a closure
+module under `pfx` has IR for run time. -/
+@[inline, never_extract]
+def noteModulesUnderAnyRuntimeIR {α : Type u} (pfx : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteModulesUnderAnyRuntimeIRNative pfx x
+
 @[extern "lean_usage_found_names"]
 private def foundNamesNative : BaseIO (Array Name) := pure #[]
 @[inline] def foundNames : BaseIO (Array Name) :=
@@ -292,10 +457,6 @@ private def foundNamesNative : BaseIO (Array Name) := pure #[]
 private def foundAllNative : BaseIO Bool := pure false
 @[inline] def foundAll : BaseIO Bool :=
   if Internal.isStage0 () then pure false else foundAllNative
-@[extern "lean_usage_read_decls"]
-private def usageReadDeclsNative : BaseIO (Array (Name × Name)) := pure #[]
-@[inline] def usageReadDecls : BaseIO (Array (Name × Name)) :=
-  if Internal.isStage0 () then pure #[] else usageReadDeclsNative
 @[extern "lean_usage_read_modules"]
 private def usageReadModulesNative : BaseIO (Array (Name × Name)) := pure #[]
 @[inline] def usageReadModules : BaseIO (Array (Name × Name)) :=
@@ -317,6 +478,59 @@ private def usageReadHeadersNative : BaseIO (Array Name) := pure #[]
 @[inline] def usageReadHeaders : BaseIO (Array Name) :=
   if Internal.isStage0 () then pure #[] else usageReadHeadersNative
 
+@[extern "lean_usage_command"]
+private opaque usageCommandNative : BaseIO UInt64
+/-- The command the calling thread's recorded reads are attributed to: 0 while the thread runs no command's work, 1
+for the compile's work outside its commands (its header and its outputs), `k + 2` for command `k` of the module. -/
+@[inline] def usageCommand : BaseIO UInt64 :=
+  if Internal.isStage0 () then pure 0 else usageCommandNative
+@[extern "lean_usage_set_command"]
+private opaque usageSetCommandNative (cmd : UInt64) : BaseIO Unit
+@[inline] def usageSetCommand (cmd : UInt64) : BaseIO Unit :=
+  unless Internal.isStage0 () do usageSetCommandNative cmd
+
+/-- Runs `act` with the calling thread's reads attributed to `cmd` (`usageCommand`), then attributes them to what they
+were attributed to before. A task that does a command's work runs under the command its spawner had, captured when the
+task was made. -/
+@[inline] def withUsageCommand {m : Type → Type} {α : Type} [Monad m] [MonadFinally m] [MonadLiftT BaseIO m]
+    (cmd : UInt64) (act : m α) : m α := do
+  let prev ← usageCommand
+  usageSetCommand cmd
+  try act finally usageSetCommand prev
+
+/-- A read the recorders attributed to a command (`usageCommand`): the first time the reading thread recorded it in
+that command. `kind` names the recorder (`src/library/usage_digest.cpp`, `attributed_kind`): 1 `noteFound`, 2
+`noteResolved`, 3 `noteUsageDecl` (`a` the extension, `b` the declaration), 4 `noteUsageModule` (extension, module), 5
+`noteUsageScope` (extension, namespace), 6 `noteUsageState` and `ModuleData.entries` (extension), 7 `noteUsageInstance`,
+8 `noteUsageHeaders` (one row per module), 9 a kernel unfolding (`lean_usage_note_body_read`), 10 `noteFoundAll`, 11
+`noteAllResolved`, 12 `noteModuleMember`, 13 `noteModuleList`, 14 `noteModuleIdx`, 15 `noteModuleOrder`, 16
+`noteToolchainInfo`, 17 `noteModulesUnderAnyRuntimeIR` (the prefix), 18 `noteFoundIn` through the public base's view,
+19 `noteFoundIn` through the private base's view and `noteUsageDecl` of a digested extension, 20 `noteFoundProvider`,
+21 `noteResolvedIn` (and the lookup of 18) through the public base's view, 22 `noteResolvedIn` (and the lookup of 19
+and 25) through the private base's view, 23 `noteImportAllModules`, 24 `noteUsageDeclProviders` (extension, key), 25
+`noteFoundPrivate`, 26 `noteOwnTableProvider`, 27 `noteAxiomsProvider`, 30 `noteUsageModuleIR` (extension, module), 31
+`noteUsageStateIR` (extension), 43 `noteModuleHeaderKind` (module). An absent key is `Name.anonymous`. Every call site
+of one kind has one precision class (`ModuleUsage.classOfRead`). -/
+structure AttributedRead where
+  cmd : UInt64
+  kind : UInt8
+  a : Name
+  b : Name
+
+@[extern "lean_usage_attributed_reads"]
+private opaque attributedReadsNative : BaseIO (Array (UInt64 × UInt8 × Name × Name))
+/-- Every read the recorders attributed, in the order recorded; a read can occur once per thread that made it. -/
+def attributedReads : BaseIO (Array AttributedRead) := do
+  if Internal.isStage0 () then return #[]
+  return (← attributedReadsNative).map fun (cmd, kind, a, b) => { cmd, kind, a, b }
+
+@[extern "lean_usage_command_times"]
+private opaque usageCommandTimesNative : BaseIO (Array (UInt64 × UInt64 × UInt64))
+/-- Per command (`usageCommand`'s value) that any thread worked under: the thread CPU nanoseconds and the heartbeats its
+threads spent while it was theirs, in order of command; for measurement only (`.qtimes`). -/
+def usageCommandTimes : BaseIO (Array (UInt64 × UInt64 × UInt64)) :=
+  if Internal.isStage0 () then pure #[] else usageCommandTimesNative
+
 /-- See `recordCompilerCode`. -/
 private builtin_initialize compilerCodeRef : IO.Ref Bool ← IO.mkRef false
 
@@ -325,8 +539,8 @@ Records that a compile in this process ran code or read state the module's used 
 constant folders beyond the built-in ones (`Lean.Compiler.LCNF.PassManager.run`), an implementation of `compileDecls`
 other than the compiler's own or reserved-name predicates other than those an environment starts with
 (`Lean.runCompileDecls`), a predicate a plugin registers (`Lean.registerReservedNamePredicate`), or instance
-resolution inside the compile (`recordIfCompiling`). The module's usage data then makes every
-imported module with digests an extra use (`ModuleUsage.writeUsage`). Never cleared. Unlike the other recorders it
+resolution inside the compile (`recordIfCompiling`). The module's question trace then asks the `extra` question of
+every closure module (`ModuleUsage.writeTrace`). Never cleared. Unlike the other recorders it
 does not wait for `enableUsageRecording`: plugins are loaded before `runFrontend` switches recording on.
 -/
 def recordCompilerCode : BaseIO Unit :=
@@ -363,7 +577,7 @@ def recordIfCompiling (opts : Options) : BaseIO Unit := do
 private builtin_initialize compileHintsRef : IO.Ref NameSet ← IO.mkRef {}
 
 /-- Records `hints`, the unification hints that match a query, if `opts` are a compile's (`inCompileOption`). A hint
-from an imported module with digests makes every such module an extra use of the module (`ModuleUsage.writeUsage`):
+from an imported module with digests makes the trace ask the `extra` question of every closure module (`writeTrace`):
 the hint table is cross-module state no used name records. A toolchain hint is pinned by the Lean githash, and an
 instance it resolves is recorded by `recordIfCompiling`. -/
 def recordHintsIfCompiling (opts : Options) (hints : Array Name) : BaseIO Unit := do

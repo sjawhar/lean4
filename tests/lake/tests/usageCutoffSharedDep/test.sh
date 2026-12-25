@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
 source ../common.sh
 
+# Workspaces that share a dependency, which one rebuilds while the other's build runs. The decision of a module whose
+# closure holds a module rewritten after this build's job for it took its contribution record (`Lake.Usage.decide`, C5
+# step 3) gives rule `binding`, naming that module, and the module compiles against the files on disk, as from scratch:
+# it is never kept on what this build bound before the rewrite. A module compiled while its closure is rewritten gets no
+# store entry (its self-check refuses the changed closure), so the next build compiles it again (`no-entry`).
 ./clean.sh
 mkdir work
 cd work
 # The file that releases a held build (`waiter`), and `release.waiting`, which a held compile writes: outside the
-# compiles, which the runtime holds (`hold_eval`), so that the modules that wait keep their keys
+# compiles, which the runtime holds (`hold_eval`), so that the modules that wait keep their store entries
 GATES=$(mktemp -d /tmp/lake-usageCutoffSharedDep-XXXXXX)
 trap 'rm -rf "$GATES"' EXIT
 export LAKE_TEST_HOLD_AFTER="lake-test-hold-release=$GATES/release"
 
-# Store the Lake cache in the test directory, never the system cache
+# Each workspace's store in its own `.lake/cache`, never the system cache
 export LAKE_CACHE_DIR=
-export LAKE_ARTIFACT_CACHE=false LAKE_USAGE_CUTOFF=1
+export LAKE_ARTIFACT_CACHE=false
 
 # Workspaces `a` and `b` require the same path dependency `dep`. Each build holds only its own
 # workspace's lock, so `b` can rebuild `dep` while a build of `a` is running.
@@ -29,8 +34,16 @@ printf 'import T.E\nimport D\ndef xs : Nat := 5\n' > a/T/X.lean
 # A line that holds the compile of the module it is in until the test creates `release` (it writes `release.waiting`).
 waiter() { hold_eval release; }
 
-# `T.E` reads `D.usekey` when it writes its own `.usekey`. `T.Slow` imports `T.X`, which imports `T.E`,
-# and holds the build until the test creates `release`; `M` is built after it.
+# build_a TARGET LOG: `lake build -v TARGET` in `a`, in the background; its output in LOG and its decisions in LOG's
+# name with `.dec` for `.log`. Sets `pid`.
+build_a() {
+  rm -f "${2%.log}.dec"
+  (cd a && LAKE_USAGE_DECISIONS="$PWD/../${2%.log}.dec" "$LAKE" build -v "$1") > "$2" 2>&1 &
+  pid=$!
+}
+
+# `T.E` reads `D`. `T.Slow` imports `T.X`, which imports `T.E`, and holds the build until the test creates `release`;
+# `M` is decided after it.
 write_a() {
   printf 'import D\ndef early : Nat := sharedValue + %s\n' $1 > a/T/E.lean
   { printf 'import T.X\n'; waiter; printf 'def slow : Nat := %s\n' $1; } > a/T/Slow.lean
@@ -41,22 +54,27 @@ touch "$GATES/release"
 (cd a && test_run build T.M)
 (cd b && test_run build D)
 
-# Builds `T.M` in `a` after an edit to `T.E` and `T.Slow`. While `T.Slow` holds that build, writes
-# `$1` to `dep/D.lean` and rebuilds `D` from `b`. Sets `rc` to the status of the build of `a`,
-# whose output is `race.log`.
-race() {
-  rm -f "$GATES/release.waiting" "$GATES/release"
-  round=$((round + 1))
-  write_a $round
-  (cd a && "$LAKE" build -v T.M) > race.log 2>&1 &
-  pid=$!
+# Waits until the build running in the background holds (it writes `release.waiting`), or fails.
+await_ready() {
   for _ in $(seq 600); do
     test -f "$GATES/release.waiting" && break
     sleep 0.1
   done
   test_exp -f "$GATES/release.waiting"
-  test_cmd usepack_has a/.lake/build/lib/lean/T/E.usepack k
-  usepack_alone a/.lake/build/lib/lean/T/E
+}
+
+# Builds `T.M` in `a` after an edit to `T.E` and `T.Slow`. While `T.Slow` holds that build, writes `$1` to
+# `dep/D.lean` and rebuilds `D` from `b`. Sets `rc` to the status of the build of `a`, whose output is `race.log` and
+# whose decisions are `race.dec`.
+race() {
+  rm -f "$GATES/release.waiting" "$GATES/release"
+  round=$((round + 1))
+  write_a $round
+  touch started
+  build_a T.M race.log
+  await_ready
+  # `T.E` compiled in this build, reading `D`, before the rewrite
+  test_exp a/.lake/build/lib/lean/T/E.qtrace -nt started
   printf "$1" > dep/D.lean
   (cd b && test_run build D)
   touch "$GATES/release"
@@ -65,22 +83,25 @@ race() {
 }
 round=0
 
-# `D` changes, but not `sharedValue`: `M` still uses only what it used before, and is replayed.
+# `D` changes, but not `sharedValue`, after `a`'s build took `D`'s record: `M` is not kept on that record, which is no
+# longer `D`'s (`binding`); it compiles against the new `D`, and its proof holds.
 race 'def sharedValue : Nat := 1\ndef other : Nat := 0\n'
 test_exp $rc = 0
-match_text "Replayed T.M" race.log
+no_match_text "Replayed T.M" race.log
+match_text "Built T.M" race.log
+usage_compiled race.dec T.M binding
+test_exp "$(usage_decision race.dec T.M provider)" = D
 
-# `sharedValue` changes after `a`'s build first read `D.usage`: `M` is checked against the
-# rewritten `D.usage`, so it is compiled against the new `D`, and its proof fails.
+# `sharedValue` changes after `a`'s build took `D`'s record: `M` is compiled against the new `D`, and its proof fails.
 race 'def sharedValue : Nat := 2\n'
 test_exp $rc != 0
 no_match_text "Replayed T.M" race.log
 match_text "T/M.lean" race.log
+usage_compiled race.dec T.M binding
 test_exp ! -f a/.lake/build/lib/lean/T/M.olean
 
-# `T.X`, checked before `D` is rewritten, looks up the specialization key of `myMap k2` in `D`. `D` then
-# gains a specialization of `myMap k`, the key `M` looked up: `M`'s check reads the rewritten `D.usage`,
-# so `M` is compiled against the new `D` rather than replayed with its own specialization.
+# `T.X`, decided before `D` is rewritten, uses the specialization of `myMap k2` in `D`. `D` then gains a specialization
+# of `myMap k`, the one `M` uses: `M` is compiled against the new `D` rather than kept with its own specialization.
 spec_d='@[noinline] def k (n : Nat) : Nat := n + 1\n@[noinline] def k2 (n : Nat) : Nat := n + 2\n@[specialize] def myMap (f : Nat → Nat) : List Nat → List Nat\n  | [] => []\n  | x :: xs => f x :: myMap f xs\ndef sharedValue : Nat := 1\n'
 printf "$spec_d" > dep/D.lean
 printf 'import T.E\nimport D\ndef xs : List Nat := myMap k2 [5]\n' > a/T/X.lean
@@ -92,35 +113,27 @@ race "${spec_d}def y : List Nat := myMap k [0]\n"
 test_exp $rc = 0
 no_match_text "Replayed T.M" race.log
 match_text "Built T.M" race.log
-
-# Waits until the build running in the background holds (it writes `release.waiting`), or fails.
-await_ready() {
-  for _ in $(seq 600); do
-    test -f "$GATES/release.waiting" && break
-    sleep 0.1
-  done
-  test_exp -f "$GATES/release.waiting"
-}
+usage_compiled race.dec T.M binding
 
 # Builds `T.M` in `a` while `M` itself holds its compile; meanwhile writes `$2` to `dep/$1.lean` and rebuilds
 # `$1` from `b`. `M` is compiled against the old `$1`. Then builds `T.M` in `a` again, setting `rc` to its status,
-# with output `after.log`.
+# with output `after.log` and decisions `after.dec`.
 race_in_compile() {
   rm -f "$GATES/release.waiting" "$GATES/release"
-  (cd a && "$LAKE" build -v T.M) > race.log 2>&1 &
-  pid=$!
+  build_a T.M race.log
   await_ready
   printf "$2" > dep/$1.lean
   (cd b && test_run build $1)
   touch "$GATES/release"
   wait $pid
   cat race.log
-  (cd a && "$LAKE" build -v T.M) > after.log 2>&1 && rc=0 || rc=$?
+  rm -f after.dec
+  (cd a && LAKE_USAGE_DECISIONS="$PWD/../after.dec" "$LAKE" build -v T.M) > after.log 2>&1 && rc=0 || rc=$?
   cat after.log
 }
 
-# `D` gains a `@[csimp]` lemma while `M`, which calls `slowFn`, is compiled: only `D`'s closure digest changes.
-# `M`'s key must record the closure `M` was compiled against, so the next build compiles `M` again.
+# `D` gains a `@[csimp]` lemma while `M`, which calls `slowFn`, is compiled: only the closure's compiler tables change.
+# `M`'s compile gets no store entry (the closure it was compiled against is gone), so the next build compiles `M` again.
 csimp_d='def sharedValue : Nat := 1\n@[noinline] def slowFn (n : Nat) : Nat := n + 0\n@[noinline] def fastFn (n : Nat) : Nat := n\ntheorem slow_eq'"'"' : slowFn = fastFn := by funext n; simp [slowFn, fastFn]\n'
 printf "$csimp_d" > dep/D.lean
 { printf 'import D\n@[noinline] def m (n : Nat) : Nat := slowFn n + 1\n'; waiter; } > a/T/M.lean
@@ -133,6 +146,7 @@ test_exp $rc = 0
 match_text "Built T.M" race.log
 no_match_text "Replayed T.M" after.log
 match_text "Built T.M" after.log
+usage_compiled after.dec T.M no-entry
 
 # The same for a module `M` uses as a whole: `E` gains a second `macro_rules` alternative, which changes what
 # `mkv` expands to, while `M` is compiled. The next build compiles `M` again, and its proof fails as it does from
@@ -150,40 +164,45 @@ match_text "Built T.M" race.log
 test_exp $rc != 0
 no_match_text "Replayed T.M" after.log
 match_text "T/M.lean" after.log
+usage_compiled after.dec T.M no-entry
 
-# An importer reads a dependency's `.usekey`, never its `.usage`. `b` rebuilds `D`, and `D.usage` from before the
-# rebuild is put back into `D`'s new pack, beside the new `D.usekey` and next to the new `D.olean`: `M` is not replayed
-# against the old `sharedValue`.
+# A dependency's contribution record from before its rebuild, put back beside its new outputs: `b` rebuilds `D`, and
+# `D.qtrace` and `D.qcontrib` from before the rebuild replace the new ones. `M` is not kept against the old
+# `sharedValue` that record answers: it compiles against the new `D`, and its proof fails.
 printf 'def sharedValue : Nat := 1\n' > dep/D.lean
 printf 'import D\ntheorem kept : sharedValue = 1 := rfl\n' > a/T/M.lean
 (cd a && test_run build T.M)
 (cd b && test_run build D)
-usepack_part dep/.lake/build/lib/lean/D.usepack u > old-D.usage
+for r in qtrace qcontrib; do cp dep/.lake/build/lib/lean/D.$r old-D.$r; done
 printf 'def sharedValue : Nat := 2\n' > dep/D.lean
 (cd b && test_run build D)
-test_cmd usepack_set dep/.lake/build/lib/lean/D.usepack u old-D.usage
-(cd a && "$LAKE" build -v T.M) > after.log 2>&1 && rc=0 || rc=$?
+for r in qtrace qcontrib; do
+  test_cmd_fails cmp -s old-D.$r dep/.lake/build/lib/lean/D.$r
+  cp old-D.$r dep/.lake/build/lib/lean/D.$r.tmp
+  mv -f dep/.lake/build/lib/lean/D.$r.tmp dep/.lake/build/lib/lean/D.$r
+done
+rm -f after.dec
+(cd a && LAKE_USAGE_DECISIONS="$PWD/../after.dec" "$LAKE" build -v T.M) > after.log 2>&1 && rc=0 || rc=$?
 cat after.log
 test_exp $rc != 0
 no_match_text "Replayed T.M" after.log
 match_text "T/M.lean" after.log
+usage_compiled after.dec T.M
 
-# A module checked after another workspace rewrites a shared dependency is compiled again in that build, not replayed.
+# A module decided after another workspace rewrites a shared dependency is compiled again in that build, not kept.
 # `D` <- `M` <- `S` <- `N`, with `M` calling `slowFn` from `F`. `a`'s build keeps `D` and `M`, then compiles `S`, which
-# holds. Meanwhile `b` rebuilds `D` with a `@[csimp]` lemma that redirects `slowFn`. `M` still records `D`'s old closure,
-# so the edge `M` -> `D` of `N`'s closure is stale when `N` is checked, and `N` is compiled again: its C file is the one
-# a fresh build of the same sources produces.
+# holds. Meanwhile `b` rebuilds `D` with a `@[csimp]` lemma that redirects `slowFn`. `D`'s record is no longer the one
+# `a`'s build took, so `N` compiles (`binding`): its C file is the one a fresh build of the same sources produces.
 printf '[[lean_lib]]\nname = "F"\n' >> dep/lakefile.toml
 f_src='@[noinline] def slowFn (n : Nat) : Nat := n + 0\n@[noinline] def fastFn (n : Nat) : Nat := n\ntheorem slow_eq'"'"' : slowFn = fastFn := by funext n; simp [slowFn, fastFn]\n'
 imp_d='import F\ndef d0 : Nat := 0\n'
 write_s() { { printf 'import T.M\n'; waiter; printf 'def slowv : Nat := %s\n' $1; } > a/T/S.lean; }
 # Builds `T.N` in `a` after an edit to `T.S`. While `T.S` holds that build, writes `$1` to `dep/D.lean` and rebuilds
-# `D` from `b`. The build of `a` must succeed; its output is `race.log`.
+# `D` from `b`. The build of `a` must succeed; its output is `race.log`, its decisions `race.dec`.
 race_n() {
   rm -f "$GATES/release.waiting" "$GATES/release"
   write_s $2
-  (cd a && "$LAKE" build -v T.N) > race.log 2>&1 &
-  pid=$!
+  build_a T.N race.log
   await_ready
   printf "$1" > dep/D.lean
   (cd b && test_run build D)
@@ -203,6 +222,7 @@ printf "${imp_d}def d1 : Nat := 1\n" > dep/D.lean
 race_n "${imp_d}def d1 : Nat := 1\n@[csimp] theorem slow_eq : @slowFn = @fastFn := slow_eq'\n" 1
 no_match_text "Replayed T.N" race.log
 match_text "Built T.N" race.log
+usage_compiled race.dec T.N binding
 mkdir fresh
 cp -r dep a fresh/
 rm -rf fresh/dep/.lake fresh/a/.lake
@@ -210,8 +230,8 @@ rm -rf fresh/dep/.lake fresh/a/.lake
 test_cmd cmp fresh/a/.lake/build/ir/T/N.c a/.lake/build/ir/T/N.c
 
 # The same race through an instance: `D` gains an instance of higher priority, which `N`'s proof then uses instead of
-# the axiom `axC`. `N` uses only `C.ok` and `axC`, which did not change, so only `D`'s closure shows the change.
-# `N` is compiled again in that build, and `saved` depends on the axioms a fresh build gives it: none.
+# the axiom `axC`. `N` uses only `C.ok` and `axC`, which did not change. `N` is compiled again in that build
+# (`binding`), and `saved` depends on the axioms a fresh build gives it: none.
 printf '[[lean_lib]]\nname = "K"\n' >> dep/lakefile.toml
 printf 'class C : Prop where\n  ok : True\naxiom axC : C\ndef cleanC : C := ⟨trivial⟩\nattribute [instance 100] axC\n' \
   > dep/K.lean
@@ -227,21 +247,23 @@ touch "$GATES/release"
 race_n 'import K\nattribute [instance 200] cleanC\ndef d0 : Nat := 0\n' 1
 no_match_text "Replayed T.N" race.log
 match_text "Built T.N" race.log
+usage_compiled race.dec T.N binding
 (cd a && "$LAKE" env lean Check.lean) > kept.out 2>&1
 cat kept.out
+# a fresh build: fresh trees, each with a store of its own
 mkdir fresh2
 cp -r dep a fresh2/
 rm -rf fresh2/dep/.lake fresh2/a/.lake
-(cd fresh2/a && LAKE_USAGE_CUTOFF=0 test_run build T.N)
-(cd fresh2/a && LAKE_USAGE_CUTOFF=0 "$LAKE" env lean Check.lean) > fresh.out 2>&1
+(cd fresh2/a && test_run build T.N)
+(cd fresh2/a && "$LAKE" env lean Check.lean) > fresh.out 2>&1
 cat fresh.out
 match_text "does not depend on any axioms" fresh.out
 test_cmd cmp fresh.out kept.out
 
-# A build hashes a module-system file once and reuses the hash in its later checks only while the file's stamp is
-# unchanged. `U` is a module-system file of `dep` that `D` imports; `a`'s build hashes it in the checks of `T.E`,
-# `T.X` and `T.Slow`, then `b` rebuilds `U` with another value while `T.Slow` holds the build. `M`, checked after
-# that, must see `U`'s new bytes: it is compiled again, and its proof fails as it does from scratch.
+# A build hashes a module-system file once and reuses the hash in its later decisions only while the file's stamp is
+# unchanged. `U` is a module-system file of `dep` that `D` imports; `a`'s build hashes it in the decisions of `T.E`,
+# `T.X` and `T.Slow`, then `b` rebuilds `U` with another value while `T.Slow` holds the build. `M`, decided after
+# that, must see `U`'s new bytes: it compiles (`binding`, naming `U`), and its proof fails as it does from scratch.
 printf '[[lean_lib]]\nname = "U"\n' >> dep/lakefile.toml
 printf 'module\npublic def uValue : Nat := 1\n' > dep/U.lean
 printf 'import U\ndef sharedValue : Nat := 1\n' > dep/D.lean
@@ -255,8 +277,7 @@ touch "$GATES/release"
 sleep 3
 rm -f "$GATES/release.waiting" "$GATES/release"
 write_a 1
-(cd a && "$LAKE" build -v T.M) > race.log 2>&1 &
-pid=$!
+build_a T.M race.log
 await_ready
 printf 'module\npublic def uValue : Nat := 2\n' > dep/U.lean
 (cd b && test_run build U)
@@ -266,3 +287,5 @@ cat race.log
 test_exp $rc != 0
 no_match_text "Replayed T.M" race.log
 match_text "T/M.lean" race.log
+usage_compiled race.dec T.M binding
+test_exp "$(usage_decision race.dec T.M provider)" = U

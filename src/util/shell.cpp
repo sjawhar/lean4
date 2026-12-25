@@ -39,6 +39,7 @@ Author: Leonardo de Moura
 #include "library/print.h"
 #include "initialize/init.h"
 #include "library/ir_interpreter.h"
+#include "runtime/runtime_digest.h"
 #ifdef _MSC_VER
 #include <io.h>
 #define STDOUT_FILENO 1
@@ -163,7 +164,6 @@ static struct option g_long_options[] = {
     {"run",          no_argument,       0, 'r'},
     {"o",            optional_argument, 0, 'o'},
     {"i",            optional_argument, 0, 'i'},
-    {"usage",        required_argument, 0, 'U'},
     {"reads",        required_argument, 0, 'K'},
     {"reads-handed", no_argument,       0, 'X'},
     {"stdin",        no_argument,       0, 'I'},
@@ -197,9 +197,16 @@ static struct option g_long_options[] = {
     {"incr-save",    required_argument, 0, 'Y'},
     {"incr-load",    required_argument, 0, 'Z'},
     {"incr-header-save", required_argument, 0, 'H'},
-    {"usekey",       required_argument, 0, 'k'},
-    {"usage-compact", required_argument, 0, 'y'},
-    {"usekey-views", required_argument, 0, 'w'},
+    {"compiler-digest", no_argument,    0, 'F'},
+    {"verify-toolchain", no_argument,   0, 'Q'},
+    {"runtime-digest", no_argument,     0, 'G'},
+    {"require-runtime", required_argument, 0, 'U'},
+    {"usage-slices", no_argument,       0, 'k'},
+    {"qtrace",       required_argument, 0, 'm'},
+    {"qcontrib",     required_argument, 0, 'n'},
+    {"qtimes",       required_argument, 0, 'z'},
+    {"qtrace-identity", required_argument, 0, 'A'},
+    {"qcontrib-readback", required_argument, 0, '5'},
 #ifdef LEAN_DEBUG
     {"debug",        required_argument, 0, 'B'},
 #endif
@@ -207,7 +214,7 @@ static struct option g_long_options[] = {
 };
 
 static char const * g_opt_str =
-    "PdD:o:i:U:b:c:C:qgvVht:012j:012rR:M:012T:012ap:eE:Y:Z:H:"
+    "PdD:o:i:b:c:C:qgvVht:012j:012rR:M:012T:012ap:eE:Y:Z:H:"
 #if defined(LEAN_MULTI_THREAD)
     "s:012"
 #endif
@@ -320,6 +327,8 @@ extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
     // The usage recorders' heap: reserved here, in the `lean` executable alone, with recording on or off alike, so that a
     // compile's heap gets the same address space either way (`runtime/mimalloc.cpp`)
     lean_usage_heap_init();
+    // Before any plugin loads (option processing loads them): what runs the compile from outside the toolchain
+    lean_runtime_digest_startup();
 
     try {
         // Remark: This currently runs under `IO.initializing = true`.

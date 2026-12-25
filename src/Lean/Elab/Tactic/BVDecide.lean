@@ -91,7 +91,7 @@ namespace Lean.Elab.Tactic.BVDecide
 
 def ensureBvDecide : CoreM Unit := do
   let env ← getEnv
-  if (env.getModuleIdx? `Std.Tactic.BVDecide).isNone then
+  if (env.getModuleHandle? `Std.Tactic.BVDecide).isNone then
     throwError "to use `bv_decide`, please include `import Std.Tactic.BVDecide`"
 
 namespace BVCheck

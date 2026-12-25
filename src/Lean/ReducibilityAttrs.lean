@@ -95,9 +95,10 @@ def getReducibilityStatusCore (env : Environment) (declName : Name) : Reducibili
   let m := reducibilityExtraExt.getStateRaw env
   if let some status := m.find? declName then
     status
-  else match env.getModuleIdxFor? declName with
+  else match env.getModuleHandleFor? declName with
   | some modIdx =>
-    match noteFound declName <|
+    -- usage selector: provider; class: coarsePending(const sig, S5h)
+    match noteOwnTableProvider declName <|
         (reducibilityCoreExt.getModuleEntriesRaw env modIdx).binSearch (declName, .semireducible) (fun a b => Name.quickLt a.1 b.1) with
     | some (_, status) => status
     | none => .semireducible
@@ -105,7 +106,7 @@ def getReducibilityStatusCore (env : Environment) (declName : Name) : Reducibili
 
 private def setReducibilityStatusCore (env : Environment) (declName : Name) (status : ReducibilityStatus) (attrKind : AttributeKind) (currNamespace : Name) : Environment :=
   if attrKind matches .global then
-    match env.getModuleIdxFor? declName with
+    match env.getModuleHandleFor? declName with
     | some _ =>
       -- Trying to set the attribute of a declaration defined in an imported module.
       reducibilityExtraExt.addEntry env (declName, status)
@@ -156,7 +157,7 @@ private def validate (declName : Name) (status : ReducibilityStatus) (attrKind :
     | .scoped =>
       throwError "failed to set reducibility status for `{.ofConstName declName}`, the `scoped` modifier is not recommended for this kind of attribute{suffix}"
     | .global =>
-      if (← getEnv).getModuleIdxFor? declName matches some _ then
+      if (← getEnv).getModuleHandleFor? declName matches some _ then
         throwError "failed to set reducibility status, `{.ofConstName declName}` has not been defined in this file, consider using the `local` modifier{suffix}"
       match status with
       | .reducible =>

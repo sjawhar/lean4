@@ -7,8 +7,7 @@ source ../common.sh
 # stamps a module right after the service compiles it, right after the service's action cache answers for it, and
 # after a replay; before it does, it makes each output that is not the Lake cache's entry that entry when both hold the
 # same bytes. In service mode the record also has a line for each output's `.hash` file. A module that the check takes
-# has the line result `stamp`, with its service record's action and outputs, and sends no request. The compile, the
-# lost stamp and the replay's stamp run with the usage cutoff off and again with it on.
+# has the line result `stamp`, with its service record's action and outputs, and sends no request.
 
 source fixture.sh
 
@@ -99,16 +98,20 @@ replayed() {
   all_stamp "$1-second" "$1"
 }
 
-# cache_held NAME: a compiled tree whose `T.A` then has `s := "bbbb"`, as long as `aaaa`, so that `T.B`'s outputs keep
-# their bytes. The service compiles each module again (`executed`), `T.B` to bytes that the Lake cache holds, and each
-# output of both is the cache's entry when it is stamped; the next build takes each one by its stamp
+# cache_held NAME: a compiled tree whose `T.A` then gains a definition that `T.B` does not use, so that `T.B`'s outputs
+# keep their bytes: `T.B`'s `.olean` holds the digests of the declarations it uses (`setLocalDigests`), which a
+# change of `s` would change. The service compiles each module again (`executed`), `T.B` to bytes that the Lake cache
+# holds, and each output of both is the cache's entry when it is stamped; the next build takes each one by its stamp.
+# The case checks Lake's stamps of a service compile, so the decision is off for its store (`ctl/cutoff`, C4): with it
+# on, `T.B` would be kept, not compiled
 cache_held() {
   local hash
   fresh "$1" "$1"
+  usage_cutoff_off
   build "$1-seed" "$T"
   check_lines "$W/$1-seed.jsonl" --modules T.A,T.B --expect "$EXECUTED"
   hash=$(cat "$T/$OUT/B.olean.hash")
-  write_a "$T" bbbb
+  printf 'def unusedA : Nat := 2\n' >> "$T/T/A.lean"
   build "$1" "$T"
   check_lines "$W/$1.jsonl" --modules T.A,T.B --expect "$EXECUTED"
   if [ "$(cat "$T/$OUT/B.olean.hash")" != "$hash" ]; then
@@ -127,10 +130,3 @@ restored restored compiled
 unstamped unstamped
 replayed replayed
 cache_held cache-held
-
-# The usage cutoff on, each case on a service of its own, so that each module is `executed` again. Not `cache_held`:
-# with the cutoff on, `T.B`'s `.olean` holds digests of the `T.A` it imports, which change with `s`
-export LAKE_USAGE_CUTOFF=1
-compiled compiled-usage
-unstamped unstamped-usage
-replayed replayed-usage

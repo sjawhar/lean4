@@ -482,7 +482,8 @@ public structure PlanInputs where
   headers : Array HeaderRecord
   summaries : Array ModuleSummary
   libraries : Array LibraryRecord
-  /-- Whether compiles on this platform load Lake's own shared library first (Linux and macOS). -/
+  /-- Whether compiles on this platform load Lake's own shared library first: macOS only; on Linux the loader finds
+  it through the toolchain's `lib/lean` on the compile's `LD_LIBRARY_PATH` (C3). -/
   loadsLakeShared : Bool
   /-- The modules to plan, when not all of the unit's; every module of the unit still gets its summary. A parity
   check plans a few modules of a large unit this way. -/

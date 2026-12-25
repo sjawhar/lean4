@@ -644,10 +644,10 @@ where
     return (v, o.push lib)
 
 /--
-A module's shared libraries and plugins (`computeModuleDeps`), from its import libraries in load order (`impLibs`,
-`loadOrder`), its package's external libraries, and its declared shared libraries and plugins: the import libraries
-that are plugins (`isPlugin`) go with the plugins, the others with the shared libraries. When anything loads, Lake's
-own shared library (`lakeShared?`, given on Linux and macOS) goes first among the plugins.
+The shared libraries and plugins of a module that the planner of a build without Lake (`Lake.Config.UsageSetup`) gives
+it, from its import libraries in load order (`impLibs`, `loadOrder`), its package's external libraries, and its declared
+shared libraries and plugins: the import libraries that are plugins (`isPlugin`) go with the plugins, the others with
+the shared libraries. When anything loads, Lake's own shared library (`lakeShared?`) goes first among the plugins.
 -/
 @[inline] public def moduleLoadLists (impLibs externLibs dynlibs plugins : Array δ) (isPlugin : δ → Bool)
     (lakeShared? : Option δ) : Array δ × Array δ := Id.run do
@@ -699,9 +699,8 @@ left out. Its imports are its header's (`imports? := none`).
     options := s.options}
 
 /--
-Whether the usage cutoff can apply to a module: it is not part of a `precompileModules` library (`shouldPrecompile`).
-A module-system file is eligible, at any level (the module-file cutoff). The build also needs the cutoff to be on
-(`Module.usageIndexApplies`).
+Whether a module can be kept by the decision: it is not part of a `precompileModules` library (`shouldPrecompile`).
+A module-system file is eligible, at any level.
 -/
 @[macro_inline, expose] public def usageEligible (shouldPrecompile : Bool) : Bool :=
   !shouldPrecompile

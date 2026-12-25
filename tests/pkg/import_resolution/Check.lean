@@ -2,22 +2,22 @@ import Lean
 
 /-!
 Every name of the `Collide` modules must resolve to the module that stock Lean resolves it to, both
-through `Environment.getModuleIdxFor?` and through `Environment.const2ModIdx`. Stock `finalizeImport`
-built `const2ModIdx` by visiting the imported modules in order, inserting each module's constants and
+through `Environment.getModuleHandleFor?` and through `Environment.const2ModHandle`. Stock `finalizeImport`
+built `const2ModHandle` by visiting the imported modules in order, inserting each module's constants and
 then its compiler-generated names (`extraConstNames`), and keeping the first insertion of each name.
 -/
 
 open Lean
 
 /--
-Stock Lean's `const2ModIdx` for the modules `data`, given in module order. Compiler-generated names
-are read from each module's main data, which is where `finalizeImport` reads them from for modules
-outside the module system, such as the `Collide` modules.
+Stock Lean's `const2ModHandle` for the modules `data`, given in module order with their names `modNames`, as the name
+of each name's module. Compiler-generated names are read from each module's main data, which is where
+`finalizeImport` reads them from for modules outside the module system, such as the `Collide` modules.
 -/
-def stockConst2ModIdx (data : Array ModuleData) : Std.HashMap Name ModuleIdx :=
+def stockConst2Mod (data : Array ModuleData) (modNames : Array Name) : Std.HashMap Name Name :=
   data.zipIdx.foldl (init := {}) fun m (d, i) =>
-    let m := d.constNames.foldl (·.insertIfNew · i) m
-    d.extraConstNames.foldl (·.insertIfNew · i) m
+    let m := d.constNames.foldl (·.insertIfNew · modNames[i]!) m
+    d.extraConstNames.foldl (·.insertIfNew · modNames[i]!) m
 
 /--
 Checks the names of the `Collide` modules in the import closure of `mod`, printing the result.
@@ -27,7 +27,7 @@ unsafe def checkCase (mod : Name) : IO Bool :=
   withImportModules #[{ module := mod }] {} fun env => do
     let data := env.header.moduleData
     let modNames := env.header.moduleNames
-    let stock := stockConst2ModIdx data
+    let stock := stockConst2Mod data modNames
     let caseMods := (List.range data.size).filter fun i => (`Collide).isPrefixOf modNames[i]!
     -- The case must import a kernel constant and an equal compiler-generated name from different
     -- modules, or it checks nothing.
@@ -40,19 +40,19 @@ unsafe def checkCase (mod : Name) : IO Bool :=
     if shared.isEmpty then
       IO.println s!"{mod}: no constant shares its name with another module's generated name"
       return false
-    let modName? (idx? : Option ModuleIdx) := idx?.map (modNames[·]!)
+    let modName? (idx? : Option ModuleHandle) := idx?.map (·.module)
     let mut checked : NameSet := {}
     let mut mismatches := #[]
     for i in caseMods do
       for n in data[i]!.constNames ++ data[i]!.extraConstNames do
         if checked.contains n then continue
         checked := checked.insert n
-        let expected := modName? stock[n]?
-        let viaGetModuleIdxFor := modName? (env.getModuleIdxFor? n)
-        let viaConst2ModIdx := modName? env.const2ModIdx[n]?
+        let expected := stock[n]?
+        let viaGetModuleIdxFor := modName? (env.getModuleHandleFor? n)
+        let viaConst2ModIdx := modName? env.const2ModHandle[n]?
         unless viaGetModuleIdxFor == expected && viaConst2ModIdx == expected do
           mismatches := mismatches.push
-            s!"{n}: getModuleIdxFor? {viaGetModuleIdxFor}, const2ModIdx {viaConst2ModIdx}, stock {expected}"
+            s!"{n}: getModuleHandleFor? {viaGetModuleIdxFor}, const2ModHandle {viaConst2ModIdx}, stock {expected}"
     unless mismatches.isEmpty do
       IO.println s!"{mod}: names resolve differently from stock Lean:\n{"\n".intercalate mismatches.toList}"
       return false

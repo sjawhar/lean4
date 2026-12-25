@@ -6,7 +6,7 @@ source ../common.sh
 # outputs-stamp check as without it; only the result name `stamp` (vs `local-cache`) differs. Each observation is a
 # line `NAME exit=<status> runs=<run targets> requests=<method[:target],...> results=<module:result,...>` of
 # `work/observed.txt`, with `stamp` shown as `local-cache`, so that the files of a Lake with the check and of one
-# without it compare equal. The cases: modules that need a service record (without one under the usage cutoff, from an
+# without it compare equal. The cases: modules that need a service record (from an
 # archive), outputs that the check must not take as they are (removed, copied, copied with the cache's entry changed,
 # replaced with its `.hash` file changed or intact, no cache mapping, `--rehash`, `-o`) and the cache's entry
 # with a new modification time, which it takes, `.olean` bytes changed in place under an intact `.hash` file, or a
@@ -108,40 +108,35 @@ echo "stamps in service mode: $STAMPING"
 VARIANT_OLEAN="$W/variant.olean"
 VARIANT_HASH=$(cat "$W/variant/$OUT/A.olean.hash")
 
-# Without a service record, and with the usage cutoff off, nothing asks for one: the outputs of the `local` fallback's
-# compile replay (or are taken by their stamp)
-FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local new_case norecord-off
-lines norecord-off-fill '*:result=local,action=null,outputs=null,exitCode=0,code=null'
-observe norecord-off
+# Without a service record, nothing asks for one: the outputs of the `local` fallback's compile replay (or are taken by
+# their stamp)
+FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local new_case norecord
+lines norecord-fill '*:result=local,action=null,outputs=null,exitCode=0,code=null'
+observe norecord
 expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
 expect_raw 'T.A:stamp,T.B:stamp'
 
-# With the usage cutoff on, a module without a service record goes to the service
-FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local LAKE_USAGE_CUTOFF=1 new_case norecord-on
-lines norecord-on-fill '*:result=local,action=null,outputs=null,exitCode=0,code=null'
-LAKE_USAGE_CUTOFF=1 observe norecord-on
-test_exp "$OBS_EXIT" = 0
-expect_run T.A
-
-# With the usage cutoff on, modules with a service record replay (or are taken by their stamp); after an edit of the
-# importer, only the importer goes to the service
-LAKE_USAGE_CUTOFF=1 new_case record-on
-lines record-on-fill '*:result=executed|cached,action=digest,outputs=digests,code=null'
-LAKE_USAGE_CUTOFF=1 observe record-on
+# Modules with a service record replay (or are taken by their stamp); after an edit of the importer, only the importer
+# goes to the service
+new_case record
+lines record-fill '*:result=executed|cached,action=digest,outputs=digests,code=null'
+observe record
 expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
 expect_raw 'T.A:stamp,T.B:stamp'
-LAKE_USAGE_CUTOFF=1 new_case record-on-importer
+new_case record-importer
 printf '\ndef b2 : Nat := 2\n' >> "$T/T/B.lean"
-LAKE_USAGE_CUTOFF=1 observe record-on-importer
+observe record-importer
 expect_line 'exit=0 runs=T.B results=T.A:local-cache,T.B:executed'
 expect_raw 'T.A:stamp,T.B:executed'
 
 # Outputs restored from an archive have its mark and no service record (`archive_seed` and L5g of
 # ../remoteExec/cases/lines.sh): while the service does not answer they replay, and when it answers each module goes to
-# it
+# it. As there, the decision is off for the seed's store (`ctl/cutoff`, C4), which the tree shares: its entries would
+# keep each module before it goes to the service
 seed="$W/archive-seed"
 make_tree "$seed"
 export LAKE_CACHE_DIR="$W/archive-seed.cache"
+usage_cutoff_off
 build archive-seed "$seed" -o "$W/archive-outputs.jsonl"
 (cd "$seed" && test_run cache add "$W/archive-outputs.jsonl")
 find "$LAKE_CACHE_DIR/artifacts" -type f ! -name '*.ltar' -delete
@@ -301,35 +296,22 @@ inplace() {
 
 # `.olean` bytes changed in place, with its size and modification time kept: the write moves its status-change time, so
 # Lake reads the file again, finds other bytes than its trace's, and never replays or adopts them (Verification v44's
-# betweenown row): the cache entry the file is a link of leaves the cache, and `T.A` comes from the service's action
-# cache, with its own bytes, whatever its `.hash` file holds (with none, the outputs are still checked against the
-# stamp: `Module.dropRewrittenOutputs`; with neither the stamp record nor the `.hash` file, at rest before the replay:
-# `Module.outputsAtRest`); `T.B`, whose import has its hash again, replays. The build after it, with no change, runs
-# nothing: a stamp recorded with a `.hash` file that does not hold the trace's hash would show there
+# betweenown row): the cache entry the file is a link of leaves the cache, and `T.A`'s decision, which runs before any
+# request, keeps the usage store's entry of its own compile, whose parts it checks against the entry's SHA-256, so
+# `T.A` has its own bytes again with no request, whatever its `.hash` file holds (with none, the outputs are still
+# checked against the stamp: `Module.dropRewrittenOutputs`; with neither the stamp record nor the `.hash` file, at rest
+# before the replay: `Module.outputsAtRest`); `T.B`, whose import has its hash again, replays. The build after it, with
+# no change, runs nothing: a stamp recorded with a `.hash` file that does not hold the trace's hash would show there
 # repaired NAME: T.A's `.olean` in $T holds its bytes from before case NAME rewrote it
 repaired() { test_cmd cmp "$W/$1.orig.olean" "$T/$OUT/A.olean"; }
 for branch in stamp entry; do
   for how in intact missing other; do
     inplace "inplace-$how-$branch" "$how" "$branch"
-    expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
+    expect_line 'exit=0 runs=- results=T.A:kept,T.B:local-cache'
     repaired "inplace-$how-$branch"
     observe "inplace-$how-$branch-again"
     expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
   done
-done
-# The same with the usage cutoff on, which may keep a stale `T.B` (`kept`, no run) instead of compiling it: where the
-# importer is stale, only the exit status is checked here, and `observed.txt` keeps the observation for the comparison
-# of the two Lakes. The cutoff's `.olean` has another size, so these cases write a variant compiled with the cutoff on
-make_variant variant-usage LAKE_USAGE_CUTOFF=1
-LAKE_USAGE_CUTOFF=1 inplace inplace-intact-stamp-usage intact stamp "$W/variant-usage.olean"
-expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
-repaired inplace-intact-stamp-usage
-for how in missing other; do
-  LAKE_USAGE_CUTOFF=1 inplace "inplace-$how-stamp-usage" "$how" stamp "$W/variant-usage.olean"
-  test_exp "$OBS_EXIT" = 0
-  repaired "inplace-$how-stamp-usage"
-  LAKE_USAGE_CUTOFF=1 observe "inplace-$how-stamp-usage-again"
-  test_exp "$OBS_EXIT" = 0
 done
 
 # The same bytes without their `.hash` file, which the replay writes again

@@ -46,7 +46,7 @@ If `tac` is registered as the alternative form of another tactic, then return th
 it.
 -/
 def alternativeOfTactic (env : Environment) (tac : Name) : Option Name :=
-  match env.getModuleIdxFor? tac with
+  match env.getModuleHandleFor? tac with
   | some modIdx =>
     match (tacticAlternativeExt.getModuleEntries env modIdx).binSearch (tac, .anonymous) (Name.quickLt ·.1 ·.1) with
     | some (_, val) => some val
@@ -73,7 +73,7 @@ builtin_initialize
     ref := by exact decl_name%,
     add := fun decl stx kind => do
       unless kind == AttributeKind.global do throwAttrMustBeGlobal name kind
-      unless ((← getEnv).getModuleIdxFor? decl).isNone do
+      unless ((← getEnv).getModuleHandleFor? decl).isNone do
         throwAttrDeclInImportedModule name decl
       let `(«tactic_alt»|tactic_alt $tgt) := stx
         | throwError "Invalid `[{name}]` attribute syntax"
@@ -128,7 +128,7 @@ Get the user-facing name and docstring for a tactic tag.
 -/
 def tagInfo [Monad m] [MonadEnv m] (tag : Name) : m (Option (String × Option String)) := do
   let env ← getEnv
-  match env.getModuleIdxFor? tag with
+  match env.getModuleHandleFor? tag with
   | some modIdx =>
     match (knownTacticTagExt.getModuleEntries env modIdx).binSearch (tag, default) (Name.quickLt ·.1 ·.1) with
     | some (_, val) => pure (some val)
@@ -295,7 +295,7 @@ Finds the custom name assigned to `tac`, or returns `none` if there is no such c
 -/
 def customTacticName [Monad m] [MonadEnv m] (tac : Name) : m (Option String) := do
   let env ← getEnv
-  match env.getModuleIdxFor? tac with
+  match env.getModuleHandleFor? tac with
   | some modIdx =>
     match (tacticNameExt.getModuleEntries env modIdx).binSearch (tac, default) (Name.quickLt ·.1 ·.1) with
     | some (_, val) => return some val
@@ -320,11 +320,8 @@ builtin_initialize
       if (← getEnv).find? decl |>.isSome then
         if !(isTactic (← getEnv) decl) then
           throwErrorAt stx m!"`{.ofConstName decl}` is not a tactic"
-        if let some idx := (← getEnv).getModuleIdxFor? decl then
-          if let some mod := (← getEnv).allImportedModuleNames[idx]? then
-            throwErrorAt stx m!"`{.ofConstName decl}` is defined in `{mod}`, but custom names can only be added in the tactic's defining module."
-          else
-            throwErrorAt stx m!"`{.ofConstName decl}` is defined in an imported module, but custom names can only be added in the tactic's defining module."
+        if let some idx := (← getEnv).getModuleHandleFor? decl then
+          throwErrorAt stx m!"`{.ofConstName decl}` is defined in `{idx.module}`, but custom names can only be added in the tactic's defining module."
 
       if let some tgt' := alternativeOfTactic (← getEnv) decl then
         throwErrorAt stx "`{.ofConstName decl}` is an alternative form of `{.ofConstName tgt'}`"

@@ -119,17 +119,22 @@ export ELAN_TOOLCHAIN=
 unset LAKE_CACHE_KEY LAKE_CACHE_TOKEN_CMD LAKE_REMOTE_CACHE
 
 # The read-through mapping lives under the toolchain, platform and package scope
-# that Lake derives for every build (for the package `test`, unless another is named).
-remote_scope() {
+# that Lake derives for every build (for the package `test`, unless another is named): the
+# toolchain part is the toolchain's stamp, the first 40 hex digits of `lean --compiler-digest`
+# (`Env.toolchainStamp`), under the namespace `v2` that only a build's commit writes (`remoteCacheScope`, PC14 r11).
+# `remote_scope_ns NS [PKG]` gives the scope under namespace NS (a Lake before r11 wrote `v1`).
+remote_scope_ns() {
   cat > RemoteScope.lean << 'EOF'
 #eval System.Platform.target
 EOF
-  local platform
+  local platform digest
   platform="$("$LAKE" env lean RemoteScope.lean)"
   platform="${platform#\"}"
   platform="${platform%\"}"
-  printf 'v1/%s/%s/%s' "$("$LAKE" env lean --githash)" "$platform" "${1:-test}"
+  digest="$("$LAKE" env lean --compiler-digest)"
+  printf '%s/%s/%s/%s' "$1" "${digest:0:40}" "$platform" "${2:-test}"
 }
+remote_scope() { remote_scope_ns v2 "${1:-test}"; }
 
 # The threaded mock server can write two request records together, so count the
 # path component rather than physical log lines.

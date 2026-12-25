@@ -3,9 +3,9 @@
 # the compile gets no key. The library `needs` an `input_file` (`data.bin`, by its bytes) and an `input_dir` (`dir/`);
 # T.B imports T.A and turns what it reads at compile time into its value `b` (the length of a file, 0 if absent). T.A's
 # compile waits until the test changes a handed input, so the change lands while Lake takes T.B's key or compiles it.
-# Tree x races so, building T.B; tree z, which shares x's Lake cache, races the same way with other bytes, building
-# T.C, which proves `b` equal to what z's own files give: a z whose T.B comes from x's entry, built from other bytes
-# than its key holds, fails at T/C.lean. Rows, each with the usage cutoff off and on:
+# Tree x races so, building T.B; tree z, which shares x's Lake cache and its usage store, races the same way with other
+# bytes, building T.C, which proves `b` equal to what z's own files give: a z whose T.B comes from x's entry (restored
+# from the artifact cache or kept from the store), built from other bytes than its key holds, fails at T/C.lean. Rows:
 #   bytes     x: data.bin goes from `v1` to `v22` during the race; z: from `v1` to `v4444`
 #   member    x: dir/new.txt appears with `aaaa` during the race; z: with `bb`
 #   vanished  x: data.bin (`v1`) is removed during the race; z: keeps it
@@ -68,8 +68,7 @@ race() {
   touch "$1/a-go"
   wait $pid
 }
-for mode in plain cutoff; do
-  if [ $mode = plain ]; then export LAKE_USAGE_CUTOFF=0; else export LAKE_USAGE_CUTOFF=1; fi
+for mode in build; do
   while read -r row xval zval zexp; do
     export LAKE_CACHE_DIR=$PWD/work/cache-$row-$mode
     x=$PWD/work/x-$row-$mode z=$PWD/work/z-$row-$mode

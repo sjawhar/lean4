@@ -728,26 +728,26 @@ def reads_tamper():
 
 @case
 def wrong_output_digest():
-    usage, resolved = "lib/t/T/B.usage", "lib/t/T/B.resolved"
-    r = sh(f"printf usage > {usage}; printf resolved > {resolved}", outputs=[usage, resolved], target="T.B")
-    b = greeted(FAKE_WRONG_OUTPUT_DIGEST="T.B:usage")
-    good = {usage: digest_of(b"usage"), resolved: digest_of(b"resolved")}
+    qtrace, qcontrib = "lib/t/T/B.qtrace", "lib/t/T/B.qcontrib"
+    r = sh(f"printf qtrace > {qtrace}; printf qcontrib > {qcontrib}", outputs=[qtrace, qcontrib], target="T.B")
+    b = greeted(FAKE_WRONG_OUTPUT_DIGEST="T.B:qtrace")
+    good = {qtrace: digest_of(b"qtrace"), qcontrib: digest_of(b"qcontrib")}
     wrong = result(b.call("run", r))
     hit = result(b.call("run", r))
     free = result(b.call("run", dict(r, target="U.B")))
     got = {o["rel"]: o["digest"] for o in wrong["outputs"]}
     check("FAKE_WRONG_OUTPUT_DIGEST changes only the selected target and output kind, including on a cache hit",
-          wrong["exitCode"] == 0 and wrong["cached"] is False and got[usage] != good[usage]
-          and got[resolved] == good[resolved] and hit["cached"] is True and hit["outputs"] == wrong["outputs"]
+          wrong["exitCode"] == 0 and wrong["cached"] is False and got[qtrace] != good[qtrace]
+          and got[qcontrib] == good[qcontrib] and hit["cached"] is True and hit["outputs"] == wrong["outputs"]
           and free["cached"] is True and {o["rel"]: o["digest"] for o in free["outputs"]} == good,
           json.dumps([wrong, hit, free]))
-    path = os.path.join(work, "materialized-usage")
-    mat = {"files": [{"digest": got[usage], "path": path}]}
+    path = os.path.join(work, "materialized-qtrace")
+    mat = {"files": [{"digest": got[qtrace], "path": path}]}
     m = result(b.call("materialize", mat))
     check("materializing the reported wrong digest returns the original bytes",
-          m == {"written": 1, "present": 0, "bytes": len(b"usage")} and digest_of(path) == good[usage], json.dumps(m))
-    none = result(b.call("run", sh("true", outputs=[usage], target="T.B")))
-    failed = result(b.call("run", sh(f"printf failed > {usage}; exit 3", outputs=[usage], target="T.B")))
+          m == {"written": 1, "present": 0, "bytes": len(b"qtrace")} and digest_of(path) == good[qtrace], json.dumps(m))
+    none = result(b.call("run", sh("true", outputs=[qtrace], target="T.B")))
+    failed = result(b.call("run", sh(f"printf failed > {qtrace}; exit 3", outputs=[qtrace], target="T.B")))
     check("the wrong-digest fixture preserves no-output and failed results",
           none["outputs"] is None and failed["exitCode"] == 3 and failed["outputs"][0]["digest"] == digest_of(b"failed"),
           json.dumps([none, failed]))
@@ -763,7 +763,7 @@ def wrong_output_digest():
 @case
 def usage_output_projection():
     module = "MachCSLMeta/CodeK"
-    paths = {k: f"lib/pkg/{module}.{k}" for k in ("olean", "ilean", "usage", "resolved")}
+    paths = {k: f"lib/pkg/{module}.{k}" for k in ("olean", "ilean", "qtrace", "qcontrib", "qtimes")}
     paths["c"] = f"ir/pkg/{module}.c"
     script = "; ".join(f"printf %s {kind} > {path}" for kind, path in paths.items())
     b = greeted()
@@ -771,7 +771,7 @@ def usage_output_projection():
     b.close()
     kinds = {path: kind for kind, path in paths.items()}
     outputs = {kinds[o["rel"]]: o["digest"] for o in r["outputs"]}
-    check("a successful run projects to the live Lake log's output kinds, including usage and resolved",
+    check("a successful run projects to the live Lake log's output kinds, including the question records",
           r["exitCode"] == 0 and not r["cached"] and outputs == {k: digest_of(k.encode("ascii")) for k in paths},
           json.dumps(outputs))
 
@@ -1020,6 +1020,28 @@ def fields_values():
     p = subprocess.run([fake, "bridge"], input="", env=env, capture_output=True, text=True, timeout=30)
     check("a FAKE_FIELDS other than today and new stops the fake", p.returncode == 2 and "FAKE_FIELDS" in p.stderr,
           f"exit {p.returncode}: {p.stderr}")
+
+# --- FAKE_IMAGE: the worker runs the toolchain image of that directory, named by the digest of its files
+@case
+def image():
+    img = os.path.join(work, "image"); os.makedirs(img)
+    with open(os.path.join(img, "cc"), "w") as f: f.write("#!/bin/sh\n# one\n")
+    env = dict(os.environ, FAKE_CAS=os.path.join(work, "cas"))
+    named = subprocess.run([fake, "image-digest", img], env=env, capture_output=True, text=True,
+                           check=True).stdout.strip()
+    act = sh("true", platform=dict(req["platform"], toolchain=named))
+    b = greeted(FAKE_IMAGE=img)
+    other = b.call("run", sh("true")).get("error", {})
+    check("FAKE_IMAGE: a run that names another image is INVALID, naming the image this worker runs",
+          other.get("code") == "INVALID" and other.get("message", "").endswith(f"this one runs {named}"), json.dumps(other))
+    ran = b.call("run", act).get("result", {})
+    check("a run that names the image's digest (`image-digest`) runs", ran.get("exitCode") == 0, json.dumps(ran))
+    with open(os.path.join(img, "cc"), "w") as f: f.write("#!/bin/sh\n# two\n")
+    stale = b.call("run", act).get("error", {})
+    check("a file of the image changed: its old digest is INVALID, even for a cached action",
+          stale.get("code") == "INVALID" and named not in stale.get("message", "").split("this one runs ")[-1],
+          json.dumps(stale))
+    b.close()
 
 print(f"\n{len(failures)} failed")
 sys.exit(1 if failures else 0)

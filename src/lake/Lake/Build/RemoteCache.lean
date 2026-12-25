@@ -90,6 +90,16 @@ public def cancelIfBuildCanceled : JobM Unit := do
       Job.cancelJob
 
 /--
+Queues a write that leaves the workspace (a Lake cache mapping, a remote cache queue line) until the build's next
+checkpoint whose check of the toolchain against its start pin passes (`UsageContext.pending`, `Lake.commitCheckpoint`):
+that checkpoint writes the build's commit record before it, so no build sees a result of this one before its commit.
+`abort` runs instead of `publish` when a check fails (e.g., to mark a claim `failed`), or at the end of a build whose
+toolchain was not admitted at its start.
+-/
+public def publishAfterAdmission (what : String) (publish : IO Unit) (abort : IO Unit := pure ()) : JobM Unit := do
+  (← getBuildContext).usage.pending.atomically (m := BaseIO) (modify (·.push {what, publish, abort}))
+
+/--
 The read status after a read of the shared remote cache that was sent at `sentAt` and ended at
 `now` (both `IO.monoMsNow`), from what its sends saw (`meter`, see `ReadBroker.Meter`) and whether
 it `failed`, and what to log if the read stopped or resumed the reads (see `noteRemoteRead`). A
@@ -237,6 +247,18 @@ adds to, and records how the read ended (see `noteRemoteRead`).
     throw e
 
 /--
+Whether this build may reuse outputs that carry the keep generation `g?` (`RemoteOutputs.usageKeep?`,
+`CacheOutput.usageKeep?`): outputs no keep restored, always; a keep's, only when this build read the usage control
+(C4, `ctl/cutoff`) and its generation is that one. Another generation means the cutoff was disabled or reset since the
+keep, so the module goes to the decision.
+-/
+public def usageKeepCurrent (g? : Option Nat) : JobM Bool := do
+  let some g := g? | return true
+  match (← getBuildContext).usage.control with
+  | .ok c => return c.generation == g
+  | .error _ => return false
+
+/--
 **For internal use only.**
 Reads the remote mapping of `inputHash` for `target` from the shared remote cache that
 `LAKE_REMOTE_CACHE` names, if any, and stores it as the local mapping: over an existing local
@@ -259,7 +281,7 @@ public def readRemoteOutputs?
     let service ← match ws.lakeConfig.findRemoteCacheService? serviceName with
       | .ok service => pure service
       | .error e => error e
-    let scope := remoteCacheScope ws.lakeEnv.leanGithash pkg.cacheScope
+    let scope := remoteCacheScope ws.lakeEnv.toolchainStamp pkg.cacheScope
     let url := service.remoteMappingUrl scope inputHash
     let tmpDir := (← getLakeCache).dir
     let cacheToken := service.sendsCacheToken url
@@ -287,10 +309,15 @@ public def readRemoteOutputs?
     match mapping.checkedArtifactDescrs with
     | .ok _ => pure ()
     | .error e => error s!"remote mapping is invalid: {e}"
+    -- A mapping a keep published under another control generation is stale (C4): the module goes to the decision
+    unless ← usageKeepCurrent mapping.usageKeep? do
+      logVerbose s!"remote cache mapping for input `{inputHash}` is stale: a keep under control generation \
+        {mapping.usageKeep?.getD 0} published it"
+      return none
     let cache ← getLakeCache
     let act := cache.writeOutputs pkg.cacheScope inputHash mapping.data service.name?
       (some (.ofString scope)) (log := mapping.log) (sha256? := some mapping.sha256)
-      (overwrite := replace)
+      (overwrite := replace) (usageKeep? := mapping.usageKeep?)
     if let .error e ← act.toBaseIO then
       error s!"could not write remote mapping to local cache: {e}"
     cache.readOutputs? pkg.cacheScope inputHash
@@ -302,105 +329,34 @@ public def readRemoteOutputs?
 
 /--
 **For internal use only.**
-Appends outputs that this Lake process just compiled to the write-back queue of the shared remote
-cache (`Cache.appendPushQueue`), which `lake cache push` uploads, if the queue is on (see
-`Env.remoteCacheQueueService?`), with the generation of the input's claim (`claimGeneration?`) if
-the build held it. Call it only where this process ran the compiler or linker that produced
-`data` (see `JobState.built`): never for outputs that were replayed, unpacked, fetched or
-restored. Returns whether the outputs were queued.
-
-With usage cutoff on (`Env.usageCutoff`), the queued outputs are still a compile of exactly this
-input: outputs that the cutoff kept for another input never reach this function. The cutoff setting
-is a local input of every module (`usageCutoffTrace`), so readers with the cutoff off never read the
-outputs of a module that it queues. Other targets (objects, libraries, executables) have no such
-input: their key covers their own inputs, and any reader of the scope reads them. The data of a
-module names its usage sidecars, which `lake cache push` packs into its archive.
+Appends outputs that this Lake process just compiled, or just kept from the usage store with the keep's control
+generation `usageKeep?` (C4), to the write-back queue of the shared remote cache (`Cache.appendPushQueue`), which
+`lake cache push` uploads, if the queue is on (see `Env.remoteCacheQueueService?`), with the generation of the input's
+claim (`claimGeneration?`) if the build held it. The line is appended by the build's next checkpoint whose check passes
+(`publishAfterAdmission`); `abort` runs when it does not, or when the line cannot be appended. Call it only where this
+process ran the compiler or linker that produced `data` (see `JobState.built`), or where its decision kept them and it
+checked each part against the store entry's digest: never for outputs that were replayed, unpacked, fetched or restored
+otherwise. Returns whether the outputs are queued for the build's end.
 -/
 public def queueRemotePush
   (pkg : Package) (inputHash : Hash) (target : String) (srcHash? : Option Hash)
-  (data : Json) (log : Log) (claimGeneration? : Option String := none)
+  (data : Json) (log : Log) (claimGeneration? : Option String := none) (usageKeep? : Option Nat := none)
+  (abort : IO Unit := pure ())
 : JobM Bool := do
   let ws ← getWorkspace
   let some service := ws.lakeEnv.remoteCacheQueueService?
     | return false
   let entry : RemotePushEntry := {
-    service, inputHash, target, srcHash?, data, claimGeneration?
-    remoteScope := remoteCacheScope ws.lakeEnv.leanGithash pkg.cacheScope
+    service, inputHash, target, srcHash?, data, claimGeneration?, usageKeep?
+    remoteScope := remoteCacheScope ws.lakeEnv.toolchainStamp pkg.cacheScope
     -- As in the local mapping, verbose entries (which name the tree's paths) are not kept
     log := log.filter (·.level ≥ .info)
   }
-  if let .error e ← (ws.lakeCache.appendPushQueue entry).toBaseIO then
-    logWarning s!"could not queue the outputs of `{target}` for the remote cache: {e}"
-    return false
+  let cache := ws.lakeCache
+  publishAfterAdmission s!"the remote cache queue line of `{target}`" (abort := abort) do
+    try cache.appendPushQueue entry
+    catch e =>
+      abort
+      throw e
   return true
 
-/--
-**For internal use only.**
-Queues the alias of a module that usage cutoff kept for the input `inputHash` (`RemoteAlias`): the
-input hash `compiledFor` of the compile whose outputs it kept, which `lake cache push` uploads if
-absent. Only with the queue on and `LAKE_REMOTE_CACHE_ALIASES` set (`Env.remoteCacheAliases`).
-An alias names no outputs and vouches for nothing: a reader checks the compile it names with the
-cutoff before it uses it (`readRemoteAlias?`), so the shared remote cache still holds only the
-outputs of fresh compiles.
--/
-public def queueRemoteAlias
-  (pkg : Package) (inputHash : Hash) (target : String) (srcHash compiledFor : Hash)
-: JobM Unit := do
-  let ws ← getWorkspace
-  unless ws.lakeEnv.remoteCacheAliases do return
-  let some service := ws.lakeEnv.remoteCacheQueueService?
-    | return
-  let entry : RemotePushEntry := {
-    service, inputHash, target, srcHash? := some srcHash, data := Json.null, log := {}
-    compiledFor? := some compiledFor
-    remoteScope := remoteCacheScope ws.lakeEnv.leanGithash pkg.cacheScope
-  }
-  if let .error e ← (ws.lakeCache.appendPushQueue entry).toBaseIO then
-    logWarning s!"could not queue the alias of `{target}` for the remote cache: {e}"
-
-/--
-**For internal use only.**
-Reads the alias of `inputHash` for the module `target` with the source hash `srcHash` from the
-shared remote cache that `LAKE_REMOTE_CACHE` names (`RemoteAlias`, see `queueRemoteAlias`), and
-returns the input hash of the compile it names, or `none` if there is none. An alias that does not
-name this input, module and source hash is refused. Every failure but a missing alias is recorded
-(see `recordRemoteReadFailure`), and each is a miss. The read is bounded as a mapping's is.
--/
-public def readRemoteAlias?
-  (inputHash : Hash) (pkg : Package) (target : String) (srcHash : Hash)
-: JobM (Option Hash) := do
-  let ws ← getWorkspace
-  let some serviceName := ws.lakeEnv.remoteCache?
-    | return none
-  if ← remoteReadsStopped then
-    return none
-  try
-    let service ← match ws.lakeConfig.findRemoteCacheService? serviceName with
-      | .ok service => pure service
-      | .error e => error e
-    let scope := remoteCacheScope ws.lakeEnv.leanGithash pkg.cacheScope
-    let url := service.remoteAliasUrl scope inputHash
-    let tmpDir := (← getLakeCache).dir
-    let contents? ← timeRemoteRead fun transferMs => liftM <|
-      ReadBroker.getUrl? url tmpDir (cacheToken := service.sendsCacheToken url)
-        remoteMappingMaxFileSize remoteReadLimits transferMs
-    let some contents := contents?
-      | logVerbose s!"remote cache alias miss for input `{inputHash}` at {url}"
-        return none
-    let json ← match Json.parse contents with
-      | .ok json => pure json
-      | .error e => error s!"remote alias is invalid JSON: {e}"
-    let alias ← match RemoteAlias.fromJson? json with
-      | .ok alias => pure alias
-      | .error e => error s!"remote alias is invalid: {e}"
-    unless alias.inputHash == inputHash do
-      error s!"remote alias inputHash mismatch: expected {inputHash}, got {alias.inputHash}"
-    unless alias.target == target do
-      error s!"remote alias target mismatch: expected {target}, got {alias.target}"
-    unless alias.srcHash == srcHash do
-      error s!"remote alias srcHash mismatch"
-    return some alias.compiledFor
-  catch e =>
-    let msg ← recordRemoteReadFailure (← takeLogFrom e) "remote cache alias read failed"
-    logVerbose s!"remote cache alias read for input `{inputHash}` failed:\n{msg}"
-    return none

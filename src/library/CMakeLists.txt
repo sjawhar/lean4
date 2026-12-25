@@ -18,4 +18,5 @@ add_library(
   ir_interpreter.cpp
   instantiate_mvars.cpp
   usage_digest.cpp
+  toolchain_digest.cpp
 )

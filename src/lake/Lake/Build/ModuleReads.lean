@@ -10,6 +10,7 @@ public import Std.Data.HashSet
 public import Std.Data.HashMap
 import Lean.Data.Json
 import Lean.Util.ReadRecord
+import Lean.Util.ToolchainDigest
 import Init.Data.Array.QSort
 import Init.Data.String.Search
 import Init.Data.String.TakeDrop
@@ -23,9 +24,9 @@ A module's compile can observe the file system beyond the inputs Lake hands it: 
 `lean --reads=file` writes every such observation (`Lean.ReadRecord`), as a C compiler writes its dependency file
 (`-MD`), and Lake decides from it whether the compile gets a key (`ModuleReads.ofLeanRecord`). An observation is keyed
 only when the module's key determines its result, scratch when it is of an object the compile itself allocated, and
-any other leaves the module with no key: no usage key, no Lake cache entry, a trace no build matches, and a warning
-that names the first such path, so that the module compiles on every build until its compile observes only what its
-key determines (`needs` declares a file into the key).
+any other leaves the module with no key: no usage store entry, no Lake cache entry, a trace no build matches, and a
+warning that names the first such path, so that the module compiles on every build until its compile observes only what
+its key determines (`needs` declares a file into the key).
 
 The module's record (`ModuleReads`, `Module.readsFile`) says only which of the two the last compile was, and for a
 compile with no key, the first observation that left it without one. It is one of the module's outputs
@@ -39,8 +40,39 @@ the program's own file, a descriptor the compile inherited, and a plugin's initi
 namespace Lake
 open Lean System
 
+/--
+A check of a file that a compile observed and its key does not hold (`ReadVerdict.checks`), which a later decision makes
+again before it takes the compile's result: the result holds only where every check holds. `path` is absolute, or
+rooted (`ReadCheck.rooted`): `ws:<rel>` under the workspace root and `tc:<rel>` under the toolchain root
+(`ReadRoots`), so that a check holds on a machine with the same files at another place. `op` is the observation's
+operation, for people. `expect` is what must hold of the object at `path` now: `absent` (none); `kind:<kind>` (one of
+that kind, `file`, `dir`, `link` or `other`, as `stateOf` names kinds); `bytes:<count>:<fnv>` (a file of exactly
+`count` bytes whose FNV-1a 64 is `fnv`: the compile read the whole file); `prefix:<count>:<fnv>` (a file whose first
+`count` bytes have that FNV-1a 64: the compile read only those); `sha256:<hex>` (a file whose SHA-256 is `hex`: the
+compile mapped, ran or loaded it whole); `names:<n1/n2/…>` (a directory whose entries' names, sorted, are those).
+-/
+public structure ReadCheck where
+  path : String
+  op : String
+  expect : String
+  deriving BEq, Hashable, Repr, Inhabited
+
+/-- The directories a rooted `ReadCheck.path` names its file under: the workspace's and the toolchain's. -/
+public structure ReadRoots where
+  workspace : FilePath
+  toolchain : FilePath
+
+/-- The canonical order of checks: by path, operation, then expectation. -/
+public def ReadCheck.lt (a b : ReadCheck) : Bool :=
+  compare a.path b.path == .lt || (a.path == b.path &&
+    (compare a.op b.op == .lt || (a.op == b.op && compare a.expect b.expect == .lt)))
+
+/-- `checks` in the canonical order (`ReadCheck.lt`), each once. -/
+public def ReadCheck.canonical (checks : Array ReadCheck) : Array ReadCheck :=
+  (checks.qsort ReadCheck.lt).foldl (init := #[]) fun acc c => if acc.back? == some c then acc else acc.push c
+
 /-- The format version of a module's read record (`ModuleReads`); Lake reads a record of another version as unknown. -/
-public def moduleReadsVersion : Nat := 2
+public def moduleReadsVersion : Nat := 3
 
 /--
 Whether a module's last compile observed only what its key determines (`known`). A record that is not `known` comes
@@ -50,7 +82,9 @@ names the first one: its path and operation); and a record Lake lost or could no
 observations were not recorded (`"recorded": false`), which Lake does not write. Nothing keeps or
 restores a module whose record is not known across a changed input (`ModulePreSetup.readsKnown`). The record of a
 compile on the build service is read from the record the service returned (`ofServiceRecord`) by the rule of a local
-compile (`classify`), with the action's input digests in place of each handed file's identity.
+compile (`classify`), with the action's input digests in place of each handed file's identity. A known record carries
+the checks of the files its compile observed that Lake's key of the module does not hold (`checks`): every route that
+reuses the module's outputs makes them again first (`trace?`).
 -/
 public structure ModuleReads where
   known : Bool := true
@@ -59,6 +93,13 @@ public structure ModuleReads where
   /-- With `known` false: names in the action's input root that a compile on the build service read and Lake did not
   hand it, for the record's trace label (`trace?`). -/
   staged : Array String := #[]
+  /--
+  With `known` true: the checks (`ReadCheck`, absolute paths, canonical order) of the observations that the key holds
+  through no file Lake hashes: a toolchain file the compiler's identity does not cover, read by compile-time code, and
+  an object the loader mapped after startup that Lake did not hand the compile. The `needs` files' checks are not among
+  them: the key holds those files' bytes.
+  -/
+  checks : Array ReadCheck := #[]
   deriving Inhabited, BEq, Repr
 
 /-- A record Lake lost or could not read. -/
@@ -66,17 +107,18 @@ public def ModuleReads.unknown : ModuleReads := {known := false}
 
 /--
 The record as JSON: `{"version": moduleReadsVersion, "known": …, "recorded": …, "first": [path, op] | null,
-"staged": [name, …]}`;
+"staged": [name, …], "checks": [[path, op, expect], …]}`;
 Lake writes `recorded` true; a record with it false is read as not known.
 -/
 public def ModuleReads.toJson (self : ModuleReads) : Json :=
   Json.mkObj [("version", Lean.toJson moduleReadsVersion), ("known", Lean.toJson self.known),
     ("recorded", Lean.toJson true),
     ("first", match self.first? with | some (p, op) => Lean.toJson #[p, op] | none => .null),
-    ("staged", Lean.toJson self.staged)]
+    ("staged", Lean.toJson self.staged),
+    ("checks", Lean.toJson (self.checks.map fun c => #[c.path, c.op, c.expect]))]
 
 /-- The keys of a read record (`ModuleReads.toJson`), each of which `ModuleReads.fromJson?` reads. -/
-def moduleReadsKeys : Array String := #["first", "known", "recorded", "staged", "version"]
+def moduleReadsKeys : Array String := #["checks", "first", "known", "recorded", "staged", "version"]
 
 /-- Reads a record of this format version that holds no key but `moduleReadsKeys`: a record with another key, which
 a writer this Lake does not know wrote, is not read without that key. -/
@@ -94,7 +136,12 @@ public def ModuleReads.fromJson? (j : Json) : Except String ModuleReads := do
       let e : Array String ← Lean.fromJson? f
       if h : e.size = 2 then pure (some (e[0], e[1])) else throw "malformed read record"
   let staged ← j.getObjValAs? (Array String) "staged"
-  return {known := known && recorded && staged.isEmpty, first?, staged}
+  let rows ← j.getObjValAs? (Array (Array String)) "checks"
+  let checks ← rows.mapM fun r => do
+    let #[path, op, expect] := r | throw "malformed read check"
+    pure {path, op, expect : ReadCheck}
+  unless ReadCheck.canonical checks == checks do throw "read checks not in canonical order"
+  return {known := known && recorded && staged.isEmpty, first?, staged, checks}
 
 /--
 Reads the module's record at `file`. A record that cannot be read or is of another version is unknown, and so is a
@@ -121,18 +168,6 @@ public def ModuleReads.save (self : ModuleReads) (file : FilePath) : IO Unit := 
   | .ok _ | .error (.noFileOrDirectory ..) => pure ()
   | .error e => throw e
   IO.FS.writeFile file self.toJson.compress
-
-/--
-The trace a record adds to the module's local trace: none for a known record; for a record that is not known, a
-value no other build has.
--/
-public def ModuleReads.trace? (self : ModuleReads) : BaseIO (Option BuildTrace) := do
-  if self.known then return none
-  let nonce ← IO.monoNanosNow
-  let bytes := (← (IO.getRandomBytes 8).toBaseIO).toOption.getD .empty
-  let salt := bytes.foldl (fun acc b => acc * 256 + b.toNat) 0
-  let what := if self.staged.isEmpty then "unknown" else "staged"
-  return some <| .ofHash (Hash.ofString s!"{what} read record {nonce} {salt}") s!"reads: {what}"
 
 /--
 `path` (absolute) lexically normalized: `.` and empty components dropped, and each `..` cancelled against the
@@ -203,10 +238,9 @@ the files whose raw bytes the key hashes (the setup file, plugins, dynlibs, the 
 every file of the action's input root that Lake handed it); the import artifacts Lake builds and hands it, each with the
 device, inode and state (`stateOf`: size, modification and status-change times) of the file Lake took its hash from
 (`none` if unknown: a later file of the same device and inode, whose inode came back, has another state); the
-toolchain's directories (as spelled and by
-their real paths), which the key covers by the toolchain's identity; the compile's stage directory, which Lake creates
-new for each compile, with its device and inode (none on the build service); and whether the usage cutoff is on, with
-which the key stands for each import's usage, not its bytes.
+toolchain's directories (as spelled and by their real paths), which the key covers by the toolchain's identity; and the
+compile's stage directory, which Lake creates new for each compile, with its device and inode (none on the build
+service). The key holds each import's answers to the questions the compile asked of it, not its bytes.
 -/
 public structure ReadInputs where
   raw : Std.HashSet String := {}
@@ -223,7 +257,6 @@ public structure ReadInputs where
   roots : Array String := #[]
   stage : Option String := none
   stageId : Option (String × String) := none
-  cutoff : Bool
   /--
   The directories of the toolchain the compile runs: the record's own `sysroot` and `libDir` count as the toolchain only
   if they are among them, by their real paths now (`identity`), or as spelled (on the build service, the sysroot that
@@ -254,6 +287,112 @@ public structure ReadInputs where
   -/
   listings : Std.HashMap String (Option (Array String)) := {}
 
+/-- The FNV-1a 64 of `n` bytes as a record's `read` writes it: 16 lowercase hex digits. -/
+def fnvHex (bytes : ByteArray) (n : Nat) : String :=
+  String.ofList ((Nat.toDigits 16 (Lean.ReadRecord.digest bytes n.toUSize).toNat).leftpad 16 '0')
+
+/-- The kind of an object as `stateOf` names it. -/
+def kindName : IO.FS.FileType → String
+  | .dir => "dir"
+  | .file => "file"
+  | .symlink => "link"
+  | _ => "other"
+
+/-- `c` with its path under `roots`' workspace or toolchain directory (both normalized) rooted there. -/
+public def ReadCheck.rooted (roots : ReadRoots) (c : ReadCheck) : ReadCheck :=
+  let under (dir : FilePath) (tag : String) : Option String := do
+    let d ← normalizePath dir
+    if c.path.startsWith (if d == "/" then "/" else d ++ "/") then
+      some s!"{tag}:{(c.path.drop (if d == "/" then 1 else d.length + 1)).toString}"
+    else none
+  match under roots.toolchain "tc" <|> under roots.workspace "ws" with
+  | some p => {c with path := p}
+  | none => c
+
+/-- The file `c` names, under `roots` if its path is rooted. -/
+public def ReadCheck.file (roots : ReadRoots) (c : ReadCheck) : FilePath :=
+  if c.path.startsWith "ws:" then roots.workspace / (c.path.drop 3).toString
+  else if c.path.startsWith "tc:" then roots.toolchain / (c.path.drop 3).toString
+  else FilePath.mk c.path
+
+/--
+Whether `c` holds now: `none`, else what differs, for the decision's reason (`exists now`, `is absent`, `is another
+kind`, `has other bytes`, `cannot be read`, `has other entries`, or an expectation this Lake does not know).
+-/
+public def ReadCheck.check (roots : ReadRoots) (c : ReadCheck) : IO (Option String) := do
+  let file := c.file roots
+  let parts := c.expect.splitOn ":"
+  let readAll : IO (Option ByteArray) := return (← (IO.FS.readBinFile file).toBaseIO).toOption
+  match parts with
+  | ["absent"] => return if ← file.pathExists then some "exists now" else none
+  | ["kind", k] =>
+    match ← file.metadata.toBaseIO with
+    | .ok m => return if kindName m.type == k then none else some "is another kind"
+    | .error _ => return some "is absent"
+  | [how, count, fnv] =>
+    if how == "bytes" || how == "prefix" then
+      let some n := count.toNat? | return some s!"has an unknown expectation {c.expect}"
+      let some bytes ← readAll | return some "cannot be read"
+      if how == "bytes" && bytes.size != n then return some "has other bytes"
+      if bytes.size < n || fnvHex bytes n != fnv then return some "has other bytes"
+      return none
+    else return some s!"has an unknown expectation {c.expect}"
+  | ["sha256", hex] =>
+    match ← (Lean.Toolchain.fileSha256 file).toBaseIO with
+    | .ok b => return if Lean.Toolchain.hex b == hex then none else some "has other bytes"
+    | .error _ => return some "cannot be read"
+  | ["names", names] =>
+    match ← file.readDir.toBaseIO with
+    | .ok es =>
+      let now := "/".intercalate (es.map (·.fileName) |>.qsort (fun a b => compare a b == .lt)).toList
+      return if now == names then none else some "has other entries"
+    | .error _ => return some "cannot be read"
+  | _ => return some s!"has an unknown expectation {c.expect}"
+
+/-- The format version of a set of checks as an entry stores it (`ReadCheck.toJsonSet`); a reader refuses another. -/
+public def readChecksVersion : Nat := 1
+
+/-- `checks` as an entry stores them: `{"v": 1, "checks": [[path, op, expect], …]}`, in the canonical order, each once,
+so that equal sets give equal bytes. -/
+public def ReadCheck.toJsonSet (checks : Array ReadCheck) : Json :=
+  Json.mkObj [("v", Lean.toJson readChecksVersion),
+    ("checks", Lean.toJson ((ReadCheck.canonical checks).map fun c => #[c.path, c.op, c.expect]))]
+
+/-- The checks of `ReadCheck.toJsonSet`; another version, a malformed row, or rows not in the canonical order (or
+repeated) are refused. -/
+public def ReadCheck.fromJsonSet? (j : Json) : Except String (Array ReadCheck) := do
+  let v ← j.getObjValAs? Nat "v"
+  unless v == readChecksVersion do throw s!"read checks of version {v}"
+  let rows ← j.getObjValAs? (Array (Array String)) "checks"
+  let checks ← rows.mapM fun r => do
+    let #[path, op, expect] := r | throw "malformed read check"
+    pure {path, op, expect : ReadCheck}
+  unless ReadCheck.canonical checks == checks do throw "read checks not in canonical order"
+  return checks
+
+/--
+The trace a record adds to the module's local trace: none for a known record whose checks (`ModuleReads.checks`) all
+hold now, under `roots`; for a record that is not known, or one of whose checks does not hold, a value no other build
+has, so that no route reuses the module's outputs.
+-/
+public def ModuleReads.trace? (self : ModuleReads) (roots : ReadRoots) : BaseIO (Option BuildTrace) := do
+  let mut what := if self.known then none else some (if self.staged.isEmpty then "unknown" else "staged")
+  if what.isNone then
+    for c in self.checks do
+      match ← (c.check roots).toBaseIO with
+      | .ok none => pure ()
+      | .ok (some why) =>
+        what := some s!"check: {c.path} {why}"
+        break
+      | .error e =>
+        what := some s!"check: {c.path} {e}"
+        break
+  let some label := what | return none
+  let nonce ← IO.monoNanosNow
+  let bytes := (← (IO.getRandomBytes 8).toBaseIO).toOption.getD .empty
+  let salt := bytes.foldl (fun acc b => acc * 256 + b.toNat) 0
+  return some <| .ofHash (Hash.ofString s!"{label} read record {nonce} {salt}") s!"reads: {label}"
+
 /--
 The verdict on a compile's record: its record (`ModuleReads`); the first keyed file it reached as another object than
 the one its key holds, if any (an import artifact other than the object Lake took its hash from, or a raw file other
@@ -266,6 +405,13 @@ public structure ReadVerdict where
   reads : ModuleReads
   changed? : Option String
   rehash : Array (String × String)
+  /--
+  The checks a later decision makes again of the observations the compile's key does not hold (`ReadCheck`), in the
+  canonical order, each once: those of the toolchain's files by compile-time code or of files its manifest does not
+  list, and of the objects the loader mapped after startup that Lake did not hand the compile (also in the record,
+  `ModuleReads.checks`); and those of the library's `needs` files (raw, absent, and listings of its `input_dir`s).
+  -/
+  checks : Array ReadCheck := #[]
   /--
   The import artifacts whose open reached the object Lake hashed (its device and inode, kind, size and modification
   time) at another status-change time, each with that device and inode and the hash Lake holds for it: a hard link or
@@ -336,6 +482,90 @@ public def onlyStatusDiffers (a b : String) : Bool :=
   let pre (s : String) := (s.splitOn ":").dropLast
   a != b && pre a == pre b && (a.splitOn ":").length == 4
 
+/-- The kind of an object from a record's state (`stateOf`): its first field. -/
+def stateKind (state : String) : String :=
+  (state.splitOn ":").headD ""
+
+/-- What a check of a file expects of the bytes an observation read (`read`, `<count>:<fnv>`) when the file's state was
+`state`: the whole file where it read as many bytes as the file had, else the prefix it read. -/
+def readExpect (state read : String) : String :=
+  let size? := (state.splitOn ":")[1]?.bind String.toNat?
+  let count? := (read.splitOn ":")[0]?.bind String.toNat?
+  if size?.isSome && size? == count? then s!"bytes:{read}" else s!"prefix:{read}"
+
+/--
+The check of a file `p` whose bytes the compile observed: by the bytes its reads handed back (`read`), or, where it read
+none through a handle (an `mmap`, an `exec`, a `dlopen`), by the SHA-256 of the file now, if it is still the object the
+compile observed (its device, inode and state, whose status-change time every write moves); `none` if neither tells
+what the compile saw.
+-/
+def bytesCheck (p op state dev ino read : String) : IO (Option ReadCheck) := do
+  unless read.isEmpty do return some {path := p, op, expect := readExpect state read}
+  let .ok m ← (FilePath.mk p).metadata.toBaseIO | return none
+  unless toString m.device == dev && toString m.inode == ino && stateOf m == state do return none
+  match ← (Lean.Toolchain.fileSha256 p).toBaseIO with
+  | .ok b => return some {path := p, op, expect := s!"sha256:{Lean.Toolchain.hex b}"}
+  | .error _ => return none
+
+/--
+The check of a place the dynamic loader looked at in its search for a library a load pulled in (`dlsearch`,
+`Lean.ModuleUsage.loadedObjects`), at the normalized path `p`: nothing there (`absent`), the entries of a `glibc-hwcaps`
+directory (`names:`, from a state `list:`), the kind of an object that is no file, or the bytes of the file the loader
+took (or passed over in the directory it took one from); `none` for a search the record could not bind (`unbound`).
+-/
+def searchCheck (p state dev read : String) : Option ReadCheck :=
+  if dev.isEmpty then
+    if state == "absent" then some {path := p, op := "dlsearch", expect := "absent"} else none
+  else if state.startsWith "list:" then
+    some {path := p, op := "dlsearch", expect := s!"names:{(state.drop 5).toString}"}
+  else if !read.isEmpty && read != "varied" then
+    some {path := p, op := "dlsearch", expect := readExpect state read}
+  else if stateKind state != "file" then
+    some {path := p, op := "dlsearch", expect := s!"kind:{stateKind state}"}
+  else none
+
+/-- The files each toolchain's manifest lists (`Lean.ReadRecord.listedFiles`), by toolchain root, with the manifest's
+stamp when they were read. -/
+initialize listedCache : IO.Ref (Std.HashMap String (String × Std.HashSet String)) ← IO.mkRef {}
+
+/-- The files the manifest of the toolchain at `root` lists, read once per process, and again when its stamp moved. -/
+def listedFilesCached (root : String) : IO (Std.HashSet String) := do
+  let stamp := (← Lean.Toolchain.stampOf (FilePath.mk root / Lean.Toolchain.manifestFile)).getD ""
+  if let some (s, files) := (← listedCache.get)[root]? then
+    if s == stamp then return files
+  let files ← Lean.ReadRecord.listedFiles root
+  listedCache.modify (·.insert root (stamp, files))
+  return files
+
+/--
+The verdict on an observation of the path `p` in the toolchain (`#[p, op, phases, state, dev, ino, created, read]`):
+`some none`, keyed by the toolchain's identity, for a load by the import loader alone (phase `h`) of a file the
+toolchain's manifest lists (`listed`, by its real path, `Lean.ReadRecord.filterEntries`), and on the build service
+(`identity` false), where the service's writer left out every such load and the paths name no file here, for any load
+by the import loader; `some (some c)`, keyed with the check `c`, where the observation tells what the compile saw: that
+a lookup found nothing, the kind an existence check found, the bytes an open or a digest read, or the bytes of a file it
+mapped, ran or loaded (`bytesCheck`); `none`, no key, for anything else, among them every observation of a toolchain
+path on the build service but the import loader's own loads and failed lookups.
+-/
+def toolchainVerdict (identity : Bool) (listed : Std.HashSet String) (dirs : IO.Ref (Std.HashMap String (Option String)))
+    (p op phases state dev ino created read : String) : IO (Option (Option ReadCheck)) := do
+  if created == "1" then return none
+  let keyedOp := Lean.ReadRecord.toolchainKeyedOps.contains op
+  if phases == "h" && keyedOp && dev != "" then
+    unless identity do return some none
+    if let some real ← Lean.ReadRecord.realPathVia dirs p then
+      if listed.contains real then return some none
+  if dev == "" then
+    return if keyedOp || op == "digest" then some (some {path := p, op, expect := "absent"}) else none
+  unless identity do return none
+  if read == "varied" then return none
+  match op with
+  | "exists" => return some (some {path := p, op, expect := s!"kind:{stateKind state}"})
+  | "open" | "digest" =>
+    return some (some {path := p, op, expect := if read.isEmpty then s!"kind:{stateKind state}" else readExpect state read})
+  | "mmap" | "exec" | "dlopen" => return (← bytesCheck p op state dev ino read).map some
+  | _ => return none
+
 /--
 The verdict on a record that `lean --reads` wrote (`Lean.ReadRecord`, of version `Lean.ReadRecord.version`), given
 what Lake handed the compile (`ReadInputs`); one rule for a local compile and a compile on the build service. Each
@@ -347,33 +577,42 @@ observation is, in this order:
   later object's, so the device and inode alone do not tell); a failed lookup of a name in a scratch directory; a
   listing of a scratch directory only if it holds exactly the names the compile created there. A fixed-name
   allocation in a directory that existed before is not scratch: its success observed the name's absence.
-* keyed, only when the key determines its result: an `exists` of a handed file or under the toolchain; an `open`,
-  `mmap`, `digest`, `dlopen` or `exec` under the toolchain, of a handed raw file, or of a handed import artifact (with
-  the usage cutoff on, only the header's load of one: the key holds the import's usage, not its bytes). An import
-  artifact's open keys the compile only if it reached the object Lake took the artifact's hash from (its device,
-  inode and state, `ReadInputs.imports`; with none recorded, it does not), whatever is at the name after the compile;
-  at another status-change time alone, Lake hashes the file again and keys it if its bytes are the ones it hashed
-  (`ReadVerdict.restat`); a raw
-  file's, only if it reached the object at that name after the compile, whose bytes the caller compares
-  (`ReadVerdict.check`). On the build service (no `identity`), a handed name is keyed as it is: the input root holds the
-  bytes of the action's input digests. A spelling is compared lexically (`normalizePath`): a handed file is keyed only
-  by its own name. A `readdir` of exactly an `input_dir` the library needs is keyed if it returned the names of every
-  entry that the key holds (`ReadInputs.listings`), and a failed one if the key holds that the directory did not
-  exist; any other listing is not keyed, among them one whose state is `varied` (two listings of the directory that
-  returned different names).
+* keyed, only when the key determines its result or a check of the file can tell it again (`ReadVerdict.checks`):
+  under the toolchain, a load by the import loader alone of a file the toolchain's manifest lists (by its identity),
+  and any other observation the record tells the result of (`toolchainVerdict`, with a check); an `exists` of a handed
+  file; an `open`, `mmap`, `digest`, `dlopen` or `exec` of a handed raw file, or the header's load of a handed import
+  artifact (the key holds the import's answers to the compile's questions, not its bytes); a failed lookup of
+  a file the key holds was absent; locally, an object the loader mapped after startup (a `dlopen` with all its bytes,
+  `Lean.ModuleUsage.loadedObjects`: a plugin's dependency, or one the C library loaded later), with a check of those
+  bytes, and each place the loader's search for such an object looked at (`dlsearch`), with a check of what it saw there
+  (`searchCheck`), so that a library that appears earlier on the search path fails it. An import artifact's open keys
+  the compile only if it reached the object Lake took the artifact's hash from (its device, inode and state,
+  `ReadInputs.imports`; with none recorded, it does not),
+  whatever is at the name after the compile; at another status-change time alone, Lake hashes the file again and keys
+  it if its bytes are the ones it hashed (`ReadVerdict.restat`); a raw file's, only if it reached the object at that
+  name after the compile, whose bytes the caller compares (`ReadVerdict.check`), and with a check of its bytes. On the
+  build service (no `identity`), a handed name is keyed as it is: the input root holds the bytes of the action's input
+  digests. A spelling is compared lexically (`normalizePath`): a handed file is keyed only by its own name. A `readdir`
+  of exactly an `input_dir` the library needs is keyed if it returned the names of every entry that the key holds
+  (`ReadInputs.listings`), and a failed one if the key holds that the directory did not exist, each with a check of
+  the listing; any other listing is not keyed, among them one whose state is `varied` (two listings of the directory
+  that returned different names).
   The source is never keyed here: a compile-time read of it as bytes sees line endings, which Lake's source hash leaves
   out.
 * else, it leaves the compile with no key; `first?` names the first such observation. So does any operation this rule
   does not name, which is never skipped: among them a `create` that allocated nothing (a write, an append or a save of
   module data over a name that holds an object) of an object the compile did not allocate, a `chmod` or a `chdir`
-  outside the compile's own objects, and every `system` entry, a query of the machine's state with no object.
+  outside the compile's own objects, every `system` entry, a query of the machine's state with no object, every `tcp`
+  and `udp` entry, an operation on a socket, every `mapping` entry, an object the loader mapped that matched no file at
+  its path, and every `dlsearch` entry of a search the record could not bind (`unbound`), and on the build service,
+  every `dlsearch` entry but the file the loader found at a handed name, which is keyed as that name's `dlopen` is.
 
 A `remove`, `rmdir`, `rename` or `link` (whose success or failure observes what is at the name) is scratch only in a
 scratch directory, or where the compile allocated that object (device and inode) at that very name: it frees or moves
 the object, whose inode a later allocation of the compile can reuse. Any other leaves the compile with no key.
 
 A record of another version, or an entry that is not eight strings, is an unknown record. The record leaves out the
-observations that the toolchain's identity determines (`Lean.ReadRecord.keyedByToolchain`), and names the fields of the
+observations that the toolchain's identity determines (`Lean.ReadRecord.filterEntries`), and names the fields of the
 directories it left them out under (`filtered`; a record without the field is taken to have left them out under both
 its `sysroot` and its `libDir`). Each such directory must be under a directory whose observations Lake keys by the
 toolchain's identity (the toolchain Lake runs, and those of the record's directories that are it by their real paths,
@@ -392,19 +631,20 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
   let .ok (reads : Array (Array String)) := j.getObjValAs? (Array (Array String)) "reads" | return unknown
   unless reads.all (·.size == 8) do return unknown
   -- The toolchain's directories also as the `lean` that ran names them (its `sysroot` and `libDir`), which differ from
-  -- Lake's when Lake's toolchain is a directory of links, but only where they are the toolchain of the compile
+  -- Lake's when Lake's toolchain is a directory of links, but only where they are the toolchain of the compile: each as
+  -- spelled and, locally, by its real path, last
+  let accepted (k : String) : IO (Option (Array String)) := do
+    let .ok (d : String) := j.getObjValAs? String k | pure none
+    let some spelled := normalizePath (FilePath.mk d) | pure none
+    if !inp.identity then
+      pure (if inp.ranFrom.contains spelled then some #[spelled] else none)
+    else
+      let .ok real ← (IO.FS.realPath (FilePath.mk d)).toBaseIO | pure none
+      let some real := normalizePath real | pure none
+      pure (if inp.ranFrom.contains real then some #[spelled, real] else none)
   let mut roots := inp.roots
   for k in #["sysroot", "libDir"] do
-    let accepted? : Option (Array String) ← do
-      let .ok (d : String) := j.getObjValAs? String k | pure none
-      let some spelled := normalizePath (FilePath.mk d) | pure none
-      if !inp.identity then
-        pure (if inp.ranFrom.contains spelled then some #[spelled] else none)
-      else
-        let .ok real ← (IO.FS.realPath (FilePath.mk d)).toBaseIO | pure none
-        let some real := normalizePath real | pure none
-        pure (if inp.ranFrom.contains real then some #[spelled, real] else none)
-    if let some dirs := accepted? then roots := roots ++ dirs
+    if let some dirs ← accepted k then roots := roots ++ dirs
   -- A directory the record left observations out under that is not under one of them: what it left out there is not
   -- what the key holds, and the compile gets no key (`foreign?`)
   let filtered := (j.getObjValAs? (Array String) "filtered").toOption.getD #["sysroot", "libDir"]
@@ -418,6 +658,11 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
     unless (d?.bind fun d => normalizePath (FilePath.mk d)).any (fun d => roots.any (isUnder · d)) do
       foreign? := foreign? <|> some (d?.getD k)
   let underRoot (p : String) : Bool := roots.any (isUnder · p)
+  -- The files the manifest of the toolchain the record names lists, where it is the toolchain of the compile
+  let listed ← match (← accepted "sysroot").bind (·.back?) with
+    | some root => listedFilesCached root
+    | none => pure {}
+  let dirs ← IO.mkRef ({} : Std.HashMap String (Option String))
   -- The scratch objects (by device and inode) and directories (by name), and the names the compile created in each
   -- directory: creates in the order of their names, so that a directory comes before what is created in it
   let mut scratchIds : Std.HashSet (String × String) := inp.stageId.map ({} : Std.HashSet _).insert |>.getD {}
@@ -442,14 +687,18 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
   let mut changed? : Option String := none
   let mut restat : Array (String × String × String × Hash) := #[]
   let mut rehash : Array (String × String) := #[]
+  let mut checks : Array ReadCheck := #[]
+  -- The checks of files Lake hashes for no key (`ModuleReads.checks`)
+  let mut unhashed : Array ReadCheck := #[]
   for r in reads do
     let (spelling, op, phases, state, dev, ino, created, read) :=
       (r[0]!, r[1]!, r[2]!, r[3]!, r[4]!, r[5]!, r[6]!, r[7]!)
     -- The process's environment and working directory (`lean_io_record_name`), which name no path: a variable is
     -- keyed where the key holds its value or the fixed environment left it unset; the working directory and the whole
-    -- environment name the tree's own paths (the working directory, `LEAN_PATH`), so they never are
+    -- environment name the tree's own paths (the working directory, `LEAN_PATH`), so they never are, and neither is
+    -- `LD_LIBRARY_PATH`, whose toolchain entry the compile's identity leaves out, whatever names it
     if op == "getenv" then
-      unless state == "unset" || inp.keyedEnv.contains spelling do
+      unless spelling != "LD_LIBRARY_PATH" && (state == "unset" || inp.keyedEnv.contains spelling) do
         if first?.isNone then first? := some (spelling, op)
       continue
     if op == "cwd" || op == "environ" then
@@ -481,46 +730,107 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
       else
         continue
     if dev == "" && inScratchDir then continue
+    -- A place the loader's search for a library a load pulled in looked at, or the file the loader opened a new object
+    -- at: keyed locally with a check of what it saw there, where the path names it; on the build service the paths are
+    -- the service's, and only a handed name where the loader found a file is keyed, as its `dlopen` is: the input root
+    -- holds the bytes of the action's input digests. A file Lake handed the compile (`ReadInputs.raw`, a dynlib or
+    -- plugin it loaded) is in its key, or left out of its trace on purpose (`platformIndependent`), so its check is not
+    -- one of those Lake's trace route makes (`ModuleReads.checks`)
+    if op == "dlsearch" then
+      if !inp.identity && dev != "" && read != "varied" && p?.any inp.raw.contains then continue
+      match p?.bind fun p => if inp.identity then searchCheck p state dev read else none with
+      | some c =>
+        checks := checks.push c
+        unless inp.raw.contains c.path do unhashed := unhashed.push c
+      | none => if first?.isNone then first? := some (spelling, op)
+      continue
     -- Keyed
     let keyed ← match p?, op with
-      -- A lookup is keyed where it found what the key holds: a handed file or import artifact the key holds the bytes
-      -- of, or nothing where the key holds that the file was absent
-      | some p, "exists" => pure (underRoot p ||
-          if dev == "" then inp.absent.contains p else inp.raw.contains p || inp.imports.contains p)
-      | some p, "open" | some p, "mmap" | some p, "digest" | some p, "dlopen" | some p, "exec" =>
-        if dev == "" then pure (underRoot p || inp.absent.contains p)
-        else if underRoot p then pure true
-        else if read == "varied" then
-          -- Reads that handed back no prefix of one content (a write, rewind or truncate through the handle, or two
-          -- handles that read different bytes): the key determines no bytes they saw
-          pure false
-        else if inp.raw.contains p then do
-          -- The object it reached is the one at that name now, whose bytes are compared after the compile
-          if inp.identity then
-            unless (← identityOf p) == id do changed? := changed? <|> some p
-            rehash := rehash.push (p, read)
-          pure true
-        else if let some hashed := inp.imports.get? p then
-          if inp.cutoff && phases.contains 'c' then pure false
-          else do
-            -- The object it reached is the one whose hash the key holds: its device and inode, and its state, since an
-            -- inode can come back as a later file's
-            if inp.identity then
-              unless hashed == some (dev, ino, state) do
-                match hashed, inp.importHashes.get? p with
-                | some (d, i, st), some h =>
-                  if d == dev && i == ino && onlyStatusDiffers st state then
-                    unless restat.any (·.1 == p) do restat := restat.push (p, dev, ino, h)
-                  else changed? := changed? <|> some p
-                | _, _ => changed? := changed? <|> some p
+      | some p, _ =>
+        if underRoot p then
+          match ← toolchainVerdict inp.identity listed dirs p op phases state dev ino created read with
+          | some c? =>
+            if let some c := c? then
+              checks := checks.push c
+              unhashed := unhashed.push c
             pure true
-        else pure false
-      | some p, "readdir" => pure <| match inp.listings.get? p with
-        | some (some names) => dev != "" && state.startsWith "list:" &&
-            (((state.drop 5).toString.splitOn "/").filter (!·.isEmpty) |>.toArray) == names
-        | some none => dev == ""
-        | none => false
-      | _, _ => pure false
+          | none => pure false
+        else match op with
+        -- A lookup is keyed where it found what the key holds: a handed file or import artifact the key holds the
+        -- bytes of, or nothing where the key holds that the file was absent
+        | "exists" =>
+          if dev == "" then
+            if inp.absent.contains p then
+              checks := checks.push {path := p, op, expect := "absent"}
+              pure true
+            else pure false
+          else if inp.raw.contains p then
+            checks := checks.push {path := p, op, expect := s!"kind:{stateKind state}"}
+            pure true
+          else pure (inp.imports.contains p)
+        | "open" | "mmap" | "digest" | "dlopen" | "exec" =>
+          if dev == "" then
+            if inp.absent.contains p then
+              checks := checks.push {path := p, op, expect := "absent"}
+              pure true
+            else pure false
+          else if read == "varied" then
+            -- Reads that handed back no prefix of one content (a write, rewind or truncate through the handle, or two
+            -- handles that read different bytes): the key determines no bytes they saw
+            pure false
+          else if inp.raw.contains p then do
+            -- The object it reached is the one at that name now, whose bytes are compared after the compile
+            if inp.identity then
+              unless (← identityOf p) == id do changed? := changed? <|> some p
+              rehash := rehash.push (p, read)
+            match ← bytesCheck p op state dev ino read with
+            | some c =>
+              checks := checks.push c
+              pure true
+            -- On the build service the input root holds the bytes of the action's input digests, and its paths name no
+            -- file here that a check could read: a handed name is keyed as it is, such as a library the compile loaded
+            -- (a `dlopen`, which reads no bytes through a handle)
+            | none => pure !inp.identity
+          else if let some hashed := inp.imports.get? p then
+            if phases.contains 'c' then pure false
+            else do
+              -- The object it reached is the one whose hash the key holds: its device and inode, and its state, since
+              -- an inode can come back as a later file's
+              if inp.identity then
+                unless hashed == some (dev, ino, state) do
+                  match hashed, inp.importHashes.get? p with
+                  | some (d, i, st), some h =>
+                    if d == dev && i == ino && onlyStatusDiffers st state then
+                      unless restat.any (·.1 == p) do restat := restat.push (p, dev, ino, h)
+                    else changed? := changed? <|> some p
+                  | _, _ => changed? := changed? <|> some p
+              pure true
+          -- An object the loader mapped after startup with all its bytes (`Lean.ModuleUsage.loadedObjects`), such as
+          -- a library a plugin pulled in: the check of those bytes, locally, where the path names the file it mapped
+          else if op == "dlopen" && !read.isEmpty && inp.identity then
+            match ← bytesCheck p op state dev ino read with
+            | some c =>
+              checks := checks.push c
+              unhashed := unhashed.push c
+              pure true
+            | none => pure false
+          else pure false
+        | "readdir" =>
+          match inp.listings.get? p with
+          | some (some names) =>
+            if dev != "" && state.startsWith "list:" &&
+                (((state.drop 5).toString.splitOn "/").filter (!·.isEmpty) |>.toArray) == names then
+              checks := checks.push {path := p, op, expect := s!"names:{"/".intercalate names.toList}"}
+              pure true
+            else pure false
+          | some none =>
+            if dev == "" then
+              checks := checks.push {path := p, op, expect := "absent"}
+              pure true
+            else pure false
+          | none => pure false
+        | _ => pure false
+      | none, _ => pure false
     if keyed then continue
     if first?.isNone then first? := some (spelling, op)
   -- A record of another toolchain: what it left out was observed under that toolchain, which the key does not hold
@@ -529,9 +839,9 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
   if first?.isNone && handedLeftOut && inp.identity then first? := some ("handed", "filtered")
   let reads : ModuleReads := match first? with
     | some f => {known := false, first? := some f}
-    | none => {}
+    | none => {checks := ReadCheck.canonical unhashed}
   let byFile := fun (a b : String × String) => compare a.1 b.1 == .lt || (a.1 == b.1 && compare a.2 b.2 == .lt)
-  return {reads, changed?, rehash := rehash.qsort byFile, restat}
+  return {reads, changed?, rehash := rehash.qsort byFile, restat, checks := ReadCheck.canonical checks}
 
 /-- The record that `lean --reads` wrote at `file`, parsed, if Lake can read it. -/
 def readRecordJson? (file : FilePath) : BaseIO (Option Json) := do
@@ -542,12 +852,13 @@ def readRecordJson? (file : FilePath) : BaseIO (Option Json) := do
 `LAKE_READS_CHECK`, for the check of the read record's writer (`Lean.ReadRecord.filterEntries`): a file that takes, for
 each record whose observations the writer kept all (`LEAN_READ_RECORD_FULL=1`), one JSON line that compares Lake's
 verdict on it (`full`) with its verdict on the record the writer writes from those observations: `same`, whether the
-two verdicts are equal (`ReadVerdict`: the record, the changed file and the files to compare); `bad`, how many of the
-observations the writer leaves out are not ones Lake keys by the toolchain the record names (an operation of
-`Lean.ReadRecord.toolchainKeyedOps` that allocated nothing, whose spelling, normalized, is under the record's `sysroot`
-or `libDir` and whose real path is under that same directory's real path, `Lean.ReadRecord.underToolchain`) nor, on the
-build service, a header load of an import artifact the request handed (`Lean.ReadRecord.keyedAsHanded`, which the
-writer applies there, `lean --reads-handed`),
+two verdicts are equal (`ReadVerdict`: the record, the changed file, the files to compare and the checks); `bad`, how
+many of the observations the writer leaves out are not ones Lake keys by the toolchain the record names (a load by the
+import loader alone, by an operation of `Lean.ReadRecord.toolchainKeyedOps` that allocated nothing, of a file the
+toolchain's manifest lists, whose spelling, normalized, is under the record's `sysroot` or `libDir` and whose real path
+is under that same directory's real path, `Lean.ReadRecord.underToolchain`) nor, on the build service, a header load of
+an import artifact the request handed (`Lean.ReadRecord.keyedAsHanded`, which the writer applies there,
+`lean --reads-handed`),
 with the first of them; the record's entries and bytes, kept and left out, how many of those left out are handed loads
 (`droppedHanded`), and the fields the written record lists in `filtered`. The writer's planted defect
 (`LEAN_READ_RECORD_PLANT`) applies to the record compared, as it does to the record written.
@@ -562,7 +873,10 @@ def checkRecordFilter (kind : String) (j : Json) (inp : ReadInputs) (full : Read
   let importNames : Std.HashSet String := inp.imports.fold (init := {}) fun s n _ => s.insert n
   let service := kind == "service"
   let handed? := if service || plant == .handedLocal then some importNames else none
-  let (kept, filtered) ← Lean.ReadRecord.filterEntries (str "cwd") (str "sysroot") (str "libDir") reads plant handed?
+  let (kept, filtered) ←
+    Lean.ReadRecord.filterEntries (str "cwd") (str "sysroot") (str "libDir") reads plant handed?
+  -- What the manifest lists, from its full parse: the oracle the writer's own lookup is checked against
+  let listed ← Lean.ReadRecord.listedFiles (str "sysroot")
   let written := (j.setObjVal! "reads" (Lean.toJson kept)).setObjVal! "filtered" (Lean.toJson filtered)
   let v ← ModuleReads.classify written inp
   -- The observations left out, in order: the writer keeps the order of those it keeps
@@ -581,12 +895,13 @@ def checkRecordFilter (kind : String) (j : Json) (inp : ReadInputs) (full : Read
     return (← (IO.FS.realPath (FilePath.mk p)).toBaseIO).toOption.bind normalizePath
   let bad ← dropped.filterM fun e => do
     if service && Lean.ReadRecord.keyedAsHanded importNames e then return false
-    let keyedOp := e[6]! != "1" && Lean.ReadRecord.toolchainKeyedOps.contains e[1]!
+    let keyedOp := e[2]! == "h" && e[6]! != "1" && Lean.ReadRecord.toolchainKeyedOps.contains e[1]!
     let inToolchain := match normalizePath (FilePath.mk e[0]!), ← real e[0]! with
-      | some p, some r => Lean.ReadRecord.underToolchain roots p r
+      | some p, some r => Lean.ReadRecord.underToolchain roots p r && listed.contains r
       | _, _ => false
     return !(keyedOp && inToolchain)
-  let same := full.reads == v.reads && full.changed? == v.changed? && full.rehash == v.rehash
+  let same := full.reads == v.reads && full.changed? == v.changed? && full.rehash == v.rehash &&
+    full.checks == v.checks
   let line := Json.compress <| Json.mkObj [("kind", Lean.toJson kind), ("same", Lean.toJson same),
     ("bad", Lean.toJson bad.size), ("firstBad", Lean.toJson (bad[0]?.map fun e => (e[0]!, e[1]!))),
     ("entries", Lean.toJson reads.size), ("dropped", Lean.toJson dropped.size),
@@ -649,7 +964,7 @@ reading them. The check of the writer (`LAKE_READS_CHECK`) takes every name too,
 or a name of a `plain` request is not in normal form.
 -/
 public def ModuleReads.ofServiceRecord (file : FilePath) (handed imports outputs : Array String) (sysroot : String)
-    (cutoff : Bool) (keyedEnv : Std.HashSet String) (notRaw : Array String := #[]) (plain := false) :
+    (keyedEnv : Std.HashSet String) (notRaw : Array String := #[]) (plain := false) :
     IO ModuleReads := do
   let some j ← readRecordJson? file | return .unknown
   let .ok (cwd : String) := j.getObjValAs? String "cwd" | return .unknown
@@ -694,7 +1009,7 @@ public def ModuleReads.ofServiceRecord (file : FilePath) (handed imports outputs
       outputDirs := outs.foldl (init := {}) fun s o => if some (parentOf o) == root then s else s.insert (parentOf o)
       ranFrom := #[sysroot, sysroot / "lib" / "lean"].filterMap normalizePath
       identity := false
-      cutoff, keyedEnv }
+      keyedEnv }
   unless check do return (← ModuleReads.classify j (inputs named?)).reads
   let inp := inputs none
   let v ← ModuleReads.classify j inp

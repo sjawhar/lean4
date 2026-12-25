@@ -4,7 +4,6 @@
 # recording counterparts, and code that a module runs can call them. When the data they returned changes, the
 # module must be compiled again; it must not be kept with the result of the data it read before.
 export CASES=${CASES:-"rd_raw_moddata rd_raw_state rd_raw_find"}
-export LAKE_USAGE_CUTOFF_TRACE=1
 
 # `B` counts the declarations of the import that declares `f`, through the raw module-data field.
 rd_raw_moddata_s0() {

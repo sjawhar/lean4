@@ -19,18 +19,21 @@ source ../remoteExec/usage-source.sh
   match_text 'T/B.lean: source file was modified during the build' "$W/mtime-changed.out"
   test_exp ! -e "$tree/armed"
   test_cmd cmp "$tree/B.first" "$tree/T/B.lean"
-  assert_no_source_key "$tree/$OUT/B"
+  assert_no_source_key T.B
 )
 
-# The same bytes and mtime are back when Lean exits, but the changed
-# status-change time must prevent Lake from writing a reusable key.
+# The same bytes and mtime are back when Lean exits, but the changed status-change time moves the source's stamp,
+# which Lake compares (`Module.sourceChanged?`): the build fails as in the case above and writes no usage store entry.
 (
   echo 'local source restored with the same mtime'
   export LAKE_CACHE_DIR="$W/mtime-kept.cache"
   tree="$W/mtime-kept"
   make_import_race "$tree" -p
-  build_at mtime-kept "$tree" T.B:elabArts
-  assert_no_source_key "$tree/$OUT/B"
+  status=0
+  build_at mtime-kept "$tree" T.B:elabArts || status=$?
+  test_exp "$status" = 1
+  match_text 'T/B.lean: source file was modified during the build' "$W/mtime-kept.out"
+  assert_no_source_key T.B
   match_text 'compiled rewritten B' "$W/mtime-kept.out"
   test_exp ! -e "$tree/armed"
   check_preserved_source "$tree"
@@ -44,8 +47,8 @@ source ../remoteExec/usage-source.sh
   test_cmd cmp "$tree/$OUT/B.olean" "$reference/$OUT/B.olean"
 )
 
-# Swap the source link after Lake hashes B, then restore its target
-# during B's compile without touching either target file.
+# Swap the source link after Lake hashes B, then restore its target during B's compile without touching either target
+# file. The source's stamp Lake took for B is not the one after the compile, so the build fails with no entry.
 (
   if [ "$OS" = Windows_NT ]; then
     echo 'local source link switch skipped (Lean follows links in symlinkMetadata on Windows)'
@@ -71,17 +74,19 @@ LEAN
 #eval IO.FS.rename r#"$tree/T/B.restore"# r#"$tree/T/B.lean"#
 LEAN
   touch "$tree/armed"
-  build_at link-switch "$tree" T.B:elabArts
+  status=0
+  build_at link-switch "$tree" T.B:elabArts || status=$?
+  test_exp "$status" = 1
+  match_text 'T/B.lean: source file was modified during the build' "$W/link-switch.out"
   match_text 'compiled rewritten B' "$W/link-switch.out"
   test_exp ! -e "$tree/armed"
   test_exp -L "$tree/T/B.lean"
   after=$(source_stamp "$tree/T/B.lean")
   test_exp "$after" = "$before"
   stem="$tree/$OUT/B"
-  usepack_alone "$stem"
-  usepack_has "$stem.usepack" u
-  usepack_has "$stem.usepack" v
-  assert_no_source_key "$stem"
+  # Neither compile has a key: A's looked for `armed` in the tree and renamed B's link, and B's failed. So no build
+  # wrote an entry, and the store has no index yet
+  test_exp ! -e "$(usage_store)/idx"
   unused_edit "$tree"
   build_at link-switch-edit "$tree" -v T.B:elabArts
   match_text 'Built T.B' "$W/link-switch-edit.out"
@@ -90,4 +95,8 @@ LEAN
   copy_source_reference "$tree" "$reference"
   LAKE_CACHE_DIR="$reference.cache" build_at link-switch-reference "$reference" T.B:elabArts
   test_cmd cmp "$stem.olean" "$reference/$OUT/B.olean"
+  # The edit build compiled B again from its first source, now with a key (A still looks for `armed`, so it has
+  # none): B's entries, the first in this store, show that the store read here is the build's, and each holds the
+  # compile of the first source
+  entries_bind_olean T.B "$reference/$OUT/B.olean"
 )

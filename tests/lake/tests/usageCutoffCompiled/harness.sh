@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The usage-cutoff compiled-code cases and their harness. Each `sN/test.sh` runs slice N of `all_cases` (every
+# The compiled-code cases of the usage decision and their harness. Each `sN/test.sh` runs slice N of `all_cases` (every
 # `SLICES`-th case from the Nth) in its own `work` directory, so that ctest runs the slices as separate tests;
 # `CASES` runs a chosen subset instead.
 source "$(dirname "${BASH_SOURCE[0]}")/../common.sh"
@@ -10,32 +10,30 @@ source "$(dirname "${BASH_SOURCE[0]}")/modules.sh"
 # expected to fail.
 fixtures_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 modulize() { if [ "${MODULE_FIXTURES:-}" = 1 ]; then python3 "$fixtures_dir/modulize.py"; fi; }
-# reads.sh finds the refusals' digest script in the current directory, which a module driver is not.
-if [ "${MODULE_FIXTURES:-}" = 1 ]; then rf_digest=$fixtures_dir/../usageCutoffRefusals/usagedigest.lean; fi
 
 rm -rf work
 mkdir -p work/cut work/fresh
 cd work
 
-# Each case is a package in two states. It is built in state 0, edited to state 1 and built again with the
-# usage cutoff on (`work/cut/CASE`); the state-1 sources are also built from scratch with the cutoff off
-# (`work/fresh/CASE`). Everything observable must agree: whether the build succeeds, the messages it logs,
-# what the executable `app` prints, what `lake env lean` prints for each `Check*.lean`, and the C file of
-# every module, which for a module the cutoff skipped must be what compiling its sources now produces. The
-# `.olean`, `.ilean` and `.ir` files the cutoff kept must also be byte for byte those of a clean build of
-# state 1 with the cutoff on, made in the same directory. A module that specialized a function itself where a
-# fresh build would reuse another module's specialization of the same function at the same arguments is built
-# again (`perkey_provider`), and one whose imports gain a specialization it never looked up is replayed
-# (`perkey_unrelated_spec`). A case may also check the build itself with `CASE_c_check`, run in the cutoff tree.
+# Each case is a package in two states. It is built in state 0, edited to state 1 and built again in the same tree
+# (`work/cut/CASE`), where Lake decides each stale module (`Lake.Usage.decide`) against the store the state-0 build
+# wrote; the state-1 sources are also built from scratch in a tree of their own, whose store is empty
+# (`work/fresh/CASE`). Everything observable must agree: whether the build succeeds, the messages it logs, what the
+# executable `app` prints, what `lake env lean` prints for each `Check*.lean`, and the C file of every module, which
+# for a module the decision kept must be what compiling its sources now produces. The `.olean`, `.ilean` and `.ir`
+# files a kept module has must also be byte for byte those of a clean build of state 1, made in the same directory
+# with the build directory and the store removed. A module that specialized a function itself where a fresh build
+# would reuse another module's specialization of the same function at the same arguments is built again
+# (`perkey_provider`), and one whose imports gain a specialization it never looked up is kept
+# (`perkey_unrelated_spec`). A case may also check the build itself with `CASE_c_check`, run in the cut tree, where
+# each build's decision records are `../CASE.N.dec.jsonl` (N = 0, 0r, 1, 2; `usage_decision`).
 # A case writes its state-0 files with `CASE_s0` and the files state 1 changes with `CASE_s1`, both in the
 # package directory.
 
-# Store the Lake cache in the test directory, never the system cache. The cutoff tree turns the cutoff on;
-# fresh controls set it off explicitly.
+# Store the Lake cache, and with it the usage store (`.lake/cache/usage/v1`), in each package's directory, never the
+# system cache.
 export LAKE_CACHE_DIR=
 export LAKE_ARTIFACT_CACHE=false
-# The cutoff is off by default; the cutoff tree turns it on, the fresh tree off (each explicitly)
-export LAKE_USAGE_CUTOFF=1
 
 # Observations of a package directory after a build: its exit code (first argument) and log (second). The
 # messages are those of Lean modules (`info: FILE:LINE:COL: …`), which a replayed module logs again.
@@ -61,14 +59,14 @@ observe() {
 # build directory `$1`.
 build_outputs() { (cd "$1" && find . \( -name '*.olean*' -o -name '*.ilean' -o -name '*.ir' -o -name '*.ir.sig' \)); }
 
-# Builds case `$1` both ways and compares. With `$2 = cache`, both cutoff-on builds use an artifact cache
-# shared with a second state-1 tree (`work/cut/CASE_cache.shared`), which is built from it and compared too;
-# the state-1 tree is built a second time, and both builds are observed (`cut/CASE_cache.obs`, `.obs2`). A case
-# that defines `CASE_drop` has it run in the cutoff tree after the state-0 build, to remove outputs, and state 0
-# built again from the cache (`cut/CASE_cache.0r.log`), so that the state-1 build checks modules restored from it.
-# After the other comparisons the cutoff tree's outputs are compared with a clean cutoff-on build of the same
-# sources at the same path (see the end of `run_case`). Returns 0 when every check passes, 3 when only
-# `CASE_xfail_check` fails, 2 when state 0 does not build and 1 otherwise.
+# Builds case `$1` both ways and compares. With `$2 = cache`, both builds of the cut tree use an artifact cache, and so a
+# usage store, shared with a second state-1 tree (`work/cut/CASE_cache.shared`), which is built from it and compared
+# too; the state-1 tree is built a second time, and both builds are observed (`cut/CASE_cache.obs`, `.obs2`). A case
+# that defines `CASE_drop` has it run in the cut tree after the state-0 build, to remove outputs, and state 0 built
+# again from the cache (`cut/CASE_cache.0r.log`), so that the state-1 build decides on modules restored from it.
+# After the other comparisons the cut tree's outputs are compared with a clean build of the same sources at the same
+# path (see the end of `run_case`). Returns 0 when every check passes, 3 when only `CASE_xfail_check` fails, 2 when
+# state 0 does not build and 1 otherwise.
 run_case() {
   local c=$1 mode=${2:-}
   local n=$c${mode:+_$mode}
@@ -79,13 +77,15 @@ run_case() {
   if [ "$mode" = cache ]; then
     env=(LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true "LAKE_CACHE_DIR=$PWD/cut/$n.cache")
   fi
-  if ! (cd "$cut" && "${c}_s0" && modulize && env "${env[@]}" "$LAKE" build -v > ../$n.0.log 2>&1); then
+  if ! (cd "$cut" && "${c}_s0" && modulize &&
+      env "${env[@]}" LAKE_USAGE_DECISIONS="$PWD/../$n.0.dec.jsonl" "$LAKE" build -v > ../$n.0.log 2>&1); then
     cat "cut/$n.0.log"
     echo "FAILURE: $n: state 0 does not build"
     return 2
   fi
   if [ "$mode" = cache ] && declare -F "${c}_drop" > /dev/null; then
-    if ! (cd "$cut" && "${c}_drop" && env "${env[@]}" "$LAKE" build -v > ../$n.0r.log 2>&1); then
+    if ! (cd "$cut" && "${c}_drop" &&
+        env "${env[@]}" LAKE_USAGE_DECISIONS="$PWD/../$n.0r.dec.jsonl" "$LAKE" build -v > ../$n.0r.log 2>&1); then
       cat "cut/$n.0r.log"
       echo "FAILURE: $n: state 0 does not build from the cache"
       return 1
@@ -93,12 +93,14 @@ run_case() {
   fi
   (cd "$cut" && "${c}_s1" && modulize)
   rc=0
-  (cd "$cut" && env "${env[@]}" "$LAKE" build -v > ../$n.1.log 2>&1) || rc=$?
+  (cd "$cut" && env "${env[@]}" LAKE_USAGE_DECISIONS="$PWD/../$n.1.dec.jsonl" "$LAKE" build -v > ../$n.1.log 2>&1) ||
+    rc=$?
   (cd "$cut" && observe $rc ../$n.1.log) > cut/$n.obs
   local cutrc=$rc rcs=0
   if [ "$mode" = cache ]; then
     rc=0
-    (cd "$cut" && env "${env[@]}" "$LAKE" build -v > ../$n.2.log 2>&1) || rc=$?
+    (cd "$cut" && env "${env[@]}" LAKE_USAGE_DECISIONS="$PWD/../$n.2.dec.jsonl" "$LAKE" build -v > ../$n.2.log 2>&1) ||
+      rc=$?
     cutrc=$((cutrc + rc))
     (cd "$cut" && observe $rc ../$n.2.log) > cut/$n.obs2
     mkdir -p "cut/$n.shared"
@@ -108,13 +110,13 @@ run_case() {
     (cd "cut/$n.shared" && observe $rcs ../$n.shared.log) > cut/$n.shared.obs
   fi
   rc=0
-  (cd "$fresh" && "${c}_s0" && modulize && "${c}_s1" && modulize && LAKE_USAGE_CUTOFF=0 "$LAKE" build -v > ../$n.log 2>&1) || rc=$?
+  (cd "$fresh" && "${c}_s0" && modulize && "${c}_s1" && modulize && "$LAKE" build -v > ../$n.log 2>&1) || rc=$?
   (cd "$fresh" && observe $rc ../$n.log) > fresh/$n.obs
   local ok=1 o t f
   for o in cut/$n.obs ${mode:+cut/$n.obs2 cut/$n.shared.obs}; do
     if ! diff -u fresh/$n.obs "$o"; then
       ok=0
-      echo "FAILURE: $n: $o (cutoff on) differs from a fresh build (fresh/$n.obs, above as ---)"
+      echo "FAILURE: $n: $o (the cut tree) differs from a fresh build (fresh/$n.obs, above as ---)"
     fi
   done
   for t in "$cut" ${mode:+"cut/$n.shared"}; do
@@ -126,22 +128,10 @@ run_case() {
       fi
     done
   done
-  # In module form a case may check what the module system makes of it instead (`NAME_module_c_check`), and a case
-  # `module-pinned.txt` lists checks that its observer compiled for the IR pin (its importer loads the IR of a module
-  # whose code it runs, so any change of that IR compiles it) in place of its keep.
+  # In module form a case may check what the module system makes of it instead (`NAME_module_c_check`).
   local check="${c}_c_check"
-  local pinned=
-  if [ "${MODULE_FIXTURES:-}" = 1 ]; then
-    if declare -F "${c}_module_c_check" > /dev/null; then check="${c}_module_c_check"; fi
-    pinned=$(awk -v c="$c" '$1 == c { print $2; exit }' "$fixtures_dir/module-pinned.txt")
-  fi
-  if [ -n "$pinned" ]; then
-    if ! grep -qF "usage cutoff: decision T.$pinned: compile: a part of a \`module\` file of its closure that its key pins changed" \
-        "cut/$n.1.log"; then
-      ok=0
-      echo "FAILURE: $n: T.$pinned did not compile for its key's pins (module-pinned.txt)"
-    fi
-  elif declare -F "$check" > /dev/null && ! (cd "$cut" && "$check"); then
+  if [ "${MODULE_FIXTURES:-}" = 1 ] && declare -F "${c}_module_c_check" > /dev/null; then check="${c}_module_c_check"; fi
+  if declare -F "$check" > /dev/null && ! (cd "$cut" && "$check"); then
     ok=0
     echo "FAILURE: $n: $check failed in $cut"
   fi
@@ -151,10 +141,10 @@ run_case() {
     xok=0
     echo "FAILURE: $n: ${c}_xfail_check failed in $cut"
   fi
-  # The cutoff's promise is that what it keeps is what a clean build produces. For the cutoff tree, and in cache
-  # mode for the tree restored from the shared cache, the clean build has the cutoff on (a build without it
-  # writes `.olean` files without digests) and is made at the same path, which a module that logs a message
-  # embeds in its `.olean`. When a build fails, the outputs both builds produced are compared.
+  # The decision's promise is that what it keeps is what a clean build produces. For the cut tree, and in cache mode
+  # for the tree restored from the shared cache, the clean build is made at the same path, which a module that logs a
+  # message embeds in its `.olean`, with the build directory and the tree's own store removed, so that it compiles
+  # every module. When a build fails, the outputs both builds produced are compared.
   local kept trc name
   for t in "$cut" ${mode:+"cut/$n.shared"}; do
     kept="$t.kept"
@@ -163,37 +153,39 @@ run_case() {
     if [ "$t" != "$cut" ]; then trc=$rcs; fi
     rm -rf "$kept"
     cp -a "$t/.lake/build" "$kept"
-    rm -rf "$t/.lake/build"
+    rm -rf "$t/.lake/build" "$t/.lake/cache"
     rc=0
     (cd "$t" && "$LAKE" build -v > ../$name.clean.log 2>&1) || rc=$?
     if [ $trc = 0 ] && [ $rc != 0 ]; then
       ok=0
-      echo "FAILURE: $n: the clean cutoff-on build of state 1 (cut/$name.clean.log) fails"
+      echo "FAILURE: $n: the clean build of state 1 (cut/$name.clean.log) fails"
     elif [ $trc != 0 ] && [ $rc = 0 ]; then
       ok=0
-      echo "FAILURE: $n: the build of $t fails but the clean cutoff-on build (cut/$name.clean.log) succeeds"
+      echo "FAILURE: $n: the build of $t fails but the clean build (cut/$name.clean.log) succeeds"
     fi
     for f in $( (build_outputs "$t/.lake/build"; build_outputs "$kept") | LC_ALL=C sort -u); do
       if [ ! -e "$kept/$f" ] || [ ! -e "$t/.lake/build/$f" ]; then
         if [ $trc = 0 ] && [ $rc = 0 ]; then
           ok=0
-          echo "FAILURE: $n: ${f#./} exists in only one of the build of $t and the clean cutoff-on build"
+          echo "FAILURE: $n: ${f#./} exists in only one of the build of $t and the clean build"
         fi
       elif ! cmp -s "$t/.lake/build/$f" "$kept/$f"; then
         ok=0
-        echo "FAILURE: $n: ${f#./} of $t differs from the clean cutoff-on build's:"
+        echo "FAILURE: $n: ${f#./} of $t differs from the clean build's:"
         cmp "$t/.lake/build/$f" "$kept/$f" || true
       fi
     done
     rm -rf "$kept"
   done
   if [ $ok = 0 ] || [ $xok = 0 ]; then
-    echo "-- the cutoff build of state 1 (cut/$n.1.log):"
-    grep -E 'Built|Replayed|Restored|Unpacked|Reused|error|undefined|usage cutoff: decision [^ ]+: ' "cut/$n.1.log" |
+    echo "-- the build of state 1 in the cut tree (cut/$n.1.log):"
+    grep -E 'Built|Replayed|Restored|Unpacked|Reused|error|undefined|Kept |Compiling ' "cut/$n.1.log" |
       grep -v 'c\.o' || true
-    # a module without a key compiles: why each module of every state got none (`usage cutoff: key M: none`)
-    for log in cut/$n.*.log; do
-      grep -H 'usage cutoff: key [^ ]*: none: ' "$log" || true
+    # every decision of every build of the cut tree (DECISION.json lines)
+    for log in cut/$n.*.dec.jsonl; do
+      [ -e "$log" ] || continue
+      echo "-- $log:"
+      cat "$log"
     done
     if [ $ok = 0 ]; then return 1; fi
     return 3
@@ -1429,18 +1421,14 @@ collide_rev_first_s1() { collide_rev_a; }
 
 # A provider of a name that does not win stops providing it: `C` imports `A`, whose compile creates `foo._redArg`,
 # before `Z`, which also registers an IR declaration of that name and drops it in state 1. `A`'s declaration wins
-# either way, so `C` compiles to the same code and is replayed.
+# either way, so `C` compiles to the same code and is kept. In module form `Z` gets `meta import Lean` in state 0 only
+# (its `run_cmd` runs code; `modulize.py`), so `Z`'s header imports change too, which no question of `C` sees.
 collide_drop_loser_s0() {
   irdup_files A Z
   claim_z '' foo._redArg lean_nat_succ
 }
 collide_drop_loser_s1() { printf 'import Lean\ndef zdummy : Nat := 1\n' > T/Z.lean; }
 collide_drop_loser_c_check() { grep -qE 'Replayed T\.C( |$)' ../collide_drop_loser.1.log; }
-# In module form `Z` gets `meta import Lean` in state 0 only (its `run_cmd` runs code; `modulize.py`), so `Z`'s header
-# imports change, and `C`, whose closure holds `module` files, compiles for its flat closure check.
-collide_drop_loser_module_c_check() {
-  grep -qF 'decision T.C: compile: its import closure changed' ../collide_drop_loser.1.log
-}
 
 # `K` defines the kernel constant `foo.$1`, which `C` calls, and `Z` registers an IR declaration of that name in
 # state 1. `collide_shape`: `K` before `Z`, with `_cstage2`, a shape for which a resolver may rank compiled names first
@@ -1584,7 +1572,7 @@ declname_claim_s1() { claim_z '' Foo lean_nat_succ; }
 declname_claim_after_s0() { declname_claim_files U.A T.Z; }
 declname_claim_after_s1() { claim_z '' Foo lean_nat_succ; }
 
-# A compile that reads the resolver's whole map (`Environment.const2ModIdx`) records `resolvedAll`, so that a change to
+# A compile that reads the resolver's whole map (`Environment.const2ModHandle`) records `resolvedAll`, so that a change to
 # any closure module's provides rebuilds it. `M` defines `c` from whether the map has `zextra`, which no term of `M`
 # names; state 1 adds `zextra` to `Z`, which `M` imports and uses nothing of.
 resolved_all_s0() {
@@ -1592,7 +1580,7 @@ resolved_all_s0() {
   mkdir_t
   printf 'def zdummy : Nat := 1\n' > T/Z.lean
   printf 'import Lean\nimport T.Z\nopen Lean Elab Command in\nrun_cmd do\n' > T/M.lean
-  printf '  let has := (← getEnv).const2ModIdx.contains `zextra\n' >> T/M.lean
+  printf '  let has := (← getEnv).const2ModHandle.contains `zextra\n' >> T/M.lean
   printf '  elabCommand (← `(def $(mkIdent `c) : Bool := $(quote has)))\n' >> T/M.lean
   printf 'import T.M\n' > T.lean
   printf 'import T\n#eval c\n' > Check.lean
@@ -1859,15 +1847,12 @@ cs_kern_s0() {
 }
 cs_kern_s1() { claim_z '' foo lean_nat_succ; }
 
-# A module's stored `tableDigest` (`Lean.ModuleUsage.TableRecord`) when modules it does not import list names its
-# tables mention. `P` imports `Y`, `Z`, `A`, `R` imports `Z`, `Y`, `A` and `Q` imports `A`, `Y`, `Z`. In state 1 `Y`
-# and `Z` add IR declarations of those names. `td_claim`: `A` defines `X._sunfold` for a base `X` that no module
-# defines (`foreignDerivedConsts`), claimed by `Y` and `Z`. `td_inst`: `Z` claims the name of `A`'s instance `instA`.
-# Both are `A`'s own declarations, so its tables ask nothing of an importer and its record holds everywhere.
-# `td_hint`: `A` marks `K`'s `hQ` as a unification hint; the hint's digest is that of the declaration the importer's
-# resolver gives for `T.hQ`, which is `Y`'s claim where the resolver ranks `Y` before `K`. `A`'s record must then fail
-# there and hold elsewhere. In every case every importer's digest of `A`'s tables must be the one it computes
-# (`td_check`).
+# `A`'s cross-module tables mention names that modules `A`'s importers import, in three import orders, register IR
+# declarations of in state 1. `P` imports `Y`, `Z`, `A`, `R` imports `Z`, `Y`, `A` and `Q` imports `A`, `Y`, `Z`. In
+# state 1 `Y` and `Z` add IR declarations of those names. `td_claim`: `A` defines `X._sunfold` for a base `X` that no
+# module defines (`foreignDerivedConsts`), claimed by `Y` and `Z`. `td_inst`: `Z` claims the name of `A`'s instance
+# `instA`. `td_hint`: `A` marks `K`'s `hQ` as a unification hint, and `Y` claims `T.hQ`, which the importers' resolvers
+# give to `Y` or `K` by their import order. Each importer that keeps must hold what a fresh build makes.
 td_files() {
   lakefile_app; mkdir_t
   printf '%s\n' "$1" 'def adummy : Nat := 1' > T/A.lean
@@ -1877,33 +1862,6 @@ td_files() {
   printf 'import T.Z\nimport T.Y\nimport T.A\ndef r : Nat := 0\n' > T/R.lean
   printf 'import T.A\nimport T.Y\nimport T.Z\ndef q : Nat := 0\n' > T/Q.lean
   printf 'import T.P\nimport T.Q\nimport T.R\ndef main : IO Unit := IO.println (p + q + r)\n' > Main.lean
-  local m
-  for m in P Q R; do
-    printf '%s\n' 'import Lean' "import T.$m" \
-      '-- The private declaration `n` of module `m`: the table-record readers are private to the usage writer.' \
-      'open Lean Elab Term in' \
-      'elab "private% " m:ident n:ident : term => return mkConst (mkPrivateNameCore m.getId n.getId)' \
-      'open Lean ModuleUsage in' \
-      '#eval show CoreM Unit from do' \
-      '  let env ← getEnv' \
-      '  let s := (private% Lean.Util.ModuleUsage Lean.ModuleUsage.state) env' \
-      '  let computedTableDigest := private% Lean.Util.ModuleUsage Lean.ModuleUsage.computedTableDigest' \
-      '  let importedTableDigest := private% Lean.Util.ModuleUsage Lean.ModuleUsage.importedTableDigest' \
-      '  let tableRecord? := private% Lean.Util.ModuleUsage Lean.ModuleUsage.tableRecord?' \
-      '  let digestOf := s.closureDigestOf env {}' \
-      '  for (m, i) in env.header.moduleNames.zipIdx do' \
-      '    if m != `T.A then continue' \
-      '    unless s.hasEntries i do' \
-      '      IO.println s!"{m} has no digests"' \
-      '      continue' \
-      '    let fresh := computedTableDigest env i digestOf' \
-      '    let holds := (tableRecord? env i).any (·.holds digestOf)' \
-      '    let hq := match env.getModuleIdxFor? `T.hQ with' \
-      '      | some j => toString env.header.moduleNames[j.toNat]!' \
-      '      | none => "none"' \
-      '    IO.println s!"{m} holds={holds} equal={importedTableDigest env i digestOf == fresh} fresh={fresh.hex} hq={hq}"' \
-      > TableIn$m.lean
-  done
 }
 # `$1` claims `$2` with an `@[extern "$3"]` IR declaration.
 td_claim_mod() {
@@ -1912,42 +1870,15 @@ td_claim_mod() {
     '  #[{ x := ⟨1⟩, borrow := false, ty := .object }] .object' \
     "  { entries := [.standard \`all \"$3\"] })" > T/$1.lean
 }
-# Every importer's digest of `A`'s tables is the one it computes, and `A`'s record holds in every importer (`$1` = all)
-# or exactly where the importer resolves `T.hQ` to `K` (`$1` = hq).
-td_check() {
-  local m out want
-  for m in P Q R; do
-    out=$("$LAKE" env lean TableIn$m.lean 2>&1) || { echo "$out"; return 1; }
-    echo "$m: $out"
-    want=true
-    if [ "$1" = none ] || { [ "$1" = hq ] && ! echo "$out" | grep -q ' hq=T\.K$'; }; then want=false; fi
-    echo "$out" | grep -q "^T.A holds=$want equal=true fresh=" || return 1
-  done
-}
-td_fresh() { "$LAKE" env lean TableIn$1.lean 2>&1 | sed -n 's/.* fresh=\([0-9a-f]*\) .*/\1/p'; }
 td_claim_s0() { td_files 'def X._sunfold : Nat := 3'; }
 td_claim_s1() { td_claim_mod Y X._sunfold lean_nat_succ; td_claim_mod Z X._sunfold lean_nat_pred; }
-td_claim_c_check() { td_check all; }
 td_inst_s0() { td_files 'instance instA : Inhabited Nat := ⟨5⟩'; }
 td_inst_s1() { td_claim_mod Z instA lean_nat_succ; }
-td_inst_c_check() { td_check all; }
 td_hint_s0() {
   td_files $'import T.K\nattribute [unification_hint] T.hQ'
   printf 'namespace T\nclass C (α : Type) : Type where\n  mk ::\naxiom Q : Nat → Type\ndef hQ (n : Nat) (X : Type) [_inst : C X] : Prop := Q n = X\nend T\n' > T/K.lean
 }
 td_hint_s1() { td_claim_mod Y T.hQ lean_nat_succ; }
-# Where `P` resolves `T.hQ` to `Y`'s claim, its digest of `A`'s tables differs from `Q`'s, which resolves it to `K`.
-td_hint_c_check() {
-  td_check hq || return 1
-  "$LAKE" env lean TableInP.lean 2>&1 | grep -q ' hq=T\.K$' && return 0
-  local p q
-  p=$(td_fresh P) q=$(td_fresh Q)
-  [ -n "$p" ] && [ "$p" != "$q" ]
-}
-# In module form `A` imports `K` at its exported level, so its record answers `T.hQ` with `K`'s exported digest, while
-# each `TableIn` script, a non-`module` file, loads `K`'s private part: the record holds in none of them, and each
-# computes the digest itself.
-td_hint_module_c_check() { td_check none; }
 
 # A control for the comparison of failing builds: `scoped_inst` with a module `N` that fails in state 1, so the
 # build fails while `M` and `W` are kept; the outputs both builds produced must still agree.
@@ -2544,9 +2475,9 @@ dn_never_extract_s0() {
 dn_never_extract_s1() { dn_never_extract_a '@[never_extract] '; }
 
 # A closure provider's provides change after the dependent module was restored from the shared cache: `A` gains a
-# declaration `M` does not use, so `M`'s check reads the `.resolved` it restored with its `.usage` in its pack
-# (`provides_restore:cache`, whose state 0 is built again from the cache into an empty build directory), finds every
-# recorded name resolved as before, and replays `M`. Without the restored `.resolved` `M` would build.
+# declaration `M` does not use (`provides_restore:cache`, whose state 0 is built again from the cache into an empty
+# build directory), so `M`'s decision finds every question its entry's compile asked answered as before, from the
+# store the shared cache directory holds, and keeps `M`.
 provides_restore_s0() {
   printf 'name = "test"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\n' > lakefile.toml
   mkdir_t

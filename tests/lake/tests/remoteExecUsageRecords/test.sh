@@ -11,7 +11,7 @@ check_pair() (
   export LAKE_CACHE_DIR="$W/$label-remote-cache" FAKE_CAS="$W/$label-cas"
   make_records "$remote"
   remote_build "$label" "$remote" "${record_targets[@]}"
-  check_record_requests "$label" "$remote" on "${record_modules[@]}"
+  check_record_requests "$label" "$remote" "${record_modules[@]}"
   test_cmd_eq $'executed M\nexecuted P\nexecuted T.A\nexecuted T.B' remote_results "$label"
   check_record_tree "$label" "$remote" "$LAKE_CACHE_DIR" "$mode" "$label" "${record_modules[@]}"
   make_records "$local_tree"
@@ -19,9 +19,9 @@ check_pair() (
   check_record_tree "$label-local" "$local_tree" "$local_cache" "$mode" - "${record_modules[@]}"
   compare_record_trees "$label" "$remote" "$label-local" "$local_tree" "${record_modules[@]}"
 )
-check_pair cold true true index
+check_pair cold true true store
 
-# A real Lean error is reported even though the failed action produced no pack.
+# A real Lean error is reported even though the failed action produced no records.
 (
   tree="$W/broken"
   export LAKE_CACHE_DIR="$W/broken-cache" FAKE_CAS="$W/broken-cas"
@@ -30,7 +30,7 @@ check_pair cold true true index
   status=0
   remote_build broken "$tree" T.Bad:elabArts || status=$?
   test_exp "$status" = 1
-  check_record_requests broken "$tree" on "$record_failure"
+  check_record_requests broken "$tree" "$record_failure"
   match_text 'Unknown identifier `noSuchCutoffConstant`' "$W/broken.out"
   match_text 'error: build failed' "$W/broken.out"
   no_match_text 'unexpected output' "$W/broken.out"
@@ -39,89 +39,44 @@ check_pair cold true true index
   assert_no_records "$tree/$OUT/Bad"
 )
 
-# With the cutoff off, no record files on disk and no change to the existing remote summary.
-(
-  tree="$W/off"
-  export LAKE_USAGE_CUTOFF=0 LAKE_CACHE_DIR="$W/off-cache" FAKE_CAS="$W/off-cas"
-  make_records "$tree"
-  remote_build off "$tree" "${record_targets[@]}"
-  check_record_requests off "$tree" off "${record_modules[@]}"
-  for spec in "${record_modules[@]}"; do
-    mod=${spec%%:*}
-    assert_no_records "$tree/.lake/build/lib/lean/${mod//./\/}"
-  done
-  test_cmd_eq \
-    $'lake: remote: ok; 0 cached (0 from manifest), 4 executed, 0 local; other actions: 0 cached, 0 executed, 0 local\nlake: usage cutoff: off, keep on; 4 executed, 0 cached, 0 local, 0 kept' \
-    grep -A 1 '^lake: remote: ' "$W/off.out"
-)
-
-# The fake materializes the real bytes but reports a wrong digest, so neither arm may certify B.
-for ext in olean usage; do (
+# The fake materializes the real bytes but reports a wrong digest, so neither arm may certify B: B gets no usage store
+# entry, while A, whose digests are right, gets one.
+for ext in olean qtrace; do (
   label="mismatch-$ext"
   tree="$W/$label"
   export LAKE_CACHE_DIR="$W/$label-cache" FAKE_CAS="$W/$label-cas"
   make_records "$tree"
   FAKE_WRONG_OUTPUT_DIGEST="T.B:$ext" remote_build "$label" "$tree" T.B:elabArts
   test_cmd_eq $'executed T.A\nexecuted T.B' remote_results "$label"
-  usepack_alone "$tree/$OUT/A" "$tree/$OUT/B"
-  usepack_has "$tree/$OUT/A.usepack" k
-  usepack_has "$tree/$OUT/B.usepack" u
-  usepack_has "$tree/$OUT/B.usepack" v
-  test_exp -s "$tree/$OUT/B.olean"
-  if [ "$ext" = usage ] && ref=$(usepack_ref "$tree/$OUT/B.usepack" u); then
-    # B's `.usage` stays with the service (the outputs hold the key part; `doc/dev/usepack.md`), so no bytes were
-    # materialized to check: its pack names it by the digest the run reported, which names no blob the service holds
-    reported=$("$PYTHON" -c 'import json, sys
-row, = [r for r in map(json.loads, open(sys.argv[1])) if r["target"] == "T.B"]
-print(row["outputs"]["usage"])' "$W/$label.jsonl")
-    test_exp "$ref" = "$reported"
-    test_exp ! -e "$FAKE_CAS/${ref%%/*}"
-  else
-    if [ "$ext" = usage ]; then
-      usepack_part "$tree/$OUT/B.usepack" u > "$W/$label.usage"
-      materialized="$W/$label.usage"
-    else
-      materialized="$tree/$OUT/B.olean"
-    fi
-    test_cmd "$PYTHON" "$RECORD_CHECK" wrong-digest "$W/$label.jsonl" T.B "$ext" "$materialized"
-  fi
-  if usepack_has "$tree/$OUT/B.usepack" k; then
-    echo "FAILURE: $label wrote a key despite the wrong digest" >&2
-    exit 1
-  fi
+  for f in A.qtrace A.qcontrib B.qtrace B.qcontrib B.olean; do test_exp -s "$tree/$OUT/$f"; done
+  test_cmd "$PYTHON" "$RECORD_CHECK" wrong-digest "$W/$label.jsonl" T.B "$ext" "$tree/$OUT/B.$ext"
+  usage_has_entry "$(usage_store)" T.A
+  usage_no_entry "$(usage_store)" T.B
 ); done
 
-# A directory at the old pack path fails unlink even when the test runs as root.
-for mode in remove blocked; do (
-  label="oom-$mode"
+# A service run that answers OOM changes nothing of A: its outputs, its question records and its trace stay as the
+# seed's compile left them, byte for byte, so the records still describe the outputs beside them, and the trace, whose
+# input hash is the seed's, sends A to the service again next time.
+(
+  label=oom
   tree="$W/$label"
   export LAKE_CACHE_DIR="$W/$label-cache" FAKE_CAS="$W/$label-cas"
   make_pkg "$tree"
   write_a "$tree"
   remote_build "$label-seed" "$tree" T.A:elabArts
   stem="$tree/$OUT/A"
-  usepack_alone "$stem"
-  usepack_has "$stem.usepack" k
-  if [ "$mode" = blocked ]; then
-    rm -- "$stem.usepack"
-    mkdir "$stem.usepack"
-  fi
+  for ext in qtrace qcontrib olean trace; do test_exp -s "$stem.$ext"; done
+  (cd "$tree/$OUT" && sha256sum A.*) > "$W/$label-seed.sums"
   write_a "$tree" 2
   status=0
-  # Record-only mode sends the action without reading the old pack for a keep.
-  LAKE_USAGE_CUTOFF_KEEP=false LAKE_REMOTE_EXEC_FALLBACK=local FAKE_ERROR_TARGET=T.A:OOM \
+  LAKE_REMOTE_EXEC_FALLBACK=local FAKE_ERROR_TARGET=T.A:OOM \
     remote_build "$label" "$tree" T.A:elabArts || status=$?
   test_exp "$status" = 1
   test_cmd_eq T.A run_targets "$label"
   test_cmd_eq 'oom T.A' remote_results "$label"
   match_text "the build service's run of T.A failed: T.A: the service answered OOM" "$W/$label.out"
-  if [ "$mode" = blocked ]; then
-    test_exp -d "$stem.usepack"
-    match_pat '^warning: .*\.usepack' "$W/$label.out"
-  else
-    assert_no_records "$stem"
-  fi
-); done
+  test_cmd diff "$W/$label-seed.sums" <(cd "$tree/$OUT" && sha256sum A.*)
+)
 
-check_pair restore-off true false no-index
+check_pair restore-off true false store
 check_pair writes-off false true no-cache

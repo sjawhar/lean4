@@ -15,7 +15,7 @@ open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
   let n := (mkPrivateNameCore `M `priv).str "_redArg"
-  IO.println s!"{n}: {(env.getModuleIdxFor? n).map (env.header.moduleNames[·]!)}"
+  IO.println s!"{n}: {(env.getModuleHandleFor? n).map (·.module)}"
 EOF
 capture lean -DElab.inServer=true C.lean
 check_out_contains "_private.M.0.priv._redArg: (some M)"

@@ -139,7 +139,10 @@ row_S5() (
 
 # S6: a probe that finds another Lean behind the service: the modules after it compile locally as
 # `toolchain-mismatch`, with the warning once, and the timer stops. The decision finds the service down; every
-# later `hello` answers with another Lean (`mismatch-after-outage`)
+# later `hello` answers with another Lean (`mismatch-after-outage`). Rx.Q1's usage decision (`Module.decideModule`)
+# runs before its route is chosen (`useService`), and the probe 1 s after the startup `hello` can answer while that
+# decision runs: Rx.Q1's line is then `toolchain-mismatch`, else `local`. Either is a local compile with no service
+# record, so the row accepts both for Rx.Q1 and requires `toolchain-mismatch` of Rx.Q2, which waits for Rx.Q1
 row_S6() (
   enter_row S6
   slow Q1 6000; slow Q2 0 Rx.Q1
@@ -147,7 +150,7 @@ row_S6() (
   pcheck probes=1 hellos=1
   test_cmd_eq 0 count_method run
   test_cmd_eq 1 grep -c "falling back to local compilation" "$D/out"
-  lines --modules Rx.Q1,Rx.Q2 --expect 'Rx.Q1:result=local' \
+  lines --modules Rx.Q1,Rx.Q2 --expect 'Rx.Q1:result=local|toolchain-mismatch,action=null,outputs=null,exitCode=0' \
     --expect 'Rx.Q2:result=toolchain-mismatch,action=null,outputs=null'
   match_text "lake: remote: off: build service at grpc://fake:1 runs Lean 0000000000000000000000000000000000000000" \
     "$D/out"
@@ -333,15 +336,18 @@ row_S11() (
 )
 
 # S12: once a probe finds the service answering again, every module that starts after its answer goes to the
-# service. The decision finds the service down; the first probe finds it answering, while Rx.Q1 (8 s) compiles
-# locally
+# service. The decision finds the service down; the first probe finds it answering, about when Rx.Q1 (8 s) starts:
+# Rx.Q1's usage decision (`Module.decideModule`) runs before its route is chosen (`useService`), so Rx.Q1 compiles
+# locally if its route came before the probe's answer, else on the service. Either is a compile of Rx.Q1, so the row
+# accepts both for it and requires the service of Rx.Q2 and Rx.Q3, which start after Rx.Q1 ends
 row_S12() (
   enter_row S12; bridges
   printf 'export FAKE_UNREACHABLE=1\n' > "$B/1.env"
   slow Q1 8000; slow Q2 0 Rx.Q1; slow Q3 0 Rx.Q2
   lbuild Rx.Q3
   pcheck service after
-  lines --modules Rx.Q1,Rx.Q2,Rx.Q3 --expect 'Rx.Q1:result=local' --expect 'Rx.Q2|Rx.Q3:result=executed|cached'
+  lines --modules Rx.Q1,Rx.Q2,Rx.Q3 --expect 'Rx.Q1:result=local|executed,exitCode=0' \
+    --expect 'Rx.Q2|Rx.Q3:result=executed|cached'
 )
 
 # k5 (S1, S4, S5, S8 and S12 on `chain/`, ten modules in a chain, each 10 s): the service is down when the build
@@ -369,12 +375,11 @@ row_k5() (
   pcheck "promoted=${pairs#,}"
 )
 
-# qb_midway: Rx.W (25 s) and Rx.QB, which imports Rx.QA and Rx.W, then `lake build Rx.QB` with the usage cutoff on,
-# the service not answering when the build starts and answering again 10 s later, while Rx.W compiles here: so Rx.QB
-# goes to the service, whose request promotes the modules that it imports
+# qb_midway: Rx.W (25 s) and Rx.QB, which imports Rx.QA and Rx.W, then `lake build Rx.QB`, the service not answering
+# when the build starts and answering again 10 s later, while Rx.W compiles here: so Rx.QB goes to the service, whose
+# request promotes the modules that it imports
 qb_midway() {
   local up_pid
-  export LAKE_USAGE_CUTOFF=1
   slow W 25000
   printf 'import Rx.QA\nimport Rx.W\n\ndef qb := qa + w\n' > Rx/QB.lean
   touch "$D/down"
@@ -415,10 +420,10 @@ row_P2() (
   test_run build --no-build Rx.QB
 )
 
-# qa_chain: Rx.QA0, Rx.QA (which imports it), Rx.W (25 s) and Rx.QB (which imports Rx.QA and Rx.W), with the usage
-# cutoff and the artifact cache on
+# qa_chain: Rx.QA0, Rx.QA (which imports it), Rx.W (25 s) and Rx.QB (which imports Rx.QA and Rx.W), with the artifact
+# cache on
 qa_chain() {
-  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true
+  export LAKE_ARTIFACT_CACHE=true
   printf 'def qa0 := 1\n' > Rx/QA0.lean
   printf 'import Rx.QA0\n\ndef qa := qa0\n' > Rx/QA.lean
   slow W 25000

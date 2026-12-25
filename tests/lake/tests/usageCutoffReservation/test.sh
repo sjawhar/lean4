@@ -1,69 +1,66 @@
 #!/usr/bin/env bash
 # A compile whose usage recorders' heap could not be reserved (LINUX-2693, LINUX-4034's c-heartbeats): `lean` records no
-# reads, writes a `noskip` usage record whose `recorderHeapFailure` names the failure, and marks its sealed reads
-# incomplete; the cutoff then keeps neither that module nor any module that imports it, directly or not, and each
-# decision names the failure. The test-only `LEAN_USAGE_HEAP_RESERVE_TEST=4611686018427387904` (2^62 bytes, which the
-# kernel refuses) forces the failure, set only for A's compiles. T.C imports T.B, which imports T.A, which imports T.Z;
-# the edit changes a definition of Z that nothing reads, which the cutoff keeps A, B and C for when the reservation
-# succeeds.
+# reads, its question trace carries the flag `recorderHeap` with the failure, and its contribution record is not
+# `complete`; the decision then keeps neither that module (rule `uncacheable:recorderHeap`) nor any module that imports
+# it, directly or not (rule `incomplete-closure`, naming it). The test-only `LEAN_USAGE_HEAP_RESERVE_TEST=4611686018427387904`
+# (2^62 bytes, which the kernel refuses) forces the failure, set only for A's compiles. T.C imports T.B, which imports T.A,
+# which imports T.Z; the edit changes a definition of Z that nothing reads, which the decision keeps A, B and C for when
+# the reservation succeeds.
 #
 # Cases (CASES, default all):
-#   failed    the knob on A's compiles in both builds: after the edit, A compiles (rule `noskip`, artifact `.usage`),
-#             B and C compile (rule `sealed-reads-closure`, module A), each reason names the failure, and B's and C's
-#             own records hold `recorderHeapFailure` null
+#   failed    the knob on A's compiles in both builds: after the edit, A compiles (`uncacheable:recorderHeap`), B and C
+#             compile (`incomplete-closure`, provider T.A); A's trace names the failure and its record is not complete;
+#             B's and C's are complete and have no such flag
 #   reserved  control: the same without the knob keeps A, B and C
-#   cache     `failed` once more in a fresh workspace that restores A from Lake's artifact cache: the restored `.usage`
-#             still names the failure and is `noskip`, and after the edit B and C compile as in `failed`
-#   silent    with recording off (no `--usage`, with `--reads`), a failed reservation changes nothing: no standard
-#             error, and the `.olean`, `.ilean` and read record are those of a compile without the knob
+#   cache     `failed` once more in a fresh workspace that restores A from Lake's artifact cache: the restored trace
+#             still names the failure and the restored record is not complete, and after the edit B and C compile as in
+#             `failed`
+#   silent    with recording off (no question-trace flags, with `--reads`), a failed reservation changes nothing: no
+#             standard error, and the `.olean`, `.ilean` and read record are those of a compile without the knob
 #   reserve   (Linux) `lean` reserves the heap with recording on and off; Lake and an executable built by Lake reserve
 #             nothing (their `VmSize`)
 #   shifted   the reservation case on a test of the shifted list (LINUX-2693's heartbeat-shifted-46-md v1): T.S is
 #             tests/elab/simpAutoUnfold.lean, whose commands 22:0, 25:0 and 32:0 shifted before the heap fix, with
 #             `import T.Z ` put before its first line so that each command keeps its position, and T.I imports T.S.
-#             In `hbon` (cutoff on) T.S compiles with the knob in both builds and T.I without it; `shok` builds the same
-#             without the knob; `hbof` (cutoff off) compiles T.S with the knob and without it. Each compile gets
+#             In `hbon` T.S compiles with the knob in both builds and T.I without it; `shok` builds the same without the
+#             knob; `hbof` (the store's cutoff disabled) compiles T.S with the knob and without it. Each compile gets
 #             `LEAN_HEARTBEAT_REPORT=1` (`LAKE_LEAN_ENV`) and `-DElab.async=false`, and Lake holds each compile of T.S
 #             before it publishes (`LAKE_TEST_HOLD_PUBLISH`) while the test keeps its `.hbreport`. Rows:
 #               stderr      T.S's compile after the edit logs the failure on its standard error (its trace's log)
-#               record      T.S's `.usage` has the version of `shok`'s, no reads (`shok`'s has some), `noskip`, the
-#                           failure as `recorderHeapFailure`, and `sealedReadsComplete` false
-#               reads       T.S's read record (`.reads.json`, Lake's verdict on it) is that of `shok`'s compile
+#               record      T.S's question trace has the flag `recorderHeap` naming the failure and no question
+#                           (`shok`'s has some), and its contribution record is not complete
+#               reads       T.S's read record (`.reads.json`) is that of `shok`'s compile
 #               heartbeats  c-heartbeats' rule (`hbrule.py`, as tests/elab/usageHeartbeatExact.lean has it) over that
-#                           compile and two more in `hbon` against three with the knob in `hbof`, then twelve and
-#                           twenty-four a side for a command that differs: each shifted command is compared and none
-#                           differs
-#               decision    after the edit T.S compiles (rule `noskip`, artifact `.usage`) and T.I compiles (rule
-#                           `sealed-reads-closure`, module T.S), each reason naming the failure; T.I's record names none
-#               verdict     `decidePure`, from the decision's answers (LAKE_USAGE_DECIDE_REPLAY) and from the gate's
-#                           input (LAKE_USAGE_DECIDE_EAGER=buck), decides as Lake does, in `hbon` and in `shok`
+#                           compile and two more in `hbon` against three with the knob in `hbof` (the store's cutoff
+#                           disabled; Lake records on both sides, so recording off against on is
+#                           usageHeartbeatExact's refused-reservation check), then twelve and twenty-four a side for a
+#                           command that differs: each shifted command is compared and none differs
+#               decision    after the edit T.S compiles (`uncacheable:recorderHeap`) and T.I compiles
+#                           (`incomplete-closure`, provider T.S); T.I's trace has no such flag
 #               keep        in `shok` the edit keeps T.S and T.I, so it is one that a keep passes (INVALID otherwise)
 #               cutoff-off  in `hbof` the compile with the knob writes the `.olean`, `.ilean`, `.c`, read record and log
 #                           (its messages and standard error) of the compile without it
-# PLANT=complete (a control of the test): after A's second compile, the importer views of A's key are rewritten to say
-# that its sealed reads are complete and no reservation failed (`plant_complete`); B and C are then kept, and `failed`
-# must fail. In `shifted` it rewrites T.S's the same way, and T.I is then kept.
 # HB_ARM (controls of `shifted`'s heartbeat row): `prefix` adds `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST=1` and
 # `LEAN_USAGE_HEAP_COMPILE_HEAP_TEST=1` to the knob on both sides, the pre-fix recorder kept on after the failure, and the
 # row must fail on a shifted command; `heaponly` adds the fallback alone, today's recorder in the compile's arenas, and
-# the row is reported with no required outcome. The recorders then run, so the record row reports T.S's reads.
+# the row is reported with no required outcome. The recorders then run, so the record row reports T.S's questions.
 source ../common.sh
 ./clean.sh
 : "${CASES=failed reserved cache silent reserve shifted}"
-: "${PLANT=}"
 : "${HB_ARM=}"
-unset LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE LEAN_USAGE_HEAP_RESERVE_TEST \
-  LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST LEAN_USAGE_HEAP_COMPILE_HEAP_TEST LAKE_LEAN_ENV LEAN_HEARTBEAT_REPORT \
-  LAKE_USAGE_DECIDE_REPLAY LAKE_USAGE_DECIDE_EAGER LAKE_TEST_HOLD_PUBLISH
-export LAKE_USAGE_CUTOFF=1 LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
+unset LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE LEAN_USAGE_HEAP_RESERVE_TEST LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST \
+  LEAN_USAGE_HEAP_COMPILE_HEAP_TEST LAKE_LEAN_ENV LEAN_HEARTBEAT_REPORT LAKE_TEST_HOLD_PUBLISH LAKE_USAGE_DECISIONS
+export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
 REFUSE=4611686018427387904
 WHY='recorder heap not reserved: '
 LIB=.lake/build/lib/lean/T
+ZERO_ID=0000000000000000000000000000000000000000000000000000000000000000
 # `shifted`: the test of the shifted list, its shifted commands by `.hbreport` key, and c-heartbeats' rule
 SHIFTED_SRC=$(cd ../../../elab && pwd)/simpAutoUnfold.lean
 SHIFTED_CMDS=("22:0 Lean.Parser.Command.declaration" "25:0 Lean.Parser.Command.declaration"
   "32:0 Lean.Parser.Command.declaration")
 HBRULE=$PWD/hbrule.py
+QCONTRIB=$PWD/../qcontrib.lean
 # the knob of `shifted`'s compiles of T.S, with the heartbeat row's control arm
 KNOB=(LEAN_USAGE_HEAP_RESERVE_TEST=$REFUSE)
 case $HB_ARM in
@@ -94,87 +91,41 @@ edit() { printf 'def T.z := 1\ndef T.zUnused := %s\n' "$2" > "$1/T/Z.lean"; }
 # build DIR KNOB LOG: Z, then A (with the knob if KNOB), then the rest, the decisions of each step in LOG.decisions
 build() {
   local knob=$2
-  (cd "$1" && LAKE_USAGE_DECISIONS="$PWD/$3.d1" LAKE_USAGE_CUTOFF_TRACE=1 "$LAKE" build -v T.Z > "$3.1" 2>&1) || return 1
+  (cd "$1" && LAKE_USAGE_DECISIONS="$PWD/$3.d1" "$LAKE" build -v T.Z > "$3.1" 2>&1) || return 1
   (cd "$1" && if [ -n "$knob" ]; then export LEAN_USAGE_HEAP_RESERVE_TEST=$REFUSE; fi &&
-    LAKE_USAGE_DECISIONS="$PWD/$3.d2" LAKE_USAGE_CUTOFF_TRACE=1 "$LAKE" build -v T.A > "$3.2" 2>&1) || return 1
-  if [ "$PLANT" = complete ] && [ -n "$knob" ] && [ "${4:-}" = edited ]; then plant_complete "$1" A || return 1; fi
-  (cd "$1" && LAKE_USAGE_DECISIONS="$PWD/$3.d3" LAKE_USAGE_CUTOFF_TRACE=1 "$LAKE" build -v T.C > "$3.3" 2>&1) || return 1
+    LAKE_USAGE_DECISIONS="$PWD/$3.d2" "$LAKE" build -v T.A > "$3.2" 2>&1) || return 1
+  (cd "$1" && LAKE_USAGE_DECISIONS="$PWD/$3.d3" "$LAKE" build -v T.C > "$3.3" 2>&1) || return 1
   cat "$1/$3.1" "$1/$3.2" "$1/$3.3" > "$1/$3"
   cat "$1/$3.d1" "$1/$3.d2" "$1/$3.d3" > "$1/$3.decisions" 2>/dev/null || true
 }
-# plant_complete DIR MOD: the importer views of MOD's key (the pack's part `w`, `doc/dev/usekey.md`) say that its sealed
-# reads are complete and no reservation failed, and the key's `views` gives the digest and sizes of the views so written;
-# INVALID if the views say neither
-plant_complete() {
-  local pack=$1/$LIB/$2.usepack
-  if { usepack_part "$pack" k > "$1/$2.k.plant" && usepack_part "$pack" w > "$1/$2.w.plant"; } &&
-    python3 - "$1/$2.k.plant" "$1/$2.w.plant" <<'PY' &&
-import hashlib, json, re, sys
-kf, wf = sys.argv[1], sys.argv[2]
-key, views = open(kf, encoding='utf-8').read(), open(wf, 'rb').read()
-ref = json.loads(key)['views']
-n, m = ref['importer'], ref['importerE']
-parts = [views[:n].decode()] + ([views[n:n + m].decode()] if m is not None else [])
-if not all('"recorderHeapFailure":"' in p and '"sealedReadsComplete":false' in p for p in parts):
-    sys.exit(f'{wf}: a view names no failed reservation, or marks its sealed reads complete')
-parts = [re.sub(r',"recorderHeapFailure":"[^"]*"', '', p)
-         .replace('"sealedReadsComplete":false', '"sealedReadsComplete":true').encode() for p in parts]
-new = b''.join(parts)
-ref = {'digest': hashlib.sha256(new).hexdigest()[:32], 'importer': len(parts[0]),
-       'importerE': len(parts[1]) if m is not None else None}
-key, k = re.subn(r'"views":\{[^}]*\}', lambda _: '"views":' + json.dumps(ref, separators=(',', ':')), key)
-if k != 1: sys.exit(f'{kf}: no views reference')
-open(kf, 'w', encoding='utf-8').write(key)
-open(wf, 'wb').write(new)
-PY
-    usepack_set "$pack" w "$1/$2.w.plant" > /dev/null && usepack_set "$pack" k "$1/$2.k.plant" > /dev/null; then
-    echo "PLANT=complete: $1's $2 key and views rewritten"
-  else
-    echo "INVALID: PLANT=complete did not apply to $1's $2"; fails=$((fails + 1)); return 1
-  fi
-}
-# decision DIR LOG MOD: MOD's verdict records in LOG.decisions, one compact JSON object a line
-decision() {
-  python3 - "$1/$2.decisions" "$3" <<'PY'
-import json, sys
-path, mod = sys.argv[1], sys.argv[2]
-for line in open(path):
-    j = json.loads(line)
-    if j.get('module') == mod.split('.'):
-        s = json.dumps(j, separators=(',', ':'))
-        if '"rule"' in s or 'upToDate' in s or '"keep"' in s:
-            print(s)
-PY
-}
-# compiled DIR LOG MOD / kept DIR LOG MOD: whether the build compiled MOD again or the cutoff kept it
-compiled() { grep -qE "usage cutoff: decision $3: compile: " "$1/$2"; }
-kept() { grep -qE "usage cutoff: decision $3: upToDate" "$1/$2"; }
-reason() { grep -E "usage cutoff: decision $3: " "$1/$2" | tail -n 1; }
-usage_field() { usepack_part "$1/$LIB/$2.usepack" u | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get(sys.argv[1])))' "$3"; }
+# field DIR LOG MOD FIELD: a field of MOD's last decision record in LOG.decisions, or `none`
+field() { usage_decision "$1/$2.decisions" "$3" "$4" 2>/dev/null || echo none; }
+# flag_detail FILE: the detail of the trace's `recorderHeap` flag, or nothing
+flag_detail() { qtrace_dump "$1" | sed -n 's/^flag recorderHeap: //p'; }
+# questions FILE: the number of questions the trace asked
+questions() { qtrace_dump "$1" | grep -c '^question ' || true; }
+# complete FILE: whether the contribution record is complete (`true`/`false`)
+complete() { lean --run "$QCONTRIB" dump "$1" | sed -n 's/^complete //p'; }
 
-# failed_checks DIR LOG: A compiled for its noskip record, B and C for A's incomplete record, each naming the failure
+# failed_checks DIR LOG: A compiled for its flag, B and C for A's incomplete record
 failed_checks() {
   local d=$1 log=$2 m
-  for m in A B C; do echo "decision of T.$m: $(reason "$d" "$log" "T.$m")"; decision "$d" "$log" "T.$m"; done
-  echo "A's builds on the recorder heap: $(grep -h "recorder heap" "$d"/*.log.2 | head -n 4 || echo none)"
-  compiled "$d" "$log" T.A || fail "$log: T.A was not compiled again"
-  reason "$d" "$log" T.A | grep -qF "its usage record is incomplete: $WHY" || fail "$log: T.A's reason does not name the failure"
-  decision "$d" "$log" T.A | grep -q '"rule":"noskip"' || fail "$log: T.A's rule is not noskip"
-  decision "$d" "$log" T.A | grep -q '"artifact":".usage"' || fail "$log: T.A's artifact is not .usage"
+  for m in A B C; do echo "decision of T.$m: $(field "$d" "$log" "T.$m" verdict) $(field "$d" "$log" "T.$m" rule) \
+provider $(field "$d" "$log" "T.$m" provider)"; done
+  [ "$(field "$d" "$log" T.A verdict)" = compile ] || fail "$log: T.A was not compiled again"
+  [ "$(field "$d" "$log" T.A rule)" = uncacheable:recorderHeap ] || fail "$log: T.A's rule is not uncacheable:recorderHeap"
   for m in B C; do
-    compiled "$d" "$log" "T.$m" || fail "$log: T.$m was not compiled again"
-    reason "$d" "$log" "T.$m" | grep -qF "T.A, of its closure, has an incomplete usage record ($WHY" ||
-      fail "$log: T.$m's reason does not name T.A's failure"
-    decision "$d" "$log" "T.$m" | grep -q '"rule":"sealed-reads-closure"' || fail "$log: T.$m's rule is not sealed-reads-closure"
-    decision "$d" "$log" "T.$m" | grep -q '"module":\["T","A"\]' || fail "$log: T.$m's refusal does not name T.A"
-    [ "$(usage_field "$d" "$m" recorderHeapFailure)" = null ] || fail "$log: T.$m's own record names a failure"
+    [ "$(field "$d" "$log" "T.$m" verdict)" = compile ] || fail "$log: T.$m was not compiled again"
+    [ "$(field "$d" "$log" "T.$m" rule)" = incomplete-closure ] || fail "$log: T.$m's rule is not incomplete-closure"
+    [ "$(field "$d" "$log" "T.$m" provider)" = T.A ] || fail "$log: T.$m's refusal does not name T.A"
+    [ -z "$(flag_detail "$d/$LIB/$m.qtrace")" ] || fail "$log: T.$m's own trace names a failure"
+    [ "$(complete "$d/$LIB/$m.qcontrib")" = true ] || fail "$log: T.$m's own record is not complete"
   done
-  case "$(usage_field "$d" A recorderHeapFailure)" in
-    "\"$WHY"*) ;;
-    *) fail "$log: T.A's record does not name the failure: $(usage_field "$d" A recorderHeapFailure)" ;;
+  case "$(flag_detail "$d/$LIB/A.qtrace")" in
+    "$WHY"*) ;;
+    *) fail "$log: T.A's trace does not name the failure: '$(flag_detail "$d/$LIB/A.qtrace")'" ;;
   esac
-  [ "$(usage_field "$d" A noskip)" = true ] || fail "$log: T.A's record is not noskip"
-  [ "$(usage_field "$d" A sealedReadsComplete)" = false ] || fail "$log: T.A's sealed reads are marked complete"
+  [ "$(complete "$d/$LIB/A.qcontrib")" = false ] || fail "$log: T.A's record is complete"
 }
 
 # spkg DIR: `shifted`'s package, state 0: T.Z, T.S (the shifted test with `import T.Z ` before its first line), T.I
@@ -186,14 +137,13 @@ spkg() {
   { printf 'import T.Z '; cat "$SHIFTED_SRC"; } > "$1/T/S.lean"
   printf 'import T.S\ndef T.i := append [1] [2]\n' > "$1/T/I.lean"
 }
-# slake DIR CUTOFF LOG KNOB TARGET [KEEP]: `lake build -v TARGET` in DIR with the cutoff CUTOFF (1 or 0), its output in
-# DIR/LOG and its decisions in DIR/LOG.d, with `KNOB` if KNOB is 1; with KEEP, T.S's compile is held before it publishes
-# while its `.hbreport`, which `lean` writes beside the staged `.olean`, is copied to KEEP
+# slake DIR LOG KNOB TARGET [KEEP]: `lake build -v TARGET` in DIR, its output in DIR/LOG and its decisions in DIR/LOG.d,
+# with `KNOB` if KNOB is 1; with KEEP, T.S's compile is held before it publishes while its `.hbreport`, which `lean`
+# writes beside the staged `.olean`, is copied to KEEP
 slake() {
-  local dir=$1 log=$3 target=$5 keep=${6:-} hold= pid staged= i
-  local -a env=(LAKE_USAGE_CUTOFF="$2" LAKE_USAGE_DECISIONS="$PWD/$1/$3.d" LAKE_USAGE_CUTOFF_TRACE=1
-    LAKE_USAGE_DECIDE_REPLAY=1 LAKE_USAGE_DECIDE_EAGER=buck LAKE_LEAN_ENV=LEAN_HEARTBEAT_REPORT LEAN_HEARTBEAT_REPORT=1)
-  if [ "$4" = 1 ]; then env+=("${KNOB[@]}"); fi
+  local dir=$1 log=$2 target=$4 keep=${5:-} hold= pid staged= i
+  local -a env=(LAKE_USAGE_DECISIONS="$PWD/$1/$2.d" LAKE_LEAN_ENV=LEAN_HEARTBEAT_REPORT LEAN_HEARTBEAT_REPORT=1)
+  if [ "$3" = 1 ]; then env+=("${KNOB[@]}"); fi
   if [ -n "$keep" ]; then
     hold=$(mktemp -d "$PWD/hold.XXXXXX"); : > "$hold/T.S.hold"; env+=(LAKE_TEST_HOLD_PUBLISH="$hold")
   fi
@@ -212,35 +162,26 @@ slake() {
   fi
   wait $pid
 }
-# sbuild DIR KNOB LOG [edited [KEEP]]: in DIR with the cutoff on, Z, then T.S (with the knob if KNOB is 1, its
-# `.hbreport` kept as KEEP), then T.I without it; the decisions of each step in LOG.decisions
+# sbuild DIR KNOB LOG [KEEP]: Z, then T.S (with the knob if KNOB is 1, its `.hbreport` kept as KEEP), then T.I without
+# it; the decisions of each step in LOG.decisions
 sbuild() {
-  slake "$1" 1 "$3.1" '' T.Z || return 1
-  slake "$1" 1 "$3.2" "$2" T.S "${5:-}" || return 1
-  if [ "$PLANT" = complete ] && [ "$2" = 1 ] && [ "${4:-}" = edited ]; then plant_complete "$1" S || return 1; fi
-  slake "$1" 1 "$3.3" '' T.I || return 1
+  slake "$1" "$3.1" '' T.Z || return 1
+  slake "$1" "$3.2" "$2" T.S "${4:-}" || return 1
+  slake "$1" "$3.3" '' T.I || return 1
   cat "$1/$3.1" "$1/$3.2" "$1/$3.3" > "$1/$3"
   cat "$1/$3.1.d" "$1/$3.2.d" "$1/$3.3.d" > "$1/$3.decisions" 2>/dev/null || true
 }
 # hbcount DIR: the number of `.hbreport`s kept in DIR/hb
 hbcount() { local f n=0; for f in "$1"/hb/*.hbreport; do if [ -e "$f" ]; then n=$((n + 1)); fi; done; echo $n; }
-# hbcompile DIR CUTOFF: T.S compiled once more in DIR with the knob (its trace removed, so that Lake compiles it), its
+# hbcompile DIR: T.S compiled once more in DIR with the knob (its trace removed, so that Lake compiles it), its
 # `.hbreport` kept as the next DIR/hb/N.hbreport
 hbcompile() {
   local n
   n=$(( $(hbcount "$1") + 1 ))
   rm -f "$1/$LIB/S.trace"
-  slake "$1" "$2" "hb$n.log" 1 T.S "$1/hb/$n.hbreport" && [ -s "$1/hb/$n.hbreport" ]
+  slake "$1" "hb$n.log" 1 T.S "$1/hb/$n.hbreport" && [ -s "$1/hb/$n.hbreport" ]
 }
-# usage_reads DIR MOD: the imported-read lists of MOD's `.usage` that are not empty, with their lengths
-usage_reads() {
-  usepack_part "$1/$LIB/$2.usepack" u | python3 -c 'import json, sys
-j = json.load(sys.stdin)
-keys = ["found", "foundE", "readDecls", "readDeclsE", "readHeaders", "readHeadersE", "readInstances", "readModules",
-        "readModulesE", "readScopes", "readStates", "sealedReads", "specLookups", "used", "usedE"]
-print(" ".join(f"{k}={len(j[k])}" for k in keys if j.get(k)))'
-}
-# trace_log FILE: the entries of a trace's log at level info and above, one JSON object a line
+# trace_log FILE: the entries of a Lake trace's log at level info and above, one JSON object a line
 trace_log() {
   python3 -c 'import json, sys
 for e in json.load(open(sys.argv[1])).get("log", []):
@@ -267,13 +208,14 @@ for case in $CASES; do
       pkg $case
       build $case "$knob" s0.log || fail "$case: the first build failed"
       edit $case 1
-      build $case "$knob" s1.log edited || fail "$case: the build after the edit failed"
+      build $case "$knob" s1.log || fail "$case: the build after the edit failed"
       if [ $case = failed ]; then
         failed_checks $case s1.log
       else
         for m in A B C; do
-          kept $case s1.log "T.$m" || fail "reserved: T.$m was not kept ($(reason $case s1.log "T.$m"))"
-          [ "$(usage_field $case $m recorderHeapFailure)" = null ] || fail "reserved: T.$m's record names a failure"
+          [ "$(field $case s1.log "T.$m" verdict)" = keep ] ||
+            fail "reserved: T.$m was not kept ($(field $case s1.log "T.$m" rule))"
+          [ -z "$(flag_detail "$case/$LIB/$m.qtrace")" ] || fail "reserved: T.$m's trace names a failure"
         done
       fi ;;
     cache)
@@ -284,14 +226,14 @@ for case in $CASES; do
       pkg cache
       build cache 1 r0.log || fail "cache: the restoring build failed"
       echo "restoring build of T.A:"; grep -E 'T\.A( |$|:)' cache/r0.log | grep -v '^\$' | head -n 8 || true
-      if grep -qE '(Built|Building|Compiling) T\.A( |$)' cache/r0.log; then fail "cache: T.A was compiled, not restored"; fi
-      case "$(usage_field cache A recorderHeapFailure)" in
-        "\"$WHY"*) ;;
-        *) fail "cache: the restored record of T.A does not name the failure" ;;
+      if grep -qE '(Built|Building|Compiling) T\.A( |$|:)' cache/r0.log; then fail "cache: T.A was compiled, not restored"; fi
+      case "$(flag_detail cache/$LIB/A.qtrace)" in
+        "$WHY"*) ;;
+        *) fail "cache: the restored trace of T.A does not name the failure" ;;
       esac
-      [ "$(usage_field cache A noskip)" = true ] || fail "cache: the restored record of T.A is not noskip"
+      [ "$(complete cache/$LIB/A.qcontrib)" = false ] || fail "cache: the restored record of T.A is complete"
       edit cache 1
-      build cache 1 s1.log edited || fail "cache: the build after the edit failed"
+      build cache 1 s1.log || fail "cache: the build after the edit failed"
       failed_checks cache s1.log
       export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false ;;
     silent)
@@ -327,14 +269,16 @@ if a != b:
     sys.exit(1)
 PY
       done
-      # the same compile with `--usage`: the line on standard error, and the record names the failure
-      (cd silent && LEAN_USAGE_HEAP_RESERVE_TEST=$REFUSE lean -o U.olean --usage=U.usage S.lean > uout 2> uerr) ||
-        fail "silent: lean --usage failed with the knob"
-      echo "with --usage, standard error: $(cat silent/uerr)"
-      grep -qF "$WHY" silent/uerr || fail "silent: no line on standard error with --usage and the knob"
-      python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); print("usage record:", j.get("recorderHeapFailure"), "noskip", j.get("noskip"))' \
-        silent/U.usage || fail "silent: no usage record with --usage and the knob"
-      grep -qF "\"recorderHeapFailure\":\"$WHY" silent/U.usage || fail "silent: the usage record does not name the failure" ;;
+      # the same compile with the question-trace flags: the line on standard error, and the trace names the failure
+      (cd silent && LEAN_USAGE_HEAP_RESERVE_TEST=$REFUSE lean -o U.olean --qtrace=U.qtrace --qcontrib=U.qcontrib \
+        --qtrace-identity=$ZERO_ID S.lean > uout 2> uerr) || fail "silent: lean with the question-trace flags failed"
+      echo "with recording on, standard error: $(cat silent/uerr)"
+      grep -qF "$WHY" silent/uerr || fail "silent: no line on standard error with recording on and the knob"
+      case "$(flag_detail silent/U.qtrace)" in
+        "$WHY"*) ;;
+        *) fail "silent: the trace does not name the failure: '$(flag_detail silent/U.qtrace)'" ;;
+      esac
+      [ "$(complete silent/U.qcontrib)" = false ] || fail "silent: the record is complete" ;;
     reserve)
       if [ ! -r /proc/self/status ]; then echo "reserve: no /proc/self/status, skipped"; continue; fi
       big=$((60 * 1024 * 1024))  # kB: the heap's reservation is 64 GiB
@@ -343,8 +287,8 @@ PY
       printf '#eval do\n  for l in (← IO.FS.readFile "/proc/self/status").splitOn "\\n" do\n    if l.startsWith "VmSize:" then IO.println l\n' \
         > reserve/V.lean
       for v in on off; do
-        u=; [ $v = on ] && u=--usage=V.usage
-        n=$(cd reserve && lean -o V.olean $u V.lean | kib)
+        u=(); [ $v = on ] && u=(--qtrace=V.qtrace --qtrace-identity=$ZERO_ID)
+        n=$(cd reserve && lean -o V.olean ${u[@]+"${u[@]}"} V.lean | kib)
         echo "lean, recording $v: VmSize $n kB"
         [ -n "$n" ] && [ "$n" -ge $big ] || fail "reserve: lean with recording $v reserved no heap ($n kB)"
       done
@@ -362,82 +306,65 @@ PY
       # with the reservation working, the edit keeps T.S and T.I
       b=$fails
       spkg shok
-      { sbuild shok '' s0.log && edit shok 1 && sbuild shok '' s1.log edited; } || sinvalid "keep: a build failed"
+      { sbuild shok '' s0.log && edit shok 1 && sbuild shok '' s1.log; } || sinvalid "keep: a build failed"
       for m in S I; do
-        kept shok s1.log "T.$m" ||
-          sinvalid "keep: with its reservation working, T.$m is not kept after the edit ($(reason shok s1.log "T.$m"))"
+        [ "$(field shok s1.log "T.$m" verdict)" = keep ] ||
+          sinvalid "keep: with its reservation working, T.$m is not kept after the edit ($(field shok s1.log "T.$m" rule))"
       done
       row_ok keep $b
       # the case: T.S with the knob in both builds, its compile after the edit held while its `.hbreport` is kept
       spkg hbon
-      { sbuild hbon 1 s0.log && edit hbon 1 && sbuild hbon 1 s1.log edited hbon/hb/1.hbreport; } ||
+      { sbuild hbon 1 s0.log && edit hbon 1 && sbuild hbon 1 s1.log hbon/hb/1.hbreport; } ||
         sinvalid "a build of the case failed"
       b=$fails
-      for m in S I; do echo "decision of T.$m: $(reason hbon s1.log "T.$m")"; decision hbon s1.log "T.$m"; done
-      if kept hbon s1.log T.S; then sfail "decision: T.S was kept after the import edit"
-      elif ! compiled hbon s1.log T.S; then sinvalid "decision: after the edit T.S was neither compiled nor kept"
-      else
-        reason hbon s1.log T.S | grep -qF "its usage record is incomplete: $WHY" ||
-          sfail "decision: T.S's reason does not name the failure"
-        decision hbon s1.log T.S | grep -q '"rule":"noskip"' || sfail "decision: T.S's rule is not noskip"
-        decision hbon s1.log T.S | grep -q '"artifact":".usage"' || sfail "decision: T.S's artifact is not .usage"
-      fi
-      if kept hbon s1.log T.I; then sfail "decision: T.I was kept after the import edit"
-      elif ! compiled hbon s1.log T.I; then sinvalid "decision: after the edit T.I was neither compiled nor kept"
-      else
-        reason hbon s1.log T.I | grep -qF "T.S, of its closure, has an incomplete usage record ($WHY" ||
-          sfail "decision: T.I's reason does not name T.S's failure"
-        decision hbon s1.log T.I | grep -q '"rule":"sealed-reads-closure"' ||
-          sfail "decision: T.I's rule is not sealed-reads-closure"
-        decision hbon s1.log T.I | grep -q '"module":\["T","S"\]' || sfail "decision: T.I's refusal does not name T.S"
-      fi
-      [ "$(usage_field hbon I recorderHeapFailure)" = null ] || sfail "decision: T.I's own record names a failure"
+      for m in S I; do echo "decision of T.$m: $(field hbon s1.log "T.$m" verdict) $(field hbon s1.log "T.$m" rule)"; done
+      case "$(field hbon s1.log T.S verdict)" in
+        keep) sfail "decision: T.S was kept after the import edit" ;;
+        compile)
+          [ "$(field hbon s1.log T.S rule)" = uncacheable:recorderHeap ] ||
+            sfail "decision: T.S's rule is not uncacheable:recorderHeap" ;;
+        *) sinvalid "decision: after the edit T.S was neither compiled nor kept" ;;
+      esac
+      case "$(field hbon s1.log T.I verdict)" in
+        keep) sfail "decision: T.I was kept after the import edit" ;;
+        compile)
+          [ "$(field hbon s1.log T.I rule)" = incomplete-closure ] || sfail "decision: T.I's rule is not incomplete-closure"
+          [ "$(field hbon s1.log T.I provider)" = T.S ] || sfail "decision: T.I's refusal does not name T.S" ;;
+        *) sinvalid "decision: after the edit T.I was neither compiled nor kept" ;;
+      esac
+      [ -z "$(flag_detail hbon/$LIB/I.qtrace)" ] || sfail "decision: T.I's own trace names a failure"
       row_ok decision $b
-      b=$fails
-      for d in hbon shok; do
-        for m in S I; do
-          for c in replay eager eagerbare; do
-            grep -qF "usage decide $c: T.$m: same" "$d/s1.log" || sfail "verdict: $d: decidePure ($c) does not decide \
-T.$m as Lake does: $(grep -F "usage decide $c: T.$m:" "$d/s1.log" || echo 'no line')"
-          done
-        done
-      done
-      row_ok verdict $b
       b=$fails
       if [ -f hbon/$LIB/S.trace ]; then trace_log hbon/$LIB/S.trace > hbon/S.log.json; else : > hbon/S.log.json; fi
       echo "T.S's log after the edit: $(cat hbon/S.log.json)"
       grep -F 'stderr:' hbon/S.log.json | grep -qF "$WHY" || sfail "stderr: T.S's compile logged no failure on its standard error"
       row_ok stderr $b
       b=$fails
-      echo "T.S's record: version $(usage_field hbon S version), noskip $(usage_field hbon S noskip), recorderHeapFailure \
-$(usage_field hbon S recorderHeapFailure), sealedReadsComplete $(usage_field hbon S sealedReadsComplete), reads: \
-'$(usage_reads hbon S)'; the record of shok's T.S: version $(usage_field shok S version), reads: '$(usage_reads shok S)'"
-      v=$(usage_field hbon S version)
-      { [ "$v" != null ] && [ "$v" = "$(usage_field shok S version)" ]; } ||
-        sfail "record: T.S's record has version $v, not that of shok's"
-      [ -n "$(usage_reads shok S)" ] || sinvalid "record: shok's record of T.S has no reads, so none here proves nothing"
-      if [ -n "$(usage_reads hbon S)" ]; then
-        if [ -n "$HB_ARM" ]; then echo "record: HB_ARM=$HB_ARM keeps the recorders on: T.S's reads $(usage_reads hbon S)"
-        else sfail "record: T.S's record has reads: $(usage_reads hbon S)"; fi
+      echo "T.S's trace: flag '$(flag_detail hbon/$LIB/S.qtrace)', questions $(questions hbon/$LIB/S.qtrace), record \
+complete $(complete hbon/$LIB/S.qcontrib); shok's T.S: questions $(questions shok/$LIB/S.qtrace)"
+      [ "$(questions shok/$LIB/S.qtrace)" -gt 0 ] || sinvalid "record: shok's trace of T.S asks nothing, so none here proves nothing"
+      if [ "$(questions hbon/$LIB/S.qtrace)" -gt 0 ]; then
+        if [ -n "$HB_ARM" ]; then echo "record: HB_ARM=$HB_ARM keeps the recorders on: T.S asks $(questions hbon/$LIB/S.qtrace)"
+        else sfail "record: T.S's trace asks questions: $(questions hbon/$LIB/S.qtrace)"; fi
       fi
-      case "$(usage_field hbon S recorderHeapFailure)" in
-        "\"$WHY"*) ;;
-        *) sfail "record: T.S's record does not name the failure" ;;
+      case "$(flag_detail hbon/$LIB/S.qtrace)" in
+        "$WHY"*) ;;
+        *) sfail "record: T.S's trace does not name the failure" ;;
       esac
-      [ "$(usage_field hbon S noskip)" = true ] || sfail "record: T.S's record is not noskip"
-      [ "$(usage_field hbon S sealedReadsComplete)" = false ] || sfail "record: T.S's sealed reads are marked complete"
+      [ "$(complete hbon/$LIB/S.qcontrib)" = false ] || sfail "record: T.S's record is complete"
       row_ok record $b
       b=$fails
       echo "T.S's read record: $(cat hbon/$LIB/S.reads.json); shok's: $(cat shok/$LIB/S.reads.json)"
       cmp -s hbon/$LIB/S.reads.json shok/$LIB/S.reads.json || sfail "reads: T.S's read record is not that of shok's T.S"
       row_ok reads $b
-      # the side with recording off: T.S compiled with the knob and the cutoff off, then once without the knob
+      # the side with recording's decision off: the store's cutoff disabled, T.S compiled with the knob, then without it
       b=$fails
       spkg hbof; edit hbof 1
-      { slake hbof 0 z.log '' T.Z && slake hbof 0 hb1.log 1 T.S hbof/hb/1.hbreport && [ -s hbof/hb/1.hbreport ] &&
+      usage_cutoff_off hbof
+      { slake hbof z.log '' T.Z && slake hbof hb1.log 1 T.S hbof/hb/1.hbreport && [ -s hbof/hb/1.hbreport ] &&
         keep_outs hbof hbof/knob; } || sinvalid "cutoff-off: the compile with the knob failed"
-      while [ "$(hbcount hbof)" -lt 3 ]; do hbcompile hbof 0 || { sinvalid "heartbeats: a compile in hbof failed"; break; }; done
-      { rm -f hbof/$LIB/S.trace && slake hbof 0 plain.log '' T.S && keep_outs hbof hbof/plain; } ||
+      while [ "$(hbcount hbof)" -lt 3 ]; do hbcompile hbof || { sinvalid "heartbeats: a compile in hbof failed"; break; }; done
+      { rm -f hbof/$LIB/S.trace && slake hbof plain.log '' T.S && keep_outs hbof hbof/plain; } ||
         sinvalid "cutoff-off: the compile without the knob failed"
       for f in S.olean S.ilean S.c S.reads.json; do
         cmp -s hbof/knob/$f hbof/plain/$f || sfail "cutoff-off: T.S's $f differs with the knob"
@@ -445,16 +372,19 @@ $(usage_field hbon S recorderHeapFailure), sealedReadsComplete $(usage_field hbo
       trace_log hbof/knob/S.trace > hbof/knob.log.json || true
       trace_log hbof/plain/S.trace > hbof/plain.log.json || true
       echo "with the cutoff off, T.S's log with the knob: $(cat hbof/knob.log.json); without it: $(cat hbof/plain.log.json)"
-      cmp -s hbof/knob.log.json hbof/plain.log.json || sfail "cutoff-off: T.S's log differs with the knob"
+      # the knob's line on standard error is the one difference recording makes to the log; the compile without the
+      # knob has none
+      grep -vF "$WHY" hbof/knob.log.json > hbof/knob.log.rest.json || true
+      cmp -s hbof/knob.log.rest.json hbof/plain.log.json || sfail "cutoff-off: T.S's log differs with the knob"
       row_ok cutoff-off $b
-      # c-heartbeats' rule: T.S's compile after the edit and two more against three with recording off, then twelve and
+      # c-heartbeats' rule: T.S's compile after the edit and two more against three with the cutoff off, then twelve and
       # twenty-four a side for a command that differs
       b=$fails
       python3 "$HBRULE" selftest || sinvalid "heartbeats: the rule's judgement fails its own check"
       if [ ! -s hbon/hb/1.hbreport ]; then sinvalid "heartbeats: no .hbreport of T.S's compile after the edit"
       else
         while [ "$(hbcount hbon)" -lt 3 ]; do
-          hbcompile hbon 1 || { sinvalid "heartbeats: a compile in hbon failed"; break; }
+          hbcompile hbon || { sinvalid "heartbeats: a compile in hbon failed"; break; }
         done
         args=(); for k in "${SHIFTED_CMDS[@]}"; do args+=("--shifted=$k"); done
         out=$(python3 "$HBRULE" judge hbof/hb hbon/hb 3 "${args[@]}") || sinvalid "heartbeats: the reports cannot be read"
@@ -471,8 +401,8 @@ $(usage_field hbon S recorderHeapFailure), sealedReadsComplete $(usage_field hbo
         differ=()
         for m in 12 24; do
           [ ${#pending[@]} -gt 0 ] || break
-          while [ "$(hbcount hbon)" -lt $m ]; do hbcompile hbon 1 || break; done
-          while [ "$(hbcount hbof)" -lt $m ]; do hbcompile hbof 0 || break; done
+          while [ "$(hbcount hbon)" -lt $m ]; do hbcompile hbon || break; done
+          while [ "$(hbcount hbof)" -lt $m ]; do hbcompile hbof || break; done
           out=$(python3 "$HBRULE" judge hbof/hb hbon/hb $m "${pending[@]}") || sinvalid "heartbeats: $m reports cannot be read"
           echo "$out"
           while IFS= read -r t; do differ+=("$t"); done < <(fields DIFFER 3)
@@ -486,7 +416,7 @@ $(usage_field hbon S recorderHeapFailure), sealedReadsComplete $(usage_field hbo
 [$(IFS=';'; echo ${among[@]+"${among[*]}"})]"
         if [ ${#differ[@]} = 0 ]; then echo "heartbeats: $compared commands compared, each the same"
         elif [ "$HB_ARM" = heaponly ]; then echo "heartbeats, HB_ARM=heaponly (no required outcome): $text"
-        else sfail "heartbeats: with the reservation refused alike, commands differ from recording off (HB_ARM=$HB_ARM): $text"
+        else sfail "heartbeats: with the reservation refused alike, commands differ with the cutoff off (HB_ARM=$HB_ARM): $text"
         fi
       fi
       if [ "$HB_ARM" != heaponly ]; then row_ok heartbeats $b; fi ;;

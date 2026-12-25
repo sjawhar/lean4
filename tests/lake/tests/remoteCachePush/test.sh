@@ -97,8 +97,12 @@ case_push_queue() {
   on_a test_out 'Built Push.Basic:ltar' --dir "$PUSH_A" build +Push.Basic:ltar
   test_cmd_eq $PUSH_COMPILES queued
   # Unpacked from the tree's archive, with a cache that has none of the outputs:
-  # the trace matches, and the module's other outputs are gone from the tree
+  # the trace matches, and the module's other outputs are gone from the tree. The
+  # cache gets the build records (`builds/`) of the tree's cache and nothing else:
+  # the archive's commit counts only by its build's record (PC14 r9)
   test_cmd rm "$PUSH_A/.lake/build/lib/lean/Push/Basic.olean"
+  test_cmd mkdir -p "$WORK_DIR/push-cache-unpack"
+  test_cmd cp -r "$PUSH_CACHE/builds" "$WORK_DIR/push-cache-unpack/"
   LAKE_CACHE_DIR="$WORK_DIR/push-cache-unpack" LAKE_REMOTE_CACHE=bearer \
     LAKE_CACHE_TOKEN_CMD="$TOKEN_CMD" LAKE_REMOTE_CACHE_QUEUE=true \
     test_out 'leantar' -v --dir "$PUSH_A" build $PUSH_TARGETS
@@ -194,10 +198,15 @@ case_push_tree_changed() {
 case_push_mismatch() {
   # An artifact changed through its hard link after the build is not uploaded:
   # its entry is dropped and recorded, the artifact is quarantined, and the push
-  # succeeds. A local build then compiles the target again.
+  # succeeds. A local build then has no cached outputs to restore: it keeps the
+  # module from the usage store, whose blobs are copies the hard link does not
+  # reach (task 1.16: the store is in the cache root, so a removed `.lake/build`
+  # keeps it), through a decision that restores the bytes the build wrote; with
+  # the store's cutoff disabled, it compiles the target again.
   push_fresh
   build_a
   BASIC_INPUT="$(push_check inputs "$PUSH_QUEUE" Push.Basic)"
+  test_cmd cp "$PUSH_A/.lake/build/lib/lean/Push/Basic.olean" "$WORK_DIR/mismatch-built.olean"
   test_cmd push_check flip "$PUSH_A/.lake/build/lib/lean/Push/Basic.olean"
   on_a test_out 'changed after the build' cache push
   test_cmd_eq 0 queued
@@ -206,6 +215,14 @@ case_push_mismatch() {
   match_text "\"inputHash\":\"$BASIC_INPUT\"" "$PUSH_DROPPED"
   test_exp ! -e "$STORE_DIR/a0/$PUSH_SCOPE/in/$BASIC_INPUT.json"
   test_cmd_eq 1 count_files "$PUSH_CACHE/quarantine"
+  test_cmd rm -rf "$PUSH_A/.lake/build"
+  rm -f "$WORK_DIR/mismatch.dec"
+  LAKE_CACHE_DIR="$PUSH_CACHE" LAKE_USAGE_DECISIONS="$WORK_DIR/mismatch.dec" \
+    test_not_out 'Built Push.Basic' -v --dir "$PUSH_A" build $PUSH_TARGETS
+  test_cmd_eq keep usage_decision "$WORK_DIR/mismatch.dec" Push.Basic verdict
+  test_cmd cmp "$WORK_DIR/mismatch-built.olean" "$PUSH_A/.lake/build/lib/lean/Push/Basic.olean"
+  # The store's cutoff disabled: nothing restores it, and the build compiles it
+  LAKE_CACHE_DIR="$PUSH_CACHE" usage_cutoff_off "$PUSH_A"
   test_cmd rm -rf "$PUSH_A/.lake/build"
   LAKE_CACHE_DIR="$PUSH_CACHE" test_out 'Built Push.Basic' --dir "$PUSH_A" build $PUSH_TARGETS
 }
@@ -252,15 +269,11 @@ case_push_custom_target() {
 
 case_push_githash() {
   # Nothing is queued while `LEAN_GITHASH` names another Lean. Under `lake env`,
-  # which sets `LEAN_GITHASH` to this Lean's, a build queues. With usage cutoff
-  # on, a build queues its compiles too (`../usageCutoffRemote` checks what they
-  # carry).
+  # which sets `LEAN_GITHASH` to this Lean's, a build queues its compiles
+  # (`../usageCutoffRemote` checks what they carry).
   push_fresh
   LEAN_GITHASH=0123456789abcdef0123456789abcdef01234567 build_a
   test_cmd_eq 0 queued
-  push_fresh
-  LAKE_USAGE_CUTOFF=true build_a
-  test_cmd_eq $PUSH_COMPILES queued
   push_fresh
   on_a test_run --dir "$PUSH_A" env "$LAKE" --dir "$PUSH_A" build $PUSH_TARGETS
   test_cmd_eq $PUSH_COMPILES queued
@@ -1102,6 +1115,62 @@ case_push_unpack_readonly() {
   no_match_pat 'Built Push(\.Basic)?( |$)' produced.out
 }
 
+case_push_unmeasured() {
+  # A build whose Lean runtime cannot be measured (plan task 4.21) compiles every module and publishes nothing for
+  # them: no Lake cache mapping under their keys, no queue line, no `-o` entry and no indexed store entry. The runtime
+  # is unmeasurable for a real reason: every `lean` the build runs preloads (`LD_PRELOAD`, which `LAKE_LEAN_ENV` hands
+  # to the compiles and the probe) a library this case builds, whose constructor maps a `memfd`. That mapping matches no
+  # file at its path (`/memfd:… (deleted)`), which `lean --runtime-digest` refuses (src/runtime/runtime_digest.cpp,
+  # `open_matched` skips a ` (deleted)` path, and `lean_runtime_digest_startup` records it as unmatched), so the probe
+  # exits with an error, while the compiles still succeed. The same build without the preload (the control) publishes
+  # each kind, so each count below can see what it counts.
+  local probe counts cc lib="$WORK_DIR/libmemfdmap.so"
+  cc=$(command -v cc || command -v gcc || command -v clang || echo "$(lean --print-prefix)/bin/clang")
+  printf '%s\n' '#define _GNU_SOURCE' '#include <sys/mman.h>' '#include <unistd.h>' \
+    '__attribute__((constructor)) static void map_memfd(void) {' \
+    '  int fd = memfd_create("lake-test-unmeasured", 0);' \
+    '  if (fd < 0 || ftruncate(fd, 4096) != 0) return;' \
+    '  (void)mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 0);' '}' > "$WORK_DIR/memfdmap.c"
+  test_cmd "$cc" -shared -fPIC -o "$lib" "$WORK_DIR/memfdmap.c"
+  # The instrument: with the preload, the probe fails for the reason above; without it, it gives a digest
+  test_cmd_fails env LD_PRELOAD="$lib" lean --runtime-digest
+  test_cmd lean --runtime-digest
+  for probe in failed works; do
+    push_fresh
+    test_cmd rm -f "$WORK_DIR/unmeasured.jsonl"
+    if [ $probe = failed ]; then
+      LAKE_LEAN_ENV=LD_PRELOAD LD_PRELOAD="$lib" on_a test_out 'Built Push.Basic' -v --dir "$PUSH_A" \
+        build -o "$WORK_DIR/unmeasured.jsonl" $PUSH_TARGETS
+      match_text "the Lean runtime cannot be measured" produced.out
+    else
+      on_a test_out 'Built Push.Basic' -v --dir "$PUSH_A" build -o "$WORK_DIR/unmeasured.jsonl" $PUSH_TARGETS
+    fi
+    # mappings, queue lines, `-o` entries and indexed store entries of the modules
+    counts=$("$PYTHON" - "$PUSH_A/.lake/build/lib/lean" "$PUSH_CACHE" "$PUSH_QUEUE" "$WORK_DIR/unmeasured.jsonl" \
+      Push Push.Basic Push.Admit Pre Pre.Hello Main << 'PY'
+import glob, json, os, sys
+lib, cache, queue, outs = sys.argv[1:5]
+read = lambda p: open(p).read() if os.path.exists(p) else ""
+qtext, otext = read(queue), read(outs)
+m = q = o = 0
+for mod in sys.argv[5:]:
+    dep = json.load(open(os.path.join(lib, *mod.split(".")) + ".trace"))["depHash"]
+    m += len(glob.glob(os.path.join(cache, "outputs", "*", dep + ".json")))
+    q += qtext.count('"target":"%s"' % mod)
+    o += otext.count(dep)
+s = len([f for f in glob.glob(os.path.join(cache, "usage", "*", "idx", "*")) if ".tmp." not in f])
+print(m, q, o, s)
+PY
+)
+    echo "$probe probe: mappings, queue lines, -o entries, store entries: $counts"
+    if [ $probe = failed ]; then
+      test_exp "$counts" = "0 0 0 0"
+    else
+      for c in $counts; do test_exp "$c" -gt 0; done
+    fi
+  done
+}
+
 run_cases case_push_queue case_push_upload case_push_tree_changed case_push_mismatch \
   case_push_missing case_push_custom_target case_push_githash case_push_service_mode case_push_deny case_push_invalid \
   case_push_many case_push_scale case_push_staging case_push_concurrent case_push_stall \
@@ -1109,4 +1178,4 @@ run_cases case_push_queue case_push_upload case_push_tree_changed case_push_mism
   case_push_curl_hang case_push_resume case_push_pack_failure \
   case_push_repair_race case_push_mapping_overwrite case_push_unset case_push_unset_caption \
   case_push_local_pruned case_push_bad_archive case_push_bad_archive_race \
-  case_push_bad_archive_tick case_push_unpack_readonly
+  case_push_bad_archive_tick case_push_unpack_readonly case_push_unmeasured

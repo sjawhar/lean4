@@ -12,13 +12,13 @@
 # compile was logged as reading 'A.olean, which is not the file its key holds', B got no cache entry, and the next
 # build compiled it again.
 #
-# Rows: the usage cutoff on and off, each with the artifact cache on, and on with its artifacts restored into the build
-# directory (LAKE_RESTORE_ARTIFACTS, where an artifact's path is the build directory's file). Each row is SETTLED when
-# build 2 logs no such read, a tree with the same sources and the same cache restores B instead of compiling it, and a
-# third build of the tree compiles nothing; NOT SETTLED otherwise; INVALID if A or B did not compile in build 2 or A's
-# `.olean` there is not build 0's bytes.
+# Rows: the artifact cache on, and on with its artifacts restored into the build directory (LAKE_RESTORE_ARTIFACTS,
+# where an artifact's path is the build directory's file). Each row is SETTLED when build 2 logs no such read, a tree
+# with the same sources and the same cache restores B instead of compiling it, and a third build of the tree compiles
+# nothing; NOT SETTLED otherwise; INVALID if A or B did not compile in build 2 or A's `.olean` there is not build 0's
+# bytes.
 #
-# Rows `copy-*`: the cache on another file system (/dev/shm), where Lake restores an artifact as a copy, since a hard
+# Row `copy`: the cache on another file system (/dev/shm), where Lake restores an artifact as a copy, since a hard
 # link fails. A second tree with the same cache and another B restores A as a copy and compiles B; B must log no such
 # read, and the tree's next build must compile nothing (before, a copy had no identity, so each importer compiled at
 # every build). SKIPPED where /dev/shm is not another writable file system; INVALID if A was not restored as a copy.
@@ -40,12 +40,11 @@ make_tree() {
 seen() { { grep -oE "$2" "$1" || true; } | tr '\n' ' '; }
 
 results=()
-row() {  # row CUTOFF(on|off) CACHE(on|restore)
-  local name="cutoff-$1-$2" tree="$W/cutoff-$1-$2" status detail
+row() {  # row CACHE(on|restore)
+  local name="cache-$1" tree="$W/cache-$1" status detail
   export LAKE_CACHE_DIR="$tree.cache" LAKE_ARTIFACT_CACHE=true
   unset LAKE_RESTORE_ARTIFACTS
-  if [ "$2" = restore ]; then export LAKE_RESTORE_ARTIFACTS=true; fi
-  if [ "$1" = on ]; then export LAKE_USAGE_CUTOFF=1; else export LAKE_USAGE_CUTOFF=0; fi
+  if [ "$1" = restore ]; then export LAKE_RESTORE_ARTIFACTS=true; fi
   make_tree "$tree"
   build_at "$name-0" "$tree" T.B || true
   cp "$tree/$OUT/A.olean" "$W/$name.A0.olean"
@@ -78,8 +77,8 @@ row() {  # row CUTOFF(on|off) CACHE(on|restore)
   results+=("$name=$status")
 }
 
-copy_row() {  # copy_row CUTOFF(on|off)
-  local name="copy-$1" tree="$W/copy-$1" shm status detail bad
+copy_row() {
+  local name=copy tree="$W/copy" shm status detail bad
   shm=$(mktemp -d /dev/shm/lake-test-rebuilt-XXXXXX 2>/dev/null) || shm=
   if [ -z "$shm" ] || [ "$(stat -c %d "$shm")" = "$(stat -c %d "$W")" ]; then
     [ -z "$shm" ] || rm -rf "$shm"
@@ -88,7 +87,6 @@ copy_row() {  # copy_row CUTOFF(on|off)
     return
   fi
   export LAKE_CACHE_DIR="$shm/cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
-  if [ "$1" = on ]; then export LAKE_USAGE_CUTOFF=1; else export LAKE_USAGE_CUTOFF=0; fi
   make_tree "$tree"
   build_at "$name-0" "$tree" T.B || true
   make_tree "$tree.second"
@@ -112,10 +110,8 @@ $(seen "$W/$name-1.out" 'copying from cache instead')"
   results+=("$name=$status")
 }
 
-for cutoff in on off; do
-  for cache in on restore; do row "$cutoff" "$cache"; done
-  copy_row "$cutoff"
-done
+for cache in on restore; do row "$cache"; done
+copy_row
 echo "LAYER1-SUMMARY: [$(printf '"%s", ' "${results[@]}" | sed 's/, $//')]"
 for r in "${results[@]}"; do
   case "${r#*=}" in SETTLED | SKIPPED) ;; *) exit 1 ;; esac

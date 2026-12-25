@@ -330,7 +330,7 @@ def filterGrindAnnotated (selector : Selector) : Selector := fun g c => do
     let env ← getEnv
     suggestions.filterM fun s => do
       -- Check if the suggestion's module is grind-annotated
-      match env.getModuleIdxFor? s.name with
+      match env.getModuleHandleFor? s.name with
       | none => return true  -- Keep suggestions with no module info
       | some modIdx => return !Lean.Elab.Tactic.Grind.isGrindAnnotatedModule env modIdx
   else
@@ -435,9 +435,8 @@ def isDeniedPremise (env : Environment) (name : Name) (allowPrivate : Bool := fa
   if isInstanceReducibleCore env name then return true
   if Lean.Linter.isDeprecated env name then return true
   if (nameDenyListExt.getState env).any (fun p => name.anyS (· == p)) then return true
-  if let some moduleIdx := env.getModuleIdxFor? name then
-    let moduleName := env.header.modules[moduleIdx.toNat]!.module
-    if isDeniedModule env moduleName then
+  if let some moduleIdx := env.getModuleHandleFor? name then
+    if isDeniedModule env moduleIdx.module then
       return true
   let some ci := env.find? name | return true
   if let .const fnName _ := ci.type.getForallBody.getAppFn then
@@ -534,7 +533,7 @@ open Lean Elab Command in
 @[builtin_command_elab setLibrarySuggestionsCmd, inherit_doc setLibrarySuggestionsCmd]
 def elabSetLibrarySuggestions : CommandElab
   | `(command| set_library_suggestions $selector) => do
-    if `Lean.LibrarySuggestions.Basic ∉ (← getEnv).header.moduleNames then
+    if ((← getEnv).getModuleHandle? `Lean.LibrarySuggestions.Basic).isNone then
       logWarning "Add `import Lean.LibrarySuggestions.Basic` before using the `set_library_suggestions` command."
     -- Generate a fresh name for the selector definition
     let name ← liftMacroM <| Macro.addMacroScope `_librarySuggestions

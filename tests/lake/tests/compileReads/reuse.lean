@@ -10,7 +10,8 @@ So must a create at a fixed name outside the stage whose inode, once the file is
 service compile's create of `data/made.txt` was keyed that way in CacheHitPerf's main-94e9b81d0235.ZUsJg4), and an open
 of a file the compile did not create whose inode is that of a file it allocated at a random name. And the identity Lake
 takes around a hash (`withFileId`) must be none when the file changed in place while it was read, and an import
-artifact's open is keyed only by the object Lake hashed, by its state as well as its device and inode. A file put back
+artifact's open is keyed only by the object Lake hashed, by its state as well as its device and inode, and only when
+the import loader made it: the key holds an import's answers to the compile's questions, not its bytes. A file put back
 with its old size and modification time (as `cp -p`, `tar` and `rsync -t` do) still has another status-change time,
 which both the identity around a hash and the state count; and Lake's state of a file (`stateOf`) is the one the
 runtime's read record writes for it.
@@ -32,7 +33,7 @@ def verdictWith (dir : FilePath) (reads : Array (Array String))
     ("cwd", toJson dir.toString), ("sysroot", toJson real), ("libDir", toJson s!"{real}/lib/lean"),
     ("reads", toJson reads)]
   ModuleReads.ofLeanRecord file
-    {stage := some (dir / "stage").toString, stageId := some ("", ""), cutoff := false, ranFrom, imports,
+    {stage := some (dir / "stage").toString, stageId := some ("", ""), ranFrom, imports,
       importHashes}
 
 /-- The verdict on a record of the entries `reads` (`#[spelling, op, phases, state, dev, ino, created, read]`) of a
@@ -46,7 +47,7 @@ def verdict (dir : FilePath) (reads : Array (Array String)) : IO ModuleReads := 
     ("cwd", toJson dir.toString), ("sysroot", toJson real), ("libDir", toJson s!"{real}/lib/lean"),
     ("reads", toJson reads)]
   let v ← ModuleReads.ofLeanRecord file
-    {stage := some (dir / "stage").toString, stageId := some ("", ""), cutoff := false, ranFrom}
+    {stage := some (dir / "stage").toString, stageId := some ("", ""), ranFrom}
   return v.reads
 
 #eval show IO Unit from do
@@ -110,7 +111,11 @@ def verdict (dir : FilePath) (reads : Array (Array String)) : IO ModuleReads := 
   let v ← verdictWith dir #[#[imp, "mmap", "h", "file:100:2.000000002:6.000000006", "7", "50", "", ""]] hashed
   check (v.changed? == some imp) "an import's open of another object at its device and inode: not the key's file"
   let v ← verdictWith dir #[#[imp, "mmap", "h", "file:100:1.000000001:5.000000005", "7", "50", "", ""]] hashed
-  check v.changed?.isNone "an import's open of the object Lake hashed: keyed"
+  check (v.changed?.isNone && v.reads.known) "an import's open of the object Lake hashed: keyed"
+  -- The same load by compile-time code, alone or beside the import loader's
+  for phases in #["c", "hc"] do
+    let v ← verdictWith dir #[#[imp, "mmap", phases, "file:100:1.000000001:5.000000005", "7", "50", "", ""]] hashed
+    check (!v.reads.known && v.reads.first? == some (imp, "mmap")) s!"an import's load in phases {phases}: no key"
   -- The same object at another status-change time alone (a link or an unlink since): its bytes are looked at again
   let h := Hash.ofByteArray "olean bytes".toUTF8
   let v ← verdictWith dir #[#[imp, "mmap", "h", "file:100:1.000000001:7.000000007", "7", "50", "", ""]] hashed

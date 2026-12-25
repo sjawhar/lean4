@@ -50,8 +50,12 @@ def main(plan_path, config_path, ws, only):
         # each slot kind by the shape of its rows (`PlanSlot.shape`)
         kinds = {(1,): 'legacy', (2, 2): 'module', (3, 2): 'all', (1, 0): 'olean', (1, 2): 'oleanIr',
                  (1, 1): 'oleanIrSig', (0, 2): 'irOnly'}
-        shape = lambda v: tuple(len(r) for r in v)
-        lake_slots = sorted((k, kinds.get(shape(v), f'?{shape(v)}')) for k, v in s.get('importArts', {}).items())
+        # an entry is the parts arrays, or an object with them as `arts` beside its record and its origin; a toolchain
+        # module's entry (origin `toolchain`) is no slot of the plan
+        rows = lambda v: v['arts'] if isinstance(v, dict) else v
+        shape = lambda v: tuple(len(r) for r in rows(v))
+        lake_slots = sorted((k, kinds.get(shape(v), f'?{shape(v)}')) for k, v in s.get('importArts', {}).items()
+                            if not (isinstance(v, dict) and v.get('origin') == 'toolchain'))
         plan_slots = sorted((dotted(x['module']), x['kind']) for x in m['slots'])
         if lake_slots != plan_slots:
             diffs.append(f'slots {lake_slots} against {plan_slots}')

@@ -24,26 +24,54 @@ public structure IndirectModUse where
   declName : Name
 deriving BEq
 
-public builtin_initialize indirectModUseExt : SimplePersistentEnvExtension IndirectModUse (Std.HashMap Name (Array ModuleIdx)) ←
-  registerSimplePersistentEnvExtension {
+/-- For each declaration, the positions of the imported modules that gave it a non-local attribute
+(`recordIndirectModUse`), in import order. Private, so that code gets them only as handles (`indirectModUseIdxs`):
+positions, not handles, as the stage-1 build interprets this file's code over the state the stage-0 compiler made. -/
+public structure IndirectModUseIdxs where
+  private mk ::
+  private positions : Std.HashMap Name (Array Nat)
+
+/-- No declaration with an indirect module use. -/
+public def IndirectModUseIdxs.empty : IndirectModUseIdxs := ⟨{}⟩
+
+public instance : Inhabited IndirectModUseIdxs := ⟨.empty⟩
+
+/-- Keyed by declaration (`declName`), so that each module's contribution record lists its entries per declaration,
+from which Lake answers the question `indirectExtraModUses` records: every closure module that gives the name one. Its
+keyed reader (`PersistentEnvExtension.privateEntriesOf?`) gives a declaration's local entries in the order the default
+exporter writes them (the local-entry list, oldest first), so that the usage writer reads one declaration's entries
+without exporting the others. -/
+public builtin_initialize indirectModUseExt : SimplePersistentEnvExtension IndirectModUse IndirectModUseIdxs ←
+  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { declKeyed := true })
+      (entryKey? := some (·.declName))
+      (privateEntriesOf? := some fun _ ((entries, _) : List IndirectModUse × IndirectModUseIdxs) k =>
+        entries.foldr (init := #[]) fun e es => if e.declName == k then es.push e else es) {
     addEntryFn s _ := s
     addImportedFn es := Id.run do
-      let mut s := {}
+      let mut s : Std.HashMap Name (Array Nat) := {}
       for es in es, modIdx in 0...* do
         for e in es do
           s := s.alter e.declName (·.getD #[] |>.push modIdx)
-      return s
+      return ⟨s⟩
     asyncMode := .sync
   }
 
-public def getIndirectModUses (env : Environment) (modIdx : ModuleIdx) : Array IndirectModUse :=
+public def getIndirectModUses {μ : Type} [ModuleRef μ] (env : Environment) (modIdx : μ) : Array IndirectModUse :=
   indirectModUseExt.getModuleEntries env modIdx
 
-/-- The imported modules that gave `declName` a non-local attribute (`recordIndirectModUse`), read unrecorded: its
-only caller, `indirectExtraModUses`, records the lookup, and the extra module use recorded for each is the read's only
-effect. -/
-@[noinline] def indirectModUseIdxs (env : Environment) (declName : Name) : Array ModuleIdx :=
-  (PersistentEnvExtension.getStateRaw (asyncMode := .local) indirectModUseExt env).2[declName]?.getD #[]
+/-- The imported modules that gave `declName` a non-local attribute (`recordIndirectModUse`), in import order, a module
+once per entry it has for `declName`; read unrecorded. Its callers: `indirectExtraModUses`, which records the lookup, and
+the usage writer, which answers that record's question from it. -/
+@[noinline] def indirectModUseIdxs (env : Environment) (declName : Name) : Array ModuleHandle :=
+  ((PersistentEnvExtension.getStateRaw (asyncMode := .local) indirectModUseExt env).2.positions[declName]?.getD
+    #[]).map env.header.moduleIdxAt!
+
+/-- For each declaration, the imported modules that gave it a non-local attribute (`recordIndirectModUse`), for
+`lake shake`. Read through the recording `getState`. -/
+@[noinline]
+public def allIndirectModUseIdxs (env : Environment) : Std.HashMap Name (Array ModuleHandle) :=
+  (indirectModUseExt.getState env).positions.fold (init := {}) fun m n is =>
+    m.insert n (is.map env.header.moduleIdxAt!)
 
 variable [Monad m] [MonadEnv m] [MonadTrace m] [MonadOptions m] [MonadRef m] [AddMessageContext m]
 
@@ -81,7 +109,7 @@ builtin_initialize extraModUses : SimplePersistentEnvExtension ExtraModUse (PHas
   }
 
 /-- Returns additional recorded import dependencies of the given module. -/
-public def getExtraModUses (env : Environment) (modIdx : ModuleIdx) : Array ExtraModUse :=
+public def getExtraModUses {μ : Type} [ModuleRef μ] (env : Environment) (modIdx : μ) : Array ExtraModUse :=
   extraModUses.getModuleEntries env modIdx
 
 /-- Returns the additional import dependencies recorded so far for the current module. -/
@@ -133,17 +161,20 @@ entry is built in the recorder heap, from what a recorder may keep of `mod` (`us
 
 /--
 The imported modules that gave `declName` a non-local attribute (`indirectModUseIdxs`, which reads unrecorded), by name.
-It records `declName` as resolved, a lookup that found no module too (`noteResolved`), so that Lake compiles the caller
-again when a module of its closure starts to give that name one; and, with usage recording on, an extra module use of
-each module it returns (`extraModUsesByChecks`), so that Lake compiles the caller again when such a module changes, as
-it does when it stops giving that name one. A recording reader: monomorphic, not inlined and not specialized, so that
+It records the lookup of `declName`'s entries in every closure module, a lookup that found none too
+(`noteUsageDeclProviders`, the `entry` question with field `providers`): its answer
+is every closure module that gives `declName` one, in import order, so that Lake compiles the caller again when such a
+module joins, leaves, moves or changes its entries for that name. With usage recording on, it also records an extra
+module use of each module it returns (`extraModUsesByChecks`), so that Lake compiles the caller again when such a module
+changes. A recording reader: monomorphic, not inlined and not specialized, so that
 no other code, the toolchain's or a workspace's, gets a copy of the unrecorded read in it. `recordExtraModUseFromDecl`
 is generic and its callers specialize it, so a copy of that read in it would sit in the caller's own code, where the
 interpreter names the reader for the module it runs for (LINUX-2693).
 -/
 @[noinline, nospecialize] public def indirectExtraModUses (env : Environment) (declName : Name) :
     BaseIO (Array Name) := do
-  let mods := (noteResolved declName (indirectModUseIdxs env declName)).map (env.header.modules[·]!.module)
+  -- usage selector: loaded; class: exact
+  let mods := (noteUsageDeclProviders indirectModUseExt.name declName (indirectModUseIdxs env declName)).map (·.module)
   if (← usageRecordingEnabled) then
     for mod in mods do
       noteIndirectExtraModUse mod env.isExporting
@@ -167,7 +198,7 @@ already `meta`, the module dependency is recorded as a non-`meta` dependency.
 -/
 public def recordExtraModUseFromDecl [MonadLiftT IO m] (declName : Name) (isMeta : Bool) : m Unit := do
   let env ← getEnv
-  if let some mod := env.getModuleIdxFor? declName |>.bind (env.header.modules[·]?) then
+  if let some mod := env.getModuleHandleFor? declName then
     -- If the declaration itself is already `meta`, no need to mark the import.
     let isMeta := isMeta && !isMarkedMeta (← getEnv) declName
     recordExtraModUseCore mod.module isMeta (hint := declName)
@@ -184,7 +215,7 @@ builtin_initialize isExtraRevModUseExt : SimplePersistentEnvExtension Unit Unit 
   }
 
 /-- Checks whether this module should be preserved as an import by `shake`. -/
-public def isExtraRevModUse (env : Environment) (modIdx : ModuleIdx) : Bool :=
+public def isExtraRevModUse {μ : Type} [ModuleRef μ] (env : Environment) (modIdx : μ) : Bool :=
   !(isExtraRevModUseExt.getModuleEntries env modIdx |>.isEmpty)
 
 /-- Records this module to be preserved as an import by `shake`. -/

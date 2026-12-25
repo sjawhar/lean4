@@ -114,7 +114,7 @@ def auditInstalled (env : Environment) (roots : Array Name) (policy : Policy) :
   auditGraph (dependencies env) roots policy
 
 def moduleDeclarations (env : Environment) (name : Name) : Elab.Command.CommandElabM (Array Name) := do
-  let some idx := env.getModuleIdx? name | throwError "axiom route gate: missing module {name}"
+  let some idx := env.getModuleHandle? name | throwError "axiom route gate: missing module {name}"
   let roots := env.header.moduleData[idx.toNat]!.constNames
   if roots.isEmpty then throwError "axiom route gate: empty module {name}"
   return roots

@@ -51,6 +51,7 @@ Authors: Leonardo de Moura, Sebastian Ullrich
 #include <unordered_map>
 #include <map>
 #include <tuple>
+#include <random>
 #include <uv.h>
 #include "util/io.h"
 #include "runtime/alloc.h"
@@ -405,6 +406,123 @@ extern "C" LEAN_EXPORT void lean_io_record_path(char const * path, char const * 
     if (!read_record_active()) return;
     struct stat st;
     lean_io_record_observe(path, op, stat(path, &st) == 0 ? &st : nullptr, 0, nullptr);
+}
+
+/* The test hook `LEAN_TEST_TEMP_SUFFIX=<s>`: the first temporary file `create_exclusive_temp` tries for a name is
+   `<name>.tmp.<s>`, so that a test can create that file first and see that no writer writes into it. Read once, at the
+   first use. */
+static std::string const & temp_suffix_hook() {
+    static std::string const s = [] {
+        char const * v = getenv("LEAN_TEST_TEMP_SUFFIX");
+        return std::string(v ? v : "");
+    }();
+    return s;
+}
+
+LEAN_EXPORT int create_exclusive_temp(char const * dest, std::string & tmp) {
+    static std::atomic<uint64_t> seq{0};
+    std::string const & pinned = temp_suffix_hook();
+    std::random_device rd;
+    for (unsigned attempt = 0; attempt < 100; attempt++) {
+        std::string suffix;
+        if (attempt == 0 && !pinned.empty()) {
+            suffix = pinned;
+        } else {
+            uint64_t r = (static_cast<uint64_t>(rd()) << 32) ^ rd() ^ (seq.fetch_add(1) * 0x9E3779B97F4A7C15ull);
+            char buf[17];
+            snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(r));
+            suffix = buf;
+        }
+        tmp = std::string(dest) + ".tmp." + suffix;
+#ifdef LEAN_WINDOWS
+        int fd = _open(tmp.c_str(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+#else
+        int fd = open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
+#endif
+        if (fd >= 0 || errno != EEXIST) return fd;
+    }
+    errno = EEXIST;
+    return -1;
+}
+
+/* The test hook `LEAN_TEST_FAIL_WRITE=<suffix>`: a writer that replaces a name (`create_exclusive_temp`) whose name ends
+   in `<suffix>` fails with `EIO` after it wrote 64 bytes, so that a test sees what a failed write leaves at the name.
+   Read once, at the first use. */
+LEAN_EXPORT size_t write_fail_budget(char const * dest) {
+    static std::string const hook = [] {
+        char const * v = getenv("LEAN_TEST_FAIL_WRITE");
+        return std::string(v ? v : "");
+    }();
+    size_t n = strlen(dest);
+    if (!hook.empty() && n >= hook.size() && hook.compare(0, hook.size(), dest + n - hook.size()) == 0) return 64;
+    return SIZE_MAX;
+}
+
+/* Writes the `n` bytes at `p` to the descriptor `fd`, all of them, of which at most `budget` may be written before it
+   fails with `EIO`; false with `errno` on a failure. */
+static bool write_all_fd(int fd, char const * p, size_t n, size_t budget) {
+    while (n > 0) {
+        if (budget == 0) {
+            errno = EIO;
+            return false;
+        }
+        size_t k = std::min(n, budget);
+#ifdef LEAN_WINDOWS
+        int w = _write(fd, p, static_cast<unsigned>(std::min<size_t>(k, 1u << 30)));
+#else
+        ssize_t w = write(fd, p, k);
+#endif
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        p += w;
+        n -= static_cast<size_t>(w);
+        if (budget != SIZE_MAX) budget -= static_cast<size_t>(w);
+    }
+    return true;
+}
+
+/* `Lean.ModuleUsage.writeFileReplacing path bytes`: writes `bytes` to a new temporary file beside `path`, created
+   exclusively (`create_exclusive_temp`), and renames it over `path`. So the write never changes a file that has the
+   name, whether a process holds it open, maps it or links it, and never writes into another writer's temporary file;
+   a failed write leaves the name as it was and removes its temporary file. The read record holds it as one `create` of
+   `path`, as it holds a module's save (module.cpp): the temporary file, whose name is random, and its rename observe
+   nothing that `create` does not. */
+extern "C" LEAN_EXPORT obj_res lean_io_write_file_replacing(b_obj_arg path, b_obj_arg bytes, obj_arg) {
+    char const * fname = string_cstr(path);
+    if (strlen(fname) != lean_string_size(path) - 1) return mk_embedded_nul_error(path);
+    struct stat before;
+#ifdef LEAN_WINDOWS
+    bool existed = stat(fname, &before) == 0;
+#else
+    bool existed = lstat(fname, &before) == 0;
+#endif
+    std::string tmp;
+    int fd = create_exclusive_temp(fname, tmp);
+    if (fd < 0) {
+        int e = errno;
+        lean_io_record_observe(fname, "create", existed ? &before : nullptr, 0, nullptr);
+        return io_result_mk_error(decode_io_error(e, path));
+    }
+    bool ok = write_all_fd(fd, reinterpret_cast<char const *>(lean_sarray_cptr(bytes)), lean_sarray_size(bytes),
+                           write_fail_budget(fname));
+    int e = errno;
+#ifdef LEAN_WINDOWS
+    if (_close(fd) != 0 && ok) { ok = false; e = errno; }
+    if (ok && !MoveFileExA(tmp.c_str(), fname, MOVEFILE_REPLACE_EXISTING)) { ok = false; e = EACCES; }
+#else
+    if (close(fd) != 0 && ok) { ok = false; e = errno; }
+    if (ok && rename(tmp.c_str(), fname) != 0) { ok = false; e = errno; }
+#endif
+    if (!ok) {
+        std::remove(tmp.c_str());
+        lean_io_record_observe(fname, "create", existed ? &before : nullptr, 0, nullptr);
+        return io_result_mk_error(decode_io_error(e, path));
+    }
+    struct stat st;
+    lean_io_record_observe(fname, "create", stat(fname, &st) == 0 ? &st : nullptr, existed ? 0 : 1, nullptr);
+    return io_result_mk_ok(box(0));
 }
 
 /* Records the program a spawn runs: a path (relative to the child's working directory `cwd`, if given) as `exec`; a name
@@ -1980,7 +2098,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_remove_file(b_obj_arg filename) {
 }
 
 /* IO.appPath : IO FilePath. The program's path is recorded as an existence check of its file (`exists`): for `lean`,
-   a file of the toolchain, which the record's writer leaves out (`Lean.ReadRecord.keyedByToolchain`), since the key
+   a file of the toolchain, which the record's writer leaves out (`Lean.ReadRecord.filterEntries`), since the key
    holds the toolchain by its githash and a deployment installs each toolchain at a prefix that names its githash; a
    program elsewhere stays in the record, and gives the compile no key. */
 extern "C" LEAN_EXPORT obj_res lean_io_app_path() {

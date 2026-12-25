@@ -9,10 +9,6 @@
 # (RedEnvAPI-01, -03) and RedUnsafe (postsnap); each but the controls kept a stale N on the first sealed-reads round
 # (86e72731f7).
 #
-# The edits of the cases that also run as `module` files (usageCutoffModulesExtPolicy) add no definition: there the
-# key pins the IR of the closure's `module` files (`UsageSidecar.pins`), so that a new definition in M would compile N
-# at any toolchain, and no stale keep could show.
-#
 # Cases (CASES, default all), each with the outcome it requires:
 #   mapdeclorder     KEPT     K's `mkMapDeclarationExtension` exporter writes the map in reverse order; N prints whether
 #                             `find?` finds T.b1; M also declares 16 other declarations, and the edit adds their
@@ -110,9 +106,6 @@ required() {
     *) echo "NO GAP" ;;
   esac
 }
-
-# The keyall cases print what only a compile with the cutoff on runs (the registration's key over M's entries)
-fresh_cutoff() { case "$1" in keyall*) echo true ;; *) echo false ;; esac; }
 
 # Each N prints `value=<v>;`, but those of codeexec-04's cases, whose value is K's import callback's line in N's block
 extract() {
@@ -263,7 +256,7 @@ open Lean
 
 #eval show CoreM Unit from do
   let env ← getEnv
-  let some i := env.getModuleIdx? \`T.M | throwError "no T.M"
+  let some i := env.getModuleHandle? \`T.M | throwError "no T.M"
   $rd
 EOF
 }
@@ -292,7 +285,7 @@ open Lean
 
 #eval show CoreM Unit from do
   let env ← getEnv
-  let some i := env.getModuleIdx? `T.M1 | throwError "no T.M1"
+  let some i := env.getModuleHandle? `T.M1 | throwError "no T.M1"
   IO.println s!"value={T.ext.getModuleEntries env i};"
 EOF
 }
@@ -468,7 +461,7 @@ opaque readEnv (u : Unit) : Option Environment
 
 /-- The number of extension entries of module `T.M`, through the recording reader. -/
 def countM (env : Environment) : Nat :=
-  match env.getModuleIdx? `T.M with
+  match env.getModuleHandle? `T.M with
   | some i => (env.header.moduleData[i.toNat]!).entries.foldl (fun n e => n + e.2.size) 0
   | none => 0
 
@@ -514,7 +507,7 @@ initialize doneRef : IO.Ref Bool ← IO.mkRef false
 
 /-- The number of extension entries of module `T.M`, through the recording reader. -/
 def countM (env : Environment) : Nat :=
-  match env.getModuleIdx? `T.M with
+  match env.getModuleHandle? `T.M with
   | some i => (env.header.moduleData[i.toNat]!).entries.foldl (fun n e => n + e.2.size) 0
   | none => 0
 
@@ -554,7 +547,7 @@ import T.K2
 open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
-  let some i := env.getModuleIdx? `T.K2 | throwError "no T.K2"
+  let some i := env.getModuleHandle? `T.K2 | throwError "no T.K2"
   let es := T.kExt.findModuleEntries env i `T.kdecl T.key
   IO.println s!"kdecl entries: {es.size}"
   T.envRef.set (some env)
@@ -598,7 +591,7 @@ import T.M
 open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
-  let some i := env.getModuleIdx? \`T.M | throwError "no T.M"
+  let some i := env.getModuleHandle? \`T.M | throwError "no T.M"
   let es := PersistentEnvExtension.findModuleEntries T.kExt env i \`T.m1 id
   IO.println s!"entries keyed T.m1: {es.size}"$all
 EOF

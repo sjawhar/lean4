@@ -44,26 +44,28 @@ write_u() {
 inventory=(U:leaf P:precompiled T.B:plain)
 make_precompiled "$W/remote"
 remote_build cold "$W/remote" T.B:elabArts
-check_record_requests cold "$W/remote" on "${inventory[@]}"
+check_record_requests cold "$W/remote" "${inventory[@]}"
 test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/cold.jsonl" --modules U,P,T.B --unique \
   --expect 'P|U|T.B:kind=lean,result=executed' \
   --expect 'P:c.o.export|U:c.o.export:kind=c,result=executed,outputs.o=digest' \
   --expect 'cutoff/P:shared|cutoff/U:shared:kind=shared,result=executed,outputs.so=digest'
 match_text '0 cached (0 from manifest), 3 executed, 0 local; other actions: 0 cached, 4 executed, 0 local' "$W/cold.out"
-check_record_tree cold "$W/remote" "$LAKE_CACHE_DIR" index cold "${inventory[@]}"
+check_record_tree cold "$W/remote" "$LAKE_CACHE_DIR" store cold "${inventory[@]}"
 
 make_precompiled "$W/local"
 LAKE_CACHE_DIR="$W/local-cache" build_at local "$W/local" T.B:elabArts
-check_record_tree local "$W/local" "$W/local-cache" index - "${inventory[@]}"
+check_record_tree local "$W/local" "$W/local-cache" store - "${inventory[@]}"
 compare_record_trees cold "$W/remote" local "$W/local" "${inventory[@]}"
 
 # Changing a used definition sends all three Lean modules again; none is kept.
 write_u "$W/remote" 2
 remote_build edited "$W/remote" T.B:elabArts
-check_record_requests edited "$W/remote" on "${inventory[@]}"
+check_record_requests edited "$W/remote" "${inventory[@]}"
 test_cmd_eq $'executed P\nexecuted T.B\nexecuted U' remote_results edited
 
-# A precompiled module must be sent even when its dependency's edit changes no used definition.
+# A precompiled module must be sent even when its dependency's edit changes no used definition: its decision gives
+# `ineligible`.
 printf '\ndef unused : Nat := 0\n' >> "$W/remote/U.lean"
 remote_build unused "$W/remote" T.B:elabArts
 match_pat '^executed P$' <(remote_results unused)
+test_cmd usage_compiled "$(decisions unused)" P ineligible

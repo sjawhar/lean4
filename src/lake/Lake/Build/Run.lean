@@ -21,6 +21,8 @@ import Lake.Build.Claim
 import Lake.Build.InputLock
 import Lake.Build.RemoteExec
 import Lake.Build.Common
+import Lake.Build.ToolchainTrace
+import Lean.Util.ToolchainDigest
 
 /-! # Build Runner
 
@@ -415,119 +417,97 @@ def monitorJob (ctx : MonitorContext) (job : Job α) : BaseIO (BuildResult α) :
   else
     return {toMonitorResult := result, out := .error "build failed"}
 
-/--
-The last record of each path in the stamped digest log at `file` (`DigestLog`) whose file still has the recorded stamp,
-or none if the log cannot be read. A log with more than 10,000 paths has each path's file stamped (in this task, off
-the build's way): a record whose file is gone or changed can never be used again. The log is written again from the
-records kept (a new file renamed over it) when it has bytes after its last intact record (a crash cut a record short,
-or bytes were damaged: records appended after them would never be read), when more than a tenth of its paths are
-dead, or when it holds more than twice as many records as paths. A process that appends meanwhile (a check without
-the build lock, `Workspace.checkNoBuild`) loses its appends to the replaced file, which costs it hashes, never a wrong
-one. Every append of this process waits for this read (`appendDigestLog`).
--/
-def loadDigestLog (file : FilePath) :
-    BaseIO (Std.HashMap FilePath (Lean.ModuleUsage.FileStamp × Lean.ModuleUsage.Digest)) := do
-  let .ok bytes ← (IO.FS.readBinFile file).toBaseIO | return {}
-  let (records, intact) := DigestLog.decode bytes
-  let latest := records.foldl (fun m (p, s, d) => m.insert p (s, d)) ({} : Std.HashMap _ _)
-  let live ← if latest.size ≤ 10000 then pure latest else
-    latest.foldM (init := {}) fun m p (s, d) => do
-      let now? := match (← (Lean.ModuleUsage.fileStamp p).toBaseIO) with
-        | .ok s? => s?
-        | .error _ => none
-      return if now? == some s then m.insert p (s, d) else m
-  if intact < bytes.size || 10 * (latest.size - live.size) > latest.size || records.size > 2 * latest.size then
-    let compact := live.fold (fun b p (s, d) => b.append (DigestLog.encode p s d)) ByteArray.empty
-    let tmp := file.addExtension s!"tmp.{← IO.Process.getPID}"
-    discard <| (do IO.FS.writeBinFile tmp compact; IO.FS.rename tmp file : IO Unit).toBaseIO
-  return live
-
-/-- The workspace's stamped digest log (`DigestLogState`), read in a task, if usage cutoff is on. -/
-def mkDigestLog (ws : Workspace) : BaseIO DigestLogState := do
-  unless ws.lakeEnv.usageCutoff do
-    return { loaded := .pure {}, file? := none, handle := ← Std.Mutex.new (some none) }
-  let file := DigestLog.file ws.root.lakeDir
-  return { loaded := ← BaseIO.asTask (loadDigestLog file), file? := some file, handle := ← Std.Mutex.new none }
-
-/-- The sink of the usage-cutoff decision records (`BuildContext.decisionSink?`), opened for append at the file that
+/-- The sink of the decision records (`BuildContext.decisionSink?`), opened for append at the file that
 `LAKE_USAGE_DECISIONS` names, if it names one; a file it cannot open is reported on standard error, and the build then
 writes no records. -/
 def mkDecisionSink? : BaseIO (Option DecisionSink) := do
   let some path ← IO.getEnv "LAKE_USAGE_DECISIONS" | return none
   if path.isEmpty then return none
   match ← (IO.FS.Handle.mk path .append).toBaseIO with
-  | .ok h => return some { handle := ← Std.Mutex.new h, progress := ← Std.Mutex.new {} }
+  | .ok h => return some { handle := ← Std.Mutex.new h }
   | .error e =>
     discard <| (IO.eprintln s!"LAKE_USAGE_DECISIONS: cannot open {path}: {e}").toBaseIO
     return none
 
+/-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, the control it
+holds now, the directory beside the store where the toolchain's verification goes when the toolchain's own directory is
+not writable, and the toolchain's admission now, with its pin (`Lean.Toolchain.admitPinned`; none for a toolchain
+without `compilerDigest`). -/
+def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
+  let store ← Lake.Usage.Store.local (usageStoreCache ws.lakeEnv ws.lakeCache) ws.root.dir
+  let control ← match ← store.control.toBaseIO with
+    | .ok c => pure c
+    | .error e => pure (.error (toString e))
+  let verifiedFallback := ws.lakeCache.dir / "usage" / "toolchain-verified"
+  let lean := ws.lakeEnv.lean
+  let start ← if lean.compilerDigest.isEmpty then pure none else
+    match ← (Lean.Toolchain.admitPinned lean.sysroot verifiedFallback).toBaseIO with
+    | .ok r => pure (some r)
+    | .error e => pure (some (.error (lean.sysroot, toString e)))
+  return {
+    store, control, start, toolchain := ← Std.Mutex.new none, verifiedFallback
+    contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[], pending := ← Std.Mutex.new #[]
+    storeUnwritable := ← Std.Mutex.new none, checkFailed := ← Std.Mutex.new none
+    stopCheckpoints := ← IO.mkRef false, checkpointWarnings := ← Std.Mutex.new #[], runtimes := ← Std.Mutex.new {}
+    checkpointNow := ← IO.mkRef (pure ())
+  }
+
 def mkBuildContext
   (ws : Workspace) (cfg : BuildConfig) (jobs : JobQueue)
   (cancelTk? : Option IO.CancelToken := none) (moduleTimes? : Option ModuleTimes := none)
-: BaseIO BuildContext := return {
-  opaqueWs := ws
-  toBuildConfig := {cfg with
-    macosxDeploymentTarget? := ← id do
-      if System.Platform.isOSX then
-        match cfg.macosxDeploymentTarget? with
-        | some ver => return some ver
-        | none =>
-          -- TODO: Consider adding `MACOSX_DEPLOYMENT_TARGET` to `Lake.Env`
-          return some <| (← IO.getEnv "MACOSX_DEPLOYMENT_TARGET").getD "99.0"
+: BaseIO BuildContext := do
+  -- The build's one admission (`UsageContext.start`): its manifest is the one the toolchain traces read
+  let usage ← mkUsageContext ws
+  let admitted? := usage.start.bind fun s => s.toOption.map (·.manifest)
+  return {
+    opaqueWs := ws
+    toBuildConfig := {cfg with
+      macosxDeploymentTarget? := ← id do
+        if System.Platform.isOSX then
+          match cfg.macosxDeploymentTarget? with
+          | some ver => return some ver
+          | none =>
+            -- TODO: Consider adding `MACOSX_DEPLOYMENT_TARGET` to `Lake.Env`
+            return some <| (← IO.getEnv "MACOSX_DEPLOYMENT_TARGET").getD "99.0"
+        else
+          return cfg.macosxDeploymentTarget?
+      }
+    outputsRef? := ← id do
+      if cfg.outputsFile?.isSome && cfg.outputsIdx < ws.packages.size then
+        some <$> CacheRef.mk
       else
-        return cfg.macosxDeploymentTarget?
-    }
-  outputsRef? := ← id do
-    if cfg.outputsFile?.isSome && cfg.outputsIdx < ws.packages.size then
-      some <$> CacheRef.mk
-    else
-      return none
-  registeredJobs := jobs
-  moduleTimes?
-  sidecarCache := ← Shards.new 1024 {}
-  fileDigests := ← Shards.new 1024 {}
-  digestLog := ← mkDigestLog ws
-  kernelProviders := ← Std.Mutex.new {}
-  sealReach := ← Std.Mutex.new {}
-  remoteReadStatus := ← IO.mkRef {}
-  usageViews := ← Shards.new 1024 {}
-  usageFacts := ← Std.Mutex.new {}
-  usageMemo := ← Std.Mutex.new {}
-  usageCutoffInFlight := ← IO.mkRef 0
-  decisionSink? := ← mkDecisionSink?
-  importIds := ← Std.Mutex.new {}
-  remoteStats := ← IO.mkRef {}
-  leanTrace := .ofHash (pureHash ws.lakeEnv.leanGithash)
-    s!"Lean {Lean.versionStringCore}, commit {ws.lakeEnv.leanGithash}"
-  cancelTk?
-  leanIncludeDirs := ← ws.packages.mapM fun pkg => do
-    unless pkg.bootstrap do
-      return none
-    let dir := pkg.bootstrapIncludeDir
-    let mut trace := BuildTrace.nil "Lean includes"
-    -- Must be kept up-to-date with the files `lean.h` can include
-    for header in #["lean.h", "config.h", "version.h", "mimalloc.h"] do
-      let leanH := TextFilePath.mk <| dir / "lean" / header
-      match ← (computeTrace (n := IO) leanH).toBaseIO with
-      | .ok fileTrace =>
-        trace := trace.mix fileTrace
-      | .error (.noFileOrDirectory ..) =>
-        -- some headers (e.g., `mimalloc.h`) are optional
-        -- missing required headers will be caught during compilation
-        continue
-      | _ =>
         return none
-    return some (dir, trace)
-}
-
-def Workspace.startBuild
-  (bctx : BuildContext) (build : FetchM α) (caption := "job computation")
-: BaseIO (Job α) := do
-  -- Each caller ends the build with `writeStamps`
-  startStampWrites
-  let bctx := {bctx with stamps := ← openStamps (bctx.workspace.packages.map (·.buildDir))}
-  let compute := Job.async build (caption := caption)
-  compute.run.run'.run bctx |>.run nilTrace
+    registeredJobs := jobs
+    moduleTimes?
+    moduleCells := ← Std.Mutex.new {}
+    remoteReadStatus := ← IO.mkRef {}
+    decisionSink? := ← mkDecisionSink?
+    usage
+    importIds := ← Std.Mutex.new {}
+    remoteStats := ← IO.mkRef {}
+    leanTrace := .ofHash (pureHash ws.lakeEnv.toolchainStamp)
+      s!"Lean {Lean.versionStringCore}, compiler {ws.lakeEnv.toolchainStamp}"
+    toolchainTraces := ← toolchainTraces ws.lakeEnv.lean admitted?
+    cancelTk?
+    leanIncludeDirs := ← ws.packages.mapM fun pkg => do
+      unless pkg.bootstrap do
+        return none
+      let dir := pkg.bootstrapIncludeDir
+      let mut trace := BuildTrace.nil "Lean includes"
+      -- Must be kept up-to-date with the files `lean.h` can include
+      for header in #["lean.h", "config.h", "version.h", "mimalloc.h"] do
+        let leanH := TextFilePath.mk <| dir / "lean" / header
+        match ← (computeTrace (n := IO) leanH).toBaseIO with
+        | .ok fileTrace =>
+          trace := trace.mix fileTrace
+        | .error (.noFileOrDirectory ..) =>
+          -- some headers (e.g., `mimalloc.h`) are optional
+          -- missing required headers will be caught during compilation
+          continue
+        | _ =>
+          return none
+      return some (dir, trace)
+  }
 
 /--
 Atomically replace the status left by remote mapping reads in one build, with `stopped` if the
@@ -576,11 +556,151 @@ def failedOnlyForService (bctx : BuildContext) (result : MonitorResult) : BaseIO
   if rcfg.fallback == .compileLocally then return false
   return result.failures.size > 0 && result.failures.size == (← bctx.remoteStats.get).unavailableFailures
 
+/--
+Writes `entries`, those of the build's compiles, to the store (`Lake.Usage.Store.write`: each after its blobs, which the
+compile put there), once a checkpoint's check passed (`commitCheckpoint`). A store that cannot be written fails no
+build: its first failure is kept (`UsageContext.storeUnwritable`), the build writes no further entry, and one warning at
+its end names its path and why (`settleBuild`).
+-/
+def writeUsageEntries (bctx : BuildContext) (entries : Array Lake.Usage.Entry) : BaseIO Unit := do
+  if entries.isEmpty || (← bctx.usage.storeUnwritable.atomically get).isSome then
+    return
+  for e in entries do
+    if let .error err ← (bctx.usage.store.write e).toBaseIO then
+      bctx.usage.storeUnwritable.atomically (modify (·.orElse fun _ => some s!"{bctx.usage.store.root}: {err}"))
+      return
+
+/--
+The check of the toolchain against the build's start pin (`UsageContext.start`, `Lean.Toolchain.admitAgainst`), and of
+each Lean runtime the build's keys bind (`UsageContext.runtimes`) against a fresh measurement (`measureRuntime`): `none`
+when both pass, else why. A toolchain without `compilerDigest` (bound by its githash) has no admission; its runtimes are
+still checked.
+-/
+def checkToolchain (bctx : BuildContext) : BaseIO (Option String) := do
+  if let some (.ok pin) := bctx.usage.start then
+    match ← (Lean.Toolchain.admitAgainst pin).toBaseIO with
+    | .ok (.ok ()) => pure ()
+    | .ok (.error (file, why)) => return some s!"{file}: {why}"
+    | .error err => return some s!"could not check the toolchain at {pin.root}: {err}"
+  for (_, p) in (← bctx.usage.runtimes.atomically get).toList do
+    let now ← measureRuntime p.lean p.env
+    unless now == p.digest? do
+      return some s!"{p.lean} --runtime-digest: the Lean runtime changed during the build \
+        ({p.digest?.getD "unmeasured"} when the build's keys took it, {now.getD "unmeasured"} now)"
+  return none
+
+/--
+A checkpoint of the build's commit (PC14 r9, r10; `Lake.traceCommitted`). It takes the publications queued so far
+(`UsageContext.pending`, `UsageContext.entries`), then freezes the open segment (`Internal.closeSegment`: a job still
+running tags its result with the next), then checks the toolchain against the build's start pin (`checkToolchain`).
+When the check passes, it writes the build's commit record for the frozen segment (`Internal.writeCommitRecord`), then
+the publications it took, in the order the build queued them. When it fails, it keeps why (`UsageContext.checkFailed`)
+and puts the publications back for the build's end (`settleBuild`), which aborts them; no later checkpoint commits. A
+toolchain not admitted at the start has no pin: its checkpoints commit and publish nothing, and its publications wait
+for the end too. Checkpoints run one at a time (they hold `checkFailed`). `warn` gets each warning.
+-/
+def commitCheckpoint (bctx : BuildContext) (warn : String → BaseIO Unit) : BaseIO Unit :=
+  bctx.usage.checkFailed.atomically do
+    if (← get).isSome then return
+    let pending ← bctx.usage.pending.atomically (modifyGet fun ps => (ps, #[]))
+    let entries ← bctx.usage.entries.atomically (modifyGet fun es => (es, #[]))
+    let some (_, seg) ← Internal.closeSegment | return
+    let putBack : BaseIO Unit := do
+      bctx.usage.pending.atomically (modify (pending ++ ·))
+      bctx.usage.entries.atomically (modify (entries ++ ·))
+    if let some (.error _) := bctx.usage.start then
+      putBack
+      return
+    if let some why ← checkToolchain bctx then
+      set (some why)
+      putBack
+      return
+    if let .error e ← (Internal.writeCommitRecord seg).toBaseIO then
+      warn s!"could not write the build's commit record: {e}; no later build reuses this build's local results"
+    for p in pending do
+      if let .error e ← p.publish.toBaseIO then
+        warn s!"could not write {p.what}: {e}"
+    writeUsageEntries bctx entries
+
+/-- The interval between two checkpoints of a build (`startCheckpoints`), in milliseconds. -/
+def checkpointIntervalMs : Nat := 60000
+
+/--
+Starts the build's checkpoint timer: a dedicated thread that runs `commitCheckpoint` every `checkpointIntervalMs` until
+the build's jobs have ended (`UsageContext.stopCheckpoints`), or the build's commit has ended, which it looks at every
+200 ms, so that it ends soon after the build. Its warnings wait for the build's end (`UsageContext.checkpointWarnings`).
+-/
+def startCheckpoints (bctx : BuildContext) : BaseIO Unit := do
+  bctx.usage.stopCheckpoints.set false
+  let id? ← Internal.runningBuildId
+  let warn (w : String) : BaseIO Unit := bctx.usage.checkpointWarnings.atomically (modify (·.push w))
+  -- A lock's release runs a checkpoint first when another process waits on it (`InputLock.releasePublishing`)
+  bctx.usage.checkpointNow.set (commitCheckpoint bctx warn)
+  let running : BaseIO Bool := do
+    return !(← bctx.usage.stopCheckpoints.get) && (← Internal.runningBuildId) == id?
+  let loop : IO Unit := do
+    let mut waited := 0
+    while ← running do
+      IO.sleep 200
+      waited := waited + 200
+      if waited ≥ checkpointIntervalMs then
+        waited := 0
+        if ← running then
+          commitCheckpoint bctx warn
+  discard <| IO.asTask loop (prio := .dedicated)
+
+/--
+Settles every result of the build once its jobs have ended (PC14 r9, r10): it stops the checkpoint timer and runs the
+last checkpoint (`commitCheckpoint`), which commits what the build made since the one before. When a check of the
+build failed, Lake deletes every trace file the build wrote in a segment that its record does not cover
+(`BuildCommit.uncommitted`), so that no later build reuses those results, runs each pending publication's `abort`
+instead (a held remote cache claim is marked `failed`), writes nothing more outside the workspace, and returns why: the
+build fails. With a toolchain not admitted at the start, the build's publications are aborted and its store entries
+dropped, and the build does not fail for it.
+-/
+def settleBuild (bctx : BuildContext) (logger : MonadLog BaseIO) : BaseIO (Option String) := do
+  bctx.usage.stopCheckpoints.set true
+  let warn (w : String) : BaseIO Unit := logger.logEntry (.warning w)
+  commitCheckpoint bctx warn
+  for w in ← bctx.usage.checkpointWarnings.atomically (modifyGet fun ws => (ws, #[])) do
+    warn w
+  if let some why ← bctx.usage.storeUnwritable.atomically get then
+    warn s!"the usage store cannot be written ({why}), so this build wrote no store entry from then on: no later \
+      build keeps a module from those compiles"
+  let commit? ← Internal.endBuildCommit
+  let pending ← bctx.usage.pending.atomically (modifyGet fun ps => (ps, #[]))
+  let entries ← bctx.usage.entries.atomically (modifyGet fun es => (es, #[]))
+  for p in pending do
+    discard <| p.abort.toBaseIO
+  let some why ← bctx.usage.checkFailed.atomically get | return none
+  let traces := commit?.map (·.uncommitted) |>.getD #[]
+  for t in traces do
+    discard <| (removeFileIfExists t).toBaseIO
+  return some s!"{why}: the toolchain changed during the build, so Lake retracted every result of this build after its \
+    last passing check ({traces.size} traces deleted; {pending.size} publications and {entries.size} store entries not \
+    written)"
+
+def Workspace.startBuild
+  (bctx : BuildContext) (build : FetchM α) (caption := "job computation")
+: BaseIO (Job α) := do
+  -- Each caller ends the build with `writeStamps` and `settleBuild`
+  startStampWrites
+  Internal.beginBuildCommit (commitRecordsDir bctx.workspace.lakeCache.dir)
+  startCheckpoints bctx
+  let bctx := {bctx with stamps := ← openStamps (bctx.workspace.packages.map (·.buildDir))}
+  let compute := Job.async build (caption := caption)
+  compute.run.run'.run bctx |>.run nilTrace
+
 def finalizeBuild
   (cfg : BuildConfig) (bctx : BuildContext) (mctx : MonitorContext) (result : BuildResult α)
 : IO α := do
   let showRemote := bctx.workspace.lakeEnv.remoteExec?.isSome && cfg.verbosity != .quiet
   let stats ← if showRemote then bctx.remoteStats.get else pure default
+  -- The build's last checkpoint commits or retracts every result of the build before it is reported (`settleBuild`)
+  let retracted? ← settleBuild bctx mctx.logger
+  if let some why := retracted? then
+    mctx.logger.logEntry (.error why)
+  let result := if retracted?.isSome then {result with out := .error "build failed"} else result
   -- The retry line precedes the completion or failure report, so it adds no line between that report and the
   -- remote summary.
   if showRemote then
@@ -603,8 +723,7 @@ def finalizeBuild
     -- `ok`, `unreachable` or `off: <reason>` from this process's decision; `idle` when no `hello`.
     let state ← remoteDecisionState
     print! mctx.out s!"{({stats with state}).line}\n"
-    let env := bctx.workspace.lakeEnv
-    print! mctx.out s!"{stats.usageCutoffLine env.usageCutoff env.usageCutoffKeep}\n"
+    print! mctx.out s!"{stats.usageLine}\n"
     flush mctx.out
   -- The build is done with the service; stop the re-probe timer and the bridge before Lake goes on
   -- (e.g. `lake exe` runs).
@@ -616,20 +735,14 @@ def finalizeBuild
   if remoteStatus.failures > 0 then
     if let .error e ← (writeRemoteReadStatus bctx.workspace.lakeCache remoteStatus).toBaseIO then
       mctx.logger.logEntry (.trace s!"could not write remote cache read status: {e}")
-  let facts ← bctx.usageFacts.atomically get
-  if facts.taken + facts.read + facts.artsTaken + facts.artsRead > 0 then
-    let imports := facts.imports.toArray.size
-    let arts := facts.arts.toArray.size
-    let cells := facts.cells.toArray.size
-    let frozen := facts.frozen.toArray.size
-    mctx.logger.logEntry (.trace s!"usage cutoff: closure records taken from earlier reads {facts.taken}, \
-      read {facts.read}; module-system artifact hashes taken {facts.artsTaken}, read {facts.artsRead}; \
-      retained imports {imports}, arts {arts}, cells {cells}, frozen {frozen}")
   -- The build's push (if it started one) ends with the build, not with this process
   endBuildPush
   runQueuedPush bctx.workspace mctx.logger
+  -- The `-o` file names the build's results outside the workspace: none after a retraction, and none from a toolchain
+  -- not admitted at the start, whose results are this build's only
   if let some outputsFile := cfg.outputsFile? then
-    bctx.saveOutputs (logger := mctx.logger) mctx.out outputsFile
+    if retracted?.isNone && !(bctx.usage.start matches some (.error _)) then
+      bctx.saveOutputs (logger := mctx.logger) mctx.out outputsFile
   match result.out with
   | .ok a =>
     return a
@@ -717,9 +830,11 @@ public def Workspace.checkNoBuild
   let bctx ← mkBuildContext ws cfg jobs
   let job ← startBuild bctx build
   let result ← monitorBuild mctx job
-  -- Ends the stamp writes that `startBuild` started (a check sets no stamps)
+  -- Ends the stamp writes and the commit that `startBuild` started (a check sets no stamps); a check whose results the
+  -- last checkpoint retracted is not up to date
   writeStamps
-  return result.isOk -- `isOk` means no failures, and thus no `--no-build` failures
+  let retracted? ← settleBuild bctx mctx.logger
+  return result.isOk && retracted?.isNone -- `isOk` means no failures, and thus no `--no-build` failures
 
 /-- Run a build function in the Workspace's context and await the result. -/
 public def Workspace.runBuild

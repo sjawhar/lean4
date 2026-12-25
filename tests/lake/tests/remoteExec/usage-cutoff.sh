@@ -13,10 +13,9 @@ export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:000000000000000000000000000000000000000
 LAKE_REMOTE_EXEC_SYSROOT=$(lean --print-prefix)
 export LAKE_REMOTE_EXEC_SYSROOT
 export LAKE_REMOTE_EXEC_FALLBACK=fail FAKE_CAS="$W/cas"
-export LAKE_CACHE_DIR="$W/cache" LAKE_ARTIFACT_CACHE=false LAKE_USAGE_CUTOFF=1
-unset LAKE_REMOTE_EXEC LAKE_REMOTE_EXEC_LOG LAKE_REMOTE_EXEC_SKIP_CACHE LAKE_RESTORE_ARTIFACTS
-unset LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
-unset LAKE_REMOTE_CACHE LAKE_REMOTE_CACHE_QUEUE LAKE_REMOTE_CACHE_ALIASES
+export LAKE_CACHE_DIR="$W/cache" LAKE_ARTIFACT_CACHE=false
+unset LAKE_REMOTE_EXEC LAKE_REMOTE_EXEC_LOG LAKE_REMOTE_EXEC_SKIP_CACHE LAKE_RESTORE_ARTIFACTS LAKE_USAGE_DECISIONS
+unset LAKE_REMOTE_CACHE LAKE_REMOTE_CACHE_QUEUE
 
 make_pkg() {
   mkdir -p "$1/T"
@@ -80,22 +79,38 @@ TOML
   printf 'module\n/-! A module-system source that defers code generation. -/\npublic def p : Nat := 3\n' > "$1/P.lean"
 }
 
-# The label gives each build its own fake requests, outcome log and combined terminal output.
+# The label gives each build its own fake requests, outcome log, decision records (`$W/LABEL.decisions.jsonl`) and
+# combined terminal output.
 build_at() {
   local label=$1 tree=$2 status=0
   shift 2
   echo '$' "$LAKE" -d "$tree" build "$@"
-  "$LAKE" -d "$tree" build "$@" > "$W/$label.out" 2>&1 || status=$?
+  LAKE_USAGE_DECISIONS="$W/$label.decisions.jsonl" "$LAKE" -d "$tree" build "$@" > "$W/$label.out" 2>&1 || status=$?
   cat "$W/$label.out"
   return "$status"
 }
+
+# decisions LABEL: the decision records of the build LABEL (`build_at`), for `usage_kept` and `usage_compiled`.
+decisions() { printf '%s\n' "$W/$1.decisions.jsonl"; }
 
 remote_build() {
   LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_LOG="$W/$1.requests" LAKE_REMOTE_EXEC_LOG="$W/$1.jsonl" \
     build_at "$@"
 }
 
-# await_marker PATH PID, or await_marker PID LABEL COMMAND ARGS... for a condition in the build's log.
+# hold_probe NAME: a line of Lean that holds the compile of the module it is in while the build sets
+# `LAKE_TEST_HOLD_AFTER=lake-test-hold-NAME=GATE` and GATE does not exist, as `hold_eval` (../common.sh) does, keeping
+# the module's key on the build service too: it looks for `lake-test-hold-NAME` in the toolchain's `bin` by its path, a
+# lookup under the toolchain that finds nothing, which the key holds on both routes. `hold_eval` finds that directory
+# through `IO.appPath`, whose observation of `bin/lean` leaves a service compile with no key
+# (`Lake.toolchainVerdict`).
+hold_probe() {
+  printf '#eval show IO Unit from do discard (System.FilePath.pathExists r#"%s/bin/lake-test-hold-%s"#)\n' \
+    "$LAKE_REMOTE_EXEC_SYSROOT" "$1"
+}
+
+# await_marker PATH PID, or await_marker PID LABEL COMMAND ARGS... for a condition in the build's log, for at most
+# 300 s while the build runs: a Job running many suites at once can take tens of seconds to compile a fixture module.
 await_marker() {
   local pid label=
   if [ "$#" = 2 ]; then
@@ -105,7 +120,7 @@ await_marker() {
     pid=$1 label=$2
     shift 2
   fi
-  for _ in $(seq 1 300); do
+  for _ in $(seq 1 3000); do
     if "$@" 2>/dev/null; then return; fi
     kill -0 "$pid" 2>/dev/null || break
     sleep 0.1
@@ -153,29 +168,26 @@ dep_hash() {
   "$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["depHash"])' "$1"
 }
 
-# Read pack parts through the common test helpers, leaving the JSON checks to usage_records.py.
+# collect_record_parts TREE DEST MOD[:KIND]...: copies each module's `.qtrace` and `.qcontrib` from TREE's build directory
+# to DEST/MOD.qtrace and DEST/MOD.qcontrib, each required to be there and not empty; usage_records.py checks them.
 collect_record_parts() {
-  local tree=$1 dest=$2 spec mod stem part
+  local tree=$1 dest=$2 spec mod stem ext
   shift 2
   mkdir -p "$dest"
   for spec in "$@"; do
     mod=${spec%%:*}
     stem="$tree/.lake/build/lib/lean/${mod//./\/}"
-    usepack_alone "$stem"
-    for part in u v; do
-      usepack_part "$stem.usepack" "$part" > "$dest/$mod.$part"
-      test_exp -s "$dest/$mod.$part"
+    for ext in qtrace qcontrib; do
+      test_exp -s "$stem.$ext"
+      cp "$stem.$ext" "$dest/$mod.$ext"
     done
-    if usepack_has "$stem.usepack" k; then
-      usepack_part "$stem.usepack" k > "$dest/$mod.k"
-      test_exp -s "$dest/$mod.k"
-    fi
   done
 }
 
+# assert_no_records STEM: the module at STEM has no question trace, contribution record or command times.
 assert_no_records() {
   local stem=$1 ext
-  for ext in usepack usage resolved usekey usepack.hash; do
+  for ext in qtrace qcontrib qtimes; do
     test_exp ! -e "$stem.$ext"
   done
 }

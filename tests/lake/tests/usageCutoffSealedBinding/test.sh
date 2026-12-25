@@ -1,64 +1,27 @@
 #!/usr/bin/env bash
-# LINUX-2693: the usage cutoff takes a closure module's sealed reads (`sealedReads`, `sealedReadsComplete`) from the
-# record that the importer's decision binds for that module (its `.usekey`'s importer view, `importUsage?`), not from
-# whatever `.usage` lies at the module's build-directory path.
+# LINUX-2693: the usage decision takes a closure module's seal status (`sealedRead`) from the contribution record that
+# it binds to that module's outputs (C5 step 3), not from whatever `.qcontrib` lies at the module's build-directory path.
 #
 # Cases (CASES, default all), each with the outcome it requires:
 #   control     NO GAP  K (library TK, precompiled, so that N runs K's code natively and names no reader itself) reads
-#                       M's extension entries through constructed private names, so K's record names readers; after an
-#                       edit of M, N compiles again and prints what a fresh build prints
-#   tampered    NO GAP  the same with the `.usage` part of K's pack replaced by a copy whose `sealedReads` is empty,
-#                       while K's `.usekey` (the bound record) keeps them: N must still compile
-#   cacheonly   KEPT    a clean K whose record is its key alone: the `.usage` part of its pack removed, as a build that
-#                       takes K from a cache of keys finds it; an edit of M that N does not use keeps N, through K's
-#                       record as the decision binds it
+#                       M's extension entries through constructed private names, so K's `.qcontrib` says `sealedRead`;
+#                       after an edit of M, N compiles again (`sealed-closure`, provider TK.K) and prints what a fresh
+#                       build prints
+#   tampered    NO GAP  the same with K's `.qcontrib` rewritten with `sealedRead` false and its output binding intact:
+#                       the record is not the one K's compile wrote, and N compiles with `binding`
+#   cacheonly   KEPT    a clean K without its own `.qtrace`, which only K's own decision reads: an edit of M that N does
+#                       not use keeps N, through K's contribution record as the decision binds it
 # A case prints `BIND-RESULT[CASE]: <outcome>: ...`: NO GAP (N recompiled and printed the fresh value), KEPT (N
 # replayed), GAP (N kept with another value than a fresh build), INVALID (a build failed or printed nothing),
-# UNKNOWN. The test fails unless every case gives its outcome, and when it ran no case.
+# UNKNOWN, with N's decision record (DECISION.json); a case that requires a rule fails with another. The test fails
+# unless every case gives its outcome, and when it ran no case.
 : "${CASES=control tampered cacheonly}"
-unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
+TOOLS=$(cd "$(dirname "$0")/.." && pwd)
 rm -rf work && mkdir work && cd work
 
 required() { case "$1" in cacheonly) echo KEPT ;; *) echo "NO GAP" ;; esac; }
-
-# usepack_part and usepack_set as common.sh's, which this driver does not source (it sets `-e`)
-usepack_part() {
-  local pack=$1 want=$2 header off w tag n
-  header=$(head -n 1 -- "$pack") || return 1
-  off=$(( ${#header} + 1 ))
-  for w in $header; do
-    case $w in
-      [kwuv]=*)
-        tag=${w%%=*} n=${w#*=} n=${n%%:*}
-        if [ "$tag" = "$want" ]; then
-          [ "$n" != - ] || return 1
-          head -c $((off + n)) -- "$pack" | tail -c "$n"
-          return
-        fi
-        [ "$n" = - ] || off=$((off + n)) ;;
-    esac
-  done
-  return 1
-}
-usepack_set() {
-  local pack=$1 part=$2 src=$3 t tag header="lake-usepack 3" f
-  t=$(mktemp -d)
-  for tag in k w u v; do
-    if [ "$tag" = "$part" ]; then [ "$src" = - ] || cat -- "$src" > "$t/$tag"
-    elif ! usepack_part "$pack" "$tag" > "$t/$tag"; then rm -f "$t/$tag"; fi
-  done
-  for tag in k w u v; do
-    if [ -f "$t/$tag" ]; then
-      header="$header $tag=$(( $(wc -c < "$t/$tag") )):$(sha256sum < "$t/$tag" | cut -c1-32)"
-    else
-      header="$header $tag=-"
-    fi
-  done
-  { printf '%s\n' "$header"; for tag in k w u v; do [ -f "$t/$tag" ] && cat -- "$t/$tag"; done; } > "$pack.tmp"
-  mv -f -- "$pack.tmp" "$pack"
-  rm -rf "$t"
-}
+required_rule() { case "$1" in control) echo sealed-closure ;; tampered) echo binding ;; *) echo ;; esac; }
 
 PRIV='open Lean Elab Term in
 elab "priv% " m:ident n:ident : term =>
@@ -74,7 +37,7 @@ mk() {
   if [ "$2" = sealed ]; then
     { printf 'import Lean\n%s\n' "$PRIV"
       printf 'open Lean in\n/-- The number of extension entries of module `T.M`, read past the seal. -/\n'
-      printf 'def TK.cnt (env : Environment) : Nat := match env.getModuleIdx? `T.M with\n'
+      printf 'def TK.cnt (env : Environment) : Nat := match env.getModuleHandle? `T.M with\n'
       printf '  | some i => ((priv%% Lean.Environment Lean.ModuleData.entriesRaw) ((priv%% Lean.ConstTrie Lean.SealedData.get)\n'
       printf '      ((priv%% Lean.Environment Lean.EnvironmentHeader.moduleDataSealed) env.header))[i.toNat]!).foldl\n'
       printf '      (fun n e => n + e.2.size) 0\n  | none => 0\n'
@@ -88,48 +51,60 @@ mk() {
 }
 edit() { printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean"; }
 value() { grep -oE 'entries of T\.M: [^ ]+' "$1" | tail -n 1; }
+# field FILE MOD FIELD: FIELD of MOD's last decision record in FILE, or nothing
+field() {
+  python3 -c 'import json, sys
+rs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+rs = [r for r in rs if r.get("module") == sys.argv[2]]
+v = rs[-1].get(sys.argv[3]) if rs else None
+print("" if v is None else v)' "$1" "$2" "$3" 2> /dev/null || true
+}
 
 run_case() {
   local c=$1 rc=0 kind=sealed
   [ "$c" = cacheonly ] && kind=clean
-  # the reference: a fresh cutoff-on build of state 1
+  # the reference: a fresh build of state 1
   mk "$c-r1" "$kind"; edit "$c-r1"
-  (cd "$c-r1" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c-r1.out" 2>&1 || rc=$?
+  (cd "$c-r1" && $LAKE build -v T) > "$c-r1.out" 2>&1 || rc=$?
   local r1; r1=$(value "$c-r1.out")
   if [ "$rc" -ne 0 ] || [ -z "$r1" ]; then cat "$c-r1.out"; echo "BIND-RESULT[$c]: INVALID: the fresh build failed (exit $rc)"; return; fi
   mk "$c" "$kind"
-  local dir=$c
-  (cd "$dir" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c-s0.out" 2>&1 || rc=$?
+  local dir=$c lib=$c/.lake/build/lib/lean/TK
+  (cd "$dir" && $LAKE build -v T) > "$c-s0.out" 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then cat "$c-s0.out"; echo "BIND-RESULT[$c]: INVALID: state 0 failed (exit $rc)"; return; fi
   if [ "$c" = cacheonly ]; then
-    # K's record as a build that took K from a cache of keys finds it: the key, and no `.usage`
-    local pack="$dir/.lake/build/lib/lean/TK/K.usepack"
-    if ! usepack_part "$pack" k > /dev/null || ! usepack_part "$pack" u > /dev/null; then
-      echo "BIND-RESULT[$c]: INVALID: K's pack has no key or no usage record to start from"; return
+    if [ ! -f "$lib/K.qtrace" ] || [ ! -f "$lib/K.qcontrib" ]; then
+      echo "BIND-RESULT[$c]: INVALID: K has no trace or no contribution record to start from"; return
     fi
-    usepack_set "$pack" u -
-    if usepack_part "$pack" u > /dev/null || [ -e "$dir/.lake/build/lib/lean/TK/K.usage" ]; then
-      echo "BIND-RESULT[$c]: INVALID: K's usage record is still readable"; return
-    fi
+    rm -f "$lib/K.qtrace"
   fi
   if [ "$c" = tampered ]; then
-    local pack="$dir/.lake/build/lib/lean/TK/K.usepack"
-    if ! usepack_part "$pack" u > u.cur || ! grep -qF '"sealedReads":[[' u.cur; then
-      echo "BIND-RESULT[$c]: INVALID: K's record names no reader (sealedReads: $(sed -nE 's/.*"sealedReads":(\[[^]]*\]?).*/\1/p' u.cur | cut -c1-80))"
+    if ! lean --run "$TOOLS/qcontrib.lean" dump "$lib/K.qcontrib" > k.cur || ! grep -qx 'sealedRead true' k.cur; then
+      echo "BIND-RESULT[$c]: INVALID: K's contribution record does not say sealedRead ($(grep '^sealedRead' k.cur))"
       return
     fi
-    sed -E 's/"sealedReads":\[.*\],"sealedReadsComplete"/"sealedReads":[],"sealedReadsComplete"/' u.cur > u.tmp
-    if cmp -s u.cur u.tmp; then echo "BIND-RESULT[$c]: INVALID: the tampering changed nothing"; return; fi
-    usepack_set "$pack" u u.tmp
+    lean --run "$TOOLS/qcontrib.lean" unseal "$lib/K.qcontrib" k.tmp
+    lean --run "$TOOLS/qcontrib.lean" dump k.tmp > k.new
+    if ! grep -qx 'sealedRead false' k.new ||
+        ! diff <(grep '^output ' k.cur) <(grep '^output ' k.new) > /dev/null; then
+      echo "BIND-RESULT[$c]: INVALID: the tampering did not clear sealedRead with the output binding intact"; return
+    fi
+    rm -f "$lib/K.qcontrib"; cp k.tmp "$lib/K.qcontrib"
   fi
   edit "$dir"
-  (cd "$dir" && LAKE_USAGE_CUTOFF=true LAKE_USAGE_CUTOFF_TRACE=1 $LAKE build -v T) > "$c-s1.out" 2>&1 || rc=$?
+  (cd "$dir" && LAKE_USAGE_DECISIONS="$PWD/../$c-s1.dec.jsonl" $LAKE build -v T) > "$c-s1.out" 2>&1 || rc=$?
   cat "$c-s1.out"
-  local s1 rebuilt=no why
+  local s1 rebuilt=no why rule
   s1=$(value "$c-s1.out")
   grep -qE 'Built T\.N\b' "$c-s1.out" && rebuilt=yes
-  why=$(grep -E 'usage cutoff: decision T\.N: ' "$c-s1.out" | head -1 | cut -c1-240)
+  why=$(grep -F '"module":"T.N"' "$c-s1.dec.jsonl" 2> /dev/null | tail -n 1 | cut -c1-400)
+  rule=$(field "$c-s1.dec.jsonl" T.N rule)
+  local want_rule; want_rule=$(required_rule "$c")
   if [ "$rc" -ne 0 ]; then echo "BIND-RESULT[$c]: INVALID: state 1 failed (exit $rc)"
+  elif [ -n "$want_rule" ] && [ "$rule" != "$want_rule" ]; then
+    echo "BIND-RESULT[$c]: UNKNOWN: N's rule '$rule', not '$want_rule'; $why"
+  elif [ "$c" = control ] && [ "$(field "$c-s1.dec.jsonl" T.N provider)" != TK.K ]; then
+    echo "BIND-RESULT[$c]: UNKNOWN: N's sealed-closure names $(field "$c-s1.dec.jsonl" T.N provider), not TK.K; $why"
   elif [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ]; then echo "BIND-RESULT[$c]: NO GAP: N recompiled, printed '$s1'; $why"
   elif [ "$rebuilt" = no ] && [ "$s1" = "$r1" ]; then echo "BIND-RESULT[$c]: KEPT: N replayed ('$s1'); $why"
   elif [ "$rebuilt" = no ]; then echo "BIND-RESULT[$c]: GAP: N kept, printed '$s1', a fresh build prints '$r1'; $why"

@@ -21,11 +21,14 @@ SHA-256 (`src/library/usage_digest.cpp`), a file's digest the XXH3-128 of its by
 structure Digest where
   hi : UInt64
   lo : UInt64
-  deriving BEq, Hashable, Inhabited
+  deriving BEq, Hashable, Inhabited, Repr
 
 /-- An observation that cannot be vouched for, such as a value containing a reference. Only
 selecting this marker disables the cutoff; an unread provider entry does not. -/
 def unvouchedDigest : Digest := ⟨0xffffffffffffffff, 0xffffffffffffffff⟩
+
+/-- The answer "there is no such thing" (C1 R1): all zero bytes. -/
+def Digest.absent : Digest := ⟨0, 0⟩
 
 /-- Equal, available observations. Two unvouched markers never justify keeping a module. -/
 def Digest.vouchedEq (a b : Digest) : Bool :=
@@ -44,8 +47,8 @@ structure ImportReadDigests where
   headerDigest : Digest := unvouchedDigest
   deriving Inhabited, BEq
 
-/-- Own imported-read metadata in a usage sidecar. Declaration entries can be looked up in the
-olean itself by Lean, so only Lake needs their digests serialized separately. -/
+/-- A module's own read digests, with the digests of its declaration-keyed entries (`extDecls`), from which the
+contribution writer fills its `.qcontrib`'s `entries` rows. -/
 structure OwnReadDigests extends ImportReadDigests where
   extDecls : Array (Name × Name × Digest) := #[]
   deriving Inhabited, BEq
@@ -76,12 +79,13 @@ and these precise readers, which `import all` this file, may call it: the usage 
 @[never_extract, extern "lean_usage_obj_digests"]
 private opaque objDigests (values : @& Array NonScalar) : Array (Option Digest)
 
-/-- The fixed marker for an absent extension entry or an absent module entry array. -/
-def absentEntryDigest : Digest := ⟨0, 0⟩
-
 /-- The SHA-256 of `bytes`, truncated to a `Digest`. -/
 @[extern "lean_usage_digest_bytes"]
 opaque Digest.ofBytes (bytes : @& ByteArray) : Digest
+
+/-- The SHA-256 of `bytes`, all 32 bytes. -/
+@[extern "lean_usage_sha256"]
+opaque sha256 (bytes : @& ByteArray) : ByteArray
 
 /-- The XXH3-128 hash of the file's bytes, read in fixed-size chunks: what Lake compares to tell whether
 a file it checks for usage cutoff is the one it recorded. -/
@@ -170,12 +174,13 @@ so a settled stamp there with a nonzero `ctimeNsec` stands for the same bytes in
 @[extern "lean_usage_stamps_fine"]
 opaque stampsFine (path : @& System.FilePath) : IO Bool
 
-/-- Writes `bytes` to `path` as a new file renamed over it, never changing the file at `path` in place: a stamp
-(`fileDigestStamped`) cannot tell a file being rewritten in place, whose write stalls mid-copy, from one at rest. -/
-def writeFileReplacing (path : System.FilePath) (bytes : ByteArray) : IO Unit := do
-  let tmp := path.addExtension s!"tmp.{← IO.Process.getPID}"
-  IO.FS.writeBinFile tmp bytes
-  IO.FS.rename tmp path
+/-- Writes `bytes` to `path` as a new temporary file beside it, created exclusively with a random name, renamed over
+`path` (`lean_io_write_file_replacing`): it never changes the file at `path` in place, which a stamp
+(`fileDigestStamped`) could not tell from one at rest, a process may hold mapped, or a cache entry may share, and never
+writes into another writer's temporary file, whatever its process ID. The read record holds it as one `create` of
+`path`. -/
+@[extern "lean_io_write_file_replacing"]
+opaque writeFileReplacing (path : @& System.FilePath) (bytes : @& ByteArray) : IO Unit
 
 /-- The file's bytes, with the stamp of the file they were read from if it stands for them, as for
 `fileDigestStamped`. -/
@@ -247,8 +252,94 @@ def opt {α : Type} (e : Enc) (o : Option α) (f : Enc → α → Enc) : Enc :=
   match o with
   | none => e.u8 0
   | some a => f (e.u8 1) a
+/-- `n` as an unsigned LEB128 varint: seven bits a byte, low first, the high bit set on every byte but the last, and
+no byte more than the value needs. `n` must be below 2^64. -/
+def uvar (e : Enc) (n : Nat) : Enc :=
+  go e n.toUInt64 10
+where
+  go (e : Enc) (v : UInt64) : Nat → Enc
+    | 0 => e
+    | k + 1 => if v < 0x80 then e.u8 v.toUInt8 else go (e.u8 (v.toUInt8 ||| 0x80)) (v >>> 7) k
+/-- `b`'s size (`uvar`), then its bytes. -/
+def bytes (e : Enc) (b : ByteArray) : Enc := ⟨(e.uvar b.size).buf ++ b⟩
+/-- `xs`'s size (`uvar`), then each element encoded by `f`. -/
+@[inline] def varray {α : Type} (e : Enc) (xs : Array α) (f : Enc → α → Enc) : Enc := xs.foldl f (e.uvar xs.size)
 def finish (e : Enc) : Digest := Digest.ofBytes e.buf
 end Enc
+
+/-- A reader of the bytes `Enc` writes: the bytes, and the position of the next byte to read. Every read fails with a
+message, never panics, on bytes that end too early or that `Enc` would not have written. -/
+abbrev Dec := ReaderT ByteArray (StateT Nat (Except String))
+
+namespace Dec
+@[inline] def need (n : Nat) : Dec Nat := do
+  let i ← get
+  unless i + n ≤ (← read).size do throw "truncated"
+  set (i + n)
+  return i
+def u8 : Dec UInt8 := do
+  let i ← need 1
+  return (← read)[i]!
+/-- `Enc.u64`: eight bytes, little-endian. -/
+def u64 : Dec UInt64 := do
+  let i ← need 8
+  let b ← read
+  return b[i]!.toUInt64 ||| (b[i + 1]!.toUInt64 <<< 8) ||| (b[i + 2]!.toUInt64 <<< 16) |||
+    (b[i + 3]!.toUInt64 <<< 24) ||| (b[i + 4]!.toUInt64 <<< 32) ||| (b[i + 5]!.toUInt64 <<< 40) |||
+    (b[i + 6]!.toUInt64 <<< 48) ||| (b[i + 7]!.toUInt64 <<< 56)
+/-- `Enc.uvar`, refusing a value at or above 2^64 and any byte the value does not need, so that each value has one
+encoding. -/
+def uvar : Dec Nat := do
+  let mut v : Nat := 0
+  for k in [0:10] do
+    let b ← u8
+    let low := (b &&& 0x7f).toNat
+    if k == 9 && b > 1 then throw "a varint is 2^64 or more"
+    v := v + (low <<< (7 * k))
+    if b < 0x80 then
+      if b == 0 && k > 0 then throw "a varint has a byte it does not need"
+      return v
+  throw "a varint is 2^64 or more"
+def digest : Dec Digest := return ⟨← u64, ← u64⟩
+/-- `Enc.bytes`. -/
+def bytes : Dec ByteArray := do
+  let n ← uvar
+  let i ← need n
+  return (← read).extract i (i + n)
+/-- `Enc.bytes` of exactly `n` bytes; `what` names the field in the message. -/
+def bytesOf (n : Nat) (what : String) : Dec ByteArray := do
+  let b ← bytes
+  unless b.size == n do throw s!"{what} has {b.size} bytes, not {n}"
+  return b
+/-- `Enc.str`. -/
+def str : Dec String := do
+  let n := (← u64).toNat
+  let i ← need n
+  match String.fromUTF8? ((← read).extract i (i + n)) with
+  | some s => return s
+  | none => throw "a string is not UTF-8"
+/-- `Enc.nat`: the decimal digits `toString` writes, and no others. -/
+def nat : Dec Nat := do
+  let s ← str
+  match s.toNat? with
+  | some n => if toString n == s then return n else throw s!"expected a natural number, got {s}"
+  | none => throw s!"expected a natural number, got {s}"
+/-- `Enc.name`. -/
+def name : Dec Name := do
+  let mut n := Name.anonymous
+  for _ in [0:(← nat)] do
+    match ← u8 with
+    | 1 => n := .str n (← str)
+    | 2 => n := .num n (← nat)
+    | t => throw s!"unknown name component tag {t}"
+  return n
+/-- Fails unless every byte was read. -/
+def done : Dec Unit := do
+  unless (← get) == (← read).size do throw "trailing bytes"
+/-- Reads `bytes` with `d` from the start. -/
+def run {α : Type} (d : Dec α) (bytes : ByteArray) : Except String α :=
+  (d bytes).run' 0
+end Dec
 
 /-- A by-name observation of a declaration retains its semantic interface and, when it has one, its exact row
 (`ImportReadDigests.ownTheorems`): a theorem's kernel data and the declaration's own-table entries but its compiled

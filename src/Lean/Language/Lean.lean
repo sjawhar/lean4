@@ -16,6 +16,7 @@ public import Lean.Language.Lean.Types
 public import Lean.Language.Lean.PosShift
 public import Lean.Language.Lean.Util
 public import Lean.Elab.Import
+import Lean.Util.UsedByChecks
 
 public section
 
@@ -238,6 +239,28 @@ namespace Lean.Language.Lean
 open Lean.Elab Command
 open Lean.Parser
 
+/-- What the usage writer (`Lean.Elab.runFrontend`) reads of one command of a compile: its index among the module's
+commands, its syntax and position, and the command state it started from and ended with, without the logs of the
+command (`process.doElab`). -/
+structure UsageCommandRecord where
+  /-- The command's position among the module's commands, from 0. -/
+  idx : Nat
+  /-- The command's syntax. -/
+  stx : Syntax
+  /-- Where the parser started the command. -/
+  pos : String.Pos.Raw
+  /-- The command state the command started from. -/
+  startState : Command.State
+  /-- The command state the command ended with. -/
+  endState : Command.State
+
+/-- The `UsageCommandRecord` of each command elaborated in this process while usage recording is on. -/
+builtin_initialize usageCommandRecords : IO.Ref (Array UsageCommandRecord) ← IO.mkRef #[]
+
+/-- `s` without what one command logs (`process.doElab` resets it per command). -/
+private def stripLogs (s : Command.State) : Command.State :=
+  { s with messages := .empty, traceState := {}, infoState := {}, snapshotTasks := #[], codeQualityEntryTasks := #[] }
+
 /-- Lean-specific processing context. -/
 structure LeanProcessingContext extends ProcessingContext where
   /-- Position of the first file difference if there was a previous invocation. -/
@@ -357,6 +380,8 @@ structure SetupImportsResult where
   trustLevel : UInt32 := 0
   /-- Pre-resolved artifacts of transitively imported modules. -/
   importArts : NameMap ImportArtifacts := {}
+  /-- Whether `importArts` names every module the import loads (`ModuleSetup.importArtsComplete`). -/
+  importArtsComplete : Bool := false
   /-- Lean plugins to load as part of the environment setup. -/
   plugins : Array Plugin := #[]
 
@@ -627,10 +652,10 @@ where
       let startTime := (← IO.monoNanosNow).toFloat / 1000000000
       let mut opts := setup.opts
       -- allows `headerEnv` to be leaked, which would live until the end of the process anyway
-      let (headerEnv, msgLog) ← Elab.processHeaderCore (leakEnv := true)
+      let (headerEnv, msgLog) ← withUsageCommand 1 <| Elab.processHeaderCore (leakEnv := true)
         stx.startPos setup.imports setup.isModule setup.opts .empty ctx.toInputContext
         setup.trustLevel setup.plugins setup.mainModuleName setup.package? setup.importArts
-        (headerStx? := stx) (origHeaderStx? := origStx)
+        (artsComplete := setup.importArtsComplete) (headerStx? := stx) (origHeaderStx? := origStx)
       let stopTime := (← IO.monoNanosNow).toFloat / 1000000000
       let diagnostics := (← Snapshot.Diagnostics.ofMessageLog msgLog)
       if msgLog.hasErrors then
@@ -731,9 +756,13 @@ where
       env := cmdState.env, options := scope.opts, currNamespace := scope.currNamespace
       openDecls := scope.openDecls
     }
+    -- the parser's reads of the environment (its extensions' tables) are the command's it parses (`usageCommand`)
+    let prevCmd ← usageCommand
+    usageSetCommand (revCmds.length.toUInt64 + 2)
     let (stx, parserState, msgLog) :=
       profileit "parsing" scope.opts fun _ =>
         Parser.parseCommand ctx.toInputContext pmctx parserState .empty
+    usageSetCommand prevCmd
 
     -- After a change that keeps the byte length but moves the text after it to another line or
     -- column, the old results of a command that ends after the first changed byte can have the
@@ -1003,6 +1032,7 @@ where
       LeanProcessingM Command.State := do
     let ctx ← read
     let scope := cmdState.scopes.head!
+    let startState := cmdState
     -- reset per-command state
     let cmdStateRef ← IO.mkRef { cmdState with
       messages := .empty, traceState := {}, snapshotTasks := #[], codeQualityEntryTasks := #[] }
@@ -1016,7 +1046,8 @@ where
       Elab.Command.elabCommandTopLevel stx
       if Parser.isTerminalCommand stx then
         Elab.Command.runModuleLintersAsync revCmds.reverse.toArray
-    let (output, _) ←
+    -- the reads the command makes are the command's, at its index among the module's commands (`usageCommand`)
+    let (output, _) ← withUsageCommand (revCmds.length.toUInt64 + 2) <|
       IO.FS.withIsolatedStreams (isolateStderr := Core.stderrAsMessages.get scope.opts) do
         EIO.toBaseIO do
           withLoggingExceptions act cmdCtx cmdStateRef
@@ -1032,6 +1063,14 @@ where
     let cmdState : Command.State := { cmdState with messages }
     -- definitely resolve eventually
     snap.new.resolve <| .ofTyped { diagnostics := .empty : SnapshotLeaf }
+    if ← usageRecordingEnabled then
+      -- in the recorder heap, so that the record moves none of the compile's own objects
+      usageHeapEnter
+      let record : UsageCommandRecord := {
+        idx := revCmds.length, stx, pos := beginPos
+        startState := stripLogs startState, endState := stripLogs cmdState }
+      usageCommandRecords.modify (·.push record)
+      usageHeapLeave
 
     -- The reported `cmdState` in the snapshot may be minimized as seen above, so we return the full
     -- state here for further processing on the same thread

@@ -5,7 +5,11 @@ source ../remoteExec/usage-cutoff.sh
 source ../remoteExec/usage-keep.sh
 source ../remoteCache/lib.sh
 
-# The local cache writer queues an alias to the service compile's input.
+# The service compiles T.B; then, outside service mode, an edit of T.A that T.B does not use keeps T.B from the usage
+# store, where the service compile left its entry (C4), with the `.olean` the service gave it. The keep publishes the
+# kept outputs under T.B's new input hash as a compile does (task 1.14): a Lake cache mapping and a line in the remote
+# cache's queue, each with the keep's control generation (`usageKeep`), which a build of another generation takes as
+# stale.
 export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 export LAKE_CACHE_DIR="$W/alias-cache"
 tree="$W/alias"
@@ -14,33 +18,25 @@ remote_build service "$tree" T.B
 test_cmd_eq $'executed T.A\nexecuted T.B' remote_results service
 stem="$tree/$OUT/B"
 compiled=$(dep_hash "$stem.trace")
-usepack_alone "$stem"
-test_cmd_eq "$compiled" key_input "$stem"
 cp "$stem.olean" "$W/original.olean"
 unused_edit "$tree"
-# The writer builds here, without the service, so it keeps B only with B's records at hand: the service compile left
-# B's `.resolved` with the service (`doc/dev/usepack.md`), and a record that cannot be fetched is missing. Put the
-# records into B's pack, as a tool that copies packs off the service does.
-test_cmd usepack_ref "$stem.usepack" v
-usepack_hold "$stem.usepack"
-test_cmd_fails usepack_ref "$stem.usepack" v
-export LAKE_REMOTE_CACHE=ok LAKE_REMOTE_CACHE_QUEUE=true LAKE_REMOTE_CACHE_ALIASES=true LAKE_REMOTE_CACHE_CLAIMS=false
+export LAKE_REMOTE_CACHE=ok LAKE_REMOTE_CACHE_QUEUE=true LAKE_REMOTE_CACHE_CLAIMS=false
 build_at writer "$tree" -v T.B
 match_text 'Replayed T.B' "$W/writer.out"
+test_cmd usage_kept "$(decisions writer)" T.B
+test_cmd usage_trace_kept "$stem.trace"
 new=$(dep_hash "$stem.trace")
 test_exp "$new" != "$compiled"
 test_cmd cmp "$W/original.olean" "$stem.olean"
-test_cmd_eq "$compiled" key_input "$stem"
-"$PYTHON" - "$LAKE_CACHE_DIR/push.jsonl" "$new" "$compiled" <<'PY'
+kept_mapping "$LAKE_CACHE_DIR" "$tree" T.B
+"$PYTHON" - "$LAKE_CACHE_DIR/push.jsonl" "$new" "$stem.trace" <<'PY'
 import json, sys
 from pathlib import Path
 
-path, new, compiled = sys.argv[1:]
-rows = (json.loads(line) for line in Path(path).read_text().splitlines() if line.strip())
-b, = (r for r in rows if r['target'] == 'T.B')
-assert b['inputHash'] == new and b['compiledFor'] == compiled and b['data'] is None, b
+path, new, trace = sys.argv[1:]
+keep = json.loads(Path(trace).read_text())['usageKeep']
+rows = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+assert [r for r in rows if r['target'] == 'T.A' and 'usageKeep' not in r], ('the control: T.A, compiled here', rows)
+kept = [r for r in rows if r['target'] == 'T.B' and r['inputHash'] == new]
+assert len(kept) == 1 and kept[0].get('usageKeep') == keep, (kept, keep)
 PY
-
-LAKE_CACHE_KEY=mock:key test_run -d "$tree" cache push --wait
-scope="$STORE_DIR/a0/$(remote_scope cutoff)"
-test_cmd "$PYTHON" "$HERE/../usageCutoffRemote/store.py" kept "$scope" T.B "$new" "$compiled"

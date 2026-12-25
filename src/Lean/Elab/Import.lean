@@ -88,7 +88,7 @@ def checkDeprecatedImports
     if ignoreDeprecatedImports.contains imp.module then
       messages
     else
-    match env.getModuleIdx? imp.module with
+    match env.getModuleHandle? imp.module with
     | some idx =>
       match env.getDeprecatedModuleByIdx? idx with
       | some entry =>
@@ -145,6 +145,8 @@ def processHeaderCore
     (trustLevel : UInt32 := 0) (plugins : Array Plugin := #[]) (leakEnv := false)
     (mainModule := Name.anonymous) (package? : Option PkgId := none)
     (arts : NameMap ImportArtifacts := {})
+    -- `ModuleSetup.importArtsComplete`: `arts` names every module the import loads
+    (artsComplete := false)
     (headerStx? : Option HeaderSyntax := none)
     (origHeaderStx? : Option HeaderSyntax := none)
     : IO (Environment × MessageLog) := do
@@ -164,7 +166,7 @@ def processHeaderCore
   let (env, messages) ← try
     -- `importModules` tags its loader's own work as the header's in the read record (`lean --reads`)
     let env ← importModules (leakEnv := leakEnv) (loadExts := true) (level := level)
-      imports opts trustLevel plugins arts
+      (artsComplete := artsComplete) imports opts trustLevel plugins arts
     pure (env, messages)
   catch e =>
     let env ← mkEmptyEnvironment

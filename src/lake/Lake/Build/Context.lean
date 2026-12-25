@@ -12,9 +12,10 @@ public import Lake.Build.Job.Basic
 public import Lake.Build.ModuleTimes
 public import Std.Sync.Mutex
 public import Lean.Data.PersistentHashMap
-public import Lean.Util.ModuleUsage
 public import Lake.Build.RemoteStats
 public import Lake.Build.StampStore
+public import Lake.Build.Usage.Store
+public import Lean.Util.ToolchainDigest
 
 open System
 namespace Lake
@@ -71,9 +72,9 @@ public structure BuildConfig extends LogConfig where
   -/
   macosxDeploymentTarget? : Option String := none
   /--
-  Whether to leave the build context (`BuildContext`, with the usage-cutoff caches) allocated after the build
-  (`Runtime.forget`) instead of freeing it. Freeing the caches of a large workspace takes seconds on one thread, so a
-  command that exits right after its build sets this (`lake build`). A process that runs more builds must not.
+  Whether to leave the build context (`BuildContext`) allocated after the build (`Runtime.forget`) instead of freeing
+  it. Freeing the caches of a large workspace takes seconds on one thread, so a command that exits right after its
+  build sets this (`lake build`). A process that runs more builds must not.
   -/
   forgetContext : Bool := false
 
@@ -121,86 +122,6 @@ bits. -/
 @[inline] public def Shards.get [NeZero n] (s : Shards n α) (h : UInt64) : Std.Mutex α :=
   s.shards[Shards.index n h]
 
-/--
-Memoization of the usage cutoff's toolchain rule (`Lake.UsageDecide.kernelDuplicate?`) across decisions, built only
-by `Lake.UsageDecide.ToolchainIndex.add` from the answers of `Facts.toolchainKernel`: the modules read that are no
-workspace module, each with the modules its `.olean` imports (`imports`), their kernel constants as name hashes by the
-modules that declare each (`declarers`), and the modules whose every import, transitively, is in it (`complete`). A
-complete module reaches only modules of the index whatever closure a decision has, so a decision with it is the
-decision without it.
-Its maps are persistent, as the checks of concurrent jobs share it.
--/
-public structure UsageDecide.ToolchainIndex where
-  imports : Lean.PHashMap Lean.Name (Array Lean.Name) := {}
-  declarers : Lean.PHashMap UInt64 (Array Lean.Name) := {}
-  complete : Lean.NameSet := {}
-
-/-- Memoization of the usage cutoff's seal walk (`Lake.UsageDecide.sealBreach?`) across decisions: for each module a walk
-visited with every header its result depends on at hand, the sealed module it reaches through `import all` alone and
-whether every edge of the path had its flag. Valid while the headers are, as in one build. Built only by
-`Lake.UsageDecide.sealReachOf`. -/
-public abbrev UsageDecide.SealReach := Lean.NameMap (Option (Lean.Name × Bool))
-
-/--
-The kernel constants, as name hashes (`Name.hash`), that usage-cutoff checks read from `.olean` files
-(`Lake.modsysKernels`, `Lake.toolchainKernel`): those of `module` files, each keyed by the digest of the state it was
-read in, so that they stay valid however the module is rebuilt, and those of toolchain modules. The checks of concurrent
-jobs share it, so its maps are persistent: an update copies only the nodes it changes, where a shared hash map would be
-copied whole.
--/
-public structure KernelProviders where
-  /-- The kernel constants of each `module` file read, with the digest of the state it was read in. -/
-  modsys : Lean.PHashMap (Lean.Name × Lean.ModuleUsage.Digest) (Array UInt64) := {}
-  /-- The kernel constants and direct imports of each toolchain module read, or `none` if its `.olean` could not be
-  read. -/
-  toolchain : Lean.PHashMap Lean.Name (Option (Array UInt64 × Array Lean.Name)) := {}
-  /-- The build's toolchain index (`Lake.UsageDecide.ToolchainIndex`), from every walk of the usage-cutoff checks. -/
-  index : UsageDecide.ToolchainIndex := {}
-
-/--
-What usage-cutoff checks of this build read of their closures and may take again instead of reading it again: by
-module, the importer-side record of its sidecars (a `Lake.ImportFact`), the hashes of a `module` file's artifacts (a
-`Lake.ArtsFact`, by name and number of paths) and the module's import data (a `Lake.ModuleCell`); and the `.usage` paths
-whose `Lake.UsageView` exists. The values are `Dynamic` because their types are Lake's usage-cutoff types. A check
-takes one snapshot per pass and publishes what it read in one batch; it takes a record only if each file the record
-was read from still has the recorded stamp (`Lake.readImports`). Only this build reads it.
--/
-public structure UsageFacts where
-  imports : Lean.PHashMap Lean.Name Dynamic := {}
-  arts : Lean.PHashMap (Lean.Name × Nat) Dynamic := {}
-  cells : Lean.PHashMap Lean.Name Dynamic := {}
-  frozen : Lean.PHashMap FilePath Unit := {}
-  /-- How many closure modules checks took from earlier reads, and how many they read again. -/
-  taken : Nat := 0
-  read : Nat := 0
-  /-- The same for `module` files' artifact hashes (`Lake.modsysHash`). -/
-  artsTaken : Nat := 0
-  artsRead : Nat := 0
-
-/--
-What this build's usage-cutoff checks read of closure modules whose files lie under the root package's directory
-(`Lake.memoInWorkspace?`; `.lake/packages` is under it), kept for the rest of the build, as Lake keeps for the build
-what it read of every other file: by module and the level its importers load it at (`Lake.ImportFact.key`), its
-binding (a `Lake.MemoBinding`); for a `module` file, its artifact hashes (a `Lake.MemoArts`); each the first read of
-them after this Lake last wrote the module's outputs or records; and the verdict on a module's closure (a
-`Lake.ClosureVerdict`). Lake drops a module's entries whenever it writes the module's outputs or records
-(`Lake.dropUsageMemo`), and every verdict with them (`generation`). A closure module of any other package directory,
-such as a path dependency outside the root, is read by each check as before (`Lake.readImports`, `Lake.modsysHash`). A
-writer other than this Lake is seen by the next build. The values are `Dynamic` because their types are Lake's
-usage-cutoff types.
--/
-public structure UsageBindingMemo where
-  bindings : Lean.PHashMap Lean.Name Dynamic := {}
-  arts : Lean.PHashMap Lean.Name Dynamic := {}
-  verdicts : Lean.PHashMap Lean.Name Dynamic := {}
-  /-- Whether each package's directories lie under the root package's directory, by the package's key name. -/
-  packages : Lean.PHashMap Lean.Name Bool := {}
-  /-- How many times this Lake dropped each module's entries around a write (`Lake.dropUsageMemo`): a read that
-  began before a drop is not kept. -/
-  writes : Lean.PHashMap Lean.Name Nat := {}
-  /-- Raised each time a module's entries are dropped: a verdict holds only for the generation it was made in. -/
-  generation : Nat := 0
-
 /-- Non-404 failures observed while reading input-hash mappings in one Lake build. -/
 public structure RemoteReadStatus where
   failures : Nat := 0
@@ -243,102 +164,125 @@ public structure RemoteReadStatus where
 public def RemoteReadStatus.add (message : String) (status : RemoteReadStatus) : RemoteReadStatus :=
   {status with failures := status.failures + 1, lastError := message}
 
-/-! ## The stamped digest log -/
-
-namespace DigestLog
-
-/-- The file in a workspace's `.lake` directory that keeps `BuildContext.fileDigests` across Lake processes. -/
-public def file (lakeDir : FilePath) : FilePath := lakeDir / "usage-digests"
-
-/-- The first bytes of every record, with the format version; a change to `Lean.ModuleUsage.fileDigest` or to the
-stamp's fields (`Lean.ModuleUsage.FileStamp`) must change it, so that no record of the old hash, or of a stamp without a
-field the rule compares, is taken. Version 2 adds the stamp's kind. -/
-public def magic : UInt64 := 0x02474b4447534b4c
-
-@[inline] def putU64 (b : ByteArray) (v : UInt64) : ByteArray :=
-  b.push v.toUInt8 |>.push (v >>> 8).toUInt8 |>.push (v >>> 16).toUInt8 |>.push (v >>> 24).toUInt8
-    |>.push (v >>> 32).toUInt8 |>.push (v >>> 40).toUInt8 |>.push (v >>> 48).toUInt8 |>.push (v >>> 56).toUInt8
-
-@[inline] def getU64 (b : ByteArray) (i : Nat) : UInt64 :=
-  let g (k : Nat) : UInt64 := (b.get! (i + k)).toUInt64
-  g 0 ||| g 1 <<< 8 ||| g 2 <<< 16 ||| g 3 <<< 24 ||| g 4 <<< 32 ||| g 5 <<< 40 ||| g 6 <<< 48 ||| g 7 <<< 56
-
-/--
-One record: `magic`, the path's UTF-8 length and bytes, the stamp's eight fields, the digest, and `ByteArray.hash` of
-all the bytes before it, so that a record a crash cut short, or bytes damaged since, are never taken.
--/
-public def encode (path : FilePath) (stamp : Lean.ModuleUsage.FileStamp) (digest : Lean.ModuleUsage.Digest) :
-    ByteArray :=
-  let p := path.toString.toUTF8
-  let b := putU64 (putU64 (ByteArray.emptyWithCapacity (p.size + 104)) magic) p.size.toUInt64 |>.append p
-  let b := [stamp.dev, stamp.ino, stamp.size, stamp.mtimeSec, stamp.mtimeNsec, stamp.ctimeSec, stamp.ctimeNsec,
-    stamp.kind, digest.hi, digest.lo].foldl putU64 b
-  putU64 b b.hash
-
-/-- The records of a log's bytes, in order, up to the first that is not whole and intact, and the number of bytes
-they take. -/
-public def decode (bytes : ByteArray) :
-    Array (FilePath × Lean.ModuleUsage.FileStamp × Lean.ModuleUsage.Digest) × Nat := Id.run do
-  let mut out := #[]
-  let mut i := 0
-  while i + 16 ≤ bytes.size do
-    unless getU64 bytes i == magic do break
-    let len := (getU64 bytes (i + 8)).toNat
-    let fields := i + 16 + len
-    let stop := fields + 80
-    unless stop + 8 ≤ bytes.size do break
-    unless (bytes.extract i stop).hash == getU64 bytes stop do break
-    let some path := String.fromUTF8? (bytes.extract (i + 16) fields) | break
-    let f (k : Nat) := getU64 bytes (fields + 8 * k)
-    out := out.push (FilePath.mk path,
-      { dev := f 0, ino := f 1, size := f 2, mtimeSec := f 3, mtimeNsec := f 4, ctimeSec := f 5, ctimeNsec := f 6,
-        kind := f 7 },
-      ⟨f 8, f 9⟩)
-    i := stop + 8
-  return (out, i)
-
-end DigestLog
-
-/--
-The stamped digests of a workspace's log (`DigestLog`), the last record of each path, read in a task while the build
-starts, and the open handle that appends to it.
--/
-public structure DigestLogState where
-  /-- The digests the log holds, by path, with the stamp each was taken under; empty if it has none or cannot be read. -/
-  loaded : Task (Std.HashMap FilePath (Lean.ModuleUsage.FileStamp × Lean.ModuleUsage.Digest))
-  /-- The log's path, or `none` if the build keeps no log (usage cutoff off). -/
-  file? : Option FilePath
-  /-- The handle that appends to it: unopened (`none`), open, or not openable (`some none`). -/
-  handle : Std.Mutex (Option (Option IO.FS.Handle))
-
-
-/-- A module's terminal result in the usage-cutoff decision records (`DecisionSink`). -/
-public structure DecisionTerminal where
-  /-- One of `traceReuse`, `inputHashRestore`, `archiveUnpack`, `serviceHit`, `indexRestore`, `kept`, `compiled`,
-  `compileFailed`, `otherFailure` and `blocked`. -/
-  kind : String
-  /-- The candidate whose outputs it took: `trace` (the module's own outputs), or the usage index entry. -/
-  candidate? : Option String := none
-  deriving Inhabited
-
-/-- What the usage-cutoff decision records note of a module's job while it runs (`DecisionSink.progress`). -/
-public structure DecisionProgress where
-  /-- A compile of the module began, locally (`Lake.Module.buildLean`) or on the build service, where it failed if the
-  job failed (`Lake.Module.buildRemote`). -/
-  compiling : Bool := false
-  /-- The last result the job noted, which its end writes as its terminal record. -/
-  terminal? : Option DecisionTerminal := none
-  deriving Inhabited
-
-/-- Where a build writes its usage-cutoff decision records (`LAKE_USAGE_DECISIONS`), one JSON object per line, with
-what each module job noted toward its terminal record. -/
+/-- Where a build appends its decision records (`LAKE_USAGE_DECISIONS`), one DECISION.json object per line. -/
 public structure DecisionSink where
   handle : Std.Mutex IO.FS.Handle
-  progress : Std.Mutex (Lean.NameMap DecisionProgress)
+
+/-- The toolchain as every COMPILE.json of the build holds it (`Lake.Usage.CompileSpec`). -/
+public structure UsageToolchain where
+  /-- The toolchain directory (the sysroot of the `lean` that compiles). -/
+  root : FilePath
+  compilerDigest : Sha256
+  /-- The core modules' contribution records as the toolchain's manifest lists them (`Lake.Usage.coreContribDigest`). -/
+  coreContribDigest : Sha256
+  githash : String
+  /-- `lean --runtime-digest` in this machine's runtime; `none` if it could not match a mapping. -/
+  runtimeDigest : Option Sha256
+
+/--
+A write that leaves the workspace, which the build makes only after a check of the toolchain against its build-start
+pin passes and its commit record covers the result (`Lake.publishAfterAdmission`, `Lake.commitCheckpoint`): `publish`
+writes it, and `abort` undoes what the build did toward it (e.g., marks a remote cache claim `failed`) when a check
+fails and `publish` never runs.
+-/
+public structure PendingPublication where
+  /-- What it writes, for a warning when the write fails. -/
+  what : String
+  publish : IO Unit
+  abort : IO Unit := pure ()
+
+/--
+A Lean runtime that the build's keys bind (`Lake.localRuntimeDigest`): the `lean` and compile environment it was
+measured for, and the digest (hex) its first measurement in the build gave, `none` when it could not be measured.
+-/
+public structure RuntimePin where
+  lean : FilePath
+  env : Array (String × String)
+  digest? : Option String
+
+/--
+`lean --runtime-digest` run with `env` and nothing inherited: the runtime digest (hex), `none` when it cannot be
+measured: `lean` refuses to measure a runtime with a mapping that matches no file at its path (a deleted file or a
+`memfd`, src/runtime/runtime_digest.cpp `open_matched` and `lean_runtime_digest_startup`) and exits with an error.
+-/
+public def measureRuntime (lean : FilePath) (env : Array (String × String)) : BaseIO (Option String) := do
+  let out? ← (IO.Process.output {
+    cmd := lean.toString, args := #["--runtime-digest"], env := env.map (fun (n, v) => (n, some v))
+    inheritEnv := false}).toBaseIO
+  let .ok out := out? | return none
+  let d := out.stdout.trimAscii.copy
+  let hex (c : Char) := c.isDigit || ('a' ≤ c && c ≤ 'f')
+  if out.exitCode == 0 && d.length == 64 && d.all hex then return some d else return none
+
+/--
+What a build's decisions share (`Lake.Usage.decide`): the local store, which holds the build's memo; the control
+generation the build read (`Lake.Usage.Control`), or why it could not; the toolchain's admission when the build started,
+with what it pinned (`start`), and the directory its verification falls back to when the toolchain's own is not
+writable; the toolchain facts (`UsageToolchain`, made on first use); the SHA-256 of each module's `.qcontrib` as the job
+that made or kept its outputs recorded it; and what the build publishes outside the workspace, which it writes once a
+check of the toolchain against the pin passes and its commit record covers it (`Lake.commitCheckpoint`): the entries
+of its compiles, and the queue of its other publications (Lake cache mappings, remote cache queue lines).
+-/
+public structure UsageContext where
+  store : Lake.Usage.Store
+  control : Except String Lake.Usage.Control
+  /-- The toolchain's admission when the build started (`Lean.Toolchain.admitPinned`), with its pin, against which
+  every later check of the build compares (`Lean.Toolchain.admitAgainst`); else the first file that differs, with why.
+  `none` for a toolchain without `compilerDigest`, which has no admission. -/
+  start : Option (Except (FilePath × String) Lean.Toolchain.Pin)
+  verifiedFallback : FilePath
+  toolchain : Std.Mutex (Option (Except String UsageToolchain))
+  contribs : Std.Mutex (Lean.NameMap Sha256)
+  entries : Std.Mutex (Array Lake.Usage.Entry)
+  /-- The build's publications outside the workspace but its store entries, in the order the build made them
+  (`Lake.publishAfterAdmission`); a checkpoint takes those queued before it (`Lake.commitCheckpoint`). -/
+  pending : Std.Mutex (Array PendingPublication)
+  /-- The first failure to write the store (its path and why), after which the build writes no entry; reported once, at
+  the build's end (`Lake.settleBuild`). A lost entry loses keeps, never soundness. -/
+  storeUnwritable : Std.Mutex (Option String)
+  /-- The first check of the toolchain against `start` that failed during the build, with why; then no later
+  checkpoint commits, and the build fails at its end (`Lake.settleBuild`). Checkpoints hold it while they run, so they
+  run one at a time. -/
+  checkFailed : Std.Mutex (Option String)
+  /-- Set when the build's jobs have ended: the checkpoint timer (`Lake.startCheckpoints`) then stops. -/
+  stopCheckpoints : IO.Ref Bool
+  /-- The warnings of the checkpoints that the timer ran, which the build logs at its end (`Lake.settleBuild`). -/
+  checkpointWarnings : Std.Mutex (Array String)
+  /--
+  The Lean runtimes the build's keys bind, by `lean` and compile environment (`Lake.localRuntimeDigest`): the first
+  measurement in the build is its pin. Every check of the build measures each again (`Lake.commitCheckpoint`): a
+  change fails the check, and the segment does not commit, as a toolchain replacement does (plan task 4.21).
+  -/
+  runtimes : Std.Mutex (Std.HashMap String RuntimePin)
+  /-- The build's checkpoint (`Lake.commitCheckpoint`), which an input lock's release runs when another Lake process
+  waits on the lock (`Lake.InputLock.releasePublishing`); nothing before the build starts its checkpoints. -/
+  checkpointNow : IO.Ref (BaseIO Unit)
+
+/-- The traces of the toolchain's files that its stamp (`BuildContext.leanTrace`) does not cover
+(`Lake.toolchainTraces`). -/
+public structure ToolchainTraces where
+  /-- The files that an import loads of the toolchain's modules outside the compiler, which the import traces of a
+  module that imports one hold (`Lake.addToolchainImport`). -/
+  modules : BuildTrace
+  /-- The files that a native compile of a Lean C file can read (`Lake.nativeCompileFile`): the toolchain's headers,
+  and its bundled C compiler, linker and archiver with the files they load. Every such compile's trace holds it. -/
+  nativeCompile : BuildTrace
+  /-- The files that a native link with Lean's flags can read (`Lake.nativeLinkFile`): those of `nativeCompile`, and
+  the libraries of `lib/lean` that the flags name. Every such link's trace holds it. -/
+  nativeLink : BuildTrace
+  /-- The files of `leanir` outside the compiler's identity (`Lake.leanirFile`): `bin/leanir`, the `LeanIR` modules'
+  parts and library, and the toolchain's shared libraries it loads. The trace of every module whose code generation is
+  postponed holds it, and so does the trace of that code generation (`Lake.leanirTrace`). -/
+  leanir : BuildTrace
+  /-- The real paths of the files of the toolchain's native-tool bundle (`Lake.nativeCompileFile`), which admission
+  verified against the manifest: a native step reuses its output only when every tool it runs is one of them
+  (`Lake.Internal.nativeReuse`). Empty for a toolchain without a readable manifest. -/
+  bundle : Array String
 
 /-- A Lake context with a build configuration and additional build data. -/
 public structure BuildContext extends BuildConfig, Context where
   leanTrace : BuildTrace
+  toolchainTraces : ToolchainTraces
   leanIncludeDirs : Array (Option (FilePath × BuildTrace))
   registeredJobs : JobQueue
   /-- Read-through failures that `finalizeBuild` writes to `remote-status-read.json`. -/
@@ -365,66 +309,15 @@ public structure BuildContext extends BuildConfig, Context where
   -/
   moduleTimes? : Option ModuleTimes := none
   /--
-  Parsed usage-cutoff sidecars, shared by every module job in this build, each with the digest
-  (`Lean.ModuleUsage.Digest.ofBytes`) of the contents it was parsed from and the stamp of the file those contents were
-  read from (`Lean.ModuleUsage.readFileStamped`), if it stands for them. Another process may rewrite a sidecar during
-  the build (e.g., a build of another workspace that requires the same path dependency), so a cached parse serves
-  only a read of the same contents, or a file whose current stamp is the recorded one. Sharded by the path's hash, and
-  persistent, as `kernelProviders` is.
+  The cell of each module that a setup outside the module system has walked (`Lake.ModuleCell`, by module name), made
+  once per build. The values are `Dynamic` because `Lake.ModuleCell` holds Lake's build types. Concurrent jobs share
+  it, so the map is persistent: an update copies only the nodes it changes.
   -/
-  sidecarCache : Shards 1024
-    (Lean.PHashMap FilePath (Option Lean.ModuleUsage.FileStamp × Lean.ModuleUsage.Digest × Dynamic))
-  /--
-  The content hashes (`Lean.ModuleUsage.fileDigest`) that usage-cutoff checks computed in this build, each with the
-  stamp of the file its bytes were read from (`Lean.ModuleUsage.fileDigestStamped`). A check reuses a hash only while
-  the file's current stamp is the recorded one; any write, truncation or replacement of the file through the file
-  system changes its stamp, so a check never takes a hash for bytes other than the file's current ones. Sharded by
-  the path's hash, and persistent, as `sidecarCache` is.
-
-  A store through a `MAP_SHARED` mapping changes a file's bytes without a `write`, and the kernel may update its
-  modification time late, so the reuse relies on no writer of a hashed file using one. Lean writes an `.olean`
-  through a stream to a temporary file it then renames (`src/library/module.cpp:314,408`) and maps the files it
-  reads `MAP_PRIVATE` (`:528`).
-  -/
-  fileDigests : Shards 1024 (Lean.PHashMap FilePath (Lean.ModuleUsage.FileStamp × Lean.ModuleUsage.Digest))
-  /--
-  The workspace's stamped digest log (`DigestLog`): a hash `fileDigests` lacks is taken from it under the same rule, the
-  file's current stamp being the recorded one, and a hash a check computes is appended to it when its stamp was judged
-  by the fine rule (`Lean.ModuleUsage.stampsFine`: a file system that sets status-change times itself), so that the
-  next Lake process does not read the file again. Such a stamp stood when the bytes were read
-  (`Lean.ModuleUsage.fileDigestStamped`), and every later change to the file changes it. Whoever can write the log can
-  write the workspace's build outputs and usage keys, which it takes digests of.
-  -/
-  digestLog : DigestLogState
-  /-- The kernel constants usage-cutoff checks read from `.olean` files in this build. -/
-  kernelProviders : Std.Mutex KernelProviders
-  /-- The build's seal reach map (`Lake.UsageDecide.SealReach`), from every seal walk of the usage-cutoff checks. -/
-  sealReach : Std.Mutex UsageDecide.SealReach
-  /--
-  What this build first read of each imported module's usage-cutoff sidecars, keyed by the module's `.usage`, as a
-  `Lake.UsageView` (`Lake.freezeUsageView`): an entry is added once and never replaced, so a view can be older
-  than the files when another process rewrote them since. Only the usage index's pre-filter reads views, and it only
-  rejects: a check that accepts reads the files again. Concurrent jobs share it, so the maps are persistent, as
-  `KernelProviders`' are: a shared hash map is never updated in place, so each view added would copy its shard's
-  whole bucket array. Sharded by the path's hash: each read or fill of a view (`usageView?`, `freezeUsageView`) takes
-  only the mutex of its path's shard.
-  -/
-  usageViews : Shards 1024 (Lean.PHashMap FilePath Dynamic)
-  /-- What this build's usage-cutoff checks read of their closures (`UsageFacts`). -/
-  usageFacts : Std.Mutex UsageFacts
-  /-- What this build's usage-cutoff checks keep of closure modules under the root package's directory
-  (`UsageBindingMemo`). -/
-  usageMemo : Std.Mutex UsageBindingMemo
-  /--
-  How many usage-cutoff checks (`Lake.Module.usageVerdict`), key writes (`Lake.Module.acceptUsekey`) and closure reads
-  before a compile (`Lake.usekeyBefore`) run now: each reads its closure with more tasks the fewer run
-  (`Lake.usageCutoffReadTasks`). An `IO.Ref` of a scalar: an update is an atomic exchange held for a few nanoseconds,
-  with no mutex, and a build makes two per counted run.
-  -/
-  usageCutoffInFlight : IO.Ref Nat
-  /-- The sink of the usage-cutoff decision records, if `LAKE_USAGE_DECISIONS` names a file
-  (`Lake.Module.recordDecision`). -/
+  moduleCells : Std.Mutex (Lean.PHashMap Lean.Name Dynamic)
+  /-- The sink of the decision records, if `LAKE_USAGE_DECISIONS` names a file. -/
   decisionSink? : Option DecisionSink
+  /-- What the build's decisions share (`UsageContext`). -/
+  usage : UsageContext
   /--
   The hash of each file this build hands compiles as an import artifact, by its absolute normalized path, with the
   object (device, inode and state, `Lake.stateOf`) that Lake stored with that hash (`Lake.recordImportIds`): taken

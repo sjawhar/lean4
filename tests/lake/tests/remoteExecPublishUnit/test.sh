@@ -3,7 +3,7 @@
 # the module's publication lock, and the new one is written last), and it replays outputs on their `.hash` files only
 # while they are the bytes their trace records. Service mode against the fake service, the package `T`, whose `T.B`
 # imports `T.A` (`../remoteExecStamp/fixture.sh`). Cases (CASES, default all):
-#   kill-compile   with the usage cutoff on (inline source) and the artifact cache off: `T.B` is edited and its build
+#   kill-compile   with the artifact cache off: `T.B` is edited and its build
 #                  is killed (SIGKILL) once the service compile's outputs and read record are in the build directory, as
 #                  Lake hashes them (`StallPublish.c`); then `T.B`'s source is put back as it was. The kill must leave
 #                  no trace, and the next build must give `T.B` the `.olean` of its source, not the killed compile's
@@ -17,7 +17,6 @@
 #                  build must not replay it, and `T.A`'s `.olean` must be its own bytes again after it
 #   rest-nostamp   the same with the artifact cache on, `T.A`'s outputs-stamp record removed and its `.olean` replaced by
 #                  another file with one link
-#   rest-usage     the same with the usage cutoff on
 # A line `PUBLISH-RESULT[CASE]: OK|BAD|INVALID: ...` per case; the test fails unless each is OK, and on an empty case set.
 source ../common.sh
 ./clean.sh
@@ -26,7 +25,7 @@ if [ "$UNAME" != Linux ]; then
   echo "SKIPPED: the kills are scheduled with an LD_PRELOAD library (Linux only)"
   exit 0
 fi
-: "${CASES=kill-compile kill-compile-cache kill-promote kill-restored rest-off rest-nostamp rest-usage}"
+: "${CASES=kill-compile kill-compile-cache kill-promote kill-restored rest-off rest-nostamp}"
 if [ -z "${CASES// /}" ]; then echo "PUBLISH-SUMMARY: FAIL: no case to run"; exit 2; fi
 
 source ../remoteExecStamp/fixture.sh
@@ -69,7 +68,7 @@ killed() {
 
 kill_compile() {
   local c=$1
-  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
+  export LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
   [ "$c" = kill-compile-cache ] && export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   T="$W/$c"
   make_tree "$T"
@@ -106,7 +105,7 @@ local_a() {
 
 kill_promote() {
   local c=$1
-  export LAKE_USAGE_CUTOFF=0 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   export LAKE_CACHE_DIR="$W/$c.cache"
   if [ "$c" = kill-restored ]; then
     # The first tree's promotion of T.A is in the shared Lake cache with its service record
@@ -124,6 +123,9 @@ kill_promote() {
   # is edited, so that its build sends a request (which promotes T.A) instead of restoring the first tree's T.B
   if [ "$c" = kill-restored ]; then
     LAKE_CACHE_DIR="$W/$c-local.cache" local_a "$T" "$c-a" || { result "$c" "INVALID: the local build of T.A failed"; return; }
+    # Its build record, without which T.A's trace does not count with the shared cache (PC14 r9): T.A would then be
+    # restored from the first tree's local entry before any promotion
+    mkdir -p "$LAKE_CACHE_DIR/builds" && cp "$W/$c-local.cache/builds/"* "$LAKE_CACHE_DIR/builds/"
     printf '\ndef b3 : Nat := 3\n' >> "$T/T/B.lean"
   else
     local_a "$T" "$c-a" || { cat "$W/$c-a.out"; result "$c" "INVALID: the local build of T.A failed"; return; }
@@ -151,11 +153,8 @@ kill_promote() {
 # rest CASE: T.A's `.olean` rewritten at rest after a settled build, with its `.hash` file kept
 rest() {
   local c=$1
-  export LAKE_USAGE_CUTOFF=0 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
-  case $c in
-    rest-off) export LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false ;;
-    rest-usage) export LAKE_USAGE_CUTOFF=1 ;;
-  esac
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  [ "$c" = rest-off ] && export LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
   T="$W/$c"
   make_tree "$T"
   export LAKE_CACHE_DIR="$W/$c.cache"

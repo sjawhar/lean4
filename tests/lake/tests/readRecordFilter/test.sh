@@ -17,7 +17,6 @@
 source ../common.sh
 ./clean.sh
 source ../remoteExec/usage-cutoff.sh
-unset LAKE_USAGE_CUTOFF
 
 tree="$W/filter"
 make_pkg "$tree" filter
@@ -100,10 +99,12 @@ no_key() {
   sed -n 's/^warning: \(T\.[A-Za-z]*\): its compile observed .*/\1/p' "$1" | sort -u
 }
 
+# Each build starts with an empty usage store as well as an empty tree, so that it compiles every module and the check
+# sees each record: a store entry of an earlier build with the same identity would be kept instead
 export LAKE_LEAN_ENV=LEAN_READ_RECORD_FULL,LEAN_READ_RECORD_PLANT LEAN_READ_RECORD_FULL=1
 for way in local service; do
   for plant in none root; do
-    rm -rf "$tree/.lake" "$W/cas"
+    rm -rf "$tree/.lake" "$W/cas" "$(usage_store)"
     export LAKE_READS_CHECK="$W/check-$way-$plant.jsonl" LEAN_READ_RECORD_PLANT=$plant
     rm -f "$LAKE_READS_CHECK"
     if [ "$way" = local ]; then
@@ -122,7 +123,7 @@ done
 # The writer as it runs on the service: its records say `handed` and keep no header load of `T.A`'s `.olean`, and the
 # same modules have no key as with the full records
 unset LAKE_READS_CHECK LEAN_READ_RECORD_FULL LEAN_READ_RECORD_PLANT
-rm -rf "$tree/.lake" "$W/cas"
+rm -rf "$tree/.lake" "$W/cas" "$(usage_store)"
 remote_build service-real "$tree" "${targets[@]}"
 test_exp "$(no_key "$W/service-real.out")" = "$(no_key "$W/service-none.out")"
 # The records as the service returned them, from the fake's content store, by the run log's digest of each

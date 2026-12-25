@@ -22,6 +22,7 @@ Authors: Leonardo de Moura, Gabriel Ebner, Sebastian Ullrich
 #include "runtime/hash.h"
 #include "runtime/io.h"
 #include "runtime/compact.h"
+#include "runtime/runtime_digest.h"
 #include "runtime/buffer.h"
 #include "runtime/string_ref.h"
 #include "runtime/array_ref.h"
@@ -32,7 +33,7 @@ Authors: Leonardo de Moura, Gabriel Ebner, Sebastian Ullrich
 #include "library/constants.h"
 #include "library/time_task.h"
 #include "library/util.h"
-#include "githash.h"
+#include "library/toolchain_digest.h"
 
 #ifdef LEAN_WINDOWS
 #include <windows.h>
@@ -127,7 +128,8 @@ struct olean_header {
     // Not necessarily null-terminated.
     char lean_version[33];
     // 81b008650766442a0dfa9faa796e4588c9d7d3a1
-    // 40 bytes: build githash, padded with `\0` to the right
+    // 40 bytes: the stamp (`get_olean_stamp`): the first 40 hex digits of the toolchain's `compilerDigest`, or the
+    // build githash in a toolchain that is not stamped yet, padded with `\0` to the right
     char githash[40];
     // address at which the beginning of the file (including header) is attempted to be mmapped
     size_t base_addr;
@@ -220,6 +222,67 @@ static std::vector<region_view> extract_dep_regions(b_obj_arg odep_regions) {
     }
     return result;
 }
+
+// An output stream buffer that writes straight to a descriptor, for the temporary file a save creates exclusively
+// (`create_exclusive_temp`): each write goes to the file at once, at most `budget` bytes in all before it fails with
+// `EIO` (`write_fail_budget`, a test hook), and `close` reports any failure of a write or of the close.
+class fd_streambuf : public std::streambuf {
+    int    m_fd;
+    size_t m_budget;
+    bool   m_failed = false;
+protected:
+    std::streamsize xsputn(char const * s, std::streamsize n) override {
+        std::streamsize done = 0;
+        while (done < n) {
+            if (m_budget == 0) {
+                errno = EIO;
+                m_failed = true;
+                return done;
+            }
+            size_t k = std::min(static_cast<size_t>(n - done), m_budget);
+#ifdef LEAN_WINDOWS
+            int w = _write(m_fd, s + done, static_cast<unsigned>(std::min<size_t>(k, 1u << 30)));
+#else
+            ssize_t w = ::write(m_fd, s + done, k);
+#endif
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                m_failed = true;
+                return done;
+            }
+            done += w;
+            if (m_budget != SIZE_MAX) m_budget -= static_cast<size_t>(w);
+        }
+        return done;
+    }
+    int_type overflow(int_type c) override {
+        if (traits_type::eq_int_type(c, traits_type::eof())) return traits_type::not_eof(c);
+        char ch = traits_type::to_char_type(c);
+        return xsputn(&ch, 1) == 1 ? c : traits_type::eof();
+    }
+public:
+    fd_streambuf(int fd, size_t budget) : m_fd(fd), m_budget(budget) {}
+    fd_streambuf(fd_streambuf const &) = delete;
+    fd_streambuf & operator=(fd_streambuf const &) = delete;
+    bool close() {
+#ifdef LEAN_WINDOWS
+        bool closed = _close(m_fd) == 0;
+#else
+        bool closed = ::close(m_fd) == 0;
+#endif
+        m_fd = -1;
+        return closed && !m_failed;
+    }
+    ~fd_streambuf() override {
+        if (m_fd >= 0) {
+#ifdef LEAN_WINDOWS
+            _close(m_fd);
+#else
+            ::close(m_fd);
+#endif
+        }
+    }
+};
 
 // --- Lib table helpers for closure fn ptr relocation ---
 
@@ -315,18 +378,23 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
     object_compactor & compactor = *to_compactor(cs_obj.raw());
 
     char const * olean_fn = lean_string_cstr(ofname);
-    // We first write to a temp file and then move it to the correct path (possibly deleting an
-    // older file) so that we neither expose partially-written files nor modify possibly
-    // memory-mapped files.
-#ifdef LEAN_WINDOWS
-    uint32_t pid = GetCurrentProcessId();
-#else
-    uint32_t pid = getpid();
+    // We first write to a new temporary file beside the name, created exclusively with a random suffix
+    // (`create_exclusive_temp`), and then rename it over the name, so that we neither expose partially-written files nor
+    // modify a file that has the name (possibly memory-mapped, or linked from a cache), nor write into another writer's
+    // temporary file, even one with this process's ID.
+    std::string olean_tmp_fn;
+    int tmp_fd = create_exclusive_temp(olean_fn, olean_tmp_fn);
+    if (tmp_fd < 0) {
+        int e = errno;
+#ifndef LEAN_WINDOWS
+        lean_io_record_path(olean_fn, "create");
 #endif
-    std::string olean_tmp_fn = std::string(olean_fn) + ".tmp." + std::to_string(pid);
+        return io_result_mk_error((sstream() << "failed to write '" << olean_fn << "': " << strerror(e)).str());
+    }
 
     try {
-        std::ofstream out(olean_tmp_fn, std::ios_base::binary);
+        fd_streambuf buf(tmp_fd, write_fail_budget(olean_fn));
+        std::ostream out(&buf);
 
         if (!allow_closures) {
             // v2 path: just `[header][data]`, no extension, no trailer.
@@ -343,7 +411,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
             header.version = 2;
             header.base_addr = reinterpret_cast<size_t>(compactor.base_addr()) + file_offset;
             set_lean_version(header);
-            strncpy(header.githash, LEAN_GITHASH, sizeof(header.githash));
+            get_olean_stamp(header.githash);
             out.write(reinterpret_cast<char *>(&header), sizeof(header));
 
             compactor(odata);
@@ -364,7 +432,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
             header.version = 3;
             header.base_addr = reinterpret_cast<size_t>(compactor.base_addr()) + file_offset;
             set_lean_version(header);
-            strncpy(header.githash, LEAN_GITHASH, sizeof(header.githash));
+            get_olean_stamp(header.githash);
             out.write(reinterpret_cast<char *>(&header), sizeof(header));
 
             // `data_size`: reserve its slot now so the data lands at the right buffer offset (and
@@ -406,13 +474,10 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
             compactor.alloc(lib_table_size(used_libs));
             write_lib_table(out, used_libs);
         }
-        out.close();
         // Note that close itself can fail to flush, so this must be last.
-        if (out.fail()) {
+        if (!buf.close() || out.fail()) {
             // No need to include the filename here, the `catch` below adds that.
-            // TODO: use libuv for file IO so that we can report _why_ the stream failed in the
-            // IO.Error type; `errno` is not reliable set by iostream.
-            throw exception((sstream() << "failed to create file").str());
+            throw exception((sstream() << "failed to create file: " << strerror(errno)).str());
         }
     } catch (exception & ex) {
 #ifndef LEAN_WINDOWS
@@ -426,9 +491,9 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
 #ifndef LEAN_WINDOWS
     // The read record (`lean --reads`) holds the save as one `create` of the name it writes, as a write through `IO.FS`
     // records it: one that allocated the file only if the name held nothing before (`lstat`: a link counts), so a save
-    // over an object that exists observes what is at the name. The temporary file, whose name holds this process's id,
-    // and its rename are how the save writes that name, in the same directory: they observe nothing the `create` does
-    // not, and a record that named them would differ between two runs of the same compile.
+    // over an object that exists observes what is at the name. The temporary file, whose name is random, and its rename
+    // are how the save writes that name, in the same directory: they observe nothing the `create` does not, and a record
+    // that named them would differ between two runs of the same compile.
     struct stat before;
     bool existed = lstat(olean_fn, &before) == 0;
 #endif
@@ -529,11 +594,14 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
             || memcmp(header.marker, default_header.marker, sizeof(header.marker)) != 0) {
             return io_result_mk_error((sstream() << "failed to read file '" << olean_fn << "', invalid header").str());
         }
-        if ((header.version != 2 && header.version != 3) || header.flags != default_header.flags
 #ifdef LEAN_CHECK_OLEAN_VERSION
-            || strncmp(header.githash, LEAN_GITHASH, sizeof(header.githash)) != 0
+        char stamp[olean_stamp_len];
+        get_olean_stamp(stamp);
+        bool stamp_ok = strncmp(header.githash, stamp, sizeof(header.githash)) == 0;
+#else
+        bool stamp_ok = true;
 #endif
-        ) {
+        if ((header.version != 2 && header.version != 3) || header.flags != default_header.flags || !stamp_ok) {
             return io_result_mk_error((sstream() << "failed to read file '" << olean_fn << "', incompatible header").str());
         }
         size_t version_len = strnlen(header.lean_version, sizeof(header.lean_version));
@@ -589,6 +657,8 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
         }
 #endif
 #endif
+
+        if (is_mmap) lean_runtime_module_data(buffer, true);
 
         // A `--incr-load` snapshot bakes the whole environment into the region, including mutable
         // `IO.Ref`s (e.g. each `RealizationContext.realizeMapRef`). Realizing on top of a loaded
@@ -678,6 +748,7 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
     lean_ctor_set(region, 1, lean_box(0));
     lean_dec_ref(region);
     if (is_mmap) {
+        lean_runtime_module_data(buffer, false);
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
         __lsan_unregister_root_region(buffer, full_sz);

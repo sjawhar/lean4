@@ -25,7 +25,7 @@
 #   init        T.In imports T.Ii, whose `initialize` code searches the search path for `Zz.M`: NO KEY, else KEPT
 # r4: a tree of its own, with no `needs` (v5's service stages no declared input), whose artifacts are restored into the
 # build directory (without the restore, v5's service mode sends T.Q again after the change, so that its control shows
-# no stale keep). T.Q, with the usage cutoff on, prints the size of its import T.Qa's `.olean`, which it reads at
+# no stale keep). T.Q prints the size of its import T.Qa's `.olean`, which it reads at
 # compile time (seal-red R4). After the first build only T.Qa changes, by a definition that T.Q does not use, and the
 # next build runs. Rows:
 #   r4          T.Q is sent again and prints the size of T.Qa's new `.olean` (NO KEY); a kept T.Q replays the old
@@ -35,8 +35,8 @@
 # renamed: a tree of its own. T.Rn lists a directory it made with `IO.FS.createTempDir` after a writer outside the
 # compile renamed an entry into it (the runtime holds the compile between the two): NO KEY, else KEPT
 # hook: the hold hook changes a service request only when it is set (SAME, else DIFFERS).
-# A no-key row also requires that the module was sent again, that its warning names its path, that it has no usage key
-# (no `.usekey`, no part `k` in its pack) and that Lake's cache holds nothing of its outputs (else KEYED OR PUBLISHED).
+# A no-key row also requires that the module was sent again, that its warning names its path, that the usage store holds
+# no entry of it, and that Lake's cache holds nothing of its outputs (else KEYED OR PUBLISHED).
 # The script exits 0 when it ran a row, undeclared is NO GAP, the other no-key rows are NO KEY, the controls are KEPT
 # and the hook check is SAME.
 
@@ -49,11 +49,14 @@ export LAKE_ARTIFACT_CACHE=true
 want() { case " $CASES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 results=()
 
-# no_key_published_nothing TREE MOD: MOD has no usage key, and Lake's cache holds no file with the bytes of its `.olean`
+# no_key_published_nothing TREE MOD: the usage store has no entry of T.MOD, and Lake's cache (the store's blobs
+# included) holds no file with the bytes of its `.olean`
 no_key_published_nothing() {
-  local lib="$1/$OUT" f
-  if [ -e "$lib/$2.usekey" ]; then echo "USEKEY: $lib/$2.usekey exists"; return 1; fi
-  if usepack_has "$lib/$2.usepack" k; then echo "USEKEY: $lib/$2.usepack holds a key"; return 1; fi
+  local lib="$1/$OUT" f entries
+  if [ -d "$(usage_store)/idx" ]; then
+    entries=$(usage_entries "$(usage_store)" "T.$2") || { echo "$entries"; return 1; }
+    if [ -n "$entries" ]; then echo "ENTRY: the usage store holds entries of T.$2: $entries"; return 1; fi
+  fi
   [ -d "$LAKE_CACHE_DIR" ] || return 0
   while IFS= read -r -d '' f; do
     if cmp -s "$f" "$lib/$2.olean"; then echo "PUBLISHED: $f has the bytes of $2.olean"; return 1; fi
@@ -245,16 +248,13 @@ if want renamed; then
   rn="$W/rn"
   make_pkg "$rn" svc
   mkdir -p "$W/rn-tmp"
-  cat > "$rn/T/Rn.lean" <<'LEAN'
-/-! Lists a directory it made after a writer outside the compile renamed an entry into it. -/
-#eval show IO Unit from do
-  let d ← IO.FS.createTempDir
-  IO.FS.writeFile (d / "mine.txt") "m"
-  discard <| System.FilePath.pathExists ((← IO.appPath).withFileName "lake-test-hold-svcrn")
-  let names := ((← d.readDir).map (·.fileName)).qsort (· < ·)
-  IO.println s!"SVC-RN: {names.toList}"
-def svcRn : Nat := 1
-LEAN
+  {
+    printf '/-! Lists a directory it made after a writer outside the compile renamed an entry into it. -/\n'
+    printf '#eval show IO Unit from do\n  let d ← IO.FS.createTempDir\n  IO.FS.writeFile (d / "mine.txt") "m"\n'
+    printf '  discard (System.FilePath.pathExists r#"%s/bin/lake-test-hold-svcrn"#)\n' "$LAKE_REMOTE_EXEC_SYSROOT"
+    printf '  let names := ((← d.readDir).map (·.fileName)).qsort (· < ·)\n  IO.println s!"SVC-RN: {names.toList}"\n'
+    printf 'def svcRn : Nat := 1\n'
+  } > "$rn/T/Rn.lean"
   printf 'e' > "$W/rn-entry.txt"
   ( for _ in $(seq 1 3000); do
       if [ -e "$W/rn-gate.waiting" ]; then
@@ -283,23 +283,27 @@ fi
 if want hook; then
   # The test hook that holds a compile (`LAKE_TEST_HOLD_AFTER`) changes a service request only when it is set: the same
   # module, in two trees, without it and with a hold that matches no path. Without it the action's `env` holds only
-  # `LEAN_PATH`, as the request built before the hook did; with it, the action without `LEAN_TEST_HOLD_AFTER` is
-  # byte-identical to the one without the hook (`<FAKE_LOG>.actions` names no path of this machine).
+  # `LEAN_PATH` and the library path `LD_LIBRARY_PATH`, none naming the trees' directory; with it, the action without
+  # `LEAN_TEST_HOLD_AFTER` is byte-identical to the one without the hook (`<FAKE_LOG>.actions` names no path of this
+  # machine).
   for h in 0 1; do
     make_pkg "$W/hold$h" svc
     printf 'def held : Nat := 1\n' > "$W/hold$h/T/H.lean"
   done
-  # (with the artifact cache off: the second tree would restore T.H from the first's outputs, and send nothing)
+  # (with the artifact cache off and a store of its own for the second tree: it would restore or keep T.H from the
+  # first's outputs, and send nothing)
   LAKE_ARTIFACT_CACHE=false remote_build hold0 "$W/hold0" T.H
-  LAKE_ARTIFACT_CACHE=false LAKE_TEST_HOLD_AFTER="lake-test-hold-none=$W/no-such-gate" remote_build hold1 "$W/hold1" T.H
-  if "$PYTHON" - "$W/hold0.requests.actions" "$W/hold1.requests.actions" <<'PY'
+  LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR="$W/hold1-cache" LAKE_TEST_HOLD_AFTER="lake-test-hold-none=$W/no-such-gate" \
+    remote_build hold1 "$W/hold1" T.H
+  if "$PYTHON" - "$W/hold0.requests.actions" "$W/hold1.requests.actions" "$W" <<'PY'
 import json, sys
 def action(path):
     lines = [json.loads(l) for l in open(path) if l.strip()]
     assert len(lines) == 1, f"{path}: {len(lines)} actions"
     return lines[0]
 a0, a1 = action(sys.argv[1]), action(sys.argv[2])
-assert sorted(a0["env"]) == ["LEAN_PATH"], f"env without the hook: {sorted(a0['env'])}"
+assert set(a0["env"]) <= {"LEAN_PATH", "LD_LIBRARY_PATH"}, f"env without the hook: {a0['env']}"
+assert not any(sys.argv[3] in v for v in a0["env"].values()), f"env names the trees' directory: {a0['env']}"
 assert a1["env"].pop("LEAN_TEST_HOLD_AFTER", None) is not None, "the hook did not reach the request"
 assert json.dumps(a0, sort_keys=True) == json.dumps(a1, sort_keys=True), "the hook changed more than its variable"
 PY

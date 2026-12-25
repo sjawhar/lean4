@@ -22,7 +22,6 @@ source ../common.sh
 ./clean.sh
 mkdir -p work
 export LAKE_CACHE_DIR="$PWD/work/cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
-unset LAKE_USAGE_CUTOFF
 mk() {
   mkdir -p "$1/T" "$1/pairs" "$1/other"
   cat > "$1/lakefile.toml" <<'TOML'

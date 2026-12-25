@@ -53,6 +53,38 @@ and will be rebuilt on different host platforms.
 @[inline] public def addLeanTrace : JobM PUnit := do
   addTrace (← getLeanTrace)
 
+/-- Mixes the toolchain's native-tool bundle (`ToolchainTraces.nativeCompile`: the files of the toolchain that a native
+compile can run or read and Lean's trace does not cover, its headers, its bundled C compiler, linker and archiver with
+what they run and load) into the current job's trace. -/
+@[inline] public def addNativeCompileTrace : JobM PUnit := do
+  addTrace (← getBuildContext).toolchainTraces.nativeCompile
+
+/-- Mixes the toolchain's files that a native link with Lean's flags can read and Lean's trace does not cover
+(`ToolchainTraces.nativeLink`: those of `addNativeCompileTrace`, and the libraries of `lib/lean`) into the current job's
+trace. -/
+@[inline] public def addNativeLinkTrace : JobM PUnit := do
+  addTrace (← getBuildContext).toolchainTraces.nativeLink
+
+/--
+**For internal use only.**
+Whether a native step whose tools are `tools` (the files that `addCcTrace`, `addLinkerTrace` or `addArchiverTrace`
+return) may reuse its output: when each one is a file of the admitted toolchain's native-tool bundle
+(`ToolchainTraces.bundle`), which admission checked against the manifest and whose files the native traces hold
+(`addNativeCompileTrace`). A step run by any other tool (a compiler outside the toolchain, a wrapper) refuses reuse, and
+logs why: Lake cannot key what such a tool runs or loads in turn, so its output is always built
+(`buildArtifactUnlessUpToDate` with `reuse := false`). No package and no build is exempt: Lean's own stage build, whose
+C compiler is not in the previous stage's bundle, builds its C objects on every build.
+-/
+public def Internal.nativeReuse (tools : Array FilePath) : JobM Bool := do
+  let bundle := (← getBuildContext).toolchainTraces.bundle
+  for tool in tools do
+    let real := ((← (IO.FS.realPath tool).toBaseIO).toOption.getD tool).toString
+    unless bundle.contains real do
+      logInfo s!"always built: '{tool}' is outside the toolchain's native-tool bundle, so no trace can hold what it \
+        runs or loads in turn"
+      return false
+  return true
+
 /-- The trace of a pure value. -/
 @[inline] public def pureTrace
   [ToString α] [ComputeHash α Id] (a : α) (caption := "pure")
@@ -62,6 +94,28 @@ and will be rebuilt on different host platforms.
 @[inline] public def addPureTrace
   [ToString α] [ComputeHash α Id] (a : α) (caption := "pure")
 : JobM PUnit := addTrace <| pureTrace a caption
+
+/--
+What makes a trace count as committed (PC14 r10; `traceCommitted`): the build that wrote it and the segment it wrote it
+in, which counts once that build's commit record covers the segment; or a restore of a Lake cache or remote cache
+mapping found by input hash, or of an archive one names, which counts at once: only a committed build publishes them.
+A keep from the usage store is no restore: the decision is the build's own.
+-/
+public inductive TraceCommit where
+  | build (id : String) (segment : Nat)
+  | restored
+  deriving Inhabited, BEq
+
+public def TraceCommit.toJson : TraceCommit → Json
+  | .build id seg => Json.mkObj [("build", Lean.toJson id), ("segment", Lean.toJson seg)]
+  | .restored => Json.mkObj [("restored", Lean.toJson true)]
+
+/-- The commit of a trace's JSON object `j`, if it parses: a commit that does not parse is none. -/
+public def TraceCommit.ofJson? (j : Json) : Option TraceCommit :=
+  if (j.getObjValAs? Bool "restored").toOption == some true then some .restored else
+  match j.getObjValAs? String "build", j.getObjValAs? Nat "segment" with
+  | .ok id, .ok seg => some (.build id seg)
+  | _, _ => none
 
 /--
 The build trace file format,
@@ -92,6 +146,18 @@ public structure BuildMetadata where
   of `outputs?` too, and an archive does not keep it.
   -/
   fromArchive : Bool := false
+  /--
+  For a module whose outputs the decision kept from the store (`Lake.Usage.decide`): the control generation of the build
+  that kept them (`usageKeep`). A build whose generation is another one takes the trace as stale, so the module goes to
+  the decision again. A compile writes none. It is kept out of `outputs?` too.
+  -/
+  usageKeep? : Option Nat := none
+  /--
+  What makes the trace count as committed (`commit`, PC14 r10): `BuildMetadata.writeFile` sets it. A process accepts the
+  trace only when it is a restore's, or its build's commit record covers its segment, or its build is the running one
+  (`traceCommitted`); any other trace, and a trace with none, is absent (`readTraceFile`).
+  -/
+  commit? : Option TraceCommit := none
 
 /-- The current version of the trace file format. -/
 def BuildMetadata.schemaVersion : String := "2025-09-10"
@@ -107,6 +173,8 @@ public protected def BuildMetadata.toJson (self : BuildMetadata) : Json :=
     |>.insertSome "localHash" self.localHash?
     |>.insertSome "remote" self.remote?
     |>.insertSome "fromArchive" (if self.fromArchive then some true else none)
+    |>.insertSome "usageKeep" (self.usageKeep?.map fun g => Json.mkObj [("generation", toJson g)])
+    |>.insertSome "commit" (self.commit?.map TraceCommit.toJson)
 
 public instance : ToJson BuildMetadata := ⟨BuildMetadata.toJson⟩
 
@@ -132,7 +200,13 @@ public def BuildMetadata.fromJsonObject? (obj : JsonObject) : Except String Buil
   -- A record that does not parse is no record: the trace still describes its outputs
   let remote? : Option RemoteExec.Record := (obj.get? "remote").toOption.join
   let fromArchive ← obj.getD "fromArchive" false
-  return {depHash, inputs, outputs?, log, synthetic, localHash?, remote?, fromArchive}
+  -- A keep's mark that does not parse makes the trace unreadable, so the module goes to the decision again
+  let usageKeep? ← match obj.getJson? "usageKeep" with
+    | none => pure none
+    | some j => some <$> j.getObjValAs? Nat "generation"
+  -- A commit that does not parse is none: the trace is then absent (`traceCommitted`)
+  let commit? := (obj.getJson? "commit").bind TraceCommit.ofJson?
+  return {depHash, inputs, outputs?, log, synthetic, localHash?, remote?, fromArchive, usageKeep?, commit?}
 
 public protected def BuildMetadata.fromJson? (json : Json) : Except String BuildMetadata := do
   match json with
@@ -178,7 +252,7 @@ partial def serializeInputs (inputs : Array BuildTrace) : Array (String × Json)
 
 def BuildMetadata.ofBuildCore
   (depTrace : BuildTrace) (outputs : Json) (log : Log) (localHash? : Option Hash := none)
-  (remote? : Option RemoteExec.Record := none)
+  (remote? : Option RemoteExec.Record := none) (usageKeep? : Option Nat := none)
 : BuildMetadata where
   inputs := serializeInputs depTrace.inputs
   depHash := depTrace.hash
@@ -187,12 +261,13 @@ def BuildMetadata.ofBuildCore
   log
   localHash?
   remote?
+  usageKeep?
 
 /-- Construct trace file contents from a build's trace, outputs, and log. -/
 @[inline] public def BuildMetadata.ofBuild
    [ToJson α]  (depTrace : BuildTrace) (outputs : α) (log : Log) (localHash? : Option Hash := none)
-   (remote? : Option RemoteExec.Record := none)
-:= BuildMetadata.ofBuildCore depTrace (toJson outputs) log localHash? remote?
+   (remote? : Option RemoteExec.Record := none) (usageKeep? : Option Nat := none)
+:= BuildMetadata.ofBuildCore depTrace (toJson outputs) log localHash? remote? usageKeep?
 
 /-- The state of the trace file data saved on the file system. -/
 public inductive SavedTrace
@@ -215,16 +290,135 @@ public def SavedTrace.fromArchive : SavedTrace → Bool
 | .ok data => data.fromArchive
 | _ => false
 
+/-- The control generation of the keep that wrote the saved trace (`BuildMetadata.usageKeep?`), if a keep wrote it. -/
+public def SavedTrace.usageKeep? : SavedTrace → Option Nat
+| .ok data => data.usageKeep?
+| _ => none
+
+/-! ## The build's commit (PC14 r9, r10)
+
+Each build has an id, generated fresh in this process when it starts, and numbered segments. A result's trace is tagged
+with both when the result finishes (`BuildMetadata.writeFile`). The build checks the toolchain against its build-start
+pin at checkpoints (`Lake.commitCheckpoint`); at each, it first takes the publications queued so far, then freezes the
+open segment (a job still running tags its result with the next), and when the check passes it writes its commit
+record, `<Lake cache>/builds/<id>`, holding the frozen segment, and then the publications. A process accepts a trace
+only when its build's record covers its segment, or the build is this process's running one (`traceCommitted`): a
+build that died, or whose check failed, leaves nothing reusable after its last passing checkpoint. A restore of what
+only a committed build publishes (a Lake cache or remote cache mapping, an archive) counts as committed at once
+(`TraceCommit.restored`): the records cover only local results, which nothing published.
+-/
+
+/-- The running build's commit: its id, its open segment, the last segment its record covers, the directory of commit
+records, and the trace files it wrote, each with the segment it wrote it in. -/
+public structure BuildCommit where
+  id : String
+  records : FilePath
+  segment : Nat := 0
+  committed? : Option Nat := none
+  written : Array (FilePath × Nat) := #[]
+
+/-- The running build's commit (`Internal.beginBuildCommit`, `Internal.endBuildCommit`). -/
+builtin_initialize runningCommit : IO.Ref (Option BuildCommit) ← IO.mkRef none
+
+/-- The last segment that each other build's record covers, as this process read it: a record only grows, so each is
+read again only for a segment it does not cover yet. -/
+builtin_initialize readCommits : IO.Ref (Std.HashMap String Nat) ← IO.mkRef {}
+
+/-- The directory of the builds' commit records in the Lake cache `cacheDir`. -/
+public def commitRecordsDir (cacheDir : FilePath) : FilePath :=
+  cacheDir / "builds"
+
+/-- **For internal use only.** Starts the commit of a build whose records go to `records`, with a new id: 128 random
+bits that this process generates, in hex. It is the only id that `traceCommitted` takes as the running build's. -/
+public def Internal.beginBuildCommit (records : FilePath) : BaseIO Unit := do
+  let id ← match ← (IO.getRandomBytes 16).toBaseIO with
+    | .ok bytes =>
+      let d (n : UInt8) := Char.ofUInt8 (if n < 10 then '0'.toUInt8 + n else 'a'.toUInt8 - 10 + n)
+      pure <| bytes.foldl (init := "") fun s b => (s.push (d (b >>> 4))).push (d (b &&& 15))
+    | .error _ => do pure s!"{← IO.monoNanosNow}p{← IO.Process.getPID}"
+  runningCommit.set (some {id, records})
+
+/-- **For internal use only.** Ends the running build's commit, returning its state. -/
+public def Internal.endBuildCommit : BaseIO (Option BuildCommit) :=
+  runningCommit.modifyGet fun c? => (c?, none)
+
+/-- **For internal use only.** The id of the running build, if any (`Internal.beginBuildCommit`). -/
+public def Internal.runningBuildId : BaseIO (Option String) :=
+  return (← runningCommit.get).map (·.id)
+
+/-- Tags a trace that the running build writes at `path` with the build's id and open segment, and records it for the
+build, in one step, so that a segment frozen meanwhile does not cover a result tagged after it. -/
+public def tagTraceWrite (path : FilePath) : BaseIO (Option TraceCommit) :=
+  runningCommit.modifyGet fun
+    | some c => (some (.build c.id c.segment), some {c with written := c.written.push (path, c.segment)})
+    | none => (none, none)
+
+/-- Records that the running build wrote the trace file `path` (a restore, which needs no record), for a retraction. -/
+public def recordTraceWrite (path : FilePath) : BaseIO Unit :=
+  runningCommit.modify fun c? => c?.map fun c => {c with written := c.written.push (path, c.segment)}
+
+/-- **For internal use only.** Closes the running build's open segment, returning the build's id and the segment
+closed: the trace files written from now on are in the next. -/
+public def Internal.closeSegment : BaseIO (Option (String × Nat)) :=
+  runningCommit.modifyGet fun
+    | some c => (some (c.id, c.segment), some {c with segment := c.segment + 1})
+    | none => (none, none)
+
+/-- **For internal use only.** Writes the running build's commit record covering the segments up to `seg`, through a
+file renamed into place, and notes it. -/
+public def Internal.writeCommitRecord (seg : Nat) : IO Unit := do
+  let some c ← runningCommit.get | return
+  let file := c.records / c.id
+  IO.FS.createDirAll c.records
+  let tmp := c.records / s!"{c.id}.tmp.{← IO.Process.getPID}"
+  IO.FS.writeFile tmp s!"{seg}\n"
+  try IO.FS.rename tmp file
+  catch e =>
+    discard <| (IO.FS.removeFile tmp).toBaseIO
+    throw e
+  runningCommit.modify fun c? => c?.map ({· with committed? := some seg})
+
+/-- The trace files the build wrote in segments that its record does not cover, for a retraction. -/
+public def BuildCommit.uncommitted (c : BuildCommit) : Array FilePath :=
+  c.written.filterMap fun (path, seg) => if c.committed?.any (seg ≤ ·) then none else some path
+
+/-- The last segment that build `id`'s commit record covers, if it has one, read from `records`. -/
+def readCommitRecord (records : FilePath) (id : String) : BaseIO (Option Nat) := do
+  -- An id names a file in the records' directory only: a trace cannot name another path
+  unless id.all Char.isAlphanum do return none
+  match ← (IO.FS.readFile (records / id)).toBaseIO with
+  | .ok text => return text.trimAscii.copy.toNat?
+  | .error _ => return none
+
+/--
+Whether a trace with commit `commit?` (`BuildMetadata.commit?`) can be reused: it is a restore's; or its build is this
+process's running one, whose id this process generated (`Internal.beginBuildCommit`), never one read from a trace, the
+environment or a restart; or that build's commit record covers its segment. A trace with no commit (written before r9)
+is not. Outside a build, only a restore's is.
+-/
+public def traceCommitted (commit? : Option TraceCommit) : BaseIO Bool := do
+  match commit? with
+  | none => return false
+  | some .restored => return true
+  | some (.build id seg) =>
+    let some c ← runningCommit.get | return false
+    if c.id == id then return true
+    if (← readCommits.get)[id]?.any (seg ≤ ·) then return true
+    let some k ← readCommitRecord c.records id | return false
+    readCommits.modify (·.insert id k)
+    return seg ≤ k
+
 /--
 Try to read data from a trace file.
-Logs if the read failed or the contents where invalid.
+Logs if the read failed or the contents where invalid. A trace whose build did not commit it (`traceCommitted`) is
+absent: a build that died, or whose check of the toolchain failed, left it.
 -/
 public def readTraceFile (path : FilePath) : LogIO SavedTrace := do
   match (← IO.FS.readFile path |>.toBaseIO) with
   | .ok contents =>
     match Json.parse contents >>= BuildMetadata.fromJson? with
     | .ok data =>
-      return .ok data
+      if (← traceCommitted data.commit?) then return .ok data else return .missing
     | .error e =>
       logWarning s!"{path}: {e}"
       return .invalid
@@ -233,10 +427,15 @@ public def readTraceFile (path : FilePath) : LogIO SavedTrace := do
   | .error e =>
     error s!"{path}: read failed: {e}"
 
-/-- Write a trace file containing the metadata. -/
-public def BuildMetadata.writeFile (path : FilePath) (data : BuildMetadata) : IO Unit := do
+/-- Write a trace file containing the metadata, tagged with the running build's id and open segment (`tagTraceWrite`),
+or, for a restore from what only a committed build publishes (`restored`), as committed (`TraceCommit.restored`). -/
+public def BuildMetadata.writeFile (path : FilePath) (data : BuildMetadata) (restored := false) : IO Unit := do
   createParentDirs path
-  IO.FS.writeFile path (toJson data).pretty
+  let commit? : Option TraceCommit ← if restored then do
+      recordTraceWrite path
+      pure (some TraceCommit.restored)
+    else tagTraceWrite path
+  IO.FS.writeFile path (toJson {data with commit?}).pretty
 
 /--
 Replays the log of an up-to-date trace, setting the current build action to `replay`,
@@ -251,22 +450,23 @@ def BuildMetadata.replayCached (data : BuildMetadata) : JobM Unit := do
 
 /--
 Write a trace file containing metadata on an artifact fetched from a cache,
-including the log of its build stored in the cache (and the cache entry's service record and archive mark), and replay
-that log.
+including the log of its build stored in the cache (and the cache entry's service record, archive mark and, for a keep's
+entry, its control generation `usageKeep?`, so that a build of another generation takes the trace as stale), and replay
+that log. The trace is a restore's (`TraceCommit.restored`): only a committed build publishes a cache mapping.
 -/
 public def writeFetchTrace
   (path : FilePath) (inputHash : Hash) (outputs : Json) (log : Log) (localHash? : Option Hash := none)
-  (remote? : Option RemoteExec.Record := none) (fromArchive := false)
+  (remote? : Option RemoteExec.Record := none) (fromArchive := false) (usageKeep? : Option Nat := none)
 : JobM Unit := do
-  let data := BuildMetadata.ofFetch inputHash outputs log localHash? remote? fromArchive
-  data.writeFile path
+  let data := {BuildMetadata.ofFetch inputHash outputs log localHash? remote? fromArchive with usageKeep?}
+  data.writeFile path (restored := true)
   data.replayCached
 
 /-- Write a trace file containing metadata about a build. -/
 @[inline] public def writeBuildTrace
   [ToJson α] (path : FilePath) (depTrace : BuildTrace) (outputs : α) (log : Log)
-  (localHash? : Option Hash := none) (remote? : Option RemoteExec.Record := none)
-: IO Unit := BuildMetadata.writeFile path (.ofBuild depTrace outputs log localHash? remote?)
+  (localHash? : Option Hash := none) (remote? : Option RemoteExec.Record := none) (usageKeep? : Option Nat := none)
+: IO Unit := BuildMetadata.writeFile path (.ofBuild depTrace outputs log localHash? remote? usageKeep?)
 
 /-- Indicator of whether a build's output(s) are up-to-date. -/
 public inductive OutputStatus
@@ -578,8 +778,8 @@ public def buildFileUnlessUpToDate'
 
 /--
 Sets the access rights of `file` to `rights` unless its permission bits already are those: a `chmod`, even to the same
-bits, changes the file's status-change time, and with it the stamp under which the usage cutoff's digest log keeps the
-file's records (`Lean.ModuleUsage.fileDigestStamped`).
+bits, changes the file's status-change time, which the stamps of a compile's read record and of the outputs stamp
+compare, so a needless one makes Lake hash the file again (`ReadVerdict.restat`).
 -/
 def setAccessRightsIfChanged (file : FilePath) (rights : IO.FileRight) : IO Unit := do
   if (← Lean.ModuleUsage.fileMode file) != some rights.flags then
@@ -1083,8 +1283,7 @@ and its `cacheSkipped` is set.
 * `exe`: the cached file will be executable.
 * `useLocalFile`: the resulting artifact will use `file`'s path instead of path to
 the file in the cache.
-* `writeHash`: with `false`, no `.hash` file is written for `file` (a module's usage-cutoff pack,
-`Lake.UsagePack`, whose readers check its bytes themselves and never read a `.hash` file).
+* `writeHash`: with `false`, no `.hash` file is written for `file`.
 -/
 public def Cache.saveArtifact
   (cache : Cache) (file : FilePath) (ext := "art") (text exe useLocalFile := false) (writeHash := true)
@@ -1132,7 +1331,8 @@ public class ResolveOutputs (α : Type) where
 Outputs found in the Lake cache (`getArtifacts?`), with the log of the build that produced them, the
 service record of the trace or cache entry that named them (`BuildMetadata.remote?`, `CacheOutput.remote?`),
 whether that trace or entry has the archive mark (`BuildMetadata.fromArchive`,
-`CacheOutput.fromArchive`), and whether the shared remote cache's mapping named them (`readRemoteOutputs?`).
+`CacheOutput.fromArchive`), whether the shared remote cache's mapping named them (`readRemoteOutputs?`), and the
+commit that vouches for them (PC14 r11): the saved trace's when it named them, `restored` when a mapping did.
 
 **For internal use only.**
 -/
@@ -1142,6 +1342,9 @@ public structure CacheHit (α : Type) where
   remote? : Option RemoteExec.Record := none
   fromArchive : Bool := false
   fromRemoteCache : Bool := false
+  /-- For an entry a keep published, the keep's control generation (`CacheOutput.usageKeep?`), which this build's is. -/
+  usageKeep? : Option Nat := none
+  commit : TraceCommit := .restored
 
 open ResolveOutputs in
 /--
@@ -1167,11 +1370,17 @@ nothing unless `LAKE_REMOTE_CACHE` names a service) and replaces the local one.
     -- TODO: Figure out a way to split cache and build failures
     logVerbose msg
   let resolve (out : CacheOutput) (fromRemoteCache : Bool) : JobM (Option (CacheHit α)) := do
+    -- A mapping a keep wrote under another control generation is stale (C4): the module goes to the decision
+    unless ← usageKeepCurrent out.usageKeep? do
+      logVerbose s!"input '{inputHash.toString.take 7}': the cached mapping is stale: a keep under control generation \
+        {out.usageKeep?.getD 0} wrote it"
+      return none
     try
       let localOut := if remoteRead || out.service?.isNone then out else CacheOutput.ofData out.data
       let arts ← resolveOutputs localOut
       let hit : CacheHit α :=
-        {arts, log := out.log?.getD {}, remote? := out.remote?, fromArchive := out.fromArchive, fromRemoteCache}
+        {arts, log := out.log?.getD {}, remote? := out.remote?, fromArchive := out.fromArchive, fromRemoteCache,
+          usageKeep? := out.usageKeep?}
       return some hit
     catch e =>
       reportIssue e
@@ -1204,7 +1413,10 @@ Retrieve artifacts from the Lake cache using only the outputs stored in the save
 
 If the cache is writable, saves the input-to-output mapping derived from the trace
 (with the trace's log, service record and archive mark) to the cache, unless a mapping for the `inputHash` already
-exists.
+exists. The trace's own status decides (PC14 r11, `traceCommitted`): a mapping is built only from a trace whose build's
+commit record covers it, or that is `restored` (from a mapping of the current namespace: no other is read). A trace of
+the running build counts through the queue: the mapping is a pending publication (`publishAfterAdmission`), which the
+checkpoint whose record covers the trace writes, since the trace was written before it was queued.
 
 **For internal use only.**
 -/
@@ -1212,15 +1424,14 @@ exists.
   [ResolveOutputs α] (inputHash : Hash) (savedTrace : SavedTrace) (pkg : Package)
 : JobM (Option α) := do
   if let .ok data := savedTrace then
-    if data.depHash == inputHash then
+    if data.depHash == inputHash && (← traceCommitted data.commit?) then
       if let some out := data.outputs? then
         try
           let arts ← resolveOutputs (.ofData out)
           if (← pkg.isArtifactCacheWritable) then
-            let act := (← getLakeCache).writeOutputs pkg.cacheScope inputHash out
-              (log := data.log) (remote? := data.remote?) (fromArchive := data.fromArchive) (overwrite := false)
-            if let .error e ← act.toBaseIO then
-              logWarning s!"could not write outputs to cache: {e}"
+            publishAfterAdmission s!"the cache mapping of {inputHash}" <|
+              (← getLakeCache).writeOutputs pkg.cacheScope inputHash out
+                (log := data.log) (remote? := data.remote?) (fromArchive := data.fromArchive) (overwrite := false)
           return some arts
         catch e =>
           dropLogFrom e
@@ -1240,8 +1451,10 @@ remote cache is not read (see `getArtifactsUsingCache?`).
   (target : String) (srcHash? : Option Hash) (remoteRead := true)
 : JobM (Option (CacheHit α)) := do
   if let some a ← getArtifactsUsingTrace? inputHash savedTrace pkg then
-    let fromArchive := savedTrace.fromArchive
-    return some {arts := a, log := savedTrace.log, remote? := savedTrace.remote?, fromArchive}
+    -- The saved trace vouches for these outputs by its own commit, which it has, since it counts
+    if let .ok {commit? := some commit, ..} := savedTrace then
+      let fromArchive := savedTrace.fromArchive
+      return some {arts := a, log := savedTrace.log, remote? := savedTrace.remote?, fromArchive, commit}
   getArtifactsUsingCache? inputHash pkg target srcHash? remoteRead
 
 /-- **For internal use only.** -/
@@ -1498,16 +1711,24 @@ If `platformIndependent := true`, the artifact will be included in
 platform-independent caches.
 
 If `remoteRead := false`, the shared remote cache is not read (see `getArtifacts?`).
+
+With `reuse := false` (a native step whose tools are outside the toolchain's native-tool bundle,
+`Internal.nativeReuse`), the artifact is always built: no saved trace replays it, no cache entry
+restores it, and its build writes no cache entry and no `-o` mapping.
 -/
 public def buildArtifactUnlessUpToDate
   (file : FilePath) (build : JobM PUnit)
   (text := false) (ext := "art") (restore := false) (exe := false)
-  (platformIndependent := false) (remoteRead := true)
+  (platformIndependent := false) (remoteRead := true) (reuse := true)
 : JobM Artifact := do
   -- Whether this call completes a build action (not a job it continues)
   let builtHere ← trackBuilds
   let depTrace ← getTrace
   let traceFile := FilePath.mk <| file.toString ++ ".trace"
+  unless reuse do
+    let art ← doBuild depTrace traceFile
+    setTrace art.trace
+    return ← Internal.withTraceMTime art traceFile
   let savedTrace ← readTraceFile traceFile
   if let some pkg ← getCurrPackage? then
     let inputHash := depTrace.hash
@@ -1561,7 +1782,8 @@ public def buildArtifactUnlessUpToDate
                 if (← builtHere) then
                   queueCompiledOutputs claim? pkg inputHash (← currentRemoteCacheTarget) none
                     (toJson art.descr) log
-                (← getLakeCache).writeOutputs pkg.cacheScope inputHash art.descr (log := log)
+                publishAfterAdmission s!"the cache mapping of {inputHash}" <|
+                  (← getLakeCache).writeOutputs pkg.cacheScope inputHash art.descr (log := log)
               return art
             else
               computeArtifact file ext text
@@ -1661,7 +1883,8 @@ public def cacheServiceArtifact
     return ← computeArtifact file ext
   let art ← cacheArtifact file ext (exe := exe) (useLocalFile := true)
   unless art.cacheSkipped do
-    (← getLakeCache).writeOutputs pkg.cacheScope inputHash art.descr (log := log) (remote? := record?)
+    publishAfterAdmission s!"the cache mapping of {inputHash}" <|
+      (← getLakeCache).writeOutputs pkg.cacheScope inputHash art.descr (log := log) (remote? := record?)
   return art
 
 /--
@@ -1783,14 +2006,16 @@ which will be computed in the resulting `Job` before building.
   (extraDepTrace : JobM _ := pure BuildTrace.nil)
 : SpawnM (Job FilePath) := do
   let args := weakArgs ++ traceArgs
-  (← withCcIdentity compiler args srcJob).mapM fun srcFile => do
+  let sysroot := (← getLeanInstall).sysroot
+  (← withCcIdentity compiler args sysroot srcJob).mapM fun srcFile => do
     addPlatformTrace -- object files are platform-dependent artifacts
+    addNativeCompileTrace
     addPureTrace traceArgs "traceArgs"
     addPureTrace weakArgs "weakArgs"
     addCcEnvTrace
-    addCcTrace compiler args (ccLanguage compiler srcFile)
+    let tools ← addCcTrace compiler args (ccLanguage compiler srcFile) sysroot
     addTrace (← extraDepTrace)
-    let art ← buildArtifactUnlessUpToDate oFile (ext := "o") do
+    let art ← buildArtifactUnlessUpToDate oFile (ext := "o") (reuse := ← Internal.nativeReuse tools) do
       compileO oFile srcFile args compiler
     return art.path
 
@@ -1825,9 +2050,10 @@ public def Internal.addLeanOTrace
   (weakArgs traceArgs : Array String) (leanIncludeDir? : Option (FilePath × BuildTrace))
 : JobM PUnit := do
   addLeanTrace
+  addNativeCompileTrace
   if let some (_, trace) := leanIncludeDir? then
-    -- Lean-produced C files contain `#include <lean/lean.h>`.
-    -- Usually this dependency is captured by the Lean trace, but not with an override.
+    -- Lean-produced C files contain `#include <lean/lean.h>`: the toolchain's headers are in the native compile trace,
+    -- but not an override's.
     addTrace trace
   addPureTrace traceArgs "traceArgs"
   addPureTrace weakArgs "weakArgs"
@@ -1880,10 +2106,10 @@ public def Internal.buildLeanO
 : SpawnM (Job FilePath) := do
   let lean ← getLeanInstall
   let args := Internal.leanOArgs lean weakArgs traceArgs leanIncludeDir?
-  (← withCcIdentity lean.cc args srcJob).mapM fun srcFile => do
+  (← withCcIdentity lean.cc args lean.sysroot srcJob).mapM fun srcFile => do
     Internal.addLeanOTrace weakArgs traceArgs leanIncludeDir?
-    addCcTrace lean.cc args (ccLanguage lean.cc srcFile)
-    let art ← buildArtifactUnlessUpToDate oFile (ext := "o") do
+    let tools ← addCcTrace lean.cc args (ccLanguage lean.cc srcFile) lean.sysroot
+    let art ← buildArtifactUnlessUpToDate oFile (ext := "o") (reuse := ← Internal.nativeReuse tools) do
       Internal.compileLeanO oFile srcFile args srcName?
     return art.path
 
@@ -1896,14 +2122,20 @@ using the Lean toolchain's C compiler.
   (weakArgs traceArgs : Array String := #[])
 : SpawnM (Job FilePath) := Internal.buildLeanO oFile srcJob weakArgs traceArgs
 
-/-- Build a static library from object file jobs using the Lean toolchain's `ar`. -/
+/-- Build a static library from object file jobs using the Lean toolchain's `ar`. The trace holds the toolchain's
+native files (`addNativeCompileTrace`), its bundled archiver among them, and the bytes of the archiver that runs
+(`addArchiverTrace`), also when `LEAN_AR` or `AR` names another. -/
 public def buildStaticLib
   (libFile : FilePath) (oFileJobs : Array (Job FilePath)) (thin :=  false)
 : SpawnM (Job FilePath) :=
   (Job.collectArray oFileJobs "objs").mapM fun oFiles => do
     addCcEnvTrace
-    let art ← buildArtifactUnlessUpToDate libFile (ext := "a") (restore := true) do
-      compileStaticLib libFile oFiles (← getLeanAr) thin
+    addNativeCompileTrace
+    let ar ← getLeanAr
+    let tools ← addArchiverTrace ar
+    let reuse ← Internal.nativeReuse tools
+    let art ← buildArtifactUnlessUpToDate libFile (ext := "a") (restore := true) (reuse := reuse) do
+      compileStaticLib libFile oFiles ar thin
     return art.path
 
 /--
@@ -1988,15 +2220,18 @@ public def buildSharedLibSync
   -- shared libraries are platform-dependent artifacts
   addPlatformTrace
   addCcEnvTrace
+  let linkArgs := (← mkLinkArgs linkObjs linkLibs linkDeps) ++ args
+  addNativeLinkTrace
+  let tools ← addLinkerTrace linker (#["-shared"] ++ args) (← getLean) (← getLeanInstall).sysroot
   let macosxDeploymentTarget? :=
     macosxDeploymentTarget? <|> (← getMacOSXDeploymentTarget?)
   if let some ver := macosxDeploymentTarget? then
     addPureTrace ver "MACOSX_DEPLOYMENT_TARGET"
   -- Lean plugins are required to have a specific name
   -- and thus need to restored from the cache with that name
-  let art ← buildArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true) do
-    let baseArgs ← mkLinkArgs linkObjs linkLibs linkDeps
-    compileSharedLib libFile (baseArgs ++ args) linker macosxDeploymentTarget?
+  let art ← buildArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true)
+      (reuse := ← Internal.nativeReuse tools) do
+    compileSharedLib libFile linkArgs linker macosxDeploymentTarget?
   return {name := libName, path := art.path, deps := linkLibs, plugin}
 
 /--
@@ -2031,12 +2266,26 @@ public def buildSharedLib
 
 /--
 **For internal use only.**
-Mixes the trace of a shared library that `buildLeanSharedLibSync` links into the current job's trace.
+Mixes the trace of a shared library that `buildLeanSharedLibSync` links into the current job's trace, but for the
+identity of the linker (`Internal.addLeanSharedLibLinkerTrace`), which `buildLeanSharedLibSync` adds: the build
+service links with its own (`RemoteSession.mixNativeTools`).
 -/
 public def Internal.addLeanSharedLibTrace : JobM PUnit := do
   addLeanTrace
+  addNativeLinkTrace
   addPlatformTrace -- shared libraries are platform-dependent artifacts
   addCcEnvTrace
+
+/--
+**For internal use only.**
+Mixes the identity of the Lean toolchain's linker for a shared library that `buildLeanSharedLibSync` links with the
+arguments `args` into the current job's trace (`addLinkerTrace`, with the link's options: `-shared`, `args` and
+Lean's flags, but not its objects and libraries).
+-/
+public def Internal.addLeanSharedLibLinkerTrace (args : Array String) (linkDeps := Platform.isWindows) :
+    JobM (Array FilePath) := do
+  addLinkerTrace (← getLeanCc) (#["-shared"] ++ (← mkLeanLinkArgs #[] #[] args linkDeps (sharedLean := true)))
+    (← getLean) (← getLeanInstall).sysroot
 
 /--
 **For internal use only.**
@@ -2070,9 +2319,11 @@ public def buildLeanSharedLibSync
   (macosxDeploymentTarget? : Option String := none)
 : JobM Dynlib := do
   Internal.addLeanSharedLibTrace
+  let tools ← Internal.addLeanSharedLibLinkerTrace args linkDeps
   -- Lean plugins are required to have a specific name
   -- and thus need to restored from the cache with that name
-  let art ← buildArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true) do
+  let art ← buildArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true)
+      (reuse := ← Internal.nativeReuse tools) do
     Internal.linkLeanSharedLib libFile linkObjs linkLibs args linkDeps macosxDeploymentTarget?
   return {name := libName, path := art.path, deps := linkLibs, plugin}
 
@@ -2123,16 +2374,20 @@ public def buildLeanExeSync
   (macosxDeploymentTarget? : Option String := none)
 : JobM FilePath := do
   addLeanTrace
+  addNativeLinkTrace
   -- executables are platform-dependent artifacts
   addPlatformTrace
   addCcEnvTrace
+  let linkArgs ← mkLeanLinkArgs linkObjs linkLibs args (linkDeps := true) sharedLean
+  let tools ← addLinkerTrace (← getLeanCc) (← mkLeanLinkArgs #[] #[] args (linkDeps := true) sharedLean)
+    (← getLean) (← getLeanInstall).sysroot
   let macosxDeploymentTarget? :=
     macosxDeploymentTarget? <|> (← getMacOSXDeploymentTarget?)
   if let some ver := macosxDeploymentTarget? then
     addPureTrace ver "MACOSX_DEPLOYMENT_TARGET"
-  let art ← buildArtifactUnlessUpToDate exeFile (ext := FilePath.exeExtension) (exe := true) (restore := true) do
-    let args ← mkLeanLinkArgs linkObjs linkLibs args (linkDeps := true) sharedLean
-    compileExe exeFile args (← getLeanCc) macosxDeploymentTarget?
+  let art ← buildArtifactUnlessUpToDate exeFile (ext := FilePath.exeExtension) (exe := true) (restore := true)
+      (reuse := ← Internal.nativeReuse tools) do
+    compileExe exeFile linkArgs (← getLeanCc) macosxDeploymentTarget?
   return art.path
 
 /--

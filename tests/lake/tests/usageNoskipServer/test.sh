@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # A compile whose header was processed in the language server's mode (`Elab.inServer`, here from the library's
-# options) loads the server level of its `module` imports, which no digests describe, so its usage record is
-# `noskip`; also when the file sets the option back at its top level (`B`), as one that does not (`C`). `D`, of a
-# library without the option, is not `noskip`.
+# options) loads the server level of its `module` imports, which no contribution record answers, so its question trace
+# has the flag `serverImports` and its entry is never kept (`uncacheable:serverImports`); also when the file sets the
+# option back at its top level (`B`), as one that does not (`C`). `D`, of a library without the option, has no flag
+# and is kept across an edit of its import that it does not read.
 set -euo pipefail
 cd "$(dirname "$0")"
 source ../common.sh
 rm -rf work && mkdir -p work/T work/U && cd work
-export LAKE_USAGE_CUTOFF=1 LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
+export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 cat > lakefile.lean <<'EOF'
 import Lake
 open Lake DSL
@@ -23,21 +24,19 @@ printf 'module\npublic import U.A\npublic def d : Nat := a\n' > U/D.lean
 printf 'import T.B\nimport T.C\n' > T.lean
 printf 'import U.A\nimport U.D\n' > U.lean
 "$LAKE" build > build.log 2>&1 || { cat build.log; echo "FAILURE: the build failed"; exit 1; }
-noskip() { # MODULE: the `noskip` field of the `.usage` in its `.usepack`
-  python3 - ".lake/build/lib/lean/$(tr . / <<< "$1").usepack" <<'PY'
-import json, sys
-b = open(sys.argv[1], 'rb').read(); nl = b.index(b'\n'); off = nl + 1
-for w in b[:nl].decode().split()[2:]:
-    tag, val = w.split('=', 1)
-    if val == '-': continue
-    n = int(val.split(':')[0])
-    if tag == 'u':
-        print(str(json.loads(b[off:off + n])['noskip']).lower()); break
-    off += n
-PY
+flagged() { # MODULE: whether its question trace has the flag `serverImports`
+  local out
+  out=$(qtrace_dump ".lake/build/lib/lean/$(tr . / <<< "$1").qtrace") || { echo "UNKNOWN: $out" >&2; return 2; }
+  if grep -q '^flag serverImports' <<< "$out"; then echo true; else echo false; fi
 }
-b=$(noskip T.B) c=$(noskip T.C) d=$(noskip U.D)
-echo "noskip: T.B $b, T.C $c, U.D $d"
+b=$(flagged T.B) c=$(flagged T.C) d=$(flagged U.D)
+echo "serverImports: T.B $b, T.C $c, U.D $d"
 test "$c" = true
 test "$d" = false
 test "$b" = true
+printf 'public theorem unused : True := trivial\n' >> U/A.lean
+LAKE_USAGE_DECISIONS="$PWD/edit.decisions.jsonl" "$LAKE" build > edit.log 2>&1 ||
+  { cat edit.log; echo "FAILURE: the build after the edit failed"; exit 1; }
+usage_compiled edit.decisions.jsonl T.B uncacheable:serverImports
+usage_compiled edit.decisions.jsonl T.C uncacheable:serverImports
+usage_kept edit.decisions.jsonl U.D

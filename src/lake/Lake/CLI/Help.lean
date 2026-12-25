@@ -43,6 +43,9 @@ COMMANDS:
   script                manage and run workspace scripts
   scripts               shorthand for `lake script list`
   run <script>          shorthand for `lake script run`
+  explain <module>      print the decision `lake build` makes for a module
+  decide                decide one compile from its COMPILE.json
+  usage                 read and audit the decision's records
   translate-config      change language of the package configuration
   serve                 start the Lean language server
 
@@ -177,6 +180,14 @@ from the covered targets. Other targets in the package will not be tracked.
 ENVIRONMENT:
   LAKE_NO_BUILD_LOCK    if true (e.g., `1`), take neither the workspace's
                         `.lake/build.lock` nor the input lock
+  LAKE_USAGE_DECISIONS  append one DECISION.json line to this file for each
+                        decision the build makes (see `lake help explain`)
+
+  A module whose trace is stale goes to the decision first: Lake keeps an
+  earlier compile's outputs from the store in its cache directory
+  (`usage/v1`) when every question that compile asked of its inputs still
+  gets the same answer, and compiles it otherwise. `-v` prints
+  `Kept <M> (<N> questions hold)` or `Compiling <M>: <reason>` for each.
 
   The artifact cache is writable for a package that sets
   `enableArtifactCache = true`, or that leaves it unset in a workspace that
@@ -209,9 +220,6 @@ BUILD SERVICE:          compile Lean modules and their native code on a shared s
   LAKE_REMOTE_EXEC_LOG        append one JSON line for each module, and for each C object and shared
                               library of a native action whose inputs were built (results below)
   LEAN_REMOTE_CLIENT_LABEL    overrides the client label reported to the service
-  LAKE_USAGE_CUTOFF           record usage and skip compiles when no used constant changed
-  LAKE_USAGE_CUTOFF_KEEP      false records usage but disables cutoff keeps, usage-index restores
-                              and aliases (default: true)
 
 Below, a target is a Lean module, or a C object or shared library of a native action. Lake refuses a
 service that does not verify that its toolchain runs this Lake's Lean, or that it cannot use
@@ -231,10 +239,9 @@ of `lake build` finds the refusal, or the mismatch under `wait` or `fail`, it ex
 target's result, never a reason to fall back. In service mode nothing is queued for
 LAKE_REMOTE_CACHE.
 
-The usage cutoff applies to local and service compiles. With the cutoff on, Lake can keep a module
-before sending its action. The `result` of a line of LAKE_REMOTE_EXEC_LOG is cached, executed,
-local-cache, stamp, kept, local, toolchain-mismatch, bucket, import-failed, timeout, oom,
-disk-limit or error.
+The decision applies to local and service compiles: Lake can keep a module before sending its action.
+The `result` of a line of LAKE_REMOTE_EXEC_LOG is cached, executed, local-cache, stamp, kept, local,
+toolchain-mismatch, bucket, import-failed, timeout, oom, disk-limit or error.
 
 Unless -q is set, the build ends with `lake: remote: <state>; <c> cached (<m> from manifest),
 <e> executed, <l> local; other actions: …` (C objects and shared libraries). `cached` and
@@ -242,19 +249,71 @@ Unless -q is set, the build ends with `lake: remote: <state>; <c> cached (<m> fr
 answered, from its cache or by running it for this build, compiles that failed there included;
 `<m>` is always 0; `local` counts the targets that the fallback built here successfully; `<state>`
 is ok, unreachable, off: <reason>, or idle.
-The next line is `lake: usage cutoff: <on|off>, keep <on|off>; <e> executed, <c> cached,
-<l> local, <k> kept`. These counts are for Lean modules; `<k>` counts the `kept` rows.
+The next line is `lake: usage: <e> executed, <c> cached, <l> local, <k> kept`. These counts are
+for Lean modules; `<k>` counts the `kept` rows.
 Before the completion or failure report, Lake also prints `lake: retries: <r>`, which counts job
 restarts of build-service actions after the service did not answer, Lean modules and other actions
 together (one job starting its action three times counts 2). Promotions and lost-input recovery
 within one attempt do not count as job restarts. A clean run prints `lake: retries: 0`. The retry
 line is separate from the `lake: remote:` line and adds no line between the report and that line.
-Read it from Lake's own output; -q omits the retry, remote and usage-cutoff lines, and a missing
+Read it from Lake's own output; -q omits the retry, remote and usage lines, and a missing
 retry line leaves the count unknown, not 0.
 
 The section \"Build-Service Mode\" of Lake's README (src/lake/README.md) states the rules: the
 fallback and its re-probe, the end-of-build line, the log's fields and results, promotion, the
-archive mark, the usage cutoff and the native links."
+archive mark, the decision and the native links."
+
+def helpExplain :=
+"Print the decision `lake build` makes for a module
+
+USAGE:
+  lake explain <module> [--json]
+
+Builds the module's imports as `lake build` does, describes the module's
+compile (COMPILE.json), and decides, whatever the module's trace says. It
+writes nothing of the module. Prints `Kept <module> (<N> questions hold)` or
+`Compiling <module>: <reason>`; with `--json`, the decision's DECISION.json
+line. Exits 0 whatever the verdict.
+
+DECISION.json is one line of JSON: `v`, `module`, `identity`, `verdict`
+(`keep` or `compile`), `rule`, `question`, `old`, `new`, `provider`, `entry`,
+`candidates`, `questions`, `answerNs`, `generation`. `lake build` appends one
+line to the file LAKE_USAGE_DECISIONS names for each decision it makes."
+
+def helpDecide :=
+"Decide one compile from its COMPILE.json
+
+USAGE:
+  lake decide --compile <COMPILE.json> [--entry <ENTRY.json>]...
+              [--store <dir>] --out <DECISION.json>
+
+Decides the compile COMPILE.json describes, as `lake build` decides a module:
+against the store at <dir> (a `usage/v1` directory; by default the local
+store of the workspace in the current directory), with the given entries as
+its candidates (each put into the store's `cas/` first) or, with none, the
+entries the store's index holds for the compile's identity. Writes the
+DECISION.json line to <DECISION.json> whatever the verdict."
+
+def helpUsage :=
+"Read and audit the decision's records
+
+USAGE:
+  lake usage dump <file>
+  lake usage identity --compile <COMPILE.json>
+  lake usage audit sample --n <N> [--seed <S>] [--json]
+
+dump       prints a question trace (.qtrace), a contribution record
+           (.qcontrib) or an ENTRY.json for people
+identity   prints the compile identity of a COMPILE.json (64 hex digits)
+audit sample
+           compiles N kept modules of the workspace again in a scratch
+           directory and compares every output part with the kept one;
+           prints `audit: <module>: same` or `audit: <module>: differs:
+           <parts>` for each, then `audit: sampled <K> of <M> kept modules;
+           <D> differ` (with --json, one object with `seed`, `kept`,
+           `sampled` and `differ`). Exits 0 when none differs, 1 when one
+           does, and 2, printing `audit: UNKNOWN: no kept module to sample`,
+           when the workspace has no kept module."
 
 def helpQuery :=
 "Build targets and output results
@@ -878,25 +937,17 @@ With `LAKE_REMOTE_CACHE_QUEUE` set to true and `LAKE_REMOTE_CACHE` naming an
 `s3` service (see `lake cache services`), a build appends each output that it
 compiled (not one it replayed or restored) to the queue `push.jsonl` in the
 Lake cache directory. It uploads nothing itself. It queues nothing while
-`LEAN_GITHASH` names a Lean other than the one it runs. With
-`LAKE_USAGE_CUTOFF` true, a module's entry also names its usage-cutoff records
-(one file, `.usepack`, that holds its `.usekey`, `.usage` and `.resolved`), and
-with `LAKE_REMOTE_CACHE_ALIASES` true as well, the build also queues an alias
-for each module that the cutoff keeps
-for a new input: `kept/<inputHash>.json`, the input hash of the compile whose
-outputs it kept. An alias names no outputs: a build that reads one restores
-that compile and keeps it only if the cutoff's check passes for its own
-imports.
+`LEAN_GITHASH` names a Lean other than the one it runs.
 
 This command empties the queue without loading a workspace. For each entry, it
 hashes the cache artifacts again. An entry whose artifact is gone, or no longer
 matches its hash, is dropped and recorded in `push-dropped.jsonl`, and a
 changed artifact is moved to the cache's `quarantine` directory. A module's
-outputs are packed into one archive, with its usage-cutoff files. The push
+outputs are packed into one archive. The push
 copies the bytes it uploads into `push-staging` in the cache directory,
 preparing up to 16 entries at once (one per CPU). Each artifact is uploaded
 under its SHA-256, then, once all of its artifacts are present, the entry's
-input-to-output mapping (or alias), each only if the object is not present
+input-to-output mapping, each only if the object is not present
 yet. An entry that fails to be packed or uploaded stays in the queue.
 
 One push runs at a time. Another one exits at once (with status 0), unless
@@ -911,9 +962,7 @@ for other builds; `0` claims every input. Claims let machines that build the
 same targets at once compile each one once, but they were measured to cost
 wall time on both machines (see `Lake.Build.Claim`), so they are off by
 default; a build that claims nothing still queues its outputs and pushes
-them. A build with `LAKE_USAGE_CUTOFF` true claims nothing and starts no push:
-it decides whether the cutoff keeps a module only after the point where it
-would claim it.
+them.
 
 A build that claims creates the object `claim/<scope>/<inputHash>` in the
 remote cache if no build holds it, and rewrites it while it compiles. With a
@@ -1227,7 +1276,7 @@ Translation is lossy. It does not preserve comments or formatting and
 non-declarative configuration will be discarded."
 
 def helpUsageHeader :=
-"Write the header records of Lean sources, for the usage cutoff's planner
+"Write the header records of Lean sources, for Buck's compile planner
 
 USAGE:
   lake usage-header <out-dir> <file>...
@@ -1241,7 +1290,7 @@ any record is written: a file that cannot be read or parsed is an error, and
 then nothing is written."
 
 def helpUsageConfig :=
-"Print the workspace's config record, for the usage cutoff's planner
+"Print the workspace's config record, for Buck's compile planner
 
 USAGE:
   lake usage-config [-K key=value]...
@@ -1256,7 +1305,7 @@ and compile arguments, as Lake computes them, with the SHA-256 digest of
 each file the load read."
 
 def helpUsageToolchain :=
-"Print the toolchain inventory, for the usage cutoff's planner
+"Print the toolchain inventory, for Buck's compile planner
 
 USAGE:
   lake usage-toolchain
@@ -1266,7 +1315,7 @@ Prints, as one line of JSON, the toolchain's Git hash and the module of each
 workspace."
 
 def helpUsageSetup :=
-"Plan the setups of one planning unit's modules, for the usage cutoff
+"Plan the setups of one planning unit's modules, for Buck's compile planner
 
 USAGE:
   lake usage-setup <config> <inventory> <manifest> <headers> <summaries>
@@ -1285,7 +1334,7 @@ line, only those modules are planned. A unit that cannot be planned is an
 error, and nothing is written."
 
 def helpUsageSetupFile :=
-"Write one module's compile setup from its plan, for the usage cutoff
+"Write one module's compile setup from its plan, for Buck's compile planner
 
 USAGE:
   lake usage-setup-file <plan> <bindings> <out>
@@ -1347,5 +1396,8 @@ public def help : (cmd : String) → String
 | "usage-config"        => helpUsageConfig
 | "usage-toolchain"     => helpUsageToolchain
 | "usage-setup"         => helpUsageSetup
+| "explain"             => helpExplain
+| "decide"              => helpDecide
+| "usage"               => helpUsage
 | "usage-setup-file"    => helpUsageSetupFile
 | _                     => usage

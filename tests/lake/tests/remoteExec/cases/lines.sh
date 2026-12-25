@@ -1,5 +1,5 @@
 # The `lines` group of test.sh, which sources it: the rows of the log line's table (LAKE_REMOTE_EXEC_LOG),
-# L1-L36 with L4b, L5b, L5c, L5d, L5e, L5f, L5g, L5h and L9b, but L8 (remoteExecToolchainMismatch) and L29
+# L1-L37 with L4b, L5b, L5c, L5d, L5e, L5f, L5g, L5h and L9b, but L8 (remoteExecToolchainMismatch) and L29
 # (remoteExecSourceRace). Each row builds in directories of its own under $WORK/lines, and each build writes
 # its lines to a log of its own, which `lines_check.py` checks: one `lean` line for each module of the build,
 # every field with its type, and the row's own rules. L2, L3 and L4 build on L1's tree, Lake cache and
@@ -17,11 +17,14 @@ IMPORT_FAILED='result=import-failed,rest=null'
 log_to() { export LAKE_REMOTE_EXEC_LOG="$LW/$1.jsonl"; }
 # lines NAME ARGS...: lines_check.py's checks of $LW/NAME.jsonl
 lines() { check_lines "$LW/$1.jsonl" "${@:2}"; }
-# decisions NAME ARGS...: usageDecideRecords' check.py's checks of the usage-cutoff decision records that the build wrote
-# to $LW/NAME.decisions.jsonl (LAKE_USAGE_DECISIONS)
-decisions() { test_cmd "$PYTHON" "$TEST_DIR/../usageDecideRecords/check.py" "$LW/$1.decisions.jsonl" "${@:2}"; }
-# The modules of the tree, as check.py names them
-DMODS=Rx,Rx/A,Rx/B,Rx/C,Rx/M
+# failed_decisions NAME: the decision records that the build wrote to $LW/NAME.decisions.jsonl (LAKE_USAGE_DECISIONS)
+# give Rx.B, which has no entry, a compile (`no-entry`), and none to Rx.C and Rx, whose import of Rx.B failed before
+# their decisions
+failed_decisions() {
+  test_cmd usage_compiled "$LW/$1.decisions.jsonl" Rx.B no-entry
+  test_cmd usage_undecided "$LW/$1.decisions.jsonl" Rx.C
+  test_cmd usage_undecided "$LW/$1.decisions.jsonl" Rx
+}
 # fail_b ROW: Rx.B no longer compiles, and imports nothing; the error names ROW, so that no other row's action
 # is the same
 fail_b() { printf '/-! A module that does not compile. -/\n\ndef b : Nat := undefinedIdent%s\n' "$1" > Rx/B.lean; }
@@ -178,20 +181,24 @@ row_L5b() (
 )
 
 # archive_seed NAME: a service build of the fresh tree NAME-seed with `-o`, whose mappings `lake cache add` installs in
-# the tree's Lake cache, which then holds each module only as an archive (L5b's seed)
+# the tree's Lake cache, which then holds each module only as an archive (L5b's seed). The rows that read it check
+# Lake's own routing of archived outputs, so the decision is off for its usage store (`ctl/cutoff`, C4): with it on,
+# the seed's store entries would keep every module before any route
 archive_seed() {
   enter "$1-seed"; log_to "$1-seed"
   LAKE_ARTIFACT_CACHE=true test_run build Rx -o "$LW/$1-outputs.jsonl"
   test_run cache add "$LW/$1-outputs.jsonl"
   find "$LAKE_CACHE_DIR/artifacts" -type f ! -name '*.ltar' -delete
   test_exp "$(find "$LAKE_CACHE_DIR/artifacts" -type f -name '*.ltar' | wc -l)" -gt 0
+  usage_cutoff_off
 }
 
 # archive_traces NAME MARK: each module's trace in this tree is the one that a direct unpack (`leantar -x -j -`) of its
 # archive in NAME's seed (`archive_seed`, whose cache is this tree's) under the trace's hash writes in
-# $LW/NAME-direct/MODULE: with MARK `marked`, plus the one key `fromArchive` (true), and with `plain`, byte for byte;
-# either way it has no `inputs` and no `synthetic`. The Lake cache entry under that hash has `fromArchive` (true) with
-# `marked`, and no `fromArchive` with `plain`
+# $LW/NAME-direct/MODULE, plus the key `commit`, a restore's (`{"restored": true}`, PC14 r11: a mapping of the Lake
+# cache named the archive), and with MARK `marked` the key `fromArchive` (true); no other key differs. Either way it has
+# no `inputs` and no `synthetic`. The Lake cache entry under that hash has `fromArchive` (true) with `marked`, and no
+# `fromArchive` with `plain`
 archive_traces() {
   rm -rf "$LW/$1-direct"
   test_cmd "$PYTHON" -c 'import glob, json, os, subprocess, sys
@@ -210,15 +217,14 @@ for mod in mods.split(","):
     subprocess.run([leantar, "-C", lib, "-C", ir, "-x", "-j", "-"], input=spec, text=True, check=True)
     plain = open(os.path.join(lib, rel.rsplit("/", 1)[-1] + ".trace"), "rb").read()
     keys, want = sorted(trace), sorted(json.loads(plain))
-    if mark == "marked":
-        rest = {k: v for k, v in trace.items() if k != "fromArchive"}
-        ok = keys == sorted(want + ["fromArchive"]) and trace.get("fromArchive") is True and rest == json.loads(plain)
-    else:
-        ok = raw == plain
+    added = ["commit", "fromArchive"] if mark == "marked" else ["commit"]
+    rest = {k: v for k, v in trace.items() if k not in added}
+    ok = (keys == sorted(want + added) and trace.get("commit") == {"restored": True}
+          and (mark != "marked" or trace.get("fromArchive") is True) and rest == json.loads(plain))
     if not ok or {"inputs", "synthetic"} & set(keys):
-        bad.append("%s: its trace has the keys %s (fromArchive %r); the direct unpack writes %s, and the row wants %s"
-                   % (mod, keys, trace.get("fromArchive"), want, "those and fromArchive (true)" if mark == "marked"
-                      else "its bytes"))
+        bad.append("%s: its trace has the keys %s (commit %r, fromArchive %r); the direct unpack writes %s, and the row "
+                   "wants those and %s" % (mod, keys, trace.get("commit"), trace.get("fromArchive"), want,
+                                           " and ".join(added)))
     found = glob.glob(os.path.join(cache, "outputs", "*", dep + ".json"))
     if len(found) != 1:
         bad.append("%s: the Lake cache has %d entries under %s" % (mod, len(found), dep))
@@ -231,13 +237,12 @@ print("\n".join(bad) or "ok: %s traces" % mark)
 sys.exit(1 if bad else 0)' "$LAKE_CACHE_DIR" "$LW/$1-outputs.jsonl" "$LW/$1-direct" "$2" "$MODS"
 }
 
-# L5e: with the cutoff off, the Lake cache holds each module only as an archive (`archive_seed`). Under `--no-build` a
-# tree restores each one from its archive, which keeps no record: `local-cache` with no action and no outputs. In a
-# build that uses the service, each one goes to the service instead, whose cache answers from the seed's run: `cached`
-# with the action and the outputs. Each tree reads the seed's cache and does not write it, so the archives stay its
-# only entries
+# L5e: the Lake cache holds each module only as an archive (`archive_seed`). Under `--no-build` a tree restores each one
+# from its archive, which keeps no record: `local-cache` with no action and no outputs. In a build that uses the
+# service, each one goes to the service instead, whose cache answers from the seed's run: `cached` with the action and
+# the outputs. Each tree reads the seed's cache and does not write it, so the archives stay its only entries
 row_L5e() (
-  export LAKE_USAGE_CUTOFF=0 LAKE_RESTORE_ARTIFACTS=true LAKE_REMOTE_EXEC=grpc://fake:1
+  export LAKE_RESTORE_ARTIFACTS=true LAKE_REMOTE_EXEC=grpc://fake:1
   archive_seed L5e
   enter L5e-nobuild; export LAKE_CACHE_DIR="$LW/L5e-seed.cache"; log_to L5e-nobuild
   test_run build --no-build Rx
@@ -255,7 +260,7 @@ row_L5e() (
 # seed's run: `cached` with the action and the outputs. B builds first: a result of the service replaces the entry
 # with one that has the record
 row_L5f() (
-  export LAKE_USAGE_CUTOFF=0 LAKE_RESTORE_ARTIFACTS=true LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_ARTIFACT_CACHE=true
+  export LAKE_RESTORE_ARTIFACTS=true LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_ARTIFACT_CACHE=true
   archive_seed L5f
   enter L5f-a; export LAKE_CACHE_DIR="$LW/L5f-seed.cache"; log_to L5f-a
   test_run build --no-build Rx
@@ -275,7 +280,7 @@ row_L5f() (
 # service answers, the same tree's traces, which say that the outputs came from an archive, send each module to the
 # service, whose cache answers from the seed's run: `cached` with the action and the outputs
 row_L5g() (
-  export LAKE_USAGE_CUTOFF=0 LAKE_RESTORE_ARTIFACTS=true LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_ARTIFACT_CACHE=true
+  export LAKE_RESTORE_ARTIFACTS=true LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_ARTIFACT_CACHE=true
   archive_seed L5g
   enter L5g; export LAKE_CACHE_DIR="$LW/L5g-seed.cache"; log_to L5g-down
   FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local test_run build Rx
@@ -289,7 +294,7 @@ row_L5g() (
 # one that the archive holds, byte for byte, and the Lake cache entry of the unpacked outputs has no `fromArchive`. The
 # seed builds with service mode unset too, so its archives are of local compiles
 row_L5h() (
-  export LAKE_USAGE_CUTOFF=0 LAKE_RESTORE_ARTIFACTS=true LAKE_ARTIFACT_CACHE=true
+  export LAKE_RESTORE_ARTIFACTS=true LAKE_ARTIFACT_CACHE=true
   unset LAKE_REMOTE_EXEC
   archive_seed L5h
   enter L5h; export LAKE_CACHE_DIR="$LW/L5h-seed.cache"
@@ -297,16 +302,17 @@ row_L5h() (
   archive_traces L5h plain
 )
 
-# L5c: under the fallback, with the usage cutoff, a change of Rx.A that Rx.B does not use: Rx.A compiles,
-# and Rx.B's compile is skipped (`Replayed`): its row is `kept`, with no record
+# L5c: under the fallback, a change of Rx.A that Rx.B does not use: Rx.A compiles, and the decision keeps Rx.B
+# (`Replayed`): its row is `kept`, with no record
 row_L5c() (
   enter L5c
-  export LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_UNREACHABLE=1 LAKE_USAGE_CUTOFF=1
+  export LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_UNREACHABLE=1
   log_to L5c-first
   test_run build Rx
   printf '\ndef unusedA := 0\n' >> Rx/A.lean
   log_to L5c
-  test_out "Replayed Rx.B" -v build Rx
+  LAKE_USAGE_DECISIONS="$LW/L5c.decisions.jsonl" test_out "Replayed Rx.B" -v build Rx
+  test_cmd usage_kept "$LW/L5c.decisions.jsonl" Rx.B
   lines L5c --modules "$MODS" --expect 'Rx.A:result=local,action=null,outputs=null,exitCode=0' \
     --expect 'Rx.B:result=kept,action=null,outputs=null,exitCode=null,code=null'
 )
@@ -356,13 +362,15 @@ row_L9() (
   enter L9-seed
   LAKE_ARTIFACT_CACHE=true test_run build Rx -o "$LW/L9-outputs.jsonl"
   cp -r .lake/build "$LW/L9-seed-build"
-  # The scope of the package's mappings, as ../remoteCache/lib.sh's `remote_scope` gives it
+  # The scope of the package's mappings, as ../remoteCache/lib.sh's `remote_scope` gives it (namespace `v2`, PC14 r11)
   printf '/-! Prints the platform part of a remote cache scope. -/\n\n#eval System.Platform.target\n' \
     > "$LW/L9-platform.lean"
   platform=$("$LAKE" env lean "$LW/L9-platform.lean")
   platform=${platform#\"}; platform=${platform%\"}
+  # The remote scope's toolchain part is the toolchain's stamp (`Env.toolchainStamp`)
+  local stamp; stamp=$("$LAKE" env lean --compiler-digest); stamp=${stamp:0:40}
   test_cmd "$PYTHON" "$TEST_DIR/../remoteCacheRead/seed_remote.py" --store "$store/a0" \
-    --scope "v1/$("$LAKE" env lean --githash)/$platform/rx" --outputs "$LW/L9-outputs.jsonl" \
+    --scope "v2/$stamp/$platform/rx" --outputs "$LW/L9-outputs.jsonl" \
     --cache "$LAKE_CACHE_DIR" --build "$LW/L9-seed-build"
   enter L9; log_to L9
   FAKE_UNREACHABLE=1 LAKE_REMOTE_CACHE=ok LAKE_REMOTE_EXEC=grpc://fake:1 test_run build Rx
@@ -401,15 +409,14 @@ for root, ext in ((sys.argv[1], ".trace"), (sys.argv[2], ".json")):
 
 # L10: Rx.B fails to compile on the service: `executed` with exit code 1 and the digest of Lean's `--json`
 # messages on stdout, none of stderr; a fresh tree gets the stored failure, `cached` with the same digests. Either way,
-# the decision records give Rx.B's job the terminal result of a compile that failed, `compileFailed`, and its
-# importers, whose import failed, `blocked`
+# Rx.B's decision compiles it and its importers, whose import failed, have none (`failed_decisions`)
 row_L10() (
   export LAKE_REMOTE_EXEC=grpc://fake:1
   for log in L10 L10-fresh; do
     enter "$log"; log_to "$log"
     fail_b L10
     LAKE_USAGE_DECISIONS="$LW/$log.decisions.jsonl" test_err undefinedIdentL10 build Rx
-    decisions "$log" "$DMODS" Rx/B:terminal=compileFailed Rx/C:terminal=blocked Rx:terminal=blocked
+    failed_decisions "$log"
   done
   lines L10 --modules "$MODS" \
     --expect 'Rx.B:result=executed,action=digest,exitCode=1,stdoutDigest=digest,stderrDigest=null' \
@@ -454,13 +461,13 @@ row_L13() (
 )
 
 # L14: the same with the new fields: `limits.oomKills` makes the result `oom`; the line gives the digest of the
-# action's stdout, none of its empty stderr. The compile began on the service and did not finish: the decision records
-# give Rx.B's job `compileFailed`
+# action's stdout, none of its empty stderr. The compile began on the service and did not finish: Rx.B's decision
+# compiles it and its importers have none (`failed_decisions`)
 row_L14() (
   enter L14; log_to L14
   FAKE_OOM_TARGET=Rx.B FAKE_FIELDS=new LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_USAGE_DECISIONS="$LW/L14.decisions.jsonl" \
     test_fails build Rx
-  decisions L14 "$DMODS" Rx/B:terminal=compileFailed Rx/C:terminal=blocked
+  failed_decisions L14
   lines L14 --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" \
     --expect 'Rx.B:result=oom,limits.oomKills>=1,terminationSignal=KILL,stdoutDigest=digest,stderrDigest=null'
 )
@@ -724,5 +731,14 @@ row_L36() (
   lines L36 --modules "$MODS" --expect 'Rx.A|Rx.M:result=error,code=request' --expect "Rx.B|Rx.C|Rx:$IMPORT_FAILED"
 )
 
+# L37: a fresh tree whose every action the service's cache holds, with a short fetch of Rx.B's `.olean` (the native
+# bridge's short read): the build fails, naming the short read
+row_L37() (
+  build_L1
+  enter L37; log_to L37
+  FAKE_MATERIALIZE_SHORT=Rx/B.olean LAKE_REMOTE_EXEC=grpc://fake:1 test_err "short read" build Rx
+  match_text "materializing" produced.out
+)
+
 run_rows L1 L2 L3 L4 L4b L5 L5d L5i L5b L5e L5f L5g L5h L5c L6 L7 L9 L9b L10 L11 L12 L13 L14 L15 L16 L17 L18 L19 L20 \
-  L21 L22 L23 L24 L25 L26 L27 L28 L30 L31 L32 L33 L34 L35 L36
+  L21 L22 L23 L24 L25 L26 L27 L28 L30 L31 L32 L33 L34 L35 L36 L37

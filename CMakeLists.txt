@@ -85,7 +85,10 @@ if(NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
       GIT_REPOSITORY https://github.com/arminbiere/cadical
       GIT_TAG rel-2.1.2
       CONFIGURE_COMMAND ""
+      # CaDiCaL built with `NBUILD` puts `__DATE__ " " __TIME__` into `libcadical.a`, which `libleanshared` links, and
+      # so into `compilerDigest`: a fixed `SOURCE_DATE_EPOCH` makes two builds of one commit give one digest
       BUILD_COMMAND
+        ${CMAKE_COMMAND} -E env SOURCE_DATE_EPOCH=0
         $(MAKE) -f ${CMAKE_SOURCE_DIR}/src/cadical.mk CMAKE_EXECUTABLE_SUFFIX=${CMAKE_EXECUTABLE_SUFFIX}
         CXX=${CADICAL_CXX} CXXFLAGS=${CADICAL_CXXFLAGS} LDFLAGS=${CADICAL_LDFLAGS} AR=${CMAKE_AR}
       BUILD_IN_SOURCE ON

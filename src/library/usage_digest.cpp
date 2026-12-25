@@ -482,6 +482,20 @@ extern "C" LEAN_EXPORT obj_res lean_usage_digest_bytes(b_obj_arg bytes) {
 #endif
 }
 
+/* `Lean.ModuleUsage.sha256`: all 32 bytes. */
+extern "C" LEAN_EXPORT obj_res lean_usage_sha256(b_obj_arg bytes) {
+#ifdef LEAN_EMSCRIPTEN
+    lean_internal_panic("usage digests require OpenSSL");
+#else
+    object * r = lean_alloc_sarray(1, SHA256_DIGEST_LENGTH, SHA256_DIGEST_LENGTH);
+    SHA256_CTX ctx;
+    SHA256_Init(&ctx);
+    SHA256_Update(&ctx, lean_sarray_cptr(bytes), lean_sarray_size(bytes));
+    SHA256_Final(lean_sarray_cptr(r), &ctx);
+    return r;
+#endif
+}
+
 extern "C" LEAN_EXPORT obj_res lean_usage_obj_digest(b_obj_arg o) {
 #ifdef LEAN_EMSCRIPTEN
     lean_internal_panic("usage digests require OpenSSL");
@@ -509,35 +523,6 @@ extern "C" LEAN_EXPORT obj_res lean_usage_obj_digests(b_obj_arg values) {
     for (size_t i = 0; i < n; i++)
         lean_array_set_core(r, i, ds[i].first ? mk_option_some(mk_digest_obj(ds[i].second)) : mk_option_none());
     return r;
-#endif
-}
-
-#ifndef LEAN_EMSCRIPTEN
-namespace {
-/* `Lean.ModuleUsage.Enc.name`'s components, root first: tag 1 and `Enc.str` for a string, tag 2 and `Enc.nat` for a
-number. */
-void enc_name_components(hasher & h, name const & n) {
-    if (n.is_anonymous()) return;
-    enc_name_components(h, n.get_prefix());
-    if (n.is_string()) h.u8(1).str(n.get_string().data(), n.get_string().num_bytes());
-    else h.u8(2).enc_nat(n.get_numeral());
-}
-}
-#endif
-
-/* `Lean.ModuleUsage.resolvedId`: the digest `Enc.finish` gives `Enc.name n` on an empty `Enc`, hashed as it is encoded
-instead of from a buffer. */
-extern "C" LEAN_EXPORT obj_res lean_usage_resolved_id(b_obj_arg n) {
-#ifdef LEAN_EMSCRIPTEN
-    lean_internal_panic("usage digests require OpenSSL");
-#else
-    name const & nm = TO_REF(name, n);
-    uint64_t parts = 0;
-    for (name const * p = &nm; !p->is_anonymous(); p = &p->get_prefix()) parts++;
-    hasher h;
-    h.enc_nat(parts);
-    enc_name_components(h, nm);
-    return mk_digest_obj(h.finish());
 #endif
 }
 
@@ -1157,12 +1142,6 @@ extern "C" LEAN_EXPORT obj_res lean_usage_const_walker_walk(b_obj_arg w, b_obj_a
     return box(0);
 }
 
-// `walk` without a metavariable context, for a walker that `walk` with one never ran on: kernel terms. A `limit` that
-// is not a scalar is no limit.
-extern "C" LEAN_EXPORT uint8 lean_usage_const_walker_walk_within(b_obj_arg w, b_obj_arg e, b_obj_arg limit) {
-    return to_const_walker(w).walk(e, lean_is_scalar(limit) ? lean_unbox(limit) : SIZE_MAX);
-}
-
 extern "C" LEAN_EXPORT obj_res lean_usage_const_walker_names_from(b_obj_arg w, b_obj_arg start) {
     return to_const_walker(w).names(lean_usize_of_nat(start));
 }
@@ -1346,6 +1325,19 @@ public:
         return k;
     }
     bool insert(b_obj_arg n) { return insert_kept(n) != nullptr; }
+    /* What the set keeps for a name equal to `n`, or null. */
+    object * find(b_obj_arg n) const {
+        uint64_t h = lean_name_hash(n);
+        for (size_t i = h & m_mask; m_slots[i].m_name; i = (i + 1) & m_mask)
+            if (m_slots[i].m_name == n || (m_slots[i].m_hash == h && lean_name_eq(m_slots[i].m_name, n)))
+                return m_slots[i].m_name;
+        return nullptr;
+    }
+    void clear() {
+        for (size_t i = 0; i <= m_mask; i++)
+            if (m_slots[i].m_name) { lean_dec(m_slots[i].m_name); m_slots[i] = {nullptr, 0}; }
+        m_size = 0;
+    }
     /* The names, as a new array. */
     object * to_array() const {
         object * r = lean_alloc_array(m_size, m_size);
@@ -1378,6 +1370,7 @@ public:
         s = o;
         if (old) lean_dec(old);
     }
+    void clear() { for (object *& o : m_slots) if (o) { lean_dec(o); o = nullptr; } }
 };
 
 struct cached_names {
@@ -1390,7 +1383,68 @@ struct cached_names {
         cache.store(n);
         return k;
     }
+    void clear() { names.clear(); cache.clear(); }
 };
+
+/* The command the calling thread's recorded reads are attributed to (`Lean.usageCommand`): 0 while the thread runs
+no command's work, 1 for the compile's work outside its commands (its header and its outputs), `k + 2` for command `k`
+of the module. Set by the frontend and carried into the tasks a command spawns (`Lean.withUsageCommand`). */
+LEAN_THREAD_VALUE(uint64_t, g_usage_command, 0);
+
+/* A thread's record of what it has recorded for its current command (`g_usage_command`), emptied when that command
+changes, so that a read is recorded once per command and thread. */
+template<typename T> struct per_command {
+    uint64_t cmd = 0;
+    T value;
+    T & get() {
+        if (cmd != g_usage_command) { value.clear(); cmd = g_usage_command; }
+        return value;
+    }
+};
+
+/* What `lean_usage_attributed_reads` hands out: each read a thread recorded for the first time in its current command,
+with that command. `a` and `b` are kept names (`usage_keep`), `b` null when the read has one key or none. */
+struct attributed_read { uint64_t cmd; uint8_t kind; object * a; object * b; };
+static std::vector<attributed_read> * g_attributed = new std::vector<attributed_read>();
+static mutex g_attributed_mutex;
+
+/* The kinds of attributed reads, one per recorder (`Lean.AttributedRead`). Every call site of one kind has one precision
+class (`Lean.ModuleUsage.classOfRead`), so a recorder whose sites differ in class is split into kinds: the own-table
+reads (`read_own_table_private`, `read_own_table_provider`) and the stored-axioms read (`read_axioms_provider`) record
+what `read_found_private` and `read_found_provider` record. */
+enum attributed_kind : uint8_t {
+    read_found = 1, read_resolved, read_decl, read_module, read_scope, read_state, read_instance, read_header,
+    read_body, read_found_all, read_all_resolved, read_module_member, read_module_list, read_module_idx,
+    read_module_order, read_toolchain_info, read_modules_under_ir, read_found_public, read_found_private,
+    read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules, read_decl_providers,
+    read_own_table_private = 25, read_own_table_provider, read_axioms_provider,
+    // a module's IR array (`Lean.noteUsageModuleIR`) and an extension's state through its IR arrays
+    // (`Lean.noteUsageStateIR`), which the writer asks through the `ir` selector alone
+    read_module_ir = 30, read_state_ir = 31,
+    // an import's header kind (`Lean.noteModuleHeaderKind`, C1 row 19's field `isModule`)
+    read_module_header_kind = 43
+};
+
+void note_attributed(uint8_t kind, object * a, object * b) {
+    if (a) { lean_mark_mt(a); lean_inc(a); }
+    if (b) { lean_mark_mt(b); lean_inc(b); }
+    lock_guard<mutex> lock(g_attributed_mutex);
+    g_attributed->push_back({g_usage_command, kind, a, b});
+}
+
+/* A thread's flags reads (`read_found_all` and the like) recorded for its current command, one bit per kind. */
+struct flag_bits {
+    uint32_t bits = 0;
+    void clear() { bits = 0; }
+};
+MK_THREAD_LOCAL_GET_DEF(per_command<flag_bits>, get_seen_flags_cmd);
+/* Records a read of kind `kind`, which has no key, once per command and thread. */
+void note_flag(uint8_t kind) {
+    uint32_t & bits = get_seen_flags_cmd().get().bits;
+    if (bits & (uint32_t(1) << kind)) return;
+    bits |= uint32_t(1) << kind;
+    note_attributed(kind, nullptr, nullptr);
+}
 }
 
 /* The names whose defining module was looked up while usage recording is on (`Lean.noteResolved`). Each thread keeps
@@ -1404,27 +1458,40 @@ static atomic<bool> g_all_resolved(false);
 static mutex g_resolved_mutex;
 // Never freed, like the runtime's other process-wide name tables: no destructor runs on Lean objects at exit.
 static resolved_set * g_resolved = new resolved_set();
-MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_resolved);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_resolved_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_resolved_public_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_resolved_private_cmd);
 
 extern "C" LEAN_EXPORT obj_res lean_usage_enable_resolved() {
     g_resolved_on.store(true);
     return box(0);
 }
 
-extern "C" LEAN_EXPORT obj_res lean_usage_note_resolved(b_obj_arg n, obj_arg x) {
+/* Records that `n`'s defining module was looked up, as attributed kind `kind` (`read_resolved`, or one with its
+selector), once per command and thread in `seen`. */
+static obj_res note_resolved_as(uint8_t kind, cached_names & seen, b_obj_arg n, obj_arg x) {
     if (!atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) return x;
     hb_plant();
     compile_heap_keep(n);
     compile_heap_keep(x);
-    object * k = get_seen_resolved().insert_kept(n);
+    object * k = seen.insert_kept(n);
     if (!k) return x;
+    note_attributed(kind, k, nullptr);
     lock_guard<mutex> lock(g_resolved_mutex);
     if (object * g = g_resolved->insert_kept(k)) lean_mark_mt(g);
     return x;
 }
 
+extern "C" LEAN_EXPORT obj_res lean_usage_note_resolved(b_obj_arg n, obj_arg x) {
+    return note_resolved_as(read_resolved, get_seen_resolved_cmd().get(), n, x);
+}
+
 extern "C" LEAN_EXPORT obj_res lean_usage_note_all_resolved(obj_arg x) {
-    if (atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) { g_all_resolved.store(true); compile_heap_keep(x); }
+    if (atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) {
+        g_all_resolved.store(true);
+        note_flag(read_all_resolved);
+        compile_heap_keep(x);
+    }
     return x;
 }
 
@@ -1471,7 +1538,21 @@ static resolved_set * g_refused = new resolved_set();
 // Whether each persistent extension, by extension index, was registered with `Lean.usageDeclKeyedMember`
 // (`lean_usage_decl_keyed`). Initialization-only, as `g_ext_names`.
 static std::atomic<uint8_t> * g_decl_keyed = new std::atomic<uint8_t>[g_ext_names_capacity]();
-MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_found);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_found_cmd);
+cached_names & get_seen_found() { return get_seen_found_cmd().get(); }
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_found_public_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_found_private_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_found_provider_cmd);
+// One set per kind, so that a name a thread read through another recorder in the same command is still recorded with
+// this kind's precision class.
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_own_table_private_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_own_table_provider_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_axioms_provider_cmd);
+/* The roots of the compile's imported-constants views (`Lean.noteConstViews`): a lookup through the public base's
+serves selector `publicConst`, through the private base's `privateConst` (R6). Set once, by the compile's import, and
+kept for the process, so that no other object can take either address. */
+static std::atomic<object *> g_public_consts{nullptr};
+static std::atomic<object *> g_private_consts{nullptr};
 struct digested_answers {
     ptr_cache yes, no;
 };
@@ -1486,20 +1567,30 @@ struct state_bits {
         words[word] |= bit;
         return true;
     }
+    void clear() { words.clear(); }
 };
-MK_THREAD_LOCAL_GET_DEF(state_bits, get_seen_states);
-MK_THREAD_LOCAL_GET_DEF(resolved_set, get_seen_instances);
+MK_THREAD_LOCAL_GET_DEF(per_command<state_bits>, get_seen_states_cmd);
+state_bits & get_seen_states() { return get_seen_states_cmd().get(); }
+MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_instances_cmd);
+resolved_set & get_seen_instances() { return get_seen_instances_cmd().get(); }
 // Constants whose value the kernel unfolded (`lean_usage_note_body_read`).
 static resolved_set * g_body_reads = new resolved_set();
-MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_body_reads);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_body_reads_cmd);
+cached_names & get_seen_body_reads() { return get_seen_body_reads_cmd().get(); }
 struct header_reads {
     resolved_set names;
     /* The element pointers of the last array traversed, all persistent (`keepable_as_is`), so equal pointers are the
     same names; empty when that array held any other. The array itself is not kept: a reference would keep one of the
     compile's own objects alive (`usage_keep`). */
     std::vector<object *> modules;
+    /* That array's own pointer when the array is persistent too (the imported environment's names, which the import
+    marks persistent): never freed, so the same pointer is the same array, and a repeated read needs no element
+    compare; null otherwise. */
+    object * array = nullptr;
+    void clear() { names.clear(); modules.clear(); array = nullptr; }
 };
-MK_THREAD_LOCAL_GET_DEF(header_reads, get_seen_headers);
+MK_THREAD_LOCAL_GET_DEF(per_command<header_reads>, get_seen_headers_cmd);
+header_reads & get_seen_headers() { return get_seen_headers_cmd().get(); }
 
 struct read_pair {
     name ext, key;
@@ -1509,22 +1600,30 @@ struct read_pair_hash {
     size_t operator()(read_pair const & p) const { return p.ext.hash() * 31 + p.key.hash(); }
 };
 using read_pairs = std::unordered_set<read_pair, read_pair_hash>;
-static read_pairs * g_decls = new read_pairs();
 static read_pairs * g_modules = new read_pairs();
 static read_pairs * g_scopes = new read_pairs();
-MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_decls);
-MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_modules);
-MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_scopes);
+MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_decls_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_decl_providers_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_modules_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_scopes_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_modules_ir_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_states_ir_cmd);
+read_pairs & get_seen_decls() { return get_seen_decls_cmd().get(); }
+read_pairs & get_seen_decl_providers() { return get_seen_decl_providers_cmd().get(); }
+read_pairs & get_seen_modules() { return get_seen_modules_cmd().get(); }
+read_pairs & get_seen_scopes() { return get_seen_scopes_cmd().get(); }
+read_pairs & get_seen_modules_ir() { return get_seen_modules_ir_cmd().get(); }
+resolved_set & get_seen_states_ir() { return get_seen_states_ir_cmd().get(); }
 
 void note_all(resolved_set & all, b_obj_arg n) {
     lock_guard<mutex> lock(g_reads_mutex);
     if (object * k = all.insert_kept(n)) lean_mark_mt(k);
 }
-void note_single(resolved_set & seen, resolved_set & all, b_obj_arg n) {
-    if (object * k = seen.insert_kept(n)) note_all(all, k);
+void note_single(uint8_t kind, resolved_set & seen, resolved_set & all, b_obj_arg n) {
+    if (object * k = seen.insert_kept(n)) { note_attributed(kind, k, nullptr); note_all(all, k); }
 }
-void note_single(cached_names & seen, resolved_set & all, b_obj_arg n) {
-    if (object * k = seen.insert_kept(n)) note_all(all, k);
+void note_single(uint8_t kind, cached_names & seen, resolved_set & all, b_obj_arg n) {
+    if (object * k = seen.insert_kept(n)) { note_attributed(kind, k, nullptr); note_all(all, k); }
 }
 // `g_digested->contains(ext)`; call only once `g_digested_ready` reads true, after which the answers are final.
 bool is_digested(b_obj_arg ext) {
@@ -1535,14 +1634,17 @@ bool is_digested(b_obj_arg ext) {
     (r ? a.yes : a.no).store(ext);
     return r;
 }
-void note_pair(read_pairs & seen, read_pairs & all, b_obj_arg ext, b_obj_arg key) {
+/* Records `(ext, key)` as attributed read `kind`, once per command and thread in `seen`; `all`, when given, also keeps
+it in a process-wide set that a reader returns (`lean_usage_read_modules`, `lean_usage_read_scopes`). */
+void note_pair(uint8_t kind, read_pairs & seen, read_pairs * all, b_obj_arg ext, b_obj_arg key) {
     if (seen.count(read_pair{name(ext, true), name(key, true)})) return;
     read_pair p{name(usage_keep(ext)), name(usage_keep(key))};
     seen.insert(p);
+    note_attributed(kind, p.ext.raw(), p.key.raw());
     lock_guard<mutex> lock(g_reads_mutex);
     lean_mark_mt(p.ext.raw());
     lean_mark_mt(p.key.raw());
-    all.insert(std::move(p));
+    if (all) all->insert(std::move(p));
 }
 object * pairs_array(read_pairs const & ps) {
     object * a = lean_alloc_array(ps.size(), ps.size());
@@ -1560,8 +1662,11 @@ object * pairs_array(read_pairs const & ps) {
 extern "C" LEAN_EXPORT uint8 lean_usage_reads_enabled(obj_arg) {
     return atomic_load_explicit(&g_reads_on, memory_order_relaxed);
 }
+extern "C" void lean_set_githash_read_hook(void (*hook)(void));
+static void githash_read_hook() { note_flag(read_toolchain_info); }
 extern "C" LEAN_EXPORT obj_res lean_usage_enable_reads() {
     g_reads_on.store(true);
+    lean_set_githash_read_hook(githash_read_hook);
     return box(0);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_register_digested(b_obj_arg ns) {
@@ -1647,33 +1752,98 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_entries(obj_arg x) {
     lock_guard<mutex> lock(g_reads_mutex);
     g_entry_extensions->for_each([](object * n) {
         if (object * k = g_states->insert_kept(n)) lean_mark_mt(k);
+        note_attributed(read_state, n, nullptr);
     });
     size_t sz = lean_array_size(x);
     for (size_t j = 0; j < sz; ++j) {
         object * n = lean_ctor_get(lean_array_get_core(x, j), 0);
         if (g_entry_excluded->contains(n)) continue;
-        if (object * k = g_states->insert_kept(n)) lean_mark_mt(k);
+        object * k = g_states->insert_kept(n);
+        if (k) lean_mark_mt(k); else k = g_states->find(n);
+        note_attributed(read_state, k, nullptr);
     }
     return x;
 }
-extern "C" LEAN_EXPORT obj_res lean_usage_note_found(b_obj_arg n, obj_arg x) {
+/* Records a by-name read of `n`'s kernel data as attributed kind `kind` (`read_found`, or one with its selector), once
+per command and thread in `seen`, and the lookup of its defining module through the same view (`resolve`). */
+static obj_res note_found_as(uint8_t kind, cached_names & seen, uint8_t resolved_kind, cached_names & resolved_seen,
+        b_obj_arg n, obj_arg x) {
     // acquire: a thread that sees reads on also sees resolved-name recording on, which is switched on first.
     // Neither is switched off, so a name already in this thread's found set was noted as resolved when added.
     if (!atomic_load_explicit(&g_reads_on, memory_order_acquire)) return x;
     hb_plant();
     compile_heap_keep(n);
     compile_heap_keep(x);
-    object * k = get_seen_found().insert_kept(n);
+    object * k = seen.insert_kept(n);
     if (!k) return x;
-    lean_usage_note_resolved(k, box(0));
+    note_attributed(kind, k, nullptr);
+    note_resolved_as(resolved_kind, resolved_seen, k, box(0));
     note_all(*g_found, k);
     return x;
 }
-extern "C" LEAN_EXPORT void lean_usage_record_found(b_obj_arg n) {
-    lean_usage_note_found(n, box(0));
+extern "C" LEAN_EXPORT obj_res lean_usage_note_found(b_obj_arg n, obj_arg x) {
+    return note_found_as(read_found, get_seen_found(), read_resolved, get_seen_resolved_cmd().get(), n, x);
+}
+/* A by-name read through the private base's view (`read_found_private`). */
+static obj_res note_found_private_view(b_obj_arg n, obj_arg x) {
+    return note_found_as(read_found_private, get_seen_found_private_cmd().get(), read_resolved_private,
+        get_seen_resolved_private_cmd().get(), n, x);
+}
+/* `Lean.noteFoundPrivate`: an own table's entry for `n` read through the private state. */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_found_private(b_obj_arg n, obj_arg x) {
+    return note_found_as(read_own_table_private, get_seen_own_table_private_cmd().get(), read_resolved_private,
+        get_seen_resolved_private_cmd().get(), n, x);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_found_provider(b_obj_arg n, obj_arg x) {
+    return note_found_as(read_found_provider, get_seen_found_provider_cmd().get(), read_resolved,
+        get_seen_resolved_cmd().get(), n, x);
+}
+/* `Lean.noteOwnTableProvider`: an own table's entry for `n` read through the module that provides it. */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_own_table_provider(b_obj_arg n, obj_arg x) {
+    return note_found_as(read_own_table_provider, get_seen_own_table_provider_cmd().get(), read_resolved,
+        get_seen_resolved_cmd().get(), n, x);
+}
+/* `Lean.noteAxiomsProvider`: the axioms stored for `n`, read through the module that provides it. */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_axioms_provider(b_obj_arg n, obj_arg x) {
+    return note_found_as(read_axioms_provider, get_seen_axioms_provider_cmd().get(), read_resolved,
+        get_seen_resolved_cmd().get(), n, x);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_found_in(b_obj_arg root, b_obj_arg n, obj_arg x) {
+    if (root == g_public_consts.load(std::memory_order_acquire))
+        return note_found_as(read_found_public, get_seen_found_public_cmd().get(), read_resolved_public,
+            get_seen_resolved_public_cmd().get(), n, x);
+    if (root == g_private_consts.load(std::memory_order_acquire))
+        return note_found_private_view(n, x);
+    return lean_usage_note_found(n, x);
+}
+/* `lean_usage_note_found_in` for native readers of an imported-constants view (`src/library/const_cache.cpp`). */
+extern "C" LEAN_EXPORT void lean_usage_record_found_in(b_obj_arg root, b_obj_arg n) {
+    lean_usage_note_found_in(root, n, box(0));
+}
+/* Records that `n`'s defining module was looked up in the imported-constants view `root` (`Lean.noteResolvedIn`):
+with the selector of the view it is, or `provider`'s kind when it is neither. */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_resolved_in(b_obj_arg root, b_obj_arg n, obj_arg x) {
+    if (root == g_public_consts.load(std::memory_order_acquire))
+        return note_resolved_as(read_resolved_public, get_seen_resolved_public_cmd().get(), n, x);
+    if (root == g_private_consts.load(std::memory_order_acquire))
+        return note_resolved_as(read_resolved_private, get_seen_resolved_private_cmd().get(), n, x);
+    return lean_usage_note_resolved(n, x);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_const_views(b_obj_arg priv, b_obj_arg pub) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_acquire)) return box(0);
+    object * none = nullptr;
+    if (!g_private_consts.compare_exchange_strong(none, priv, std::memory_order_acq_rel)) return box(0);
+    lean_mark_mt(priv); lean_inc(priv);
+    lean_mark_mt(pub); lean_inc(pub);
+    g_public_consts.store(pub, std::memory_order_release);
+    return box(0);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_found_all(obj_arg x) {
-    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) { g_found_all.store(true); compile_heap_keep(x); }
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        g_found_all.store(true);
+        note_flag(read_found_all);
+        compile_heap_keep(x);
+    }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_decl(b_obj_arg ext, b_obj_arg n, obj_arg x) {
@@ -1681,15 +1851,41 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_decl(b_obj_arg ext, b_obj_arg n, 
     hb_plant();
     compile_heap_keep(n);
     compile_heap_keep(x);
-    // Publish the immutable inventory to threads that predate the recording window.
+    // Publish the immutable inventory to threads that predate the recording window. A digested extension's imported
+    // state is the loaded data, whatever the exporting scope: selector `privateConst`.
     if (atomic_load_explicit(&g_digested_ready, memory_order_acquire) && is_digested(ext))
-        return lean_usage_note_found(n, x);
-    note_pair(get_seen_decls(), *g_decls, ext, n);
+        return note_found_private_view(n, x);
+    note_pair(read_decl, get_seen_decls(), nullptr, ext, n);
+    return x;
+}
+// A lookup that reads every closure module's entries under `n` (C1 row 4, field `providers`). A digested table's own
+// digests cover only its declaring module's entries, so no such lookup is redirected to them.
+extern "C" LEAN_EXPORT obj_res lean_usage_note_decl_providers(b_obj_arg ext, b_obj_arg n, obj_arg x) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    hb_plant();
+    compile_heap_keep(n);
+    compile_heap_keep(x);
+    note_pair(read_decl_providers, get_seen_decl_providers(), nullptr, ext, n);
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_module(b_obj_arg ext, b_obj_arg mod, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        note_pair(get_seen_modules(), *g_modules, ext, mod);
+        note_pair(read_module, get_seen_modules(), g_modules, ext, mod);
+        compile_heap_keep(x);
+    }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_module_ir(b_obj_arg ext, b_obj_arg mod, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        note_pair(read_module_ir, get_seen_modules_ir(), g_modules, ext, mod);
+        compile_heap_keep(x);
+    }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_state_ir(b_obj_arg ext, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        note_single(read_state_ir, get_seen_states_ir(), *g_states, ext);
+        compile_heap_keep(ext);
         compile_heap_keep(x);
     }
     return x;
@@ -1700,18 +1896,22 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_headers(b_obj_arg modules, obj_ar
     auto & seen = get_seen_headers();
     size_t n = lean_array_size(modules);
     object ** ms = lean_array_cptr(modules);
+    if (n > 0 && modules == seen.array) return x;
     if (n > 0 && seen.modules.size() == n && std::equal(ms, ms + n, seen.modules.begin())) return x;
     for (size_t i = 0; i < n; ++i)
-        note_single(seen.names, *g_headers, ms[i]);
+        note_single(read_header, seen.names, *g_headers, ms[i]);
     // Cache only a traversal whose names have all reached the process-wide recorder.
     seen.modules.clear();
-    if (std::all_of(ms, ms + n, [](object * m) { return lean_is_scalar(m) || lean_is_persistent(m); }))
+    seen.array = nullptr;
+    if (std::all_of(ms, ms + n, [](object * m) { return lean_is_scalar(m) || lean_is_persistent(m); })) {
         seen.modules.assign(ms, ms + n);
+        if (lean_is_persistent(modules)) seen.array = modules;
+    }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_scope(b_obj_arg ext, b_obj_arg ns, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        note_pair(get_seen_scopes(), *g_scopes, ext, ns);
+        note_pair(read_scope, get_seen_scopes(), g_scopes, ext, ns);
         compile_heap_keep(x);
     }
     return x;
@@ -1730,20 +1930,25 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_state(b_obj_arg idx, b_obj_arg ex
         // index records `kind`, and set no bit, so that it stands for no later read of the extension at `i`
         // (LINUX-2693).
         lock_guard<mutex> lock(g_reads_mutex);
-        if (i < g_state_policies->size() && ((*g_state_policies)[i] & kind))
-            if (object * k = g_states->insert_kept(ext)) lean_mark_mt(k);
+        if (i < g_state_policies->size() && ((*g_state_policies)[i] & kind)) {
+            object * k = g_states->insert_kept(ext);
+            if (k) lean_mark_mt(k); else k = g_states->find(ext);
+            note_attributed(read_state, k, nullptr);
+        }
         return x;
     }
     // One thread-local bit per extension and kind (1, 2 or 4), under its registered name: the first sighting decides it.
     if (!get_seen_states().insert(i * 8 + kind)) return x;
     lock_guard<mutex> lock(g_reads_mutex);
-    if (i < g_state_policies->size() && ((*g_state_policies)[i] & kind))
+    if (i < g_state_policies->size() && ((*g_state_policies)[i] & kind)) {
         if (object * k = g_states->insert_kept(ext)) lean_mark_mt(k);
+        note_attributed(read_state, registered, nullptr);
+    }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_instance(b_obj_arg cls, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        note_single(get_seen_instances(), *g_instances, cls);
+        note_single(read_instance, get_seen_instances(), *g_instances, cls);
         compile_heap_keep(cls);
         compile_heap_keep(x);
     }
@@ -1761,11 +1966,7 @@ extern "C" LEAN_EXPORT void lean_usage_note_body_read(b_obj_arg n) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return;
     hb_plant();
     compile_heap_keep(n);
-    note_single(get_seen_body_reads(), *g_body_reads, n);
-}
-extern "C" LEAN_EXPORT obj_res lean_usage_body_reads() {
-    lock_guard<mutex> lock(g_reads_mutex);
-    return g_body_reads->to_array();
+    note_single(read_body, get_seen_body_reads(), *g_body_reads, n);
 }
 extern "C" LEAN_EXPORT uint8 lean_usage_found_all() { return atomic_load_explicit(&g_found_all, memory_order_relaxed); }
 extern "C" LEAN_EXPORT obj_res lean_usage_read_states() {
@@ -1775,10 +1976,6 @@ extern "C" LEAN_EXPORT obj_res lean_usage_read_states() {
 extern "C" LEAN_EXPORT obj_res lean_usage_read_instances() {
     lock_guard<mutex> lock(g_reads_mutex);
     return g_instances->to_array();
-}
-extern "C" LEAN_EXPORT obj_res lean_usage_read_decls() {
-    lock_guard<mutex> lock(g_reads_mutex);
-    return pairs_array(*g_decls);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_read_modules() {
     lock_guard<mutex> lock(g_reads_mutex);
@@ -1791,5 +1988,166 @@ extern "C" LEAN_EXPORT obj_res lean_usage_read_scopes() {
 extern "C" LEAN_EXPORT obj_res lean_usage_read_headers() {
     lock_guard<mutex> lock(g_reads_mutex);
     return g_headers->to_array();
+}
+
+namespace {
+// The modules whose closure membership and level (`module`), position (`moduleIdx`) or relative order
+// (`moduleOrder`) a compile read: C1 rows 19, 21 and 22. Rows 20 (`modules`) and 23 (`toolchainInfo`) have no key and
+// are recorded only as attributed reads (`note_flag`).
+static resolved_set * g_module_members = new resolved_set();
+static resolved_set * g_module_idxs = new resolved_set();
+static read_pairs * g_module_orders = new read_pairs();
+// The prefixes whose `modulesUnder` question (C1 row 24) with field `anyRuntimeIR` a compile asked.
+static resolved_set * g_modules_under_ir = new resolved_set();
+// The direct imports whose header kind (C1 row 19's field `isModule`) a compile read.
+static resolved_set * g_module_header_kinds = new resolved_set();
+MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_module_members_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_module_idxs_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_module_orders_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_modules_under_ir_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_module_header_kinds_cmd);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_module_member(b_obj_arg mod, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        note_single(read_module_member, get_seen_module_members_cmd().get(), *g_module_members, mod);
+        compile_heap_keep(mod);
+        compile_heap_keep(x);
+    }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_module_header_kind(b_obj_arg mod, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        note_single(read_module_header_kind, get_seen_module_header_kinds_cmd().get(), *g_module_header_kinds, mod);
+        compile_heap_keep(mod);
+        compile_heap_keep(x);
+    }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_module_list(obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) { note_flag(read_module_list); compile_heap_keep(x); }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_import_all_modules(obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) { note_flag(read_import_all_modules); compile_heap_keep(x); }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_module_idx(b_obj_arg mod, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        note_single(read_module_idx, get_seen_module_idxs_cmd().get(), *g_module_idxs, mod);
+        compile_heap_keep(mod);
+        compile_heap_keep(x);
+    }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_module_order(b_obj_arg a, b_obj_arg b, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        note_pair(read_module_order, get_seen_module_orders_cmd().get(), g_module_orders, a, b);
+        compile_heap_keep(x);
+    }
+    return x;
+}
+/* `Lean.noteToolchainInfo`, and the entry for native code that reads the githash: records the `toolchainInfo`
+question. */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_toolchain_info(obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) { note_flag(read_toolchain_info); compile_heap_keep(x); }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_modules_under_any_runtime_ir(b_obj_arg pfx, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        note_single(read_modules_under_ir, get_seen_modules_under_ir_cmd().get(), *g_modules_under_ir, pfx);
+        compile_heap_keep(pfx);
+        compile_heap_keep(x);
+    }
+    return x;
+}
+
+namespace {
+/* Per command (`Lean.usageCommand`'s value), the thread CPU nanoseconds and heartbeats that threads spent while it was
+their command: `lean_usage_set_command` charges each switch to the command it ends. Read only by measurement
+(`.qtimes`). */
+struct command_time { uint64_t cpu_ns = 0; uint64_t heartbeats = 0; };
+static std::unordered_map<uint64_t, command_time> * g_command_times = new std::unordered_map<uint64_t, command_time>();
+static mutex g_command_times_mutex;
+LEAN_THREAD_VALUE(uint64_t, g_usage_command_cpu_since, 0);
+LEAN_THREAD_VALUE(uint64_t, g_usage_command_heartbeats_since, 0);
+
+uint64_t thread_cpu_ns() {
+#if defined(LEAN_WINDOWS) || defined(LEAN_EMSCRIPTEN)
+    return 0;
+#else
+    timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return 0;
+    return uint64_t(ts.tv_sec) * 1000000000u + uint64_t(ts.tv_nsec);
+#endif
+}
+
+/* Charges the calling thread's time and heartbeats since its last switch to its current command. */
+void charge_command() {
+    uint64_t cpu = thread_cpu_ns();
+    uint64_t heartbeats = get_num_heartbeats();
+    if (g_usage_command != 0) {
+        lock_guard<mutex> lock(g_command_times_mutex);
+        command_time & t = (*g_command_times)[g_usage_command];
+        t.cpu_ns += cpu - g_usage_command_cpu_since;
+        // the elaborator resets a thread's heartbeat count (`IO.setNumHeartbeats`), so a count can go down
+        t.heartbeats += heartbeats >= g_usage_command_heartbeats_since ? heartbeats - g_usage_command_heartbeats_since : heartbeats;
+    }
+    g_usage_command_cpu_since = cpu;
+    g_usage_command_heartbeats_since = heartbeats;
+}
+}
+
+/* `Lean.usageCommand`. */
+extern "C" LEAN_EXPORT uint64_t lean_usage_command() { return g_usage_command; }
+/* `Lean.usageSetCommand`. */
+extern "C" LEAN_EXPORT obj_res lean_usage_set_command(uint64_t cmd) {
+    charge_command();
+    g_usage_command = cmd;
+    return box(0);
+}
+/* `Lean.usageCommandTimes`: per command with any charge, `(command, thread CPU nanoseconds, heartbeats)`, in order of
+command, after charging the calling thread's current command. */
+extern "C" LEAN_EXPORT obj_res lean_usage_command_times() {
+    charge_command();
+    std::vector<std::pair<uint64_t, command_time>> rows;
+    {
+        lock_guard<mutex> lock(g_command_times_mutex);
+        rows.assign(g_command_times->begin(), g_command_times->end());
+    }
+    std::sort(rows.begin(), rows.end(), [](auto const & a, auto const & b) { return a.first < b.first; });
+    object * r = lean_alloc_array(rows.size(), rows.size());
+    for (size_t i = 0; i < rows.size(); i++) {
+        object * times = lean_alloc_ctor(0, 2, 0);
+        lean_ctor_set(times, 0, lean_box_uint64(rows[i].second.cpu_ns));
+        lean_ctor_set(times, 1, lean_box_uint64(rows[i].second.heartbeats));
+        object * row = lean_alloc_ctor(0, 2, 0);
+        lean_ctor_set(row, 0, lean_box_uint64(rows[i].first));
+        lean_ctor_set(row, 1, times);
+        lean_array_set_core(r, i, row);
+    }
+    return r;
+}
+/* `Lean.attributedReads`: each attributed read as `(command, kind, a, b)`, `b` anonymous for a read with one key and
+both for one with none, in the order recorded. */
+extern "C" LEAN_EXPORT obj_res lean_usage_attributed_reads() {
+    lock_guard<mutex> lock(g_attributed_mutex);
+    size_t n = g_attributed->size();
+    object * r = lean_alloc_array(n, n);
+    for (size_t i = 0; i < n; i++) {
+        attributed_read const & a = (*g_attributed)[i];
+        object * keys = lean_alloc_ctor(0, 2, 0);
+        object * x = a.a ? a.a : box(0);
+        object * y = a.b ? a.b : box(0);
+        lean_inc(x); lean_ctor_set(keys, 0, x);
+        lean_inc(y); lean_ctor_set(keys, 1, y);
+        object * kinded = lean_alloc_ctor(0, 2, 0);
+        lean_ctor_set(kinded, 0, box(a.kind));
+        lean_ctor_set(kinded, 1, keys);
+        object * row = lean_alloc_ctor(0, 2, 0);
+        lean_ctor_set(row, 0, lean_box_uint64(a.cmd));
+        lean_ctor_set(row, 1, kinded);
+        lean_array_set_core(r, i, row);
+    }
+    return r;
 }
 }

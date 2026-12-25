@@ -12,6 +12,7 @@ import Init.System.Platform
 import Init.Data.String.Legacy
 import Init.Data.Array.QSort
 import Init.Data.List.Basic
+import Lean.Util.ToolchainDigest
 
 open System
 open Lean hiding SearchPath
@@ -94,25 +95,6 @@ public structure Env where
   /-- Whether to restore all artifacts from the Lake cache by default (i.e., `LAKE_RESTORE_ARTIFACTS`). -/
   restoreAllArtifacts? : Option Bool
   /--
-  Whether to skip compiling a module when nothing it used changed meaning (i.e., `LAKE_USAGE_CUTOFF`,
-  off unless set to a true value).
-  -/
-  usageCutoff : Bool
-  /-- Whether the usage cutoff may keep outputs (`LAKE_USAGE_CUTOFF_KEEP`, on by default). -/
-  usageCutoffKeep : Bool := true
-  /--
-  A fixed number of tasks each usage-cutoff check may spawn to read its closure (i.e., `LAKE_USAGE_CUTOFF_READ_TASKS`,
-  a number; at least 1 is used). Unset, a check takes more tasks the fewer checks run (`Lake.parallelRuns`). The
-  variable is for measuring that choice on another machine.
-  -/
-  usageCutoffReadTasks? : Option Nat := none
-  /--
-  Whether usage-cutoff checks log, at the verbose level, which closure records each one took from earlier reads of
-  the build (i.e., `LAKE_USAGE_CUTOFF_TRACE`, off unless set to a true value). The lines are for tests: a check logs
-  one per module of its closure, and a build keeps every job's log until it ends.
-  -/
-  logUsageCutoffRecords : Bool := false
-  /--
   The variables of Lake's environment that a module's compile is given (i.e., `LAKE_LEAN_ENV`: their names, separated
   by commas), each with its value, in the order of their names. A named variable that is not set is not given. A compile
   gets no other variable but `LEAN_PATH`, which Lake sets (`Lake.compileLeanModule`, and the build service's request),
@@ -173,14 +155,6 @@ public structure Env where
   add it to `baseVars`.
   -/
   remoteCacheQueue : Bool := false
-  /--
-  Whether a build that queues its outputs (see `remoteCacheQueue`) also queues an alias of each
-  module that usage cutoff keeps for a new input (i.e., `LAKE_REMOTE_CACHE_ALIASES`, off unless set;
-  see `queueRemoteAlias`): the input hash of the compile whose outputs the module keeps, which a
-  reader checks with the cutoff before it uses them (`readRemoteAlias?`). Lake does not add it to
-  `baseVars`.
-  -/
-  remoteCacheAliases : Bool := false
   /--
   Whether a build that queues its outputs (see `remoteCacheQueue`) enables the claim and
   build-following-push mechanism (i.e., `LAKE_REMOTE_CACHE_CLAIMS`, on unless set to a false
@@ -332,10 +306,6 @@ public def compute
     noCache := (noCache <|> (← IO.getEnv "LAKE_NO_CACHE").bind envToBool?).getD false
     enableArtifactCache? := (← IO.getEnv "LAKE_ARTIFACT_CACHE").bind envToBool?
     restoreAllArtifacts? := (← IO.getEnv "LAKE_RESTORE_ARTIFACTS").bind envToBool?
-    usageCutoff := ((← IO.getEnv "LAKE_USAGE_CUTOFF").bind envToBool?).getD false
-    usageCutoffKeep := ← computeUsageCutoffKeep
-    usageCutoffReadTasks? := (← IO.getEnv "LAKE_USAGE_CUTOFF_READ_TASKS").bind (·.trimAscii.toNat?)
-    logUsageCutoffRecords := ((← IO.getEnv "LAKE_USAGE_CUTOFF_TRACE").bind envToBool?).getD false
     leanEnv := ← computeLeanEnv
     lakeConfig? := (← IO.getEnv "LAKE_CONFIG") <|> userHome?.map (· / ".lake" / "config.toml" |>.toString)
     cacheKey? := (← IO.getEnv "LAKE_CACHE_KEY").map (·.trimAscii.copy)
@@ -346,7 +316,6 @@ public def compute
     remoteCache? := (← IO.getEnv "LAKE_REMOTE_CACHE").map (·.trimAscii.copy) |>.filter (!·.isEmpty)
     remoteExec? := ← computeRemoteExec
     remoteCacheQueue := ((← IO.getEnv "LAKE_REMOTE_CACHE_QUEUE").bind envToBool?).getD false
-    remoteCacheAliases := ((← IO.getEnv "LAKE_REMOTE_CACHE_ALIASES").bind envToBool?).getD false
     remoteCacheClaims := ((← IO.getEnv "LAKE_REMOTE_CACHE_CLAIMS").bind envToBool?).getD true
     claimTakeoverSecs := ← computeClaimTakeoverSecs
     claimDeferSecs := ← computeClaimDeferSecs
@@ -413,11 +382,6 @@ where
        return default
   normalizeUrl url :=
     if url.back == '/' then url.dropEnd 1 |>.copy else url
-  computeUsageCutoffKeep : EIO String Bool := do
-    let some value ← IO.getEnv "LAKE_USAGE_CUTOFF_KEEP" | return true
-    let some keep := envToBool? value
-      | throw s!"'LAKE_USAGE_CUTOFF_KEEP' must be a boolean (y/yes/t/true/on/1 or n/no/f/false/off/0), got '{value}'"
-    return keep
   computeRemoteExec : EIO String (Option RemoteExecConfig) := do
     let get (v : String) : BaseIO (Option String) :=
       return (← IO.getEnv v).map (·.trimAscii.copy) |>.filter (!·.isEmpty)
@@ -461,10 +425,10 @@ public def cacheTokenService? (env : Env) : Option String :=
 
 /--
 The name of the cache service whose write-back queue builds append to, if any: the one
-`LAKE_REMOTE_CACHE` names, if `LAKE_REMOTE_CACHE_QUEUE` is set, and only while the githash that
-names the remote scope (`leanGithash`) is that of the `lean` Lake runs. A `LEAN_GITHASH` that
-names another Lean would publish this Lean's outputs in that Lean's scope. (Lake passes the true
-githash to the processes it starts, so a build under `lake env` still queues.) In build-service mode
+`LAKE_REMOTE_CACHE` names, if `LAKE_REMOTE_CACHE_QUEUE` is set, and only while no `LEAN_GITHASH` names
+another Lean than the one Lake runs: it would publish this Lean's outputs in that Lean's scope
+(`toolchainStamp`). (Lake passes the true githash to the processes it starts, so a build under
+`lake env` still queues.) In build-service mode
 (`LAKE_REMOTE_EXEC`) builds queue nothing, the local fallback included: the fallback publishes
 nothing (`RemoteFallback.compileLocally`), and neither claims nor pushes follow.
 -/
@@ -477,12 +441,10 @@ public def remoteCacheQueueService? (env : Env) : Option String :=
 
 /--
 The name of the cache service whose claims builds take, if any: the queue's service (see
-`remoteCacheQueueService?`), unless `LAKE_REMOTE_CACHE_CLAIMS` is false or usage cutoff is on. A
-build with usage cutoff claims an input before it knows whether the cutoff keeps the module, and a
-kept module publishes no mapping for its claim.
+`remoteCacheQueueService?`), unless `LAKE_REMOTE_CACHE_CLAIMS` is false.
 -/
 public def remoteCacheClaimService? (env : Env) : Option String :=
-  if env.remoteCacheClaims && !env.usageCutoff then env.remoteCacheQueueService? else none
+  if env.remoteCacheClaims then env.remoteCacheQueueService? else none
 
 /-- The toolchain identifier for the Lake cache corresponding to the environment's toolchain. -/
 @[inline] public def cacheToolchain (env : Env) : CacheToolchain :=
@@ -498,6 +460,18 @@ custom builds of Lean.
 -/
 public def leanGithash (env : Env) : String :=
   if env.githashOverride.isEmpty then env.lean.githash else env.githashOverride
+
+/--
+The string that identifies the compiler in Lake's traces (`BuildContext.leanTrace`) and in the remote cache's scope
+(`remoteCacheScope`): the first 40 hex digits of the toolchain's `compilerDigest`, which every `.olean` header of the
+toolchain carries, so that a change to Lake alone keeps every key that only the compiler determines; else (a toolchain
+without `lib/lean/compiler-digest`) the githash. A `LEAN_GITHASH` that names another Lean replaces it, as it replaces
+`leanGithash`.
+-/
+public def toolchainStamp (env : Env) : String :=
+  if !env.githashOverride.isEmpty && env.githashOverride != env.lean.githash then env.githashOverride
+  else if env.lean.compilerDigest.isEmpty then env.lean.githash
+  else Lean.Toolchain.stampOfDigest env.lean.compilerDigest
 
 /--
 The binary search path of the environment (i.e., `PATH`).
@@ -579,7 +553,6 @@ public def vars (env : Env) : Array (String × Option String)  :=
     ("LAKE_CACHE_DIR", if let some cache := env.lakeCache? then cache.dir.toString else ""),
     ("LAKE_ARTIFACT_CACHE", if let some b := env.enableArtifactCache? then toString b else ""),
     ("LAKE_RESTORE_ARTIFACTS", if let some b := env.restoreAllArtifacts? then toString b else ""),
-    ("LAKE_USAGE_CUTOFF", some (toString env.usageCutoff)),
     ("LEAN_PATH", some env.leanPath.toString),
     ("LEAN_SRC_PATH", some env.leanSrcPath.toString),
     ("LEAN_GITHASH", env.leanGithash),

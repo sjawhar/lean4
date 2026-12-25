@@ -41,9 +41,12 @@ p=sys.argv[1]; ls=open(p).read().splitlines()[int(sys.argv[2]):] if os.path.exis
 print(" ".join(sorted({e["params"]["target"] for e in map(json.loads, filter(str.strip, ls)) if e.get("method")=="run"})))' \
     "$FAKE_LOG" "$1"
 }
-# same_outputs DIR: every output of DIR is byte-identical to the local build's
+# same_outputs DIR: every output of DIR is byte-identical to the local build's, and so is each `.hash` file of DIR. DIR
+# may lack a `.hash` file: a promotion whose materialize failed removes the module's `.hash` files before it fails, as
+# the files can then hold other bytes (`fb-mat`'s Rx.C), and Lake hashes the outputs again when it needs them
 same_outputs() {
   for f in $(cd "$WORK/local/.lake/build" && find lib ir -type f \( -name '*.olean*' -o -name '*.ilean' -o -name '*.ir' -o -name '*.ir.sig' -o -name '*.c' \) | sort); do
+    case $f in *.hash) [ -e "$1/.lake/build/$f" ] || continue ;; esac
     cmp "$WORK/local/.lake/build/$f" "$1/.lake/build/$f" || return 1
   done
 }
@@ -152,36 +155,14 @@ p = sys.argv[1]
 ls = [json.loads(l) for l in open(p) if l.strip()] if os.path.exists(p) else []
 print(" ".join(sorted("%s=%s" % (l.get("target"), l.get("result")) for l in ls if l.get("kind") != "lean")))' "$1"
 }
-# toolchain DIR: DIR becomes a toolchain that holds the test's Lake beside Lean, as a release does: links to the
-# files of `lean --print-prefix`, with a copy of $LAKE as `bin/lake`. Lean loads Lake's own shared library as a
-# plugin wherever it loads a plugin of the workspace, and a request names that library only under the sysroot:
-# the test's Lake has it in tests/lake/.lake/build, so it sends no request that loads a plugin (`plugin … has no
-# path in the action's input root`). Beside Lean, Lake's library is the sysroot's lib/lean/libLake_shared.so.
-toolchain() {
-  local sysroot f
-  sysroot=$(lean --print-prefix)
-  rm -rf "$1"; mkdir -p "$1/bin"
-  for f in "$sysroot"/*; do [ "${f##*/}" = bin ] || ln -s "$f" "$1/"; done
-  for f in "$sysroot"/bin/*; do [ "${f##*/}" = lake ] || ln -s "$f" "$1/bin/"; done
-  f=$(command -v "$LAKE")
-  ln "$f" "$1/bin/lake" 2> /dev/null || cp "$f" "$1/bin/lake"
-}
-# The `.olean` files of the test's Lake (beside it), which `own_toolchain` puts in a toolchain
-OWN_LAKE_LIB=$(dirname "$(command -v "$LAKE")")/../lib/lean
-# own_toolchain DIR: `toolchain DIR`, with the `.olean` files of the test's Lake in DIR/lib/lean in place of the
-# sysroot's, as a release has those of its `bin/lake`: a `lakefile.lean`, which imports Lake, needs them. The sysroot's
-# other files stay, Lake's shared library among them
-own_toolchain() {
-  local sysroot f
-  sysroot=$(lean --print-prefix)
-  toolchain "$1"
-  rm "$1/lib"; mkdir -p "$1/lib/lean"
-  for f in "$sysroot"/lib/*; do [ "${f##*/}" = lean ] || ln -s "$f" "$1/lib/"; done
-  for f in "$OWN_LAKE_LIB"/*; do ln -s "$f" "$1/lib/lean/"; done
-  for f in "$sysroot"/lib/lean/*; do [ -e "$1/lib/lean/${f##*/}" ] || ln -s "$f" "$1/lib/lean/"; done
-}
+# `toolchain DIR` and `own_toolchain DIR`: the toolchains the cases run, beside the shared one and never changing it
+source "$(dirname "${BASH_SOURCE[0]}")/toolchain.sh"
 
 group_base() {
+# The base group checks the service's mechanics (every module an action, the service's cache, a deleted output fetched
+# again), so the decision is off for its store (`ctl/cutoff`, C4): every stale module compiles (`cutoff-disabled`) and
+# goes to the service. The other groups have stores of their own (`$GW/<group>.cache`) and decide.
+usage_cutoff_off "$WORK/local"
 (cd "$WORK/local" && test_run build Rx)
 
 # Every module is an action on the service, and its outputs are those of a local compile.
@@ -721,7 +702,7 @@ run_rows() {
   done
 }
 
-ALL_GROUPS="base lines timeout probe native digests session"
+ALL_GROUPS="base lines timeout probe native digests session nativetools"
 selected=${REMOTE_EXEC_CASES:-$ALL_GROUPS}
 failed=0
 for g in ${selected//,/ }; do

@@ -6,9 +6,10 @@
 # keep     a module B runs machcsl's axiom-route walk (AxiomRouteGate.lean.in, copied unchanged) from a `MetaM` root
 #          at compile time, which looks up the declarations of toolchain readers by name. An edit of B's import A that
 #          changes nothing B read keeps B, whose `.olean` is byte-equal to a fresh build's.
-# keeprun  control: B also runs a reader it found by name (`evalConst`), so the same edit recompiles B.
-# Each module of the `plant` workspace runs the reader `ModuleData.entriesRaw` through one path, and must name it in
-# its record's `sealedReads` (MARKED), or runs none of it and must not (UNMARKED):
+# keeprun  control: B also runs a reader it found by name (`evalConst`), so the same edit recompiles B
+#          (`uncacheable:sealed`).
+# Each module of the `plant` workspace runs the reader `ModuleData.entriesRaw` through one path, and must name it among
+# its trace's sealed readers (MARKED), or runs none of it and must name none (UNMARKED):
 #   EvalConst      MARKED    `evalConst` of the name built at run time (`T.entriesRawName`)
 #   EvalConstCheck UNMARKED  `evalConstCheck` refuses the reader before it runs it: its type is no constant, as no
 #                            member of S has one
@@ -22,40 +23,22 @@
 #   FindOnly       UNMARKED  `Environment.find?` of the reader's name, without running it
 #   Walk           UNMARKED  the axiom-route walk of `keep`
 #   Recording      UNMARKED  the same count through the recording reader `ModuleData.entries`
-# MARKED requires the record's `sealedReads` to name the reader, UNMARKED requires it to name none (`[]`).
+# MARKED requires the trace (`.qtrace`, beside the `.olean`) to name the reader, UNMARKED requires it to name none.
 set -u
-unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 here=$(pwd)
 rm -rf work && mkdir work && cd work
 
-# usepack_part PACK PART: the bytes of part PART (k, w, u or v) of the usage-cutoff pack PACK (format 3,
-# `doc/dev/usepack.md`), as usageCutoffSealedReader's
-usepack_part() {
-  local pack=$1 want=$2 header off w tag n
-  header=$(head -n 1 -- "$pack") || return 1
-  off=$(( ${#header} + 1 ))
-  for w in $header; do
-    case $w in
-      [kwuv]=*)
-        tag=${w%%=*} n=${w#*=} n=${n%%:*}
-        if [ "$tag" = "$want" ]; then
-          [ "$n" != - ] || return 1
-          head -c $((off + n)) -- "$pack" | tail -c "$n"
-          return
-        fi
-        [ "$n" = - ] || off=$((off + n)) ;;
-    esac
-  done
-  return 1
+# sealed_readers QTRACE: the sealed readers the trace names, one per line (`../qtrace.lean`); fails when the trace
+# cannot be read
+sealed_readers() {
+  local d
+  d=$(lean --run "$here/../qtrace.lean" "$1") || return 1
+  printf '%s\n' "$d" | sed -n 's/^sealed reader //p'
 }
-# sealed_reads PACK: the record's `sealedReads`, or nothing when the pack has no usage record
-sealed_reads() {
-  local u
-  u=$(usepack_part "$1" u) || return 1
-  printf '%s' "$u" | sed -nE 's/.*"sealedReads":(.*),"sealedReadsComplete":.*/\1/p'
-}
-READER='["_private","Lean","Environment",0,"Lean","ModuleData","entriesRaw"]'
+# decision FILE: B's last decision record in FILE (DECISION.json); nothing when FILE has none
+decision() { grep -F '"module":"T.B"' "$1" 2> /dev/null | tail -n 1 | cut -c1-400 || true; }
+READER='_private.Lean.Environment.0.Lean.ModuleData.entriesRaw'
 failed=()
 ws() {
   rm -rf "$1"; mkdir -p "$1/T"
@@ -99,31 +82,32 @@ EOF
 run_keep() {
   local c=$1 rc
   keep_ws "$c" "$c" 0
-  rc=0; (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c-s0.out" 2>&1 || rc=$?
+  rc=0; (cd "$c" && $LAKE build -v T) > "$c-s0.out" 2>&1 || rc=$?
   [ "$rc" -eq 0 ] || { cat "$c-s0.out"; echo "SEAL-FOUND[$c]: INVALID: state 0 failed"; failed+=("$c"); return; }
   printf 'theorem T.a2 : True := trivial\n' >> "$c/T/A.lean"
-  rc=0; (cd "$c" && LAKE_USAGE_CUTOFF=true LAKE_USAGE_CUTOFF_TRACE=1 $LAKE build -v T) > "$c-s1.out" 2>&1 || rc=$?
+  rc=0; (cd "$c" && LAKE_USAGE_DECISIONS="$PWD/../$c-s1.dec.jsonl" $LAKE build -v T) > "$c-s1.out" 2>&1 || rc=$?
   [ "$rc" -eq 0 ] || { cat "$c-s1.out"; echo "SEAL-FOUND[$c]: INVALID: state 1 failed"; failed+=("$c"); return; }
   keep_ws "$c-r1" "$c" 1
-  rc=0; (cd "$c-r1" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c-r1.out" 2>&1 || rc=$?
+  rc=0; (cd "$c-r1" && $LAKE build -v T) > "$c-r1.out" 2>&1 || rc=$?
   [ "$rc" -eq 0 ] || { cat "$c-r1.out"; echo "SEAL-FOUND[$c]: INVALID: the fresh build of state 1 failed"; failed+=("$c"); return; }
   local decision sealed same=no
-  decision=$(grep -oE 'usage cutoff: decision T\.B: .*' "$c-s1.out" | head -n 1 | cut -c1-400)
-  sealed=$(sealed_reads "$c/.lake/build/lib/lean/T/B.usepack") || sealed='(no record)'
+  decision=$(decision "$c-s1.dec.jsonl")
+  sealed=$(sealed_readers "$c/.lake/build/lib/lean/T/B.qtrace" | tr '\n' ' ') || sealed='(no trace)'
   cmp -s "$c/.lake/build/lib/lean/T/B.olean" "$c-r1/.lake/build/lib/lean/T/B.olean" && same=yes
   if ! grep -qE 'Built T\.A\b' "$c-s1.out"; then
     echo "SEAL-FOUND[$c]: INVALID: state 1 did not recompile T.A, so the edit did not reach the build"; failed+=("$c")
   elif [ "$c" = keep ]; then
     if ! grep -qE 'Built T\.B\b' "$c-s1.out" && [ "$same" = yes ]; then
-      echo "SEAL-FOUND[$c]: KEPT: B kept, its .olean byte-equal to a fresh build's; sealedReads $sealed; $decision"
+      echo "SEAL-FOUND[$c]: KEPT: B kept, its .olean byte-equal to a fresh build's; sealed readers: $sealed; $decision"
     else
-      echo "SEAL-FOUND[$c]: FAIL: B recompiled or differs from a fresh build (olean equal: $same); sealedReads $sealed; $decision"
+      echo "SEAL-FOUND[$c]: FAIL: B recompiled or differs from a fresh build (olean equal: $same); sealed readers: $sealed; $decision"
       failed+=("$c")
     fi
-  elif grep -qE 'Built T\.B\b' "$c-s1.out" && printf '%s' "$sealed" | grep -qF "$READER"; then
+  elif grep -qE 'Built T\.B\b' "$c-s1.out" && printf '%s\n' "$sealed" | grep -qF "$READER" &&
+      printf '%s' "$decision" | grep -qF '"rule":"uncacheable"' && printf '%s' "$decision" | grep -qF '"flag":"sealed"'; then
     echo "SEAL-FOUND[$c]: RECOMPILED: B runs the reader it found, so the edit recompiles it; $decision"
   else
-    echo "SEAL-FOUND[$c]: FAIL: B was kept, or its record does not name $READER; sealedReads $sealed; $decision"
+    echo "SEAL-FOUND[$c]: FAIL: B was kept, or its trace does not name $READER; sealed readers: $sealed; $decision"
     failed+=("$c")
   fi
 }
@@ -191,21 +175,21 @@ plant Recording 'run_cmd do
 marked="EvalConst EvalExpr EvalTerm Eval RunCmd ImplBy NativeDecide Interp"
 unmarked="EvalConstCheck FindOnly Walk Recording"
 { for m in $marked $unmarked; do printf 'import T.%s\n' "$m"; done; } > plant/T.lean
-rc=0; (cd plant && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > plant.out 2>&1 || rc=$?
+rc=0; (cd plant && $LAKE build -v T) > plant.out 2>&1 || rc=$?
 if [ "$rc" -ne 0 ]; then
   cat plant.out; echo "SEAL-FOUND[plant]: INVALID: the build failed (exit $rc)"; failed+=(plant)
 else
   grep -E '^info: \./T/' plant.out
   for m in $marked $unmarked; do
-    sealed=$(sealed_reads "plant/.lake/build/lib/lean/T/$m.usepack") ||
-      { echo "SEAL-FOUND[$m]: INVALID: no usage record"; failed+=("$m"); continue; }
+    sealed=$(sealed_readers "plant/.lake/build/lib/lean/T/$m.qtrace") ||
+      { echo "SEAL-FOUND[$m]: INVALID: no trace"; failed+=("$m"); continue; }
     want=UNMARKED
     case " $marked " in *" $m "*) want=MARKED ;; esac
-    # MARKED: the record names the reader it ran; UNMARKED: it names no reader at all
+    # MARKED: the trace names the reader it ran; UNMARKED: it names no reader at all
     got=OTHER
-    [ "$sealed" = '[]' ] && got=UNMARKED
-    printf '%s' "$sealed" | grep -qF "$READER" && got=MARKED
-    echo "SEAL-FOUND[$m]: $got (requires $want): sealedReads $sealed"
+    [ -z "$sealed" ] && got=UNMARKED
+    printf '%s\n' "$sealed" | grep -qxF "$READER" && got=MARKED
+    echo "SEAL-FOUND[$m]: $got (requires $want): sealed readers: $(printf '%s' "$sealed" | tr '\n' ' ')"
     [ "$got" = "$want" ] || failed+=("$m")
   done
   # the refusal is the reason EvalConstCheck runs nothing

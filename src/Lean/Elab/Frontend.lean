@@ -12,11 +12,16 @@ public import Lean.Server.References
 public import Lean.Util.Profiler
 import Lean.Compiler.Options
 import all Lean.Compiler.InitAttr  -- for `getRegularInitAttrModIdxsRaw` on snapshot save
+import all Lean.Environment  -- for the header's sealed `regions` on snapshot save, and `displayStats`
 import Lean.Linter.PersistentLintLog
 import Lean.Util.ProfilerServer
 import Lean.Util.CollectAxioms
 import all Lean.Util.ModuleUsage  -- for the usage writer's private steps (`ownNodes`, `localDigestsOf`)
+import all Lean.Util.ModuleUsage.Writer  -- for `commandInfosOf`, private: it is the command table's only builder
+import all Lean.Util.ModuleUsage.ContribWriter  -- for `Contrib.ofEnvironment`, private: it reads the module's raw state
 import Lean.Util.UsedByChecks
+import Lean.Util.RuntimeDigest
+import Lean.Util.ReadRecord
 
 public section
 
@@ -345,6 +350,44 @@ private def writeHeartbeatReport (path : System.FilePath) (module : Name) (fileM
   if m > 0 || t > 0 then out := out ++ s!"-\tsynthInstance <outside>\t{u}\t{m}\t{t}\n"
   IO.FS.writeFile path out
 
+/-- The SHA-256 of each part of the module's outputs that an importer loads (`ImportArtifacts`), by part name, as the
+compile wrote them before its contribution record: the `.olean` parts, and a `module` file's IR parts. -/
+private def outputBinding (isModule : Bool) (olean : System.FilePath) (writeIR : Bool) :
+    IO (Array (String × ByteArray)) := do
+  let mut parts := #[("olean", olean)]
+  if isModule then
+    parts := parts ++ #[("olean.server", OLeanLevel.server.adjustFileName olean),
+      ("olean.private", OLeanLevel.private.adjustFileName olean)]
+    if writeIR then
+      parts := parts ++ #[("ir.sig", olean.withExtension "ir.sig"), ("ir", olean.withExtension "ir")]
+  parts.mapM fun (p, f) => return (p, ModuleUsage.sha256 (← IO.FS.readBinFile f))
+
+/-- The closure modules of `env` that the toolchain provides, whose usage items are their own data (`OwnData`): those
+the setup's `importArts` gives with origin `toolchain` or gives no artifacts of (a setup without `importArtsComplete`
+leaves the toolchain's modules out); without a setup, those whose `.olean` the search path finds in the toolchain's
+`lib/lean`. -/
+private def toolchainModulesOf (env : Environment) (setup? : Option ModuleSetup) : IO NameSet := do
+  let mods := env.header.moduleNames
+  match setup? with
+  | some s =>
+    return mods.foldl (init := {}) fun acc m => match s.importArts.find? m with
+      | some arts => if arts.origin? == some .toolchain then acc.insert m else acc
+      | none => acc.insert m
+  | none =>
+    let libDir := (← getLibDir (← getBuildDir)).toString
+    mods.foldlM (init := {}) fun acc m => do
+      let olean := (← findOLean m).toString
+      return if olean.startsWith (libDir ++ System.FilePath.pathSeparator.toString) then acc.insert m else acc
+
+/-- Writes the `.qtimes` record (C2) to `path`: per command, as JSON lines, the thread CPU nanoseconds and heartbeats
+its threads spent while it was theirs (`usageCommandTimes`), and the same for the compile's work outside its commands. -/
+private def writeCommandTimes (path : System.FilePath) : IO Unit := do
+  let lines := (← usageCommandTimes).filterMap fun (cmd, cpu, hb) =>
+    if cmd ≥ 2 then some s!"\{\"command\":{cmd - 2},\"cpuNs\":{cpu},\"heartbeats\":{hb}}"
+    else if cmd == 1 then some s!"\{\"phase\":\"compile\",\"cpuNs\":{cpu},\"heartbeats\":{hb}}"
+    else none
+  IO.FS.writeFile path (String.join (lines.toList.map (· ++ "\n")))
+
 @[noinline]
 def runFrontend
     (input : String)
@@ -362,22 +405,29 @@ def runFrontend
     (incrSaveFileName? : Option System.FilePath := none)
     (incrLoadFileName? : Option System.FilePath := none)
     (incrHeaderSaveFileName? : Option System.FilePath := none)
-    (usageFileName? : Option System.FilePath := none)
-    (usekeyFileName? : Option System.FilePath := none)
-    (usageCompactFileName? : Option System.FilePath := none)
-    (usekeyViewsFileName? : Option System.FilePath := none)
+    (qtraceFileName? : Option System.FilePath := none)
+    (qcontribFileName? : Option System.FilePath := none)
+    (qtimesFileName? : Option System.FilePath := none)
+    (qtraceIdentity? : Option ByteArray := none)
     (codegen : Environment → IO Unit := fun _ => pure ())
     : IO (Option Environment) := do
   let startTime := (← IO.monoNanosNow).toFloat / 1000000000
   -- Without a recorder heap (`usageHeapUsable`), no recorder runs inside any command: its allocations would move the
   -- compile's own objects and change its heartbeats. The usage record then says why it is incomplete.
-  let recording := oleanFileName?.isSome && usageFileName?.isSome
+  let records := oleanFileName?.isSome && (qtraceFileName?.isSome || qcontribFileName?.isSome)
+  let recording := records
   -- queried with recording on or off alike, so that both compiles do the same work before their commands
   let heapFailure ← usageHeapFailure
   let heapUsable ← usageHeapUsable
   if recording && heapFailure != 0 then
     IO.eprintln s!"lean: {if heapUsable then "usage recording in the compile's arenas (test fallback)" else "usage recording off for this compile"}: recorder heap not reserved: {heapFailure}"
   if recording && heapUsable then
+    -- Usage recording is process-wide and never switched off (the read sets, and the interpreter's native-symbol cache,
+    -- which records each declaration once per process): a second recorded compile in this process would miss the
+    -- reads the first one already recorded, so it is refused.
+    if ← usageRecordingEnabled then
+      throw <| IO.userError s!"lean: {mainModuleName}: a second recorded compile in one process: usage recording \
+        records one compile per process"
     enableUsageRecording
     ModuleUsage.prepareReadRecording
   let inputCtx := Parser.mkInputContext input fileName
@@ -398,6 +448,7 @@ def runFrontend
         imports := setup.imports?.getD stx.imports
         plugins := plugins ++ setup.plugins
         importArts := setup.importArts
+        importArtsComplete := setup.importArtsComplete
         -- override cmdline options with setup options
         opts := opts.mergeBy (fun _ _ hOpt => hOpt) setup.options.toOptions
       }
@@ -459,9 +510,11 @@ def runFrontend
       { snap := snapToSave, initModIdxs := getRegularInitAttrModIdxsRaw env }
     -- lookup caches cannot be compacted; all environments in the snapshot share `env`'s views
     env.dropImportedLookupCaches
-    let compactor ← (unsafe CompactedRegion.save incrFile `_snap toSave
-      env.header.regions none (allowClosures := true))
-    let moduleArts := regionsToModuleArtifacts env.header.regions
+    -- bound by `←`, so that the `unsafe` block's auxiliary definition takes the regions as an argument and names no
+    -- sealed field of its own (`Lean.sealedDataReaders` lists S by name)
+    let regions ← pure env.header.regions
+    let compactor ← (unsafe CompactedRegion.save incrFile `_snap toSave regions none (allowClosures := true))
+    let moduleArts := regionsToModuleArtifacts regions
     IO.FS.writeFile (incrFile.addExtension "deps") (toJson moduleArts).compress
     Runtime.forget compactor
     -- The run ends after persisting, so cached lookups will not be useful anymore.
@@ -487,28 +540,41 @@ def runFrontend
   if hasErrors then
     return none
 
+  -- the compile's work after its commands is attributed to the compile, not to a command (`usageCommand`)
+  usageSetCommand 1
   let trees := snaps.getAll.flatMap (match ·.infoTree? with | some t => #[t] | _ => #[])
-  let (written, usage?) ← match oleanFileName? with
-    | none => pure (env, none)
+  let writeIR := !Compiler.compiler.postponeCompile.get finalOpts
+  let cmdRecords := (← Language.Lean.usageCommandRecords.get).qsort (·.idx < ·.idx)
+  let (written, usage?, contrib?) ← match oleanFileName? with
+    | none => pure (env, none, none)
     | some oleanFileName => do
+      let digests := records
       -- the digests cover the exported axioms, so both take the stored ones
-      let stored := if usageFileName?.isSome then storeExportedAxioms env else env
-      let usage? := usageFileName?.map fun usageFileName =>
-        let nodes := ModuleUsage.ownNodes stored (ModuleUsage.ownConsts stored)
-        let own := ModuleUsage.localDigestsOf stored nodes
-        let provides := ModuleUsage.ownProvides stored
-        let indirect := ModuleUsage.ownIndirect stored
-        (usageFileName, nodes, own, provides, indirect)
-      let written ← profileitIO ".olean serialization" finalOpts do
+      let stored := if digests then storeExportedAxioms env else env
+      let usage? := if digests then
+          let nodes := ModuleUsage.ownNodes stored (ModuleUsage.ownConsts stored)
+          let own := ModuleUsage.localDigestsOf stored nodes
+          let provides := ModuleUsage.ownProvides stored
+          let indirect := ModuleUsage.ownIndirect stored
+          some (nodes, own, provides, indirect)
+        else none
+      let (written, contrib?) ← profileitIO ".olean serialization" finalOpts do
         let commandLints := collectCommandLints snaps none #[]
         let linted ← Linter.recordLints inputCtx.fileMap stored commandLints
         let written ← match usage? with
-          | some (_, _, own, provides, indirect) =>
+          | some (_, own, provides, indirect) =>
             ModuleUsage.setLocalDigests linted own provides indirect
           | none => pure linted
-        writeModule (writeIR := !Compiler.compiler.postponeCompile.get finalOpts) written oleanFileName
-        return written
-      pure (written, usage?)
+        -- the contribution record's rows, whose `moduleDigest` the `.olean` carries
+        let contrib? := if records then
+            some <| ModuleUsage.Contrib.ofEnvironment written {
+              isPrelude := !snap.stx[1].isNone, writeIR, cmdEnvs := cmdRecords.map (·.startState.env)
+              recorded := heapUsable && heapFailure == 0 }
+          else none
+        let written := contrib?.elim written (ModuleUsage.setModuleDigests written ·)
+        writeModule (writeIR := writeIR) written oleanFileName
+        return (written, contrib?)
+      pure (written, usage?, contrib?)
   env := written
 
   if let some ileanFileName := ileanFileName? then
@@ -521,7 +587,8 @@ def runFrontend
       decls
       : Lean.Server.Ilean
     }
-    IO.FS.writeFile ileanFileName $ Json.compress $ toJson ilean
+    -- A new file renamed over the name, as for every output an importer or Lake reads: no write changes a file in place
+    ModuleUsage.writeFileReplacing ileanFileName (Json.compress (toJson ilean)).toUTF8
 
   codegen env
 
@@ -538,24 +605,49 @@ def runFrontend
     if let some oleanFileName := oleanFileName? then
       writeHeartbeatReport (oleanFileName.withExtension "hbreport") mainModuleName inputCtx.fileMap trees
 
-  -- Last of the outputs: the usage data records every name resolved in writing the others.
-  if let some (usageFileName, nodes, own, provides, indirect) := usage? then
-    let used ← if heapUsable then ModuleUsage.usedFromInfoTrees trees (← usedNames) else pure {}
-    profileitIO "usage data" finalOpts do
-      -- the workspace modules: those Lake gave the artifacts of (`ModuleSetup.importArts`)
-      let workspace := setup?.elim {} fun s => s.importArts.foldl (fun acc n _ => acc.insert n) ({} : NameSet)
-      let part? : Option ModuleUsage.UsekeyPartRequest := match usekeyFileName?, oleanFileName? with
-        | some path, some olean =>
-          some { path, olean, importArts := setup?.elim {} (·.importArts), compact? := usageCompactFileName?
-                 views := usekeyViewsFileName?.getD (path.addExtension "views") }
-        | _, _ => none
-      -- the options the header imported with (`Elab.processHeaderCore`): a top-level `set_option` of the file changes
-      -- `finalOpts`, not how its imports loaded
-      let headerOpts := snap.processedResult.get |>.elim finalOpts (·.cmdState.scopes[0]!.opts)
-      ModuleUsage.writeUsage env nodes own provides indirect used (← lookedUpSpecKeys)
-        (incrLoaded := incrLoadFileName?.isSome) usageFileName finalOpts
-        (serverImports := Elab.inServer.get headerOpts) (workspace := workspace)
-        (recorderHeapFailure := heapFailure) (part? := part?)
+  -- the options the header imported with (`Elab.processHeaderCore`): a top-level `set_option` of the file changes
+  -- `finalOpts`, not how its imports loaded
+  let headerOpts := snap.processedResult.get |>.elim finalOpts (·.cmdState.scopes[0]!.opts)
+  -- The compile's read record (`lean --reads`) ends with the outputs: the records' writers read files of their own
+  ReadRecord.mark
+  -- Last of the outputs: the records hold every name resolved in writing the others.
+  if let (true, some oleanFileName, some (nodes, _, _, _)) := (records, oleanFileName?, usage?) then
+    -- before any bookkeeping: none of the writers' own reads may reach the records
+    let snapshot ← ModuleUsage.ReadSnapshot.take
+    profileitIO "question records" finalOpts do
+      let cmdTrees := (Language.Lean.foldCmdSnaps? snap #[] fun acc s =>
+        acc.push s.elabSnap.infoTreeSnap.get.infoTree?).getD #[]
+      let cmdUsed ← cmdTrees.mapM fun t? => match t? with
+        | some t => ModuleUsage.usedFromInfoTrees #[t] {}
+        | none => pure {}
+      let recordNames := ((ModuleUsage.tableExt.getStateRaw env).map (·.1.digests.map (·.1))).getD #[]
+      let outputNames := nodes.foldl (fun acc n => acc ++ n.refs) recordNames
+      let usedAll := cmdUsed.foldl (fun acc u => u.foldl (·.insert ·) acc) snapshot.interpreted
+      let usedAll := recordNames.foldl (·.insert ·) usedAll
+      let sealedReaders := (ModuleUsage.sealedReadsOf env nodes usedAll (drop := ← ModuleUsage.sealedDropTest) ++
+        (← usageRefusedNames).map (`refusedDescriptor ++ ·)).qsort Name.quickLt |>.eraseReps
+      if let (some path, some identity) := (qtraceFileName?, qtraceIdentity?) then
+        -- the sweep binds what mapped since the last load, so it runs after every other output
+        let runtimeSweepOk ← ModuleUsage.runtimeSweepOk
+        -- loaded with `importArtsComplete`, by this process's own header phase, and nothing through the search path
+        let headerLoads? ← headerSearchLoads?
+        let searchLoads := (headerLoads?.getD #[]).qsort Name.quickLt |>.eraseReps
+        let searchFree := setup?.any (·.importArtsComplete) && incrLoadFileName?.isNone &&
+          headerLoads?.any (·.isEmpty)
+        ModuleUsage.writeTrace env snapshot (ModuleUsage.commandInfosOf cmdRecords) {
+          identity, githash := Lean.githash, runtimeDigest? := ← ModuleUsage.runtimeDigest?, runtimeSweepOk
+          incrLoaded := incrLoadFileName?.isSome
+          serverImports := Elab.inServer.get headerOpts, recorderHeapFailure := heapFailure, sealedReaders
+          cmdUsed, cmdEnvs := cmdRecords.map (·.startState.env), outputNames
+          toolchainModules := ← toolchainModulesOf env setup?
+          toolchainLibDir? := some (← getLibDir (← getBuildDir))
+          searchFree, searchLoads } path
+      if let (some path, some c) := (qcontribFileName?, contrib?) then
+        let outputs ← outputBinding env.header.isModule oleanFileName writeIR
+        ModuleUsage.writeFileReplacing path
+          { c.rebind outputs with sealedRead := !sealedReaders.isEmpty, sealedReaders }.encode
+      if let some path := qtimesFileName? then
+        writeCommandTimes path
 
   -- no point in freeing the snapshot graph and all referenced data this close to process exit
   Runtime.forget snaps

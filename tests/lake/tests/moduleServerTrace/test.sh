@@ -55,6 +55,13 @@ kept() {
   lake_out build "$1" --no-build -v || { echo "FAILURE: $1 is not up to date"; return 1; }
   [ -z "${2:-}" ] || grep -qF -- "$2" produced.out || { echo "FAILURE: $1 does not report $2"; return 1; }
 }
+# decided MOD [TEXT]: building MOD does not replay it from its trace, which holds a change: the usage decision compiles
+# it or keeps it from the store, and its messages hold TEXT
+decided() {
+  lake_out build "$1" -v || return 1
+  grep -qE "(Built $1( |\$)|Kept $1 \()" produced.out || { echo "FAILURE: $1 was replayed from its trace"; return 1; }
+  [ -z "${2:-}" ] || grep -qF -- "$2" produced.out || { echo "FAILURE: $1 does not report $2"; return 1; }
+}
 
 # The value of `Elab.inServer` that `lean --stdin` takes from the arguments given, as it reports it while it elaborates
 lean_in_server() {
@@ -180,7 +187,8 @@ test_exp "$ir" != "$(a_hash ir)"
 check ir-exported kept Test.Import
 check ir-exported-public kept Test.Mid
 check ir-group-off kept ServerGroupOff.Import
-check ir-all rebuilt Test.ImportAll
+# ImportAll's trace holds `Test.A`'s IR, so it is decided; it reads nothing of `g`, and the decision keeps it
+check ir-all decided Test.ImportAll
 check ir-server rebuilt Server.Import 'g: 2'
 check ir-server-mid rebuilt Server.ImportMid
 check ir-server-ir-only rebuilt Server.ImportImport
