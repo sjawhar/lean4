@@ -94,9 +94,28 @@ public def GcReport.line (r : GcReport) : String :=
 /-- How long a manifest names the blobs it names, in seconds: 30 days. -/
 public def manifestLifetime : Int := 30 * 86400
 
-/-- The digests a manifest's row names: its entry and each blob that entry names. -/
+/--
+The digests a manifest's row names: its entry, each blob the row names, and each blob its inline entry names
+(`Entry.blobNames`, the `commands` record included).
+-/
 public def ManifestModule.blobs (m : ManifestModule) : Array Sha256 :=
-  (#[m.entry, m.trace, m.contrib, m.times, m.reads] ++ m.parts.map (·.2)).filterMap (·.map (·.sha256))
+  let named := (#[m.entry, m.trace, m.contrib, m.times, m.reads] ++ m.parts.map (·.2)).filterMap (·.map (·.sha256))
+  match m.entryBytes.map (Json.parse · >>= Entry.fromJson?) with
+  | some (.ok entry) => named ++ entry.blobNames
+  | _ => named
+
+/-- How many reads of a backend a collection runs at once (`mapBounded`). -/
+def readWidth : Nat := 16
+
+/-- `f` of each element of `xs`, in order, running at most `width` of them at once. -/
+def mapBounded (xs : Array α) (f : α → IO β) (width : Nat := readWidth) : IO (Array β) := do
+  let mut out := #[]
+  let mut i := 0
+  while i < xs.size do
+    let tasks ← (xs.extract i (i + width)).mapM fun x => IO.asTask (f x)
+    for t in tasks do out := out.push (← IO.ofExcept (← IO.wait t))
+    i := i + width
+  return out
 
 /--
 A collection of `b` at the time `now` (seconds since the epoch) that deletes what was marked more than
@@ -114,8 +133,8 @@ public def collect (b : Backend) (now unreferencedFor : Int) (hold? : Option Fil
     | .ok l => pure l
     | .error e => return .error s!"idx/: {e}"
   let mut entries : Std.HashSet String := {}
-  for i in idx do
-    let bytes ← match ← b.read s!"idx/{i.name}" with
+  for (i, read) in (← mapBounded idx (fun i => do return (i, ← b.read s!"idx/{i.name}"))) do
+    let bytes ← match read with
       | .ok (some bytes) => pure bytes
       | .ok none => continue
       | .error e => return .error s!"idx/{i.name}: {e}"
@@ -126,12 +145,10 @@ public def collect (b : Backend) (now unreferencedFor : Int) (hold? : Option Fil
     | .ok l => pure l
     | .error e => return .error s!"manifests/: {e}"
   let mut refs : Std.HashSet String := {}
-  let mut old : Array Listed := #[]
-  for m in manifests do
-    if now - m.written > manifestLifetime then
-      old := old.push m
-      continue
-    let bytes ← match ← b.read s!"manifests/{m.name}" with
+  let old := manifests.filter fun m => now - m.written > manifestLifetime
+  let young := manifests.filter fun m => now - m.written ≤ manifestLifetime
+  for (m, read) in (← mapBounded young (fun m => do return (m, ← b.read s!"manifests/{m.name}"))) do
+    let bytes ← match read with
       | .ok (some bytes) => pure bytes
       | .ok none => continue
       | .error e => return .error s!"manifests/{m.name}: {e}"
@@ -140,9 +157,9 @@ public def collect (b : Backend) (now unreferencedFor : Int) (hold? : Option Fil
       for (_, row) in manifest.rows do
         for h in row.blobs do refs := refs.insert h.hex
     | .error e => return .error s!"manifests/{m.name}: {e}"
-  for e in entries do
+  for (e, read) in (← mapBounded entries.toArray (fun e => do return (e, ← b.read s!"cas/{e}"))) do
     refs := refs.insert e
-    let bytes ← match ← b.read s!"cas/{e}" with
+    let bytes ← match read with
       | .ok (some bytes) => pure bytes
       | .ok none => continue
       | .error err => return .error s!"cas/{e}: {err}"
@@ -153,9 +170,9 @@ public def collect (b : Backend) (now unreferencedFor : Int) (hold? : Option Fil
     | .ok l => pure l
     | .error e => return .error s!"gc/unreferenced/: {e}"
   let mut marks : Std.HashMap String Mark := {}
-  for l in markList do
+  for (l, read) in (← mapBounded markList (fun l => do return (l, ← b.read s!"gc/unreferenced/{l.name}"))) do
     -- a mark that cannot be read counts as none: the blob is marked again, which only delays its deletion
-    let .ok (some bytes) ← b.read s!"gc/unreferenced/{l.name}" | continue
+    let .ok (some bytes) := read | continue
     if let .ok m := (String.fromUTF8? bytes).elim (.error "not UTF-8") Json.parse >>= Mark.fromJson? then
       marks := marks.insert l.name m
   if let some hold := hold? then
@@ -329,17 +346,28 @@ public def localBackend (root : FilePath) : Backend where
     return (← (writeBinAtomic file (canonicalJson m.toJson).toUTF8).toBaseIO).mapError toString
   removeMark name := do
     return (← (removeFileIfExists (root / "gc" / "unreferenced" / name)).toBaseIO).mapError toString
+  -- The check and the removal are one step for a writer: the file moves to a tomb name first, and the tomb (what was
+  -- moved, whatever the path held at the moment of the move) is checked; a writer's file that is not the listed one is
+  -- put back, unless a writer has put a fresh copy at the path since, which then stays
   delete path listed := do
     let file := root / path
-    match ← file.metadata.toBaseIO with
+    let tomb := root / s!"{path}.gc-tomb"
+    match ← (IO.FS.rename file tomb).toBaseIO with
     | .error (.noFileOrDirectory ..) => return .ok false
     | .error e => return .error s!"{file}: {e}"
-    | .ok m =>
-      let now := listedOf listed.name m
-      unless now.generation == listed.generation && now.metageneration == listed.metageneration do return .ok false
-      match ← (IO.FS.removeFile file).toBaseIO with
-      | .ok _ => return .ok true
-      | .error (.noFileOrDirectory ..) => return .ok false
+    | .ok _ =>
+      let m ← match ← tomb.metadata.toBaseIO with
+        | .ok m => pure m
+        | .error e => return .error s!"{tomb}: {e}"
+      let moved := listedOf listed.name m
+      if moved.generation == listed.generation && moved.metageneration == listed.metageneration then
+        match ← (IO.FS.removeFile tomb).toBaseIO with
+        | .ok _ => return .ok true
+        | .error e => return .error s!"{tomb}: {e}"
+      -- not the listed file: a writer's, which goes back unless a fresher copy is at the path already
+      let back ← if (← file.pathExists) then (IO.FS.removeFile tomb).toBaseIO else (IO.FS.rename tomb file).toBaseIO
+      match back with
+      | .ok _ => return .ok false
       | .error e => return .error s!"{file}: {e}"
 
 /--
@@ -371,8 +399,10 @@ public def dailyLocalCollection (root : FilePath) : BaseIO Unit := do
     if let .ok m ← marker.metadata.toBaseIO then
       if now - m.modified.sec < 86400 then return
     discard <| withCollectionLock root (wait := false) do
-      discard <| collect (localBackend root) now defaultUnreferencedFor
+      if let .error e ← collect (localBackend root) now defaultUnreferencedFor then
+        IO.eprintln s!"warning: the daily collection of the usage store {root} stopped: {e}"
       writeBinAtomic marker (toString now).toUTF8
-  discard run.toBaseIO
+  if let .error e ← run.toBaseIO then
+    discard <| (IO.eprintln s!"warning: the daily collection of the usage store {root} failed: {e}").toBaseIO
 
 end Lake.Usage

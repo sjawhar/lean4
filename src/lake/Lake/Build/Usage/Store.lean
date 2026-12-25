@@ -136,13 +136,16 @@ public structure Memo where
   /-- How many reads of the shared backend (index reads and blob fetches) the build made, how many failed, and the first
   failure's reason (`Store.noteSharedRead`). -/
   sharedReads : IO.Ref (Nat × Nat × Option String)
+  /-- How many decisions of modules the build made with this store (`Lake.Module.decideModule`). -/
+  decisions : IO.Ref Nat
 
 public def Memo.new : BaseIO Memo := do
   return {
     files := ← IO.mkRef {}, contribs := ← IO.mkRef {}, index := ← IO.mkRef {}, indexed := ← IO.mkRef {}
     declarers := ← IO.mkRef {}, duplicated := ← IO.mkRef {}, toolchain := ← IO.mkRef none
     toolchainModules := ← IO.mkRef {}, indexLock := ← Std.Mutex.new (), control := ← Std.Mutex.new none
-    sharedOnly := ← IO.mkRef {}, keptShared := ← IO.mkRef 0, sharedReads := ← IO.mkRef (0, 0, none) }
+    sharedOnly := ← IO.mkRef {}, keptShared := ← IO.mkRef 0, sharedReads := ← IO.mkRef (0, 0, none)
+    decisions := ← IO.mkRef 0 }
 
 /-- The path of `mod`'s file with extension `ext` relative to a toolchain's `lib/lean`, `/`-separated. -/
 public def libRelPath (mod : Name) (ext : String) : FilePath :=
@@ -237,10 +240,11 @@ public def isStoreUrl (arg : String) : Bool :=
   arg.startsWith "https://" || arg.startsWith "http://"
 
 /--
-The shared store whose root is `url`, ending with `/usage/v1` (`storeLayout`) as a local store's directory does; its
-requests carry the token of `LAKE_CACHE_TOKEN_CMD`, to that URL's host only.
+The shared store whose root is `url`, ending with `/usage/v1` (`storeLayout`) as a local store's directory does; with
+`cacheToken`, its requests carry the token of `LAKE_CACHE_TOKEN_CMD` (or of the usage-store defaults' script), to that
+URL's host only.
 -/
-public def SharedStore.ofUrl (url : String) : Except String SharedStore := do
+public def SharedStore.ofUrl (url : String) (cacheToken := true) : Except String SharedStore := do
   let url := if url.endsWith "/" then (url.dropEnd 1).copy else url
   let suffix := "/" ++ storeLayout
   unless url.endsWith suffix do
@@ -248,7 +252,8 @@ public def SharedStore.ofUrl (url : String) : Except String SharedStore := do
   let endpoint := (url.dropEnd suffix.length).copy
   if (urlOrigin? endpoint).isNone then
     throw s!"{url}: a shared store's URL is an HTTP or HTTPS URL"
-  return {service := ((CacheService.downloadArtsService endpoint).withUsageEndpoint endpoint).withCacheToken}
+  let service := (CacheService.downloadArtsService endpoint).withUsageEndpoint endpoint
+  return {service := if cacheToken then service.withCacheToken else service}
 
 /--
 The shared store of a build or a command: `url?` (`--store URL`) when given; else none under `offline`
@@ -511,13 +516,28 @@ public def Store.local (cache : Cache) (workspace : FilePath) (shared? : Option 
 What a command (`lake decide`, `lake cache usage-*`) selects its store with (`StoreSelection.withStore`): Lake's
 environment; Lake's configuration (`cfg?`) and the local store of the workspace in the current directory
 (`localRoot?`), which a command given `--store` does not read, since a Buck action runs in a project root whose
-configuration is not its own; and `--offline`.
+configuration is not its own (but `cfg?` is Lake's own configuration when the token is the usage-store defaults', for
+`urlSendsToken`); and `--offline`.
 -/
 public structure StoreSelection where
   env : Lake.Env
   cfg? : Option LoadedLakeConfig
   localRoot? : Option FilePath
   offline : Bool
+
+/--
+Whether a store that `--store URL` names gets the token: always when a caller chose the token command
+(`LAKE_CACHE_TOKEN_CMD`), and when the token is the usage-store defaults' script (`Env.cacheTokenDefault`), which no
+caller chose, only when `url` has the origin of the default service's `usageEndpoint`, so that the defaults' token
+never goes to another host.
+-/
+public def StoreSelection.urlSendsToken (sel : StoreSelection) (url : String) : Bool :=
+  if !sel.env.cacheTokenDefault then true
+  else
+    let endpoint? := sel.cfg? >>= (·.cacheServices.find? (.mkSimple Lake.defaultRemoteCache)) >>= (·.usageEndpoint?)
+    match endpoint? >>= urlOrigin?, urlOrigin? url with
+    | some ours, some theirs => ours == theirs
+    | _, _ => false
 
 /--
 Runs `f` with the store a command's `--store` names (`arg?`), whose workspace is the current directory: a local store's
@@ -531,7 +551,7 @@ public def StoreSelection.withStore (sel : StoreSelection) (arg? : Option String
   if let some dir := arg?.filter (!isStoreUrl ·) then
     return ← f (← Store.ofDir dir workspace)
   let shared? ← match arg?, sel.cfg? with
-    | some url, _ => some <$> IO.ofExcept (SharedStore.ofUrl url)
+    | some url, _ => some <$> IO.ofExcept (SharedStore.ofUrl url (cacheToken := sel.urlSendsToken url))
     | none, some cfg => IO.ofExcept (sharedStore? sel.env cfg none sel.offline)
     | none, none => pure none
   if let some root := sel.localRoot? <|> sel.env.lakeCache?.map (·.dir / "usage" / "v1") then
@@ -756,10 +776,14 @@ public def Store.readObject? (s : Store) (path : String) : IO (Except String (Op
 The line a build whose store has a shared backend prints at its end, once a decision read that backend: `Kept <N> from
 the shared store`, N the keeps of entries that only the shared index named (`noteKept`), with what it could not read
 there: `UNKNOWN` when it read nothing of the shared backend, so that a 0 from a store it never read is not taken for a 0
-from one it read. `none` when the store has no shared backend, or no decision read it.
+from one it read. `none` when no decision read it. A build with no shared backend that made a decision gives
+`Kept 0 from the shared store (no shared store)` when `noStore` (a `-v` build), so that a check of a host without the
+store reads an explicit zero; else `none`.
 -/
-public def Store.sharedSummary? (s : Store) : BaseIO (Option String) := do
-  if s.shared?.isNone && s.sharedError?.isNone then return none
+public def Store.sharedSummary? (s : Store) (noStore : Bool) : BaseIO (Option String) := do
+  if s.shared?.isNone && s.sharedError?.isNone then
+    if noStore && (← s.memo.decisions.get) > 0 then return some "Kept 0 from the shared store (no shared store)"
+    return none
   let line := s!"Kept {← s.memo.keptShared.get} from the shared store"
   if let some (.error e) ← s.memo.control.atomically get then return some s!"{line} (UNKNOWN: {e})"
   if s.shared?.isNone then return none

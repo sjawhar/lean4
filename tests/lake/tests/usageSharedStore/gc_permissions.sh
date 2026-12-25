@@ -11,7 +11,7 @@
 #   GC_TOKEN_CMD     a command that prints the collector identity's access token
 #   WRITER_TOKEN_CMD a command that prints the writer identity's access token (it plants a blob, an entry, an index)
 #   LAKE             the `lake` to run (default `lake`)
-#   NOW              the time the collections take as now (default: the clock)
+#   NOW              a number that names this run's planted objects (default: the clock)
 # It prints one `PASS:` or `FAIL:` line per check and exits 1 if any failed.
 set -uo pipefail
 LAKE=${LAKE:-lake}
@@ -29,10 +29,11 @@ req() {
   curl -s -o "$tmp/body" -w '%{http_code}' -X "$method" -H "Authorization: Bearer $(sh -c "$cmd")" "$@" \
     "$STORE_URL/$path"
 }
-# gc DAYS: a collection as the collector identity, at NOW plus DAYS days
+# gc: a collection as the collector identity, at the clock's now (its rows need no simulated days: a mark is kept or
+# removed whatever its age, and nothing here is old enough to delete)
 gc() {
   env LAKE_CACHE_TOKEN_CMD="$GC_TOKEN_CMD" LAKE_CACHE_DIR="$tmp/cache" "$LAKE" cache usage-gc --store "$STORE_URL" \
-    --now $((NOW + $1 * 86400)) > "$tmp/gc.out" 2>&1
+    > "$tmp/gc.out" 2>&1
 }
 
 # A blob nothing references, planted by the writer
@@ -41,14 +42,14 @@ blob=$(sha256sum < "$tmp/blob" | cut -c1-64)
 code=$(req "$WRITER_TOKEN_CMD" PUT "cas/$blob" -H 'x-goog-if-generation-match: 0' --data-binary @"$tmp/blob")
 [ "$code" = 200 ] || fail "the writer could not plant blob $blob: HTTP $code"
 
-if gc 0; then pass "the collector lists cas/ and reads idx/ and manifests/: $(cat "$tmp/gc.out")"
+if gc; then pass "the collector lists cas/ and reads idx/ and manifests/: $(cat "$tmp/gc.out")"
 else fail "the first collection: $(cat "$tmp/gc.out")"; fi
 code=$(req "$GC_TOKEN_CMD" GET "gc/unreferenced/$blob")
 cp "$tmp/body" "$tmp/mark1"
 if [ "$code" = 200 ]; then pass "a collection creates the mark gc/unreferenced/$blob"
 else fail "no mark after the first collection: HTTP $code"; fi
 
-gc 1 || fail "the second collection: $(cat "$tmp/gc.out")"
+gc || fail "the second collection: $(cat "$tmp/gc.out")"
 code=$(req "$GC_TOKEN_CMD" GET "gc/unreferenced/$blob")
 if [ "$code" = 200 ] && cmp -s "$tmp/body" "$tmp/mark1"; then pass "a second collection reads the mark and keeps it"
 else fail "after the second collection the mark is HTTP $code: $(cat "$tmp/body")"; fi
@@ -71,7 +72,7 @@ code=$(req "$WRITER_TOKEN_CMD" PUT "cas/$entry" -H 'x-goog-if-generation-match: 
 code2=$(req "$WRITER_TOKEN_CMD" PUT "idx/$identity" -H 'x-goog-if-generation-match: 0' --data-binary @"$tmp/index")
 [ "$code" = 200 ] && [ "$code2" = 200 ] || fail "the writer could not reference the blob: HTTP $code, $code2"
 
-gc 2 || fail "the third collection: $(cat "$tmp/gc.out")"
+gc || fail "the third collection: $(cat "$tmp/gc.out")"
 code=$(req "$GC_TOKEN_CMD" GET "gc/unreferenced/$blob")
 if [ "$code" = 404 ]; then pass "a collection after the blob is referenced again removes its mark"
 else fail "after the blob is referenced again its mark is HTTP $code"; fi

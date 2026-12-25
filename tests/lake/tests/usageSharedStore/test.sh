@@ -82,12 +82,12 @@ build() {
 who=("${as_reader[@]}")
 kept() { local n=$1 m; shift; for m in "$@"; do usage_kept "$work/$n.dec" "$m" || fail "$n: $m not kept"; done; }
 compiled() { usage_compiled "$work/$1.dec" "$2" "${3:-}" "${4:-}" || fail "$1: $2 not compiled ${3:-}"; }
-# summary NAME N: the build's last line about the shared store is `Kept N from the shared store`.
+# summary NAME N [SUFFIX]: the build's last line about the shared store is `Kept N from the shared store[ SUFFIX]`.
 summary() {
-  local line
+  local line want="Kept $2 from the shared store${3:+ $3}"
   line=$(grep -E '^Kept [0-9]+ from the shared store' "$work/$1.out" | tail -n 1) || line=
-  if [ "$line" = "Kept $2 from the shared store" ]; then ok "$1: $line"
-  else fail "$1: the summary is '${line:-(none)}', not 'Kept $2 from the shared store'"; fi
+  if [ "$line" = "$want" ]; then ok "$1: $line"
+  else fail "$1: the summary is '${line:-(none)}', not '$want'"; fi
 }
 reads_only() {
   if grep -qE '^(PUT|DELETE|PATCH) ' "$work/$1.requests"; then fail "$1: a build wrote the shared store"
@@ -219,7 +219,7 @@ cp "$work/c-ilean.blob" "$shared/cas/$c_ilean"
 tree "$work/w6"
 build w6 "$work/w6" --offline || fail "w6: the build failed (work/w6.out)"
 compiled w6 Demo.N no-entry; compiled w6 Demo.A no-entry; compiled w6 Demo.B no-entry; compiled w6 Demo.C no-entry
-if grep -q 'from the shared store' "$work/w6.out"; then fail "w6: an offline build printed a shared-store summary"; fi
+summary w6 '0' '(no shared store)'
 if [ -s "$work/w6.requests" ]; then fail "w6: an offline build made $(wc -l < "$work/w6.requests") requests"
 else ok "w6: --offline made no request of the shared store"; fi
 
@@ -283,7 +283,8 @@ else fail "w7: C's messages: W1 '$(c_msgs w1)', W7 '$(c_msgs w7)'"; fi
 
 # A Buck compile, outside any workspace (`BuckWorld.lean`): its read record is classified against what
 # `handed.json` says the action was handed, so a compile that read a file it was not handed gets no entry, and one that
-# was handed it does; `usage-entries --compile` lists the entry, and `lake decide --store URL` keeps it.
+# was handed it does, with the check of the bytes it read of that file; `usage-entries --compile` lists the entry,
+# `lake decide --store URL` keeps it, and compiles once the file's bytes change.
 bw=$work/buck
 mkdir -p "$bw"
 lean --run BuckWorld.lean "$bw" > "$work/buck.world" || fail "BuckWorld.lean: $(cat "$work/buck.world")"
@@ -304,10 +305,13 @@ cp "$bw/handed-with.json" "$bw/out/handed.json"
 m_entry=$(buck_cache buck2 usage-record --compile COMPILE.json --outputs out --writer buck --commit c1 --store "$url" \
   2> "$work/buck2.err") || fail "the Buck compile: $(cat "$work/buck2.err")"
 if python3 -c 'import json, sys; e = json.load(open(sys.argv[1]))
-sys.exit(0 if e["writer"] == "buck" and e["commit"] == "c1" and e["reads"] is None else 1)' "$shared/cas/$m_entry" &&
+ok = e["writer"] == "buck" and e["commit"] == "c1" and e["reads"] is not None
+checks = json.load(open(sys.argv[2] + "/" + e["reads"]))["checks"] if ok else []
+sys.exit(0 if ok and any(c[0] == "ws:data.txt" and c[2].startswith("bytes:4:") for c in checks) else 1)' \
+    "$shared/cas/$m_entry" "$shared/cas" &&
     [ "$(python3 sstool.py index "$shared/idx/$m_identity")" = "$m_entry" ]; then
-  ok "a Buck compile handed the file it read gets an entry, indexed"
-else fail "the Buck compile's entry '$m_entry'"; fi
+  ok "a Buck compile handed the file it read gets an entry, indexed, with the check of the bytes it read of the file"
+else fail "the Buck compile's entry '$m_entry': $(cat "$shared/cas/$m_entry" 2> /dev/null)"; fi
 who=("${as_reader[@]}")
 listed=$(buck_cache buck3 usage-entries --compile COMPILE.json --store "$url") || listed="failed: $listed"
 [ "$listed" = "$m_entry" ] && ok "usage-entries --compile lists the shared entry" ||
@@ -317,6 +321,34 @@ listed=$(buck_cache buck3 usage-entries --compile COMPILE.json --store "$url") |
 if [ "$(usage_decision "$work/buck.dec" M verdict)" = keep ] && [ "$(usage_decision "$work/buck.dec" M entry)" = "$m_entry" ]
 then ok "lake decide --store URL keeps the shared entry"
 else fail "lake decide --store URL: $(cat "$work/buck.dec")"; fi
+# The handed file's bytes change: the entry's check fails, and the decision compiles
+printf 'DATA' > "$bw/data.txt"
+(cd "$bw" && "${who[@]}" LAKE_CACHE_DIR="$work/buck4b.cache" "$LAKE" decide --compile COMPILE.json --store "$url" \
+  --out "$work/buck4b.dec") > "$work/buck4b.out" 2>&1 || fail "lake decide --store URL: $(cat "$work/buck4b.out")"
+if [ "$(usage_decision "$work/buck4b.dec" M verdict)" = compile ]; then
+  ok "lake decide --store URL compiles once the handed file's bytes change"
+else fail "lake decide after data.txt changed: $(cat "$work/buck4b.dec")"; fi
+printf 'data' > "$bw/data.txt"
+# A read of `PATH`, unset, by a Buck compile whose COMPILE.json does not set `PATH` (the action's `PATH` is the
+# worker's own): no entry. Control: the same read where COMPILE.json sets `PATH` (`withpath`) gets an entry.
+path_record() {
+  local w=$1 name=$2
+  cp "$w/out/reads.json" "$w/out/reads.saved"
+  cp "$w/out/reads-path.json" "$w/out/reads.json"
+  cp "$w/handed-with.json" "$w/out/handed.json"
+  rc=0
+  (cd "$w" && env LAKE_CACHE_DIR="$work/$name.cache" "$LAKE" cache usage-record --compile COMPILE.json --outputs out \
+    --writer buck --store "$work/$name-store/usage/v1") > "$work/$name.out" 2>&1 || rc=$?
+  mv "$w/out/reads.saved" "$w/out/reads.json"
+}
+path_record "$bw" buck-path
+if [ $rc = 1 ] && grep -q "does not determine getenv of PATH" "$work/buck-path.out"; then
+  ok "a Buck compile that read PATH, which its COMPILE.json does not set, gets no entry"
+else fail "the Buck compile that read PATH: exit $rc: $(cat "$work/buck-path.out")"; fi
+path_record "$bw/withpath" buck-withpath
+if [ $rc = 0 ] && grep -qE '^[0-9a-f]{64}$' "$work/buck-withpath.out"; then
+  ok "control: where COMPILE.json sets PATH, the same read gets an entry"
+else fail "the Buck compile that read PATH, set: exit $rc: $(cat "$work/buck-withpath.out")"; fi
 
 # Given `--store`, `lake decide` and `usage-record` load no workspace: a Buck action runs in a project root whose
 # configuration is not the compile's. In a directory with a broken `lakefile.toml`, both work with `--store DIR`.
@@ -400,9 +432,10 @@ tree "$work/w12"
 build w12 "$work/w12" || fail "w12: the build failed (work/w12.out)"
 for m in Demo.N Demo.A Demo.B Demo.C; do compiled w12 $m no-entry; done
 if ! grep -q '/usage/v1/' "$work/w2.requests"; then fail "w12: UNKNOWN: W2 made no request of a usage store"
-elif grep -q '/usage/v1/' "$work/w12.requests" || grep -q 'from the shared store' "$work/w12.out"; then
+elif grep -q '/usage/v1/' "$work/w12.requests"; then
   fail "w12: a service without usageEndpoint was read as a usage store"
-else ok "a service without usageEndpoint holds no usage store: no request of it, nothing kept, no summary"; fi
+else ok "a service without usageEndpoint holds no usage store: no request of it, nothing kept"; fi
+summary w12 '0' '(no shared store)'
 
 # The shared control and failed shared reads: a disabled `ctl/cutoff` in the shared store gives `cutoff-disabled`; a
 # control answered 503 and an index answered 403 each give `store-unreadable`, and the summary says `UNKNOWN`.

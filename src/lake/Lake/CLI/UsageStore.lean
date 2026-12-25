@@ -185,9 +185,12 @@ def Handed.fromJson? (j : Json) : Except String Handed := do
 The file checks, rooted (`ReadCheck.rooted`), of the compile whose read record is `reads.json` in `dir`: a set of checks
 as an entry stores them (`ReadCheck.toJsonSet`, as `usage-fetch` writes it), as it is; Lake's record of a module
 (`ModuleReads`), whose checks are absolute, rooted at `workspace` and the toolchain; or the record `lean --reads` wrote
-in a Buck action, classified as Lake classifies a service compile's (`ModuleReads.ofServiceRecord`) against what
-`handed.json` says the action was handed, with `ws:` rooted at the record's `cwd`. An error when the compile observed
-something its identity does not determine (the record is not known): such a compile has no entry.
+in a Buck action, classified as Lake classifies a service compile's (`ModuleReads.ofServiceRecordWith`) against what
+`handed.json` says the action was handed, with `ws:` rooted at the record's `cwd`: a read of `PATH`, which the action's
+environment fixes only where COMPILE.json sets it, gives no key when COMPILE.json does not; and each handed raw file
+whose bytes the compile read (a handed name that is no source, import or output) gets its check, at its path in the
+action's input root, so that a later decision checks those bytes again. An error when the compile observed something
+its identity does not determine (the record is not known): such a compile has no entry.
 -/
 def recordChecks (spec : CompileSpec) (dir workspace : FilePath) : IO (Except String (Array ReadCheck)) := do
   let file := dir / "reads.json"
@@ -217,10 +220,17 @@ def recordChecks (spec : CompileSpec) (dir workspace : FilePath) : IO (Except St
       | .error e => return .error s!"{dir / "handed.json"}: {e}"
     | .error (.noFileOrDirectory ..) => pure {}
     | .error e => return .error s!"{dir / "handed.json"}: {e}"
-  let reads ← ModuleReads.ofServiceRecord file handed.handed handed.imports handed.outputs
-    (handed.sysroot?.getD spec.toolchainRoot.toString) (keyedEnvNames spec.env)
-    (notRaw := handed.outputs ++ handed.sources ++ handed.imports)
-  return rooted reads cwd
+  let notRaw := handed.outputs ++ handed.sources ++ handed.imports
+  let byPath : Array (String × FilePath) :=
+    (handed.handed.filter (!notRaw.contains ·)).map fun (rel : String) => (rel, FilePath.mk cwd / rel)
+  let unfixedEnv : Std.HashSet String :=
+    if spec.env.any (·.1 == "PATH") then {} else ({} : Std.HashSet String).insert "PATH"
+  let sr ← ModuleReads.ofServiceRecordWith file handed.handed handed.imports handed.outputs
+    (handed.sysroot?.getD spec.toolchainRoot.toString) (keyedEnvNames spec.env) (notRaw := notRaw)
+    (unfixedEnv := unfixedEnv) (byPath := byPath)
+  return (rooted sr.reads cwd).map fun checks =>
+    (checks ++ sr.checks.map (·.rooted (roots cwd))).foldl (init := #[]) fun acc c =>
+      if acc.contains c then acc else acc.push c
 
 /--
 The entry of the compile that COMPILE.json `spec` describes, whose parts and records are the files of `dir` (one
@@ -506,12 +516,19 @@ def parseDuration? (s : String) : Option Int := do
     | 'd' => some 86400 | 'h' => some 3600 | 'm' => some 60 | 's' => some 1 | _ => none
   return ((n * secs : Nat) : Int)
 
+/-- Whether `url` names a loopback host over HTTP: a test's fake bucket, never a real store. -/
+def isLoopbackUrl (url : String) : Bool :=
+  url.startsWith "http://127." || url.startsWith "http://localhost:" || url.startsWith "http://localhost/" ||
+    url.startsWith "http://[::1]"
+
 /--
-`lake cache usage-gc [--unreferenced-for 7d] [--local] [--store URL|DIR] [--now SECS] [--hold FILE]`: one collection of
-the shared store (`SharedStore.backend`), or with `--local` or `--store DIR` of a local store (`localBackend`, under its
-collection lock), that deletes the blobs nothing has referenced since longer than `--unreferenced-for` and the
-manifests older than 30 days (`collect`). Prints what it did (`GcReport.line`); exits 2, printing `UNKNOWN`, when it
-listed no blob, and 1 when it stopped on an error.
+`lake cache usage-gc [--unreferenced-for 7d] [--local] [--store URL|DIR]`: one collection of the shared store
+(`SharedStore.backend`), or with `--local` or `--store DIR` of a local store (`localBackend`, under its collection lock),
+that deletes the blobs nothing has referenced since longer than `--unreferenced-for` and the manifests older than 30
+days (`collect`). Prints what it did (`GcReport.line`); exits 2, printing `UNKNOWN`, when it listed no blob, and 1 when
+it stopped on an error. The tests' `--now SECS` (a clock of simulated days) and `--hold FILE` (a pause between the reads
+and the changes) are not in the help, and are refused against a shared store that is not on a loopback host
+(`isLoopbackUrl`), so that no collection of a real store runs ahead of the clock.
 -/
 public def gcCli (sel : StoreSelection) (args : CliArgs) (sargs : StoreCliArgs) : IO UInt32 := do
   let cmd := "lake cache usage-gc"
@@ -520,14 +537,16 @@ public def gcCli (sel : StoreSelection) (args : CliArgs) (sargs : StoreCliArgs) 
     | some s => match parseDuration? s with
       | some d => pure d
       | none => throw <| IO.userError s!"{cmd}: --unreferenced-for {s.quote} is not `<n>d`, `<n>h`, `<n>m` or `<n>s`"
+  if sargs.localStore && args.store?.any isStoreUrl then
+    throw <| IO.userError s!"{cmd}: --local collects a local store, which --store names by its directory"
+  let isLocal := sargs.localStore || args.store?.any (!isStoreUrl ·)
+  if (sargs.now?.isSome || sargs.hold?.isSome) && !isLocal && !(args.store?.any isLoopbackUrl) then
+    throw <| IO.userError s!"{cmd}: --now and --hold are for tests: a local store or a loopback URL only"
   let now ← match sargs.now? with
     | none => wallClockSecs
     | some s => match s.toInt? with
       | some t => pure t
       | none => throw <| IO.userError s!"{cmd}: --now {s.quote} is not seconds since the epoch"
-  if sargs.localStore && args.store?.any isStoreUrl then
-    throw <| IO.userError s!"{cmd}: --local collects a local store, which --store names by its directory"
-  let isLocal := sargs.localStore || args.store?.any (!isStoreUrl ·)
   let hold? := sargs.hold?.map FilePath.mk
   sel.withStore args.store? fun store => do
     let (place, result) ← if isLocal then

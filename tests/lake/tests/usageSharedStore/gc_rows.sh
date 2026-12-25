@@ -183,10 +183,38 @@ $(present "$B_olean" && echo yes || echo no)"; fi
 
 gc_rows shared
 gc_rows local
+# A build's daily collection of the local store that stops (an index names a blob that is no entry) says so in one
+# line, and the build goes on. Control: the same build with that index removed prints no such line.
+bad=$(printf 'not an entry' | sha256sum | cut -c1-64)
+printf 'not an entry' > "$lstore/cas/$bad"
+printf '["%s"]' "$bad" > "$lstore/idx/$(printf 'bad identity' | sha256sum | cut -c1-64)"
+daily() {
+  rm -f "$lstore/gc/last-run"
+  tree "$work/gc-daily-$1"
+  (cd "$work/gc-daily-$1" && env LAKE_CACHE_DIR="$work/gc-lc" LAKE_ARTIFACT_CACHE=false "$LAKE" build) \
+    > "$work/gc-daily-$1.out" 2>&1
+}
+if daily bad && [ "$(grep -c 'daily collection of the usage store .* stopped: entry' "$work/gc-daily-bad.out")" = 1 ]
+then ok "a daily collection stopped by an unreadable entry says so in one line, and the build goes on"
+else fail "the daily collection stopped: $(grep -i 'collection' "$work/gc-daily-bad.out" || echo '(no line)')"; fi
+rm "$lstore/idx/$(printf 'bad identity' | sha256sum | cut -c1-64)"
+if daily good && ! grep -q 'daily collection' "$work/gc-daily-good.out"; then
+  ok "control: the same build with the index removed prints no such line"
+else fail "control of the daily line: $(grep -i 'collection' "$work/gc-daily-good.out")"; fi
 rc=0
 (cd "$work" && "$LAKE" cache usage-gc --store "$work/gc-empty/usage/v1") > "$work/gc-empty.out" 2>&1 || rc=$?
 if [ $rc = 2 ] && grep -q '^UNKNOWN: ' "$work/gc-empty.out"; then ok "a collection that lists no blob prints UNKNOWN"
 else fail "a collection of an empty store: exit $rc: $(cat "$work/gc-empty.out")"; fi
+
+# The tests' clock (`--now`) and pause (`--hold`) are refused against a store that is not on a loopback host, so no
+# collection of a real store runs ahead of the clock (control: every row above uses them on the fake, at 127.0.0.1).
+for opt in "--now $((T + 9 * day))" "--hold $work/never"; do
+  rc=0
+  (cd "$work" && "$LAKE" cache usage-gc --store https://storage.example/bucket/usage/v1 $opt) > "$work/gc-real.out" 2>&1 ||
+    rc=$?
+  if [ $rc != 0 ] && grep -q 'are for tests' "$work/gc-real.out"; then ok "usage-gc ${opt%% *} against a real store is refused"
+  else fail "usage-gc ${opt%% *} against a real store: exit $rc: $(cat "$work/gc-real.out")"; fi
+done
 
 # The collector's permission rows (`gc_permissions.sh`, which also runs against a staging bucket), through the fake with
 # the production bindings; control: a collector whose binding lets it write under cas/ fails them.
