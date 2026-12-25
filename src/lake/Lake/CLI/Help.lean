@@ -345,7 +345,10 @@ audit sample
            With --decisions (the build's LAKE_USAGE_DECISIONS file) it audits
            that build: it samples the modules that build kept, N is by default
            max(32, 2% of them), all when fewer, and S the SHA-256 of the file;
-           without it, --n is required. Each module is bound to the build that
+           without it, --n is required. It takes the kept modules in the
+           order S gives until it compared N of them (all when fewer): a stale
+           or not comparable module is reported and the next takes its place.
+           Each module is bound to the build that
            kept it: its COMPILE.json, computed again, must be the one its keep
            was decided on, and each input is copied as the bytes whose digest
            was checked; else it is stale, neither a difference nor a pass. A
@@ -358,15 +361,16 @@ audit sample
            nondeterministic and the cutoff stays on. Prints `audit: <module>:
            same | confirmed: <parts> | nondeterministic: <parts> | not
            comparable: <why> | stale: <why> | interrupted: <why>` and `usage
-           audit: N kept modules recompiled, D differ, S stale` (`usage audit:
-           UNKNOWN: <why>` when it recompiled nothing); a confirmed or
+           audit: N kept modules recompiled, D differ, S stale`, or short of
+           the full count `usage audit: UNKNOWN: compared N of T kept modules
+           (S stale, X not comparable, D differ)`; a confirmed or
            nondeterministic module also gets a JSON line (the module, its
            keep's DECISION.json record, each part's kept and fresh digests),
            and so does the summary, on stdout (--json: only the JSON lines)
            and appended to --report. Exits 0 (pass), 1 (confirmed; the cutoff
-           is off), 2 (`UNKNOWN`: no kept module, or none recompiled), 3
-           (interrupted), 5 (confirmed, but the disable was not written) or 6
-           (nondeterministic).
+           is off), 2 (`UNKNOWN`: no kept module, or fewer than the full count
+           compared), 3 (interrupted), 5 (confirmed, but the disable was not
+           written) or 6 (nondeterministic).
 audit clean
            compares each module a cutoff build of <SHA> kept (each --manifest:
            a manifest file or a shared store's manifest URL) with a clean
