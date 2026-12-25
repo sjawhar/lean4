@@ -78,6 +78,8 @@ Knobs, all through the environment:
                       its `timeoutSecs` and answers TIMEOUT as above (`new`: with the digests of the
                       streams it wrote); any other action runs to its end
   FAKE_UNAVAILABLE_TARGET a target name: its `run` answers UNAVAILABLE, as a service that did not answer
+  FAKE_UNAVAILABLE_TIMES `TARGET:N`: the first N `run`s of TARGET (counted in any fake on this CAS:
+                      `<FAKE_CAS>.unavailable-<TARGET>-<i>`) answer UNAVAILABLE, and later ones run
   FAKE_UPLOAD_TIMEOUT_REPLY_ONCE `TARGET:SECONDS`: the first `run` of TARGET (once in any fake on this CAS:
                       `<FAKE_CAS>.timeout-reply-<TARGET>`) sleeps SECONDS, then returns a simulated UNAVAILABLE
                       upload-timeout reply using the live bridge's message. This tests Lake's reaction at the
@@ -140,26 +142,31 @@ Knobs, all through the environment:
                       (`image_digest`, printed by `fake_lean_remote.py image-digest DIR`); a `run` whose
                       platform names another `toolchain` answers INVALID before any cache lookup, as no
                       worker of the service runs an image other than the one its digest names
-  FAKE_WORKERS        a directory holding the service's pool of workers (runtime admission, Task 4.21 of LINUX-2693):
-                      each subdirectory is a worker, in name order, whose `lib` directory goes first on the
+  FAKE_WORKERS        a directory holding the service's pool of workers (runtime admission): each subdirectory is a
+                      worker, in name order, whose `lib` directory goes first on the
                       `LD_LIBRARY_PATH` of every action it runs, so that the host files it maps (a test puts a copy of
                       the host's libm there) are that worker's runtime. A worker registers when it first serves: it
                       measures `lean --runtime-digest` (LAKE_REMOTE_EXEC_SYSROOT's) with its `lib` first and advertises
-                      that value as the platform property `runtime`, kept in `<worker>/advertised` across fakes. With a
-                      pool, `hello` answers `runtimeAdmission: true`; an action whose platform names a `runtime` runs on
-                      the first worker that advertises it, after the action-cache lookup, and answers RUNTIME_UNADMITTED
-                      when none does; any other action (the runtime probe, a native action) runs on the first worker.
+                      that value as the platform property `runtime`, kept in `<worker>/advertised` across fakes; each
+                      registration logs `{"answer": "register", "worker", "runtime"}` to FAKE_LOG. With a pool, `hello`
+                      answers `runtimeAdmission: true`; an action whose platform names a `runtime` runs on the first
+                      worker that advertises it, after the action-cache lookup, and answers RUNTIME_UNADMITTED when
+                      none does; any other action (the runtime probe, a native action) runs on the first worker.
                       A result names the runtime of the worker that ran it as `workerRuntime`, and the fake logs
-                      `{"answer": "run", "target", "worker", "runtime", "required"}` to FAKE_LOG. A `lean` that exits
-                      with 78 under `--require-runtime` (the worker's runtime changed under it) is an infrastructure
-                      error: RUNTIME_MISMATCH, nothing cached, stored or returned, and the worker registers again (it
-                      measures again); a `LeanRuntimeProbe` whose measurement is not the worker's advertised runtime
-                      is answered with that runtime, and then the worker registers again. A request with `doNotCache`
-                      leaves no action-cache entry.
+                      `{"answer": "run", "target", "worker", "runtime", "required"}` to FAKE_LOG. Each action runs with
+                      `LEAN_RUNTIME_REFUSAL` naming a fresh file outside its input root: a run under `--require-runtime`
+                      whose record there names the runtime the action requires and a measured one that is not it, and
+                      that the worker measures now too, is an infrastructure error, whatever the exit code: the
+                      answer is RUNTIME_MISMATCH, nothing is cached, stored or returned, and the worker registers again.
+                      Any other run, one that exits with 78 included, is the action's result. A `LeanRuntimeProbe`
+                      whose measurement is not the worker's advertised runtime is answered with that runtime, and then
+                      the worker registers again. A request with `doNotCache` leaves no action-cache entry.
   FAKE_WORKER_NO_CHECK `1`: workers run a compile without its `--require-runtime` argument, as a worker without the
                       per-compile check: a drifted worker's result is cached and returned
   FAKE_WORKER_NO_SCHEDULE `1`: workers schedule by the platform without the `runtime` property: every action runs on
                       the pool's workers in turn (`<FAKE_WORKERS>/.turn` counts)
+  FAKE_WORKER_TRUST_EXIT `1`: workers take an exit with 78 under `--require-runtime` as a runtime mismatch, without the
+                      refusal's record: a compile's own exit with 78 makes its worker register again
 """
 import datetime, hashlib, json, os, queue, shutil, signal, subprocess, sys, tempfile, threading, time
 
@@ -185,6 +192,7 @@ IMPORT_EXTS = (".olean", ".olean.server", ".olean.private", ".ir.sig", ".ir")
 WORKERS_DIR = os.environ.get("FAKE_WORKERS")
 WORKER_NO_CHECK = os.environ.get("FAKE_WORKER_NO_CHECK") == "1"
 WORKER_NO_SCHEDULE = os.environ.get("FAKE_WORKER_NO_SCHEDULE") == "1"
+WORKER_TRUST_EXIT = os.environ.get("FAKE_WORKER_TRUST_EXIT") == "1"
 # The exit code of `lean --require-runtime=HEX` under another runtime (`Lean.ModuleUsage.runtimeMismatchExitCode`)
 RUNTIME_MISMATCH_EXIT = 78
 
@@ -288,19 +296,40 @@ def worker_env(wdir, env):
     return env
 
 
-def register(wdir):
-    """Registers the worker at `wdir` (again): measures its runtime as a compile's environment maps it, and advertises
-    that value. Returns it."""
+def measure(wdir):
+    """The runtime of the worker at `wdir` now, as a compile's environment maps it (`lean --runtime-digest`), or "" when
+    none is measured."""
     sysroot = os.environ.get("LAKE_REMOTE_EXEC_SYSROOT") or ""
     lean = os.path.join(sysroot, "bin", "lean") if sysroot else "lean"
     env = worker_env(wdir, {"LD_LIBRARY_PATH": os.path.join(sysroot, "lib", "lean")} if sysroot else {})
     out = subprocess.run([lean, "--runtime-digest"], env=env, capture_output=True, text=True)
-    runtime = out.stdout.strip() if out.returncode == 0 else ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def register(wdir):
+    """Registers the worker at `wdir` (again): measures its runtime and advertises that value. Returns it."""
+    runtime = measure(wdir)
     path = os.path.join(wdir, "advertised")
     tmp = tmp_name(path)
     with open(tmp, "w") as f: f.write(runtime + "\n")
     os.replace(tmp, path)
+    append(LOG, {"answer": "register", "worker": os.path.basename(wdir), "runtime": runtime, "pid": os.getpid()})
     return runtime
+
+
+def refused_runtime(wdir, required, record):
+    """Whether the refusal's record at `record` (LEAN_RUNTIME_REFUSAL) shows that the `lean` of the worker at `wdir`
+    refused the runtime `required` because the worker runs another one now: it names `required` and a measured runtime
+    (or none) that is not `required`, which the worker measures now too. Code of the compile that wrote such a record
+    cannot name a runtime the worker does not run."""
+    try:
+        with open(record) as f: rec = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(rec, dict) or not required or rec.get("required") != required: return False
+    measured = rec.get("measured")
+    if measured == required: return False
+    return (measure(wdir) or None) == measured
 
 
 def advertised(wdir):
@@ -592,6 +621,9 @@ def run(p):
     check_module_inputs(p, target)
     p = apply_declaration(p)
     if named("FAKE_UNAVAILABLE_TARGET", target): raise Err("UNAVAILABLE", f"{target}: the service did not answer")
+    times_target, sep, times = (os.environ.get("FAKE_UNAVAILABLE_TIMES") or "").rpartition(":")
+    if sep and times_target == target and counted_unavailable(target, int(times)):
+        raise Err("UNAVAILABLE", f"{target}: the service did not answer")
     reply_target, sep, reply_s = (os.environ.get("FAKE_UPLOAD_TIMEOUT_REPLY_ONCE") or "").rpartition(":")
     if sep and reply_target == target and first_timeout_reply(target):
         if _gone.wait(float(reply_s)): check_gone()
@@ -667,6 +699,17 @@ def check_digest_inputs(p):
         raise Err("UNAVAILABLE", f"the build service lacks {len(missing)} input blob(s) given only by digest", missing)
 
 
+def counted_unavailable(target, n):
+    """Whether this `run` of `target` is one of FAKE_UNAVAILABLE_TIMES's first `n`, in any fake on this CAS."""
+    for i in range(n):
+        try:
+            os.close(os.open(f"{os.path.normpath(CAS)}.unavailable-{target}-{i}", os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return True
+        except FileExistsError:
+            continue
+    return False
+
+
 def first_timeout_reply(target):
     """Whether this is FAKE_UPLOAD_TIMEOUT_REPLY_ONCE's first simulated reply for this target and CAS."""
     try:
@@ -714,6 +757,9 @@ def run_action(p):
     check_digest_inputs(p)
     queued = time.time()
     root = tempfile.mkdtemp(prefix="fake-root-")
+    # Where the worker's `lean` records a refusal of `--require-runtime` (LEAN_RUNTIME_REFUSAL): outside the input root
+    refusals = tempfile.mkdtemp(prefix="fake-refusal-")
+    refusal = os.path.join(refusals, "refusal.json")
     try:
         for i in p["inputs"]:
             dst = os.path.join(root, i["rel"]); os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -736,6 +782,7 @@ def run_action(p):
         required = (p.get("platform") or {}).get("runtime")
         if worker:
             env = worker_env(worker[1], env)
+            env["LEAN_RUNTIME_REFUSAL"] = refusal
             if WORKER_NO_CHECK: argv = [a for a in argv if not a.startswith("--require-runtime=")]
             append(LOG, {"answer": "run", "target": p.get("target"), "worker": worker[0], "runtime": worker[2],
                          "required": required, "t": time.time(), "pid": os.getpid()})
@@ -752,7 +799,11 @@ def run_action(p):
                     kill(proc); out, err = proc.communicate()
                     raise timeout_error(p, action_digest(key), out, err, max(0, tree_bytes(root) - staged))
         ended = time.time()
-        mismatch = proc.returncode == RUNTIME_MISMATCH_EXIT and any(a.startswith("--require-runtime=") for a in argv)
+        requires = any(a.startswith("--require-runtime=") for a in argv)
+        if WORKER_TRUST_EXIT:
+            mismatch = requires and proc.returncode == RUNTIME_MISMATCH_EXIT
+        else:
+            mismatch = requires and refused_runtime(worker[1], required, refusal) if worker else False
         if worker and mismatch:
             # The worker's runtime changed under it: an infrastructure error, not the action's result; the worker
             # withdraws and registers again with what it measures now
@@ -778,6 +829,7 @@ def run_action(p):
         return res
     finally:
         shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(refusals, ignore_errors=True)
 
 
 def materialize(p):

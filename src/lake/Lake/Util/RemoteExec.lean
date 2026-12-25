@@ -29,10 +29,11 @@ open System Lean
 namespace Lake.RemoteExec
 
 /--
-The code of an error answer (contract C5.1). Two are of runtime admission (Task 4.21 of LINUX-2693): `runtimeUnadmitted`,
-no worker of the action's pool advertises the runtime its platform requires; `runtimeMismatch`, the worker's `lean`
-measured another runtime than the one its argument `--require-runtime` names and exited with 78, which the worker
-reports as an infrastructure error, never as the action's result.
+The code of an error answer (contract C5.1). Two are of runtime admission: `runtimeUnadmitted`, no worker of the
+action's pool advertises the runtime its platform requires; `runtimeMismatch`, the worker's `lean` refused the runtime
+its argument `--require-runtime` names, as the refusal's record shows (`LEAN_RUNTIME_REFUSAL`, which the worker checks
+against the runtime it measures now), which the worker reports as an infrastructure error, never as the action's
+result. An exit with 78 alone, which code of the compile can make, is the action's result.
 -/
 public inductive ErrorCode
   | unavailable | notFound | oom | timeout | diskLimit | invalid | unauthenticated | permissionDenied | internal
@@ -401,7 +402,7 @@ public structure RunResult where
   limits? : Option JsonObject := none
   outputs : Array OutputFile := #[]
   /-- The runtime (`lean --runtime-digest`, 64 hex digits) that the worker which ran the action advertises as its
-  platform property `runtime` (Task 4.21), where the bridge names it. -/
+  platform property `runtime`, where the bridge names it. -/
   workerRuntime? : Option String := none
   deriving Inhabited
 

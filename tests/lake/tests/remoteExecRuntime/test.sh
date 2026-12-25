@@ -2,12 +2,12 @@
 # Copyright (c) 2026 Theorem Labs. All rights reserved.
 # Released under Apache 2.0 license as described in the file LICENSE.
 
-# Runtime admission in build-service mode (Task 4.21 of LINUX-2693): a build pins the runtime of the service's workers
-# with a probe that the action cache never answers, every module compile on the service requires that runtime (its
-# platform names it, `lean --require-runtime` checks it), a decision of a module that goes to the service keeps only an
-# entry of that runtime, and a build re-pins and decides again when no worker admits it. The fake service models a pool
-# of workers (FAKE_WORKERS): each maps its own copy of the host's libm, so each has a runtime of its own. `CASES` names
-# the rows (all by default):
+# Runtime admission in build-service mode: a build pins the runtime of the service's workers with a probe that the
+# action cache never answers, every module compile on the service requires that runtime (its platform names it,
+# `lean --require-runtime` checks it), a decision of a module that goes to the service keeps only an entry of that
+# runtime, and a build re-pins and decides again when no worker admits it. The fake service models a pool of workers
+# (FAKE_WORKERS): each maps its own copy of the host's libm, so each has a runtime of its own. `CASES` names the rows
+# (all by default):
 #   keep          one worker: the seed's compiles require its runtime, and an unused edit keeps B from the seed's entry
 #   two-runtimes  a pool of two runtimes, the first worker's pinned: every compile runs on a worker of the pinned
 #                 runtime, and the entries a pool of the other runtime wrote are never kept
@@ -18,12 +18,21 @@
 #   fallback      the service does not answer for B, whose entry of this machine's runtime holds: the fallback decides B
 #                 again with this machine's runtime and keeps it
 #   drift         the runtime files beneath a registered worker change: a probe that lands on it fails, and the build
-#                 probes again; changed again under a compile, the compile is rejected (no result cached or kept), the
-#                 worker registers again, and the build re-pins and compiles the module on the new runtime
+#                 probes again; changed again under a compile, the compile is rejected by the refusal's record (no
+#                 result cached or kept), the worker registers again, and the build re-pins and compiles the module on
+#                 the new runtime
+#   promotion     as `replaced`, where the replaced pool meets a promotion (of A, compiled on this machine): the
+#                 promotion finds no worker of the pin, pins again and runs on the new runtime, and so does B
+#   probe-wait    under the fallback `wait`, the first two probes find the service not answering: the build waits for
+#                 the service and probes again, as for a request, and pins the third probe's runtime
+#   exit78        a module whose own code exits with 78, the code of a refusal: an ordinary failure of the action, with
+#                 no re-pin and no new registration of its worker
 # Controls, each must make its row fail: RUNTIME_CONTROL=no-schedule (a service that schedules without the `runtime`
-# property, two-runtimes), RUNTIME_CONTROL=no-check (workers without the per-compile check, drift), and the Lake
-# mutants of the report (a probe the action cache answers, replaced and cached; the local runtime for a service compile,
-# keep; the fallback compiling on the service decision, fallback).
+# property, two-runtimes), RUNTIME_CONTROL=no-check (workers without the per-compile check, drift),
+# RUNTIME_CONTROL=trust-exit (workers that take an exit with 78 as a refusal, exit78), and the Lake mutants of the
+# report (a probe the action cache answers, replaced and cached; the local runtime for a service compile, keep; the
+# fallback compiling on the service decision, fallback; a promotion that does not pin again, promotion; a probe that
+# the service did not answer failing the module, probe-wait).
 
 source ../common.sh
 ./clean.sh
@@ -33,11 +42,12 @@ if [ "$UNAME" != Linux ]; then
   echo "SKIPPED: the runtime digest reads /proc/self/maps (Linux only)"
   exit 0
 fi
-: "${CASES=keep two-runtimes replaced cached fallback drift}"
+: "${CASES=keep two-runtimes replaced cached fallback drift promotion probe-wait exit78}"
 want() { case " $CASES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 case "${RUNTIME_CONTROL:-}" in
   no-schedule) export FAKE_WORKER_NO_SCHEDULE=1 ;;
   no-check) export FAKE_WORKER_NO_CHECK=1 ;;
+  trust-exit) export FAKE_WORKER_TRUST_EXIT=1 ;;
   '') ;;
   *) echo "UNKNOWN: RUNTIME_CONTROL=$RUNTIME_CONTROL"; exit 2 ;;
 esac
@@ -59,6 +69,13 @@ probes() {
 import json, sys
 print(sum(1 for r in map(json.loads, open(sys.argv[1]))
           if r.get('method') == 'run' and r['params'].get('target') == 'lean-runtime-probe'))
+PY
+}
+# registrations LABEL: the registrations of workers the fake made during build LABEL
+registrations() {
+  "$PYTHON" - "$W/$1.requests" <<'PY'
+import json, sys
+print(sum(1 for r in map(json.loads, open(sys.argv[1])) if r.get('answer') == 'register'))
 PY
 }
 # runs_on LABEL WORKER RUNTIME: every module compile the fake ran in build LABEL required RUNTIME and ran on WORKER,
@@ -242,4 +259,73 @@ PY
   # B, decided under the new pin R1, keeps the seed's entry of R1
   test_cmd usage_kept "$(decisions drift-compile)" T.B
   test_exp "$(trace_runtime "$tree/$OUT/B")" = "$R1"
+); fi
+
+if want promotion; then (
+  export LAKE_CACHE_DIR="$W/pro-cache" FAKE_CAS="$W/pro-cas" FAKE_WORKERS="$W/pro-pool"
+  add_worker "$FAKE_WORKERS/w1"
+  R1=$(runtime_of "$FAKE_WORKERS/w1")
+  tree="$W/pro"
+  make_chain "$tree"
+  # A compiled on this machine, outside service mode: its outputs have no service record, so B's request promotes A
+  build_at pro-local "$tree" T.A
+  barrier="$W/pro-probe"
+  FAKE_ANSWER_BARRIER="$barrier" FAKE_ANSWER_BARRIER_TARGET=lean-runtime-probe remote_build pro "$tree" -v T.B &
+  pid=$!
+  trap 'touch "$barrier.answer"; wait "$pid" || true' EXIT
+  await_marker "$barrier.ran" "$pid"
+  # The probe ran on w1 and has not answered: the pool is replaced by w3, of another runtime
+  mv "$FAKE_WORKERS/w1" "$W/pro-gone-w1"
+  add_worker "$FAKE_WORKERS/w3"
+  R3=$(runtime_of "$FAKE_WORKERS/w3")
+  test_exp "$R3" != "$R1"
+  touch "$barrier.answer"
+  wait "$pid"
+  trap - EXIT
+  # A's promotion found no worker of R1 and pinned again; B's request then took the new pin: one probe more, and both
+  # ran on w3
+  test_exp "$(probes pro)" = 2
+  test_exp "$("$PYTHON" -c 'import json, sys
+print(" ".join(sorted({r["target"] for r in map(json.loads, open(sys.argv[1])) if r.get("answer") == "run"
+                       and r["target"] != "lean-runtime-probe"})))' "$W/pro.requests")" = "T.A T.B"
+  test_cmd runs_on pro w3 "$R3"
+  "$PYTHON" -c 'import json, sys; assert json.load(open(sys.argv[1])).get("remote"), "A has no service record"' \
+    "$tree/$OUT/A.trace"
+  test_exp "$(trace_runtime "$tree/$OUT/A")" = "$R3"
+  test_exp "$(trace_runtime "$tree/$OUT/B")" = "$R3"
+); fi
+
+if want probe-wait; then (
+  export LAKE_CACHE_DIR="$W/pw-cache" FAKE_CAS="$W/pw-cas" FAKE_WORKERS="$W/pw-pool"
+  add_worker "$FAKE_WORKERS/w1"
+  R1=$(runtime_of "$FAKE_WORKERS/w1")
+  tree="$W/pw"
+  make_chain "$tree"
+  LAKE_REMOTE_EXEC_FALLBACK=wait FAKE_UNAVAILABLE_TIMES=lean-runtime-probe:2 remote_build pw "$tree" T.C
+  # The first two probes found the service not answering: the build waited for it each time and probed again
+  test_exp "$(probes pw)" = 3
+  test_cmd runs_on pw w1 "$R1"
+  for m in A B C; do test_exp "$(trace_runtime "$tree/$OUT/$m")" = "$R1"; done
+); fi
+
+if want exit78; then (
+  export LAKE_CACHE_DIR="$W/x78-cache" FAKE_CAS="$W/x78-cas" FAKE_WORKERS="$W/x78-pool"
+  add_worker "$FAKE_WORKERS/w1"
+  R1=$(runtime_of "$FAKE_WORKERS/w1")
+  tree="$W/x78"
+  make_pkg "$tree"
+  printf '/-! Exits with 78, the exit code of a refusal of `--require-runtime`, past the check. -/\n%s\n' \
+    '#eval (IO.Process.exit 78 : IO Unit)' > "$tree/T/X.lean"
+  remote_status 1 x78 "$tree" T.X
+  # The action's own failure: the build pinned once, the worker registered once (when it first served), and its line
+  # is the run's, with exit code 78
+  test_exp "$(probes x78)" = 1
+  test_exp "$(registrations x78)" = 1
+  test_exp "$(cat "$FAKE_WORKERS/w1/advertised")" = "$R1"
+  test_cmd runs_on x78 w1 "$R1"
+  "$PYTHON" - "$W/x78.jsonl" <<'PY'
+import json, sys
+row, = (r for r in map(json.loads, open(sys.argv[1])) if (r['kind'], r['target']) == ('lean', 'T.X'))
+assert (row['result'], row['exitCode']) == ('executed', 78), row
+PY
 ); fi

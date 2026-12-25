@@ -2090,9 +2090,10 @@ module's own record (`Module.readsFile`) is the one the outputs carry.
 The service's client reads a file the request hands by path (`ServiceHanded.byPath`) when it uploads the action's
 inputs, so the compile can have read other bytes than the key holds, put back before the response. The record is not
 known when it did, or may have: a file whose bytes it read gives the digest of those bytes (the record's `read`), which
-must be the file's now, whose hash must be the key's (`ReadVerdict.check`); a file it observed through no handle, and
-each part of an import (whose loads the record leaves out), must be the object it was at rest as the request was made,
-with the bytes the key holds. Such a file read through no handle gets a check of its whole bytes now.
+must be the file's now, whose hash must be the key's (`ReadVerdict.check`); a file it observed through no handle must be
+the object it was at rest as the request was made, with the bytes the key holds, read once now, which its check binds;
+each part of an import (whose loads the record leaves out) must be the object it was at rest, whose bytes the request
+found to be the key's. A file it did not observe is not read.
 -/
 def Module.serviceReads (mod : Module) (handed : ServiceHanded) : JobM (ModuleReads × Array ReadCheck) := do
   let leanEnv := (← getLakeEnv).leanEnv
@@ -2110,30 +2111,27 @@ def Module.serviceReads (mod : Module) (handed : ServiceHanded) : JobM (ModuleRe
       and compiles on every build; to key a file it reads, declare it in the library's `needs`"
   unless r.reads.known do return (r.reads, #[])
   let byFile : Std.HashMap String HandedByPath := keyedFiles.foldl (init := {}) fun m b => m.insert b.file.toString b
-  let handedNow (b : HandedByPath) : BaseIO Bool := do
-    return b.keyed && b.obj?.isSome && (← fileObj? b.file) == b.obj?
-  let changed? : Option FilePath ← id do
-    for b in handed.byPath do
-      if b.isImport && !(← handedNow b) then return some b.file
-    let digests := r.observed.filterMap fun (f, _, read) => if read.isEmpty then none else some (f.toString, read)
-    let verdict : ReadVerdict := {reads := r.reads, changed? := none, rehash := digests}
-    if let some p ← verdict.check (fun p => byFile[p]?.bind (·.keyHash?)) then return some (FilePath.mk p)
-    for (f, _, read) in r.observed do
-      if read.isEmpty then
-        let some b := byFile[f.toString]? | return some f
-        unless (← handedNow b) do return some f
-    return none
-  if let some p := changed? then
+  let sameObj (b : HandedByPath) : BaseIO Bool := do
+    return b.obj?.isSome && (← fileObj? b.file) == b.obj?
+  let unknown (p : FilePath) : JobM (ModuleReads × Array ReadCheck) := do
     logVerbose s!"{mod.name}: its compile read '{p}', which its request handed by path, other than the file its key \
       holds (it changed while the request was made or ran), so its outputs get no cache entry and the next build \
       compiles it again"
     return ({r.reads with known := false}, #[])
+  for b in handed.byPath do
+    if b.isImport && !(b.keyed && (← sameObj b)) then return (← unknown b.file)
+  let digests := r.observed.filterMap fun (f, _, read) => if read.isEmpty then none else some (f.toString, read)
+  let verdict : ReadVerdict := {reads := r.reads, changed? := none, rehash := digests}
+  if let some p ← verdict.check (fun p => byFile[p]?.bind (·.keyHash?)) then return (← unknown (FilePath.mk p))
   let mut checks := r.checks
   for (f, op, read) in r.observed do
     if read.isEmpty then
-      match ← (sha256File f).toBaseIO with
-      | .ok sha => checks := checks.push {path := f.toString, op, expect := s!"sha256:{sha.hex}"}
-      | .error _ => return ({r.reads with known := false}, #[])
+      let some b := byFile[f.toString]? | return (← unknown f)
+      let some h := b.keyHash? | return (← unknown f)
+      unless (← sameObj b) do return (← unknown f)
+      let .ok bytes ← (IO.FS.readBinFile f).toBaseIO | return (← unknown f)
+      unless Hash.ofByteArray bytes == h do return (← unknown f)
+      checks := checks.push {path := f.toString, op, expect := s!"sha256:{(sha256Bytes bytes).hex}"}
   return (r.reads, ReadCheck.canonical checks)
 
 /-- `arts` with no Lake cache entry, unless `reads` is known: the key of the outputs of a compile whose record is not
@@ -3584,13 +3582,35 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   let changedBefore? ← presetup.handedChanged? (libs := false)
   let restore? : Option (JobM (Option ModuleService)) := if incompatibleSetup?.isSome then none else some do
     mod.withPublicationLock <| mod.restorePromoted? (← mod.retrace handedOnly s)
-  -- A promotion is a compile on the service: it requires the build's pinned runtime where the service admits runtimes
-  let pin? ← if !(← remoteRuntimeAdmission) then pure none else
-    match ← pinnedModuleRuntime s with
-    | .ok pin => pure (some pin)
+  -- A promotion is a compile on the service: where the service admits runtimes, its request requires the build's pinned
+  -- runtime, pinned only once the promotion sends a request (no restore served it, `promotionRun`). A run that no worker
+  -- of that runtime admitted pins the runtime again and promotes again, up to `runtimeProbeAttempts` times
+  let pinRef ← IO.mkRef (none : Option RuntimePin)
+  let stale ← IO.mkRef (none : Option Nat)
+  let pin? : Option (JobM (Except PromotionError Unit)) := if !(← remoteRuntimeAdmission) then none else some do
+    let r ← match ← stale.get with
+      | some e => repinModuleRuntime s e
+      | none => pinnedModuleRuntime s
+    match r with
+    | .ok p =>
+      pinRef.set (some p)
+      return .ok ()
     | .error e => return .error e
-  promotionRun s msg mod.pkg (s.mixTimeout presetup.trace).hash
-    (mod.serviceRequest presetup s incompatibleSetup? pin? (handed? := some handed)) restore? fun result => do
+  let request (byPath : Array RemoteExec.Digest) :
+      JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
+    mod.serviceRequest presetup s incompatibleSetup? (← pinRef.get) (handed? := some handed) byPath
+  let promoteOn (finish : RemoteExec.RunResult → JobM (Except PromotionError ModuleService)) :
+      JobM (Except PromotionError ModuleService) := do
+    let mut last := ""
+    for _ in [0:runtimeProbeAttempts] do
+      match ← promotionRun s msg mod.pkg (s.mixTimeout presetup.trace).hash request restore? finish
+          (beforeRun? := pin?) with
+      | .error (.runtime why) =>
+        stale.set ((← pinRef.get).map (·.epoch))
+        last := why
+      | r => return r
+    return .error (.failed (msg s!"no worker of the build service admitted the runtime the build pinned: {last}"))
+  promoteOn fun result => do
   if let some changed ← mod.sourceChanged? presetup then
     return .error (.failed (msg
       s!"{changed}; the promotion wrote nothing (build again to compile the current version)"))
@@ -3792,30 +3812,33 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   let inputsJson := inputs.map (fun (path, rel) => remoteInputByPath rel path) ++
     digestInputs.map fun (_, rel, o) => remoteInputByDigest rel o
   -- What the request hands the action, by its name in the input root (`Module.serviceReads`), and what binds the
-  -- compile's records to it (`Module.noteServiceRecords`): each file it takes by path but the source as it is at rest
-  -- now, before the client reads it, with whether its bytes are the ones the key holds
+  -- compile's records to it (`Module.noteServiceRecords`): each file it takes by path but the source, as it is at rest
+  -- now, before the client reads it. An import part's bytes are read now, with whether they are the ones the key holds
+  -- and their SHA-256 (the self-check's part digest); any other file's only at the response, if the compile observed it
   if let some ref := handed? then
-    let atRest (rel : String) (file : FilePath) (keyHash? : Option Hash) (isImport : Bool) :
+    let partAtRest (rel : String) (file : FilePath) (keyHash? : Option Hash) :
         JobM (HandedByPath × Option Sha256) := do
       let (bytes?, obj?) ← withFileObj file (IO.FS.readBinFile file).toBaseIO
       let bytes? := bytes?.toOption
       let keyed := match bytes?, keyHash? with
         | some bytes, some h => Hash.ofByteArray bytes == h
         | _, _ => false
-      return ({rel, file, keyHash?, isImport, obj?, keyed}, bytes?.map sha256Bytes)
+      return ({rel, file, keyHash?, isImport := true, obj?, keyed}, bytes?.map sha256Bytes)
+    let atRest (rel : String) (file : FilePath) (keyHash? : Option Hash) : BaseIO HandedByPath := do
+      return {rel, file, keyHash?, obj? := ← fileObj? file}
     let mut byPathFiles : Array HandedByPath := #[]
     -- The SHA-256 of each import file the request hands, by its name in the input root
     let mut relSha : Std.HashMap String String :=
       importDigests.foldl (init := {}) fun m (_, rel, o) => m.insert rel o.digest.hash
     for (path, rel) in importPaths do
-      let (b, sha?) ← atRest rel path partHashes[path.toString]? true
+      let (b, sha?) ← partAtRest rel path partHashes[path.toString]?
       byPathFiles := byPathFiles.push b
       if let some sha := sha? then relSha := relSha.insert rel sha.hex
     for (path, rel) in head.inputFiles do
       let keyHash? := (presetup.libFiles.find? (·.1 == path)).bind (·.2)
-      byPathFiles := byPathFiles.push (← atRest rel path keyHash? false).1
+      byPathFiles := byPathFiles.push (← atRest rel path keyHash?)
     for (path, rel, h) in needed do
-      byPathFiles := byPathFiles.push (← atRest rel path (some h) false).1
+      byPathFiles := byPathFiles.push (← atRest rel path (some h))
     -- Each import file's SHA-256 by the path the module's setup names it at (its COMPILE.json's `importArts`), which a
     -- promotion can have moved
     let mut parts : Array (FilePath × String) := #[]
@@ -3971,10 +3994,13 @@ and after the service's run, of the descriptions of its outputs. Returns `none` 
 the module's line. Every other path sets the line (`line`).
 
 The module's decision and its compile take the runtime the build pinned for its compiles on the service
-(`pinnedModuleRuntime`, Task 4.21): a keep takes only an entry of that runtime, and the compile requires it. When no
-worker admits it (an image rollout, a pool change), the build pins the runtime again (`repinModuleRuntime`) and the
-module is decided again under the new pin, up to `runtimeProbeAttempts` times; a build that pins no runtime sends the
-module to the fallback, whose local build decides it again with this machine's runtime unless that is the pinned one.
+(`pinnedModuleRuntime`) where the service admits runtimes, and the module is decided only under a pin: a keep takes only
+an entry of that runtime, and the compile requires it. A probe the service did not answer goes through the fallback
+rules as a request does (`retryWhileUnavailable`); a probe that failed otherwise sends the module to the fallback
+`local`, or fails it with the code `runtime`. When no worker admits the pin (an image rollout, a pool change), the build
+pins the runtime again (`repinModuleRuntime`) and the module is decided again under the new pin, up to
+`runtimeProbeAttempts` times. The fallback's local build decides the module again with this machine's runtime unless
+that is the pinned one.
 
 A service compile's outputs carry its read record in Lake's terms (`Module.serviceReads`). With only handed inputs read,
 they are traced and cached under the key of the module's inputs after the request promoted them, with that known
@@ -4032,21 +4058,39 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
           return some (arts.withObjs objs)
     if let some arts ← restore then return some arts
   -- The runtime the build pins for its compiles on the service (`RuntimePin`), when it uses a service that admits
-  -- runtimes: the decision of a module that goes there takes only entries of that runtime, and the fallback's local
-  -- build decides it again with this machine's runtime before any keep
+  -- runtimes: the module is decided only under a pin, and the fallback's local build decides it again with this
+  -- machine's runtime before any keep. A pin after the first follows a request that no worker of the pinned runtime
+  -- admitted (`stale?`)
   let noBuild ← getNoBuild
   let localRuntime := (← usageToolchain).toOption.bind (·.runtimeDigest)
-  let pinOf (r : Except PromotionError RuntimePin) : Option RuntimePin × String := match r with
-    | .ok pin => (some pin, "")
-    | .error (.unavailable _ msg) | .error (.failed msg) => (none, msg)
   let inUse ← if noBuild then pure false else buildUsesService s
   let admits ← if inUse then remoteRuntimeAdmission else pure false
-  let (pin0?, why0) ← if admits then pinOf <$> pinnedModuleRuntime s else pure (none, "")
-  let mut pin? := pin0?
-  let mut why := why0
+  -- A probe the service did not answer leaves as a request does (`remoteUnavailable`): `wait` waits for the service and
+  -- probes again, `fail` asks the service once more, `local` builds here (`none`)
+  let pinThrough (stale? : Option Nat) : JobM (Option (Except String RuntimePin)) :=
+    retryWhileUnavailable s line.outcome fun attempt => do
+      let pos ← getLogPos
+      let r ← match stale? with
+        | some e => repinModuleRuntime s e
+        | none => pinnedModuleRuntime s
+      match r with
+      | .ok pin => return .ok pin
+      | .error (.unavailable epoch why) => remoteUnavailable s line.outcome attempt pos epoch why
+      | .error (.failed why) | .error (.runtime why) => return .error why
+  let mut stale? : Option Nat := none
+  let mut why := ""
   let mut built? : Option RemoteBuild := none
   let repin ← IO.mkRef false
   for _ in [0:runtimeProbeAttempts] do
+    let mut pin? : Option RuntimePin := none
+    if admits then
+      match ← pinThrough stale? with
+      | none => return none
+      | some (.ok pin) => pin? := some pin
+      | some (.error e) =>
+        if s.cfg.fallback == .compileLocally then return none
+        line.outcome.set (.error "runtime")
+        error s!"{mod.name}: the build pinned no runtime of the build service's workers: {e}"
     -- The decision runs before the request (`Module.decideModule`): a kept module sends none
     unless noBuild do
       match ← mod.decideModule presetup depTrace (pin?.map (·.runtime)) with
@@ -4064,18 +4108,8 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     -- `buildAction` fails before any request under `--no-build`.
     if noBuild then
       line.outcome.set (.error "no-build")
-    else
-      if !(← useService s line.outcome) then return none
-      if admits && pin?.isNone then
-        -- A probe the service did not answer made no pin; with the service answering, it probes again, and the module
-        -- is decided again under that pin
-        let (again?, againWhy) := pinOf (← pinnedModuleRuntime s)
-        if let some pin := again? then
-          pin? := some pin
-          continue
-        if s.cfg.fallback == .compileLocally then return none
-        line.outcome.set (.error "runtime")
-        error s!"{mod.name}: the build pinned no runtime of the build service's workers: {againWhy}"
+    else if !(← useService s line.outcome) then
+      return none
     repin.set false
     let b? ← retryWhileUnavailable s line.outcome (repin? := some repin) fun attempt => do
       -- The publication lock that `Module.buildRemote` takes, held until `buildAction` has written the trace
@@ -4091,10 +4125,9 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     unless (← repin.get) do return none
     -- No worker admits the pinned runtime: the build pins it again, and the module, which has not finished, is
     -- decided again under the new pin
-    let some stale := pin? | return none
-    let (next?, nextWhy) := pinOf (← repinModuleRuntime s stale.epoch)
-    why := if nextWhy.isEmpty then s!"no worker admitted the runtime {stale.runtime.hex}" else nextWhy
-    pin? := next?
+    let some stalePin := pin? | return none
+    stale? := some stalePin.epoch
+    why := s!"no worker admitted the runtime {stalePin.runtime.hex}"
   let some b := built? | do
     if s.cfg.fallback == .compileLocally then return none
     line.outcome.set (.error "runtime")

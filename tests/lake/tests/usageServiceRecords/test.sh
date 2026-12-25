@@ -10,6 +10,8 @@
 #             value, and its first files are put back by rename before the response. The importer printed the other
 #             value, so it gets no key: the next build sends it again and it prints the first value (a replay of the
 #             other value is a stale keep).
+#   f1plain   The control of f1path: the import goes by path the same way, with no race. The importer is keyed: it gets
+#             an entry, and the next build sends no request for it.
 #   f1digest  The import goes by digest; while the action runs, another workspace rebuilds it with another value and
 #             leaves it so. The entry the compile gets binds the import it read: it is written, though the files here
 #             now hold the other import; the next build compiles the importer (its question changed), and once the first
@@ -26,7 +28,7 @@ source ../common.sh
 ./clean.sh
 source ../remoteExec/usage-cutoff.sh
 source ../remoteExec/usage-keep.sh
-: "${CASES=f1path f1digest f2race f2entry f6}"
+: "${CASES=f1path f1plain f1digest f2race f2entry f6}"
 want() { case " $CASES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 # make_shared DIR: a path package `dep` with the module-system file D (`sharedValue` is 1), required by two workspaces,
@@ -117,6 +119,31 @@ PY
   test_cmd_eq T.M run_targets f1p-next
   match_text 'M-VALUE 1' "$W/f1p-next.out"
   no_match_text 'M-VALUE 2' "$W/f1p-next.out"
+); fi
+
+if want f1plain; then (
+  export LAKE_CACHE_DIR="$W/f1pl-cache" FAKE_CAS="$W/f1pl-cas"
+  shared="$W/f1pl"
+  make_shared "$shared"
+  remote_build f1pl-seed "$shared/first" T.M
+  edit_m "$shared"
+  drop=$("$PYTHON" -c 'import json, sys; o = json.load(open(sys.argv[1]))["remote"]["outputs"]
+print(" ".join(sorted({v["digest"] for v in o.values()})))' "$shared/dep/.lake/build/lib/lean/D.trace")
+  FAKE_DROP_ONCE="$drop" remote_build f1pl "$shared/first" -v T.M
+  "$PYTHON" - "$W/f1pl.requests" <<'PY'
+import json, sys
+from pathlib import Path
+
+runs = [r['params'] for r in map(json.loads, Path(sys.argv[1]).read_text().splitlines())
+        if r.get('method') == 'run' and r['params'].get('target') == 'T.M']
+assert len(runs) == 2, f'UNKNOWN: {len(runs)} runs of T.M, not a first run by digest and a second by path'
+again = [i for i in runs[1]['inputs'] if i['rel'].rsplit('/', 1)[-1].startswith('D.')]
+assert again and all('path' in i for i in again), f'UNKNOWN: the second run took D not by path: {again}'
+PY
+  match_text 'M-VALUE 1' "$W/f1pl.out"
+  test_cmd entry_binds "$(usage_store)" "$shared/first" T.M
+  remote_build f1pl-next "$shared/first" -v T.M
+  test_cmd_eq '' run_targets f1pl-next
 ); fi
 
 if want f1digest; then (
