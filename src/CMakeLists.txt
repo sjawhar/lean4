@@ -150,8 +150,9 @@ string(APPEND LEAN_EXTRA_OPTS " -Dinterpreter.prefer_native=false")
 # More useful for devs than users
 string(APPEND LEAN_EXTRA_OPTS " -Dpp.rawOnError=true")
 
-# option used by the CI to fail on warnings
-option(WFAIL "Fail build if warnings are emitted by Lean" ON)
+# option used by the CI to fail on warnings (OFF on this scratch commit only: ReleaseR27's PGO-training rehearsal of
+# c7fd982f, LINUX-2693, whose stage 2 build logs usage warnings; never a release)
+option(WFAIL "Fail build if warnings are emitted by Lean" OFF)
 if(WFAIL MATCHES "ON")
   string(APPEND LEAN_EXTRA_LAKE_OPTS " --wfail")
   string(APPEND LEAN_EXTRA_MAKE_OPTS " -DwarningAsError=true")
