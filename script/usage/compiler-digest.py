@@ -452,7 +452,10 @@ def stamp_file(path, stamp):
         # A Mach-O binary's signature covers its bytes; arm64 macOS refuses to run one whose signature no longer holds
         def finish(tmp):
             subprocess.run(["codesign", "--force", "--sign", "-", tmp], check=True)
-    write_atomic(path, bytes(new), like=os.stat(path), finish=finish)
+    with open(path, "r+b") as f:  # MUTANT: stamps in place
+        for a, b in ranges:
+            f.seek(a)
+            f.write(stamp)
     return True
 
 
