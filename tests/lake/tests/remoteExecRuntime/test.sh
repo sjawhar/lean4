@@ -24,8 +24,8 @@
 #   replaced       the pool is replaced between the probe and the decisions: the first compile exits with 78, Lake
 #                  probes again and keeps no entry of the old runtime for an unfinished module
 #   cached         a build after the pool was replaced, from an empty tree: a new probe, no cached result of the old one
-#   promotion      a compile of T.A (after a plain build of it) that exits with 78 pins again and runs again (it does
-#                  not reach `Module.promote`; that row is open, r27.2)
+#   promotion      a compile of T.A (after a plain build of it) that exits with 78 pins again and runs again
+#   promoreach     T.B's request promotes T.A: the promotion pins first, pins again on 78, and is keyed under the pin
 #   probewait      under the fallback `wait`, two probes find the service not answering: Lake waits and probes again
 #   startdown      a build that starts while the service does not answer (`wait` and `fail`): every compile is pinned
 #                  and nothing is reused or recorded under the local key
@@ -46,7 +46,7 @@ if [ "$UNAME" != Linux ]; then
   echo "SKIPPED: the runtime digest reads /proc/self/maps (Linux only)"
   exit 0
 fi
-: "${CASES=keep injected startdown lostblob noqtrace mixed mixedbound exit78 dropflag replaced cached promotion probewait launcher nolauncher nobuild down downkeep downup malformed otherservice tornrecord}"
+: "${CASES=keep injected startdown lostblob noqtrace mixed mixedbound exit78 dropflag replaced cached promotion promoreach probewait launcher nolauncher nobuild down downkeep downup malformed otherservice tornrecord}"
 want() { case " $CASES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 SYSROOT=$LAKE_REMOTE_EXEC_SYSROOT
@@ -422,8 +422,7 @@ PY
 ); fi
 
 # A compile of T.A after a plain build of it: its first compile lands on w2 and exits with 78, Lake pins again and runs it
-# on w1. (Since the key binds the pin, T.A's own job compiles it, so this row does not reach `Module.promote`; a row that
-# does is open for r27.2: the review's I3.)
+# on w1. (Since the key binds the pin, T.A's own job compiles it: `promoreach` is the row that reaches `Module.promote`.)
 if want promotion; then (
   export LAKE_CACHE_DIR="$W/pro-cache" FAKE_CAS="$W/pro-cas" FAKE_WORKERS="$W/pro-pool"
   make_worker "$FAKE_WORKERS/w1"
@@ -436,6 +435,44 @@ if want promotion; then (
   test_exp "$(runs_of pro T.A | tr '\n' ' ')" = "w2 78 w1 0 "
   test_exp "$(probes pro)" = 2
   test_exp "$(trace_runtime "$tree/$OUT/B")" = "$R1"
+); fi
+
+# I2, I3: a promotion. T.A's trace loses its service record (its commit record stays, so the trace still counts), the
+# Lake cache its mappings (another process's promotion would restore from them) and the fake its action cache (the
+# promotion's first attempt is the seed's action), so T.A's own job reuses its outputs with no record and T.B's request
+# promotes it: the promotion pins first, its first compile lands on w2 and exits with 78, it pins again and runs on w1.
+# Every key of the promotion binds the pin: its trace is under T.A's pinned key, and the next build sends nothing
+if want promoreach; then (
+  export LAKE_CACHE_DIR="$W/pr-cache" FAKE_CAS="$W/pr-cas" FAKE_WORKERS="$W/pr-pool"
+  make_worker "$FAKE_WORKERS/w1"
+  make_worker "$FAKE_WORKERS/w2" changed
+  R1=$(runtime_of "$FAKE_WORKERS/w1")
+  tree="$W/pr"
+  make_chain "$tree"
+  remote_build pr-seed "$tree" T.B
+  dep_seed=$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["depHash"])' "$tree/$OUT/A.trace")
+  test_cmd "$PYTHON" - "$tree/$OUT/A.trace" <<'PY'
+import json, sys
+t = json.load(open(sys.argv[1])); t.pop('remote'); json.dump(t, open(sys.argv[1], 'w'))
+PY
+  rm -rf "$LAKE_CACHE_DIR/outputs" "$FAKE_CAS/ac"
+  printf '\ndef bEdit : Nat := 0\n' >> "$tree/T/B.lean"
+  rm -f "$FAKE_WORKERS/.seq"
+  FAKE_WORKER_SEQUENCE=w1,w2,w1,w1 remote_build pr "$tree" T.B
+  test_exp "$(runs_of pr T.A | tr '\n' ' ')" = "w2 78 w1 0 "
+  test_exp "$(probes pr)" = 2
+  test_cmd check_actions pr "$R1" "$W/reclient/lake-launch"
+  # T.A's own line is no compile of its job: its runs are the promotion's
+  test_cmd "$PYTHON" - "$W/pr.jsonl" <<'PY'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+a = [r for r in rows if r.get('target') == 'T.A']
+assert a and all(r.get('result') not in ('executed', 'cached') for r in a), a
+PY
+  for m in A B; do test_exp "$(trace_runtime "$tree/$OUT/$m")" = "$R1"; done
+  test_exp "$("$PYTHON" -c 'import json,sys; t=json.load(open(sys.argv[1])); print(t["depHash"] if t.get("remote") else "no-record")' "$tree/$OUT/A.trace")" = "$dep_seed"
+  remote_build pr-again "$tree" T.B
+  test_cmd_eq '' module_runs pr-again
 ); fi
 
 if want probewait; then (
