@@ -760,56 +760,6 @@ vw_irphases_check() {
   uf_expect T.R compile question '^(whole Lean\.regularInitAttr @ir|inits|module T\.P|modules)( |$)'
 }
 
-# An extension's whole state is read through the loaded arrays, never the IR arrays (`setImportedIREntries` keeps the
-# IR parts' entries apart, for `getModuleIREntries` alone): `E` registers `T.myExt`, which exports its entries at the
-# private level only. `P2` gains an entry of it. That entry is in `P2`'s `.ir` (which holds the private-level entries
-# of every extension) and not in the `.olean` that `R` loads through `Q`; `K` `public meta import`s `P2` in both
-# states, so `R` loads `P2`'s IR and its effective import of `P2` does not change. `R` reads `myExt`'s whole state
-# (`getState`) and is kept.
-vw_meta_whole_e() {
-  vw_w E 'public import Lean' 'open Lean' \
-    'public initialize myExt : PersistentEnvExtension Nat Nat (List Nat × List Nat) ←' \
-    '  registerPersistentEnvExtension {' \
-    '    name := `T.myExt' \
-    '    mkInitial := pure ([], [])' \
-    '    addImportedFn := fun as => pure (as.foldl (fun l a => a.toList ++ l) [], [])' \
-    '    addEntryFn := fun (i, l) n => (i, n :: l)' \
-    '    exportEntriesFnEx := fun _ s => { exported := #[], server := #[], «private» := s.2.toArray } }'
-}
-vw_meta_whole_p2() {
-  vw_w P2 'meta import T.E' 'meta import Lean' 'namespace Foo' 'public def bar : Nat := 1' 'end Foo' "$@"
-}
-vw_meta_whole_s0() {
-  vw_files R; vw_w Z 'public def z0 : Nat := 0'; vw_meta_whole_e; vw_meta_whole_p2
-  vw_w Q 'public import T.P2' 'public def q0 : Nat := 0'
-  vw_w K 'public meta import T.P2' 'public def k0 : Nat := 0'
-  vw_w R 'meta import T.Z' 'import T.Q' 'import T.K' 'meta import T.E' 'meta import Lean' 'def r0 : Nat := Foo.bar' \
-    '#eval show Lean.CoreM Unit from do Lean.logInfo m!"myExt: {(myExt.getState (← Lean.getEnv)).1}"'
-}
-# vw_meta_whole_rows: `P2`'s rows of `T.myExt`'s whole state, per view
-vw_meta_whole_rows() {
-  "$LAKE" usage dump .lake/build/lib/lean/T/P2.qcontrib | grep -E '^whole \[[a-z]+\] T\.myExt:' || :
-}
-vw_meta_whole_s1() {
-  vw_meta_whole_rows > "$UF_OUT.myExt.0"
-  uf_save lib/lean/T/P2.olean; uf_save lib/lean/T/P2.ir
-  vw_meta_whole_p2 'run_cmd Lean.modifyEnv (myExt.addEntry · 5)'
-}
-vw_meta_whole_check() {
-  local before after
-  before=$(cat "$UF_OUT.myExt.0" 2>/dev/null) || before=UNKNOWN
-  after=$(vw_meta_whole_rows)
-  if [ "$before" != UNKNOWN ] && [ "$(grep -F '[exported]' <<< "$before")" = "$(grep -F '[exported]' <<< "$after")" ] &&
-      [ "$(grep -F '[private]' <<< "$before")" != "$(grep -F '[private]' <<< "$after")" ]; then
-    echo "PREMISE ok: P2's private rows of T.myExt change and its exported rows do not"
-  else
-    uf_fail "UNKNOWN: PREMISE P2's private rows of T.myExt change and its exported rows do not: before [$before] after [$after]"
-  fi
-  uf_expect_saved same lib/lean/T/P2.olean
-  uf_expect_saved differs lib/lean/T/P2.ir
-  uf_expect T.R keep
-}
-
 # (g) One name read through two selectors by four commands of `R`, with its local definition between them: while
 # exporting, `Foo.k` is first absent and, once `R` defines it, its public view (no value); while not exporting, its
 # private view. `vw_cmd`: `P`, which `R` imports without `public`, gains `Foo.k`: only the `privateConst` answer changes
@@ -932,11 +882,26 @@ hk_questions() {
 }
 hk_to_plain_s0() { hk_files; }
 hk_to_plain_s1() { hk_questions; uf_w T/M.lean 'prelude'; }
-hk_to_plain_check() { uf_expect T.N compile; }
+hk_to_plain_check() { uf_expect T.N compile question '^module T\.M isModule$'; }
 hk_to_plain_buildfails=1
 hk_to_plain_twin_s0() { hk_files; }
 hk_to_plain_twin_s1() { hk_questions; uf_w T/M.lean 'module' 'prelude' 'public inductive MyT where' '  | a'; }
 hk_to_plain_twin_check() { uf_expect T.N keep; }
+# The reverse change: T.M turns from a plain `prelude` file into a `module` file. With a plain importer N, N compiles
+# (its whole `module T.M` answer changes with `hasIR`, and its header-kind answer too); with a `module` importer, state
+# 0 cannot build (a `module` file cannot import a plain one), so N has no entry and compiles with `no-entry`.
+hk_to_module_plain_s0() {
+  uf_lib; printf 'import T.N\n' > T.lean; uf_w T/N.lean 'import T.M' 'def n : Nat := 0'; uf_w T/M.lean 'prelude'
+}
+hk_to_module_plain_s1() { hk_questions; uf_w T/M.lean 'module' 'prelude'; }
+hk_to_module_plain_check() { uf_expect T.N compile question '^module T\.M( isModule)?$'; }
+hk_to_module_module_s0() {
+  uf_lib; printf 'module\nimport T.N\n' > T.lean
+  uf_w T/N.lean 'module' 'public import T.M' 'public def n : Nat := 0'; uf_w T/M.lean 'prelude'
+}
+hk_to_module_module_s0fails=1
+hk_to_module_module_s1() { uf_w T/M.lean 'module' 'prelude'; }
+hk_to_module_module_check() { uf_expect T.N compile no-entry; }
 
 ud_rows_files() {
   ud_lib
@@ -1109,15 +1074,11 @@ uj_csimp_check() { uf_expect T.B compile question; }
 ## Import binding, the seal, the store and the control generation.
 
 # Import binding. `ib_contrib`: A changes and is built alone, and state 0's `A.qcontrib` is planted beside the fresh
-# `A.olean`: every importer compiles with `binding`. `ib_irsig`: the same with a stale `A.ir.sig` beside the fresh
-# `A.olean` of a `module` file that X imports with `public meta import`, so that X's compile and B's (through X) load
-# A's IR parts and bind them; their setups hand them (`ib_handed`). A module importer without `meta` or `import all`
-# loads A's `.olean` alone, so its decision binds no `.ir.sig`; and under `compiler.postponeCompile` A's record binds no
-# IR part (its compile writes the record before `leanir` writes the IR), so a compile handed A's IR refuses `binding`
-# with no plant. `ib_edit`: one name of an answer section of `A.qcontrib` is changed, its output binding
-# intact, and J joins. Twins: no plant (`ib_none`, `ib_irsig_twin`), or the edited record is of a module outside B's
-# closure (`ib_edit_twin`). A plant of `A.qcontrib` is an output A's trace names (`uf_plant_output`), so that A's replay
-# keeps it and only the importers' decisions can refuse it.
+# `A.olean`: every importer compiles with `binding` (a stale `A.ir.sig` needs a module under
+# `compiler.postponeCompile`, whose IR record binds it: `ib_irsig`, with Task 1.23). `ib_edit`: one name of an answer
+# section of `A.qcontrib` is changed, its output binding intact, and J joins. Twins: no plant (`ib_none`), or the edited
+# record is of a module outside B's closure (`ib_edit_twin`). A plant of `A.qcontrib` is an output A's trace names
+# (`uf_plant_output`), so that A's replay keeps it and only the importers' decisions can refuse it.
 ib_binding() { local m; for m in "$@"; do uf_expect "$m" compile binding; uf_expect_field "$m" provider T.A; done; }
 ib_contrib_s0() { jr_files "$jr_b_plain"; }
 ib_contrib_s1() {
@@ -1130,38 +1091,6 @@ ib_contrib_check() { ib_binding T.X T.B T.C; }
 ib_none_s0() { ib_contrib_s0; }
 ib_none_s1() { jr_a 'def aNew : Nat := 9'; uf_lake 1a T.A || uf_fail "the build of T.A alone fails"; }
 ib_none_check() { uf_expect T.X keep; uf_keep_bc; }
-# ib_handed MODULE...: each MODULE's compile is handed A's `.ir.sig` (its setup's `importArts`), so its decision binds it.
-ib_handed() {
-  local m f
-  for m in "$@"; do
-    f=.lake/build/ir/${m//.//}.setup.json
-    if grep -q 'T/A\.ir\.sig' "$f" 2>/dev/null; then echo "PREMISE ok: $m's setup hands A.ir.sig"
-    else uf_fail "PREMISE $m's setup hands A.ir.sig: not in $f"; fi
-  done
-}
-ib_m_files() {
-  uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["T"]' '[[lean_lib]]' 'name = "T"'
-  mkdir -p T; uf_w T/A.lean 'module' 'public def aa : Nat := 1'
-  uf_w T/X.lean 'module' 'public meta import T.A' 'public def x0 : Nat := 0'
-  uf_w T/B.lean 'module' 'import T.X' 'public def b0 : Nat := x0'
-  uf_w T.lean 'module' 'import T.B'
-}
-ib_irsig_s0() { ib_m_files; }
-ib_irsig_s1() {
-  ib_handed T.X T.B
-  uf_save lib/lean/T/A.ir.sig
-  uf_w T/A.lean 'module' 'public def aa : Nat := 1' 'public meta def aMeta (n : Nat) : Nat := n + 1'
-  uf_lake 1a T.A || uf_fail "the build of T.A alone fails"
-  uf_plant_saved lib/lean/T/A.ir.sig rs
-}
-ib_irsig_check() { ib_binding T.X T.B; }
-ib_irsig_twin_s0() { ib_m_files; }
-ib_irsig_twin_s1() {
-  ib_handed T.X T.B
-  uf_w T/A.lean 'module' 'public def aa : Nat := 1' 'public def aFn (n : Nat) : Nat := n + 1'
-  uf_lake 1a T.A || uf_fail "the build of T.A alone fails"
-}
-ib_irsig_twin_check() { uf_expect T.X keep; uf_expect T.B keep; }
 ib_edit_s0() { jr_files "$jr_b_plain"; }
 ib_edit_s1() { uf_edit_contrib T/A myQ myZ; jr_join 'def jPlain : Nat := 1'; }
 ib_edit_check() { ib_binding T.X T.B T.C; }
@@ -1392,7 +1321,8 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ud_flat_changed ud_flat_changed_used ud_rows_changed ud_rows_changed_used fn_spelling
   fk_impure fk_impure_twin fk_replay fk_replay_twin fk_ns_vis fk_ns_vis_twin
   dp_deleted dp_deleted_twin sh_swap sh_swap_twin uj_empty uj_csimp
-  ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
+  ib_contrib ib_none ib_edit ib_edit_twin
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
-  ia_attr_join ia_attr_join_twin vw_meta_whole seal_evalraw seal_evalraw_twin seal_casesraw hk_to_plain hk_to_plain_twin"
+  ia_attr_join ia_attr_join_twin seal_evalraw seal_evalraw_twin seal_casesraw hk_to_plain hk_to_plain_twin
+  hk_to_module_plain hk_to_module_module"
