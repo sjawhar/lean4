@@ -112,6 +112,7 @@ read kind 20 (noteFoundProvider): exact
 read kind 21 (noteResolvedIn): exact
 read kind 22 (noteResolvedIn): exact
 read kind 23 (noteImportAllModules): wholeRead
+read kind 24 (noteUsageDeclProviders): exact
 read kind 25 (noteFoundPrivate): coarsePending(const sig, S5h)
 read kind 26 (noteOwnTableProvider): coarsePending(const sig, S5h)
 read kind 27 (noteAxiomsProvider): coarsePending(entry, S5h)

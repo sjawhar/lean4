@@ -267,14 +267,16 @@ def recorded : IO String := do
 -- namespace once named `Field.none`, LINUX-2693).
 #guard (Field.ofTag? 200).isNone && (Field.ofTag? 255).isNone
 #guard (Field.ofTag? 0) == some .none && (Field.ofTag? 7) == some .importAll
-/-- A trace whose one question is of kind `k` with field `providers` (tag 9), its key of the shape `k` takes. -/
+
+/-- A trace whose one question is of kind `k` with field `providers` (tag 9), its key of the shape `k` takes, asked by
+one `exact` site. -/
 def providersTrace (k : QKind) : Trace :=
   let names : Array Name := match k.keyNames with
     | 0 => #[] | 1 => #[`Demo.f] | _ => ordered `Demo.A `Demo.B
   let words : Array UInt64 := match k with | .spec => #[1, 2] | .index => #[3] | _ => #[]
   { trace with
     questions := #[({ kind := k, names, words, selector := k.defaultSelector, field := .providers }, dg 7)]
-    commands := #[], unattributed := #[] }
+    classes := #[#[.exact]], commands := #[], unattributed := #[] }
 
 /-- Calls `noteUsageDeclProviders` once; its result is printed, so the call is no dead code. -/
 def noteProviders : IO Unit :=
