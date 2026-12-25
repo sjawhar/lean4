@@ -657,7 +657,7 @@ void scan_new(runtime_state & s, char const * requested) {
     // Module data the import loader mapped is known without opening its file: the read record binds it as an `mmap`
     std::vector<mapping> fresh;
     for (mapping const & m : maps)
-        if (s.known.insert(std::make_pair(m.dev, m.ino)).second && !s.module_starts.count(m.start)) fresh.push_back(m);
+        if (s.known.insert(std::make_pair(m.dev, m.ino)).second && s.module_starts.count(m.start)) fresh.push_back(m);
     std::vector<opened> files = open_matched(fresh);
     std::map<std::pair<ull, ull>, std::string> bytes;
     for (size_t i = 0; i < fresh.size(); i++) {
