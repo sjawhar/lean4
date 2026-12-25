@@ -84,7 +84,7 @@ public def decideCli (args : CliArgs) (defaultStore : Option FilePath) : IO Unit
   let start ← match ← (Lean.Toolchain.admitPinned spec.toolchainRoot (root / ".." / "toolchain-verified")).toBaseIO with
     | .ok r => pure r
     | .error e => pure (.error (spec.toolchainRoot, toString e))
-  let admission := Admission.ofStart spec.toolchainRoot start
+  let admission := Admission.ofStart start
   let (_, record) ← decide admission spec store entries?
   IO.FS.writeFile out (record.line ++ "\n")
 

@@ -102,14 +102,15 @@ public structure Admission where
   exact? : String → Option String
 
 /--
-The admission for decisions of the toolchain at `root` from `start`, the one admission that a build or a `lake decide`
-took (`Lean.Toolchain.admitPinned`, PC14 r11): the `Admission` holds the manifest that admission read once and checked
-against the SHA-256 its `.verified` file binds, and nothing reads the manifest again; else the first file that differs,
-or the manifest when its bytes are not the verified ones.
+The admission for decisions from `start`, the one admission that a build or a `lake decide` took
+(`Lean.Toolchain.admitPinned`, PC14 r11): the `Admission` holds the pinned root and the manifest that admission read
+once and checked against the SHA-256 its `.verified` file binds, and nothing reads the manifest again; else the first
+file that differs, or the manifest when its bytes are not the verified ones. A `Pin` has no other maker than
+`admitPinned`, so no `Admission` exists without an admission.
 -/
-public def Admission.ofStart (root : FilePath) (start : Except (FilePath × String) Lean.Toolchain.Pin) :
+public def Admission.ofStart (start : Except (FilePath × String) Lean.Toolchain.Pin) :
     Except (FilePath × String) Admission :=
-  start.map fun pin => Admission.mk root pin.manifest.exact?
+  start.map fun pin => Admission.mk pin.root pin.manifest.exact?
 
 /--
 What one build shares between its decisions. Every module job of the build reads and updates these maps, so each is a

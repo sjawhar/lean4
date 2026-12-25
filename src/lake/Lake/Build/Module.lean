@@ -2908,10 +2908,9 @@ manifest once under it), as the `Admission` that every decision (`Module.usageDe
 differ, with why. A toolchain without `compilerDigest` has no admission: its manifest is missing.
 -/
 def usageAdmitted : JobM (Except (FilePath × String) Lake.Usage.Admission) := do
-  let root ← getLeanSysroot
   match (← getBuildContext).usage.start with
-  | some start => return Lake.Usage.Admission.ofStart root start
-  | none => return .error (root / Lean.Toolchain.manifestFile, "the toolchain has no compilerDigest")
+  | some start => return Lake.Usage.Admission.ofStart start
+  | none => return .error ((← getLeanSysroot) / Lean.Toolchain.manifestFile, "the toolchain has no compilerDigest")
 
 /-- Whether the build's toolchain is admitted (`usageAdmitted`): `none` when it is, else the first file that differs,
 with why; every reuse route asks it before it reuses anything. -/
