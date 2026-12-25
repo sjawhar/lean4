@@ -244,6 +244,31 @@ def cmd_plant_produced(trace, path, src):
     print(f"and its producer's SHA-256 of it, {t['outputs']['qcs']}")
 
 
+def cmd_plant_hashed(path, src):
+    """Puts the bytes of `src` at `path`, an output that the module's trace does not describe, the `.ir.sig`, `.ir` or
+    `.c` of a compile whose code generation is postponed (`irArts`, `Module.recBuildIRArts`): that step's replay takes
+    the output's hash from its `.hash` file (`computeIRArtifacts`), so the `.hash` file names the planted bytes. First
+    checks that this tool's hash of the current bytes is the `.hash` file's."""
+    hash_file = path + ".hash"
+    try:
+        cur = open(path, "rb").read()
+        new = open(src, "rb").read()
+        recorded = open(hash_file).read().strip()
+    except OSError as e:
+        unknown(f"cannot read the output, the planted bytes or the output's .hash file: {e}")
+    mine = lake_hash(cur)
+    if mine != recorded:
+        unknown(f"{path}: this tool's hash {mine}, the .hash file's {recorded}: not Lake's hash of these bytes")
+    if new == cur:
+        unknown(f"{src} holds the bytes of {path}, so planting it changes nothing")
+    planted = lake_hash(new)
+    for p in (path, hash_file):
+        os.remove(p)
+    open(path, "wb").write(new)
+    open(hash_file, "w").write(planted)
+    print(f"planted {src} at {path}, its .hash {recorded} -> {planted}")
+
+
 def cmd_mask_identity(src, identity, dst):
     """Writes `src` (a `.qtrace`) to `dst` with the 32 bytes of the compile identity `identity` (64 hex) zeroed; the
     identity must occur exactly once."""
@@ -415,6 +440,7 @@ def main(argv):
         "plant-traced": (cmd_plant_traced, 4),
         "plant-produced": (cmd_plant_produced, 3),
         "retag-trace": (cmd_retag_trace, 3),
+        "plant-hashed": (cmd_plant_hashed, 2),
         "mask-identity": (cmd_mask_identity, 3),
         "misses": (cmd_misses, 1),
         "selector-locals": (cmd_selector_locals, 2),

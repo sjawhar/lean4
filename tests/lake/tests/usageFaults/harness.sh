@@ -109,9 +109,12 @@ uf_plant_saved() {
 # planted bytes, so that the module's replay keeps them, and only the importers' decisions can refuse them. A plant of
 # the bytes alone is removed by the replay, which compiles the module again (`Module.outputsAtRest`), so no decision
 # would see it: after the final build, a planted file that no longer holds its planted bytes fails the case UNKNOWN.
+# KEY `hash`: an output the trace does not describe (the `irArts` outputs of a postponed compile), whose `.hash` file
+# alone names the planted bytes (`plant-hashed`).
 uf_plant_output() {
   local p=$1 out
-  if out=$(uf_tool plant-traced ".lake/build/${p%%.*}.trace" "$2" ".lake/build/$p" "$3"); then
+  if if [ "$2" = hash ]; then out=$(uf_tool plant-hashed ".lake/build/$p" "$3")
+     else out=$(uf_tool plant-traced ".lake/build/${p%%.*}.trace" "$2" ".lake/build/$p" "$3"); fi; then
     uf_planted "$p"
     mkdir -p "$(dirname "$UF_OUT.plantedbytes/$p")"
     cp ".lake/build/$p" "$UF_OUT.plantedbytes/$p"
