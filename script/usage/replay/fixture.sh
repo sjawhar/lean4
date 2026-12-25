@@ -23,6 +23,7 @@ while [ $# -gt 0 ]; do
 done
 [[ $rev =~ ^[0-9a-f]{40}$ ]] || die "--rev $rev is not a full commit hash"
 [[ $toolchain =~ ^(in/[^@#]+)@([0-9]+)#([0-9a-f]{64})$ ]] || die "--toolchain $toolchain is not in/OBJECT@GENERATION#SHA256"
+tc_object=${BASH_REMATCH[1]} tc_generation=${BASH_REMATCH[2]} tc_sha256=${BASH_REMATCH[3]}
 [[ $corpus =~ ^[A-Za-z0-9._-]+$ ]] || die "CORPUS $corpus holds a character other than letters, digits, '.', '_', '-'"
 work=$(mktemp -d "${TMPDIR:-/tmp}/replay-fixture.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -33,7 +34,7 @@ for f in head/replay-decisions.jsonl truth.tsv truth-summary.json head/module-ti
   [ -f "$work/corpus/$f" ] || die "the export lacks $f"
 done
 zstd -q --rm "$work/corpus/head/replay-decisions.jsonl"
-python3 - "$work/corpus" "$corpus" "$rev" "$repository" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" <<'PY'
+python3 - "$work/corpus" "$corpus" "$rev" "$repository" "$tc_object" "$tc_generation" "$tc_sha256" <<'PY'
 import json, sys
 d, corpus, rev, repository, obj, gen, sha = sys.argv[1:]
 modules = sum(1 for l in open(f'{d}/head/module-times.tsv') if l.strip()) - 1
