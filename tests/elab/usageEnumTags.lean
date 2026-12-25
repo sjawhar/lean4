@@ -102,7 +102,8 @@ def q1 : Question := { kind := .const, names := #[`A], selector := .privateConst
 def trace1 : Trace := {
   module := `M, identity := b32 1, githash := "g", runtimeDigest := none, flags := #[(.io, "x")],
   questions := #[(q1, dg 1)],
-  commands := #[{ idx := 0, syntaxDigest := dg 2, startState := dg 3, endState := dg 4, startPos := 0, stopPos := 1,
+  commands := #[{
+    idx := 0, syntaxDigest := dg 2, startState := dg 3, endState := dg 4, startPos := 0, stopPos := 1,
     questions := #[0] }] }
 
 def traceSweep (what : String) (pos : Nat) (defined : UInt8 → Bool) (msg : UInt8 → String) : IO Unit :=
