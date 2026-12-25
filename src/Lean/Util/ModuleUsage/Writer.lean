@@ -420,10 +420,11 @@ private def Closure.constAnswer (c : Closure) (n : Name) (s : Selector) (f : Fie
       -- a view answers only for the names it lists (kernel or compiled), as its readback record's rows do
       -- (`ownRows`): a compiled name another level of the module holds (a specialization in its private and IR
       -- parts) folds into no owner of this view, and is absent here, as `resolve` of it is
-      if d.kinds n == 0 then continue
+      let k := d.kinds n
+      if k == 0 then continue
       let item := match f with
         | .semantic | .exact | .value => (d.constItem n).getD .absent | _ => .absent
-      unless item == .absent do rows := rows.push (c.name i, item)
+      unless item == .absent do rows := rows.push (c.name i, k, item)
       continue
     -- an import with no data is read for its IR alone, and its `ir` view holds no constants (C2): no item here, and
     -- `traceOf` asks its IR array instead (`irArrayQuestions`)
@@ -435,12 +436,14 @@ private def Closure.constAnswer (c : Closure) (n : Name) (s : Selector) (f : Fie
     -- LCNF-public, such as `Array.empty._redArg`) is no row of its exported view, whose owner would otherwise stand in
     -- for it; `traceOf` asks the module's IR array instead (`irArrayQuestions`)
     let some (kernel, extra) := c.providesIn? i v | io := io.push s!"no provides:{c.name i}:{v.label}"; continue
-    if kindsIn kernel extra n == 0 then continue
+    let k := kindsIn kernel extra n
+    if k == 0 then continue
     let some (sem, exact) := constItem digestAt exactAt n | continue
     let item := match f with | .semantic | .value => sem | .exact => exact | _ => Digest.absent
     -- R2: a field the module holds no digest of gives no item (`Contrib.items`)
-    unless item == .absent do rows := rows.push (c.name i, item)
-  return (Answer.first rows, io)
+    unless item == .absent do rows := rows.push (c.name i, k, item)
+  -- the first kernel declarer and the first declarer of either kind (`Answer.declarers`)
+  return (Answer.declarersAt s rows, io)
 
 /-- `resolve` of `n` through selector `s`: each declarer that serves `s` (R6) with its kinds in that view (the `io`
 flag names a declarer whose view the compile's environment lacks). -/
@@ -452,14 +455,14 @@ private def Closure.resolveAnswer (c : Closure) (n : Name) (s : Selector) : Answ
     if c.own[i]!.isSome then
       let some d := c.ownIn? i v | io := io.push s!"no own data:{c.name i}:{v.label}"; continue
       let k := d.kinds n
-      if k != 0 then rows := rows.push (c.name i, Answer.resolve (c.name i) k)
+      if k != 0 then rows := rows.push (c.name i, k, Answer.resolve (c.name i) k)
       continue
     -- as in `constAnswer`: an `ir` view holds no constants
     if v == .ir then continue
     let some (kernel, extra) := c.providesIn? i v | io := io.push s!"no provides:{c.name i}:{v.label}"; continue
     let k := kindsIn kernel extra n
-    if k != 0 then rows := rows.push (c.name i, Answer.resolve (c.name i) k)
-  return (Answer.first rows, io)
+    if k != 0 then rows := rows.push (c.name i, k, Answer.resolve (c.name i) k)
+  return (Answer.declarersAt s rows, io)
 
 /-- For each `const` or `resolve` question of `questions` and each workspace declarer of its name whose IR the
 compile reads for it, the `modEntries` question of that module's IR declarations (`IR.declMapExt`) through `ir`, the
