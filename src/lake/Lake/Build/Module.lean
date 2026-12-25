@@ -3712,7 +3712,7 @@ def Module.heldStoreEntry? (mod : Module) (store : Lake.Usage.Store) (name : Lak
     if hashes == expected then return .ok (some (record, held))
     return refuse "its worker output hashes do not match the recorded hashes"
   | .ok none => return refuse "the build service could not verify its held outputs"
-  | .error (.failed detail) | .error (.unavailable _ detail) => return refuse detail
+  | .error (.failed detail) | .error (.unavailable _ detail) | .error (.runtime detail) => return refuse detail
 
 /--
 Keeps the outputs of the entry `name` (`Lake.Usage.Verdict.keep`). A service-only entry needs a fresh worker check
