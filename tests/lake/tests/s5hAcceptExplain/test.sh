@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 source ../common.sh
 
-# S5h acceptance, scenario 2: what `lake explain` and the records say about the planted pair. A proof-only edit of
-# `T.tA`: `lake explain T.B` keeps B, B's trace asks `const T.tA sig` and no other field of `T.tA`, and A's contribution
-# record gives `T.tA` the same `sig` digest before and after the edit and another `value` digest. A body edit of
-# `T.myK`, which D unfolds: `lake explain T.D` compiles D on `const T.myK value`.
+# S5h acceptance, scenarios 2 and 4: what `lake explain` and the records say about the planted pair, and the audit of
+# its kept set. A proof-only edit of `T.tA`: `lake explain T.B` keeps B, B's trace asks `const T.tA sig` and no other
+# field of `T.tA`, and A's contribution record gives `T.tA` the same `sig` digest before and after the edit and another
+# `value` digest. `lake usage audit sample` compiles every kept module again and finds no part that differs; its
+# control, one byte appended to B's kept `.ilean`, makes it report B as differing. A body edit of `T.myK`, which D
+# unfolds: `lake explain T.D` compiles D on `const T.myK value`.
 
 export LAKE_ARTIFACT_CACHE=false
 rm -rf work
@@ -49,6 +51,23 @@ echo "B's questions of T.tA:"
 grep -E '^question [0-9]+: const T\.tA ' b0.dump
 match_pat '^question [0-9]+: const T\.tA sig ' b0.dump
 no_match_pat '^question [0-9]+: const T\.tA (semantic|exact|value) ' b0.dump
+
+echo "# scenario 4: the audit of the kept set"
+audit=$("$LAKE" usage audit sample --n 10 --seed 1 --json) || { echo "FAILURE: audit exits non-zero: $audit"; exit 1; }
+echo "audit: $audit"
+printf '%s' "$audit" | python3 -c 'import json, sys
+a = json.load(sys.stdin)
+sys.exit(0 if a["kept"] >= 2 and a["sampled"] == a["kept"] and a["differ"] == 0 else 1)' ||
+  { echo "FAILURE: the audit sampled too few kept modules or found a difference"; exit 1; }
+echo "# its control: B's kept .ilean with one byte more"
+cp $lib/B.ilean B.ilean.saved
+printf 'x' >> $lib/B.ilean
+if "$LAKE" usage audit sample --n 10 --seed 1 > audit-control.out 2>&1; then
+  cat audit-control.out; echo "FAILURE: the audit exits 0 with B's .ilean changed"; exit 1
+fi
+cat audit-control.out
+match_pat '^audit: T\.B: differs: .*ilean' audit-control.out
+cp B.ilean.saved $lib/B.ilean
 
 echo "# a body edit D unfolds: myK"
 a 'by decide' 4
