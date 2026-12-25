@@ -431,10 +431,16 @@ def mkDecisionSink? : BaseIO (Option DecisionSink) := do
 
 /-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, its memo
 seeded with the store's toolchain index (`Lake.Usage.ToolchainIndex.load`), the control it holds now, the directory
-beside the store where the toolchain's verification goes when the toolchain's own directory is not writable, and the
+beside the store where the toolchain's verification goes when the toolchain's own directory is not writable, the
 toolchain's admission now, with its pin (`Lean.Toolchain.admitPinned`; none for a toolchain without `compilerDigest`),
-and the manifest that admission read (`.error` without one), the build's one read of it. -/
+the manifest that admission read (`.error` without one), the build's one read of it, and `lean --runtime-digest` in the
+environment a compile gets, started first in a task of its own, which the build's runtime pin takes
+(`Lake.localRuntimeDigest`), so that the process overlaps the index load and the admission. -/
 def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
+  let runtimeEnv := (← compileEnvOf ws.lakeEnv.leanEnv ws.lakeEnv.lean.sysroot).push
+    ("PATH", leanCompilePath ws.lakeEnv.lean.lean)
+  let runtimeDigestKey := s!"{ws.lakeEnv.lean.lean}\n{runtimeEnv}"
+  let runtimeDigest ← BaseIO.asTask (prio := .dedicated) (measureRuntime ws.lakeEnv.lean.lean runtimeEnv)
   let store ← Lake.Usage.Store.local (usageStoreCache ws.lakeEnv ws.lakeCache) ws.root.dir
   let control ← match ← store.control.toBaseIO with
     | .ok c => pure c
@@ -465,7 +471,7 @@ def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
     contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[], pending := ← Std.Mutex.new #[]
     storeUnwritable := ← Std.Mutex.new none, checkFailed := ← Std.Mutex.new none
     stopCheckpoints := ← IO.mkRef false, checkpointWarnings := ← Std.Mutex.new #[], runtimes := ← Std.Mutex.new {}
-    checkpointNow := ← IO.mkRef (pure ()), toolchainIndex, manifest
+    checkpointNow := ← IO.mkRef (pure ()), toolchainIndex, manifest, runtimeDigest, runtimeDigestKey
   }
 
 def mkBuildContext
