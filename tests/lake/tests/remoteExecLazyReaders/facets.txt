@@ -55,6 +55,7 @@ lean_lib lean_lib.leanArts ir-step
 lean_lib lean_lib.static native
 lean_lib lean_lib.static.export native
 lean_lib lean_lib.shared native
+lean_lib lean_lib.foreignShared native
 lean_lib lean_lib.extraDep dependencies
 lean_exe lean_exe.default native
 lean_exe lean_exe.exe native
