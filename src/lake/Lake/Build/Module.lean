@@ -1470,7 +1470,7 @@ public def Module.clearOutputArtifacts (mod : Module) : IO PUnit := do
     removeOutputFile mod.cFile
     removeOutputFile mod.bcFile
     removeOutputFile mod.readsFile
-    removeFileIfExists mod.qtraceFile
+    removeOutputFile mod.qtraceFile
     removeOutputFile mod.qcontribFile
     removeFileIfExists mod.qtimesFile
   catch e =>
@@ -1498,10 +1498,11 @@ public def Module.clearOutputHashes (mod : Module) : IO PUnit := do
     clearFileHash mod.irFile
     clearFileHash mod.cFile
     clearFileHash mod.bcFile
-    -- The read record (`Lake.ModuleReads`, which a promotion rewrites with its marker) and the contribution record are
-    -- outputs too
+    -- The read record (`Lake.ModuleReads`, which a promotion rewrites with its marker), the contribution record and the
+    -- question trace are outputs too
     clearFileHash mod.readsFile
     clearFileHash mod.qcontribFile
+    clearFileHash mod.qtraceFile
   catch e =>
     error s!"failed to remove output hashes: {e}"
 
@@ -1784,7 +1785,7 @@ def Module.restoreContrib (mod : Module) (cached : ModuleOutputArtifacts) : JobM
   let store := (← getBuildContext).usage.store
   let qtrace? ← match cached.qtraceSha256? >>= Sha256.ofHex? with
     | none =>
-      removeFileIfExists mod.qtraceFile
+      removeOutputFile mod.qtraceFile
       pure none
     | some sha =>
       let holds : JobM Bool := do return (← (sha256File mod.qtraceFile).toBaseIO).toOption == some sha
@@ -1793,7 +1794,7 @@ def Module.restoreContrib (mod : Module) (cached : ModuleOutputArtifacts) : JobM
           if art.path != mod.qtraceFile then
             -- A writable copy, as the store's restore writes one: the cache's file is read-only, and a later compile or
             -- restore replaces the trace beside the outputs
-            removeFileIfExists mod.qtraceFile
+            removeOutputFile mod.qtraceFile
             if let .ok bytes ← (IO.FS.readBinFile art.path).toBaseIO then
               createParentDirs mod.qtraceFile
               IO.FS.writeBinFile mod.qtraceFile bytes
@@ -1802,9 +1803,9 @@ def Module.restoreContrib (mod : Module) (cached : ModuleOutputArtifacts) : JobM
           discard <| (store.putFile mod.qtraceFile).toBaseIO
         pure cached.qtrace?
       else
-        removeFileIfExists mod.qtraceFile
+        removeOutputFile mod.qtraceFile
         if let .error _ ← (store.restore sha mod.qtraceFile).toBaseIO then
-          removeFileIfExists mod.qtraceFile
+          removeOutputFile mod.qtraceFile
         pure none
   let cached := {cached with qtrace?}
   removeFileIfExists mod.qtimesFile
