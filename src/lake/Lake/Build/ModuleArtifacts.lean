@@ -53,6 +53,21 @@ public def ModuleOutputDescrs.oleanParts (self : ModuleOutputDescrs) : Array Art
     descrs := descrs.push hash
   return descrs
 
+/-- A descriptor selected by the output's extension. -/
+public def ModuleOutputDescrs.find? (self : ModuleOutputDescrs) : String → Option ArtifactDescr
+  | "olean" => some self.olean
+  | "olean.server" => self.oleanServer?
+  | "olean.private" => self.oleanPrivate?
+  | "ilean" => some self.ilean
+  | "ir.sig" => self.irSig?
+  | "ir" => self.ir?
+  | "c" => self.c?
+  | "bc" => self.bc?
+  | "ltar" => self.ltar?
+  | "reads.json" => self.reads?
+  | "qcontrib" => self.qcontrib?
+  | _ => none
+
 public protected def ModuleOutputDescrs.toJson (self : ModuleOutputDescrs) : Json := Id.run do
   let mut obj : JsonObject := {}
   obj := obj.insert "m" self.isModule
@@ -129,6 +144,8 @@ public structure ModuleOutputArtifacts where
   contribSha256? : Option String := none
   /-- The SHA-256 of the module's question trace (`ModuleOutputDescrs.qtraceSha256?`). -/
   qtraceSha256? : Option String := none
+  /-- The service record selected together with these outputs, not a later read of their trace. -/
+  remote? : Option RemoteExec.Record := none
 
 /-- Content hashes of the artifacts. -/
 public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleOutputDescrs where
@@ -146,6 +163,21 @@ public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleO
   qcontrib? := arts.qcontrib?.map (·.descr)
   contribSha256? := arts.contribSha256?
   qtraceSha256? := arts.qtraceSha256?
+
+/-- An artifact selected by the output's extension. -/
+public def ModuleOutputArtifacts.find? (self : ModuleOutputArtifacts) : String → Option Artifact
+  | "olean" => some self.olean
+  | "olean.server" => self.oleanServer?
+  | "olean.private" => self.oleanPrivate?
+  | "ilean" => some self.ilean
+  | "ir.sig" => self.irSig?
+  | "ir" => self.ir?
+  | "c" => self.c?
+  | "bc" => self.bc?
+  | "ltar" => self.ltar?
+  | "reads.json" => self.reads?
+  | "qcontrib" => self.qcontrib?
+  | _ => none
 
 /--
 Whether Lake was to save any of the artifacts in its local cache but did not (see

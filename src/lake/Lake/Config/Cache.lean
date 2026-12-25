@@ -367,7 +367,8 @@ public structure CacheOutput where
 namespace CacheOutput
 
 /-- **For internal use only.** -/
-@[inline] public def ofData (data : Json) : CacheOutput := {data}
+@[inline] public def ofData (data : Json) (remote? : Option RemoteExec.Record := none) : CacheOutput :=
+  {data, remote?}
 
 public protected def toJson (out : CacheOutput) : Json := Id.run do
   let mut obj :=
@@ -485,6 +486,16 @@ build) are diagnostics of the build in the tree that ran it and name its paths, 
 def cachedLog? (log : Log) : Option Log :=
   let log := log.filter (·.level ≥ .info)
   if log.isEmpty then none else some log
+
+/-- The output of a verified shared-cache mapping, independent of the file stored in the local cache. -/
+public def remoteOutput (data : Json) (service? : Option CacheServiceName)
+    (scope : CacheServiceScope) (log : Log) (sha256 : Sha256Map) : CacheOutput := {
+  data := data
+  service? := service?
+  scope? := some scope
+  log? := cachedLog? log
+  sha256? := some sha256
+}
 
 /--
 Cache the outputs corresponding to the given input for the package. With `overwrite`, the new mapping replaces any
@@ -1051,7 +1062,7 @@ build that inserts the same entry) sees the old file or the whole new one, never
 def writeArtifactCopy (path : FilePath) (contents : ByteArray) : IO Unit := do
   let tmp ← uniqueTmpPath path
   try
-    IO.FS.writeBinFile tmp contents
+    writeBinFileFlushed tmp contents
     IO.FS.rename tmp path
   finally
     discard <| (removeFileIfExists tmp).toBaseIO

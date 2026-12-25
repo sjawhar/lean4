@@ -485,6 +485,7 @@ def mkBuildContext
     usage
     importIds := ← Std.Mutex.new {}
     remoteStats := ← IO.mkRef {}
+    deferredModuleLines := ← Std.Mutex.new none
     leanTrace := .ofHash (pureHash ws.lakeEnv.toolchainStamp)
       s!"Lean {Lean.versionStringCore}, compiler {ws.lakeEnv.toolchainStamp}"
     toolchainTraces := ← toolchainTraces ws.lakeEnv.lean admitted?
@@ -687,13 +688,17 @@ def Workspace.startBuild
   startStampWrites
   Internal.beginBuildCommit (commitRecordsDir bctx.workspace.lakeCache.dir)
   startCheckpoints bctx
-  let bctx := {bctx with stamps := ← openStamps (bctx.workspace.packages.map (·.buildDir))}
+  let bctx := {bctx with
+    stamps := ← openStamps (bctx.workspace.packages.map (·.buildDir))
+    moduleBuildState? := some (← Std.Mutex.new none)
+    nativeBuildState? := some (← Std.Mutex.new none)}
   let compute := Job.async build (caption := caption)
   compute.run.run'.run bctx |>.run nilTrace
 
 def finalizeBuild
   (cfg : BuildConfig) (bctx : BuildContext) (mctx : MonitorContext) (result : BuildResult α)
 : IO α := do
+  let logOk ← flushModuleLines bctx.deferredModuleLines mctx.logger
   let showRemote := bctx.workspace.lakeEnv.remoteExec?.isSome && cfg.verbosity != .quiet
   let stats ← if showRemote then bctx.remoteStats.get else pure default
   -- The build's last checkpoint commits or retracts every result of the build before it is reported (`settleBuild`)
@@ -705,7 +710,7 @@ def finalizeBuild
   -- remote summary.
   if showRemote then
     print! mctx.out s!"lake: retries: {stats.retried}\n"
-  reportResult cfg mctx.out result
+  if logOk || (result.out matches .error _) then reportResult cfg mctx.out result
   writeStamps
   -- The stats of the cache entries the build saved, read at rest now that their tick has passed
   storePendingEntryStats
@@ -720,7 +725,6 @@ def finalizeBuild
     | .error e =>
       mctx.logger.logEntry (.warning s!"{mt.path}: failed to save module compile times: {e}")
   if showRemote then
-    -- `ok`, `unreachable` or `off: <reason>` from this process's decision; `idle` when no `hello`.
     let state ← remoteDecisionState
     print! mctx.out s!"{({stats with state}).line}\n"
     print! mctx.out s!"{stats.usageLine}\n"
@@ -745,6 +749,7 @@ def finalizeBuild
       bctx.saveOutputs (logger := mctx.logger) mctx.out outputsFile
   match result.out with
   | .ok a =>
+    unless logOk do throw (IO.userError "build failed")
     return a
   | .error e =>
     if cfg.noBuild && result.wantsRebuild then
@@ -786,14 +791,10 @@ public def Workspace.withBuildLock (ws : Workspace) (act : IO α) : IO α := do
     buildLockHandle.set none
     h.unlock
 
-/--
-Run a build function in the Workspace's context using the provided configuration.
-Reports incremental build progress and build logs. In quiet mode, only reports
-failing build jobs (e.g., when using `-q` or non-verbose `--no-build`).
--/
-public def Workspace.runFetchM
+/-- Run a build function without acquiring the workspace lock. The caller must hold it. -/
+public def Workspace.runFetchMWithLockHeld
   (ws : Workspace) (build : FetchM α) (cfg : BuildConfig := {}) (caption := "job computation")
-: IO α := ws.withBuildLock do
+: IO α := do
   let jobs ← mkJobQueue
   let cancelTk? ← if cfg.failFast then some <$> IO.CancelToken.new else pure none
   let mctx ← mkMonitorContext cfg jobs cancelTk?
@@ -802,6 +803,15 @@ public def Workspace.runFetchM
   let job ← startBuild bctx build caption
   let result ← monitorJob mctx job
   finalizeBuild cfg bctx mctx result
+
+/--
+Run a build function in the Workspace's context using the provided configuration.
+Reports incremental build progress and build logs. In quiet mode, only reports
+failing build jobs (e.g., when using `-q` or non-verbose `--no-build`).
+-/
+@[inline] public def Workspace.runFetchM
+  (ws : Workspace) (build : FetchM α) (cfg : BuildConfig := {}) (caption := "job computation")
+: IO α := ws.withBuildLock (ws.runFetchMWithLockHeld build cfg caption)
 
 def monitorBuild (mctx : MonitorContext) (job : Job (Job α)) : BaseIO (BuildResult α) := do
   let result ← monitorJob mctx job
@@ -830,11 +840,12 @@ public def Workspace.checkNoBuild
   let bctx ← mkBuildContext ws cfg jobs
   let job ← startBuild bctx build
   let result ← monitorBuild mctx job
-  -- Ends the stamp writes and the commit that `startBuild` started (a check sets no stamps); a check whose results the
-  -- last checkpoint retracted is not up to date
+  -- No `finalizeBuild` writes this check's deferred module lines
+  let logOk ← flushModuleLines bctx.deferredModuleLines mctx.logger
+  -- Ends the stamp writes and the commit that `startBuild` started (a check sets no stamps)
   writeStamps
   let retracted? ← settleBuild bctx mctx.logger
-  return result.isOk && retracted?.isNone -- `isOk` means no failures, and thus no `--no-build` failures
+  return result.isOk && logOk && retracted?.isNone
 
 /-- Run a build function in the Workspace's context and await the result. -/
 public def Workspace.runBuild
