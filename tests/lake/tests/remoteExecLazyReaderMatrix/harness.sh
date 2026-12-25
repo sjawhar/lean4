@@ -266,7 +266,13 @@ if why=$(no_reference_lake); then
     if [[ $cell == *:F16:c[01]:rel.* ]]; then REF_NOT_RUN+=("$cell"); else kept+=("$cell"); fi
   done
   CELLS=(${kept[@]+"${kept[@]}"})
-  if [ "${#REF_NOT_RUN[@]}" -gt 0 ]; then echo "REFERENCE NOT RUN: ${#REF_NOT_RUN[@]} F16 \`rel\` cells: $why"; fi
+  if [ "${#REF_NOT_RUN[@]}" -gt 0 ]; then
+    if [ -n "${C_SOURCE_REFERENCE_LAKE:-}" ]; then
+      echo "FAILURE: the requested reference Lake cannot seed F16 cells: $why" >&2
+      exit 1
+    fi
+    echo "REFERENCE NOT RUN: ${#REF_NOT_RUN[@]} F16 \`rel\` cells: $why"
+  fi
 fi
 if [ "${#CELLS[@]}" = 0 ]; then
   echo "slice ${SLICE:-1}: no cell to run (MATRIX_CELLS ${MATRIX_CELLS:-unset})"
@@ -452,6 +458,12 @@ for log in "$W"/logs/groups/*.log "$W"/logs/rcgroups/*.log; do
     echo "=== log of the start $key ($ref)"
     cat "$log"
     echo "error: $(cat "$W/g/$key/error" 2> /dev/null)"
+  elif [[ $key == *.F16.c[01].rel.* && $UNAME == Linux && -n ${C_SOURCE_REFERENCE_LAKE:-} ]]; then
+    off_digest="$W/g/$key/off/reference-loader.sha256"
+    on_digest="$W/g/$key/on/reference-loader.sha256"
+    test_cmd cmp "$off_digest" "$on_digest"
+    read -r digest < "$on_digest"
+    printf 'REFERENCE_LOADED %s %s %s\n' "$key" "$ref" "$digest"
   fi
 done
 echo '=== records of the cells against c180a1e4'
