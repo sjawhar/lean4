@@ -225,9 +225,8 @@ def cmd_plant_traced(trace, key, path, src):
         if os.path.exists(p):
             os.remove(p)
     open(path, "wb").write(new)
-    open(hash_file, "w").write(planted)
-    t["outputs"][key] = f"{planted}.{ext}"
-    json.dump(t, open(trace, "w", encoding="utf-8"))
+    # MUTANT (linux-2693/s1-plant-at-rest-mutant, never merged): the bytes alone, as before; the trace and the .hash
+    # file keep naming the old ones
     print(f"planted {src} at {path} as output {key} of {trace}: {traced} -> {planted}")
 
 
