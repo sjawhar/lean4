@@ -37,21 +37,25 @@ namespace Lake.Usage
 /-- An answer: its digest, which alone is compared, and what people read. -/
 public structure Answer where
   digest : Digest
-  /-- The answer as a reason prints it. -/
-  text : String
+  /-- The answer as a reason prints it, made only when a reason or a record prints it (`Answer.text`): a decision and
+  a self-check compute thousands of answers and print at most one. -/
+  textThunk : Thunk String
   /-- The module that gives this answer, if one does. -/
   provider? : Option Name := none
 
+/-- The answer as a reason prints it. -/
+public def Answer.text (a : Answer) : String := a.textThunk.get
+
 /-- `d` as people read it when nothing else is known of it: `absent`, or its hex. -/
 public def Answer.ofDigest (d : Digest) : Answer :=
-  {digest := d, text := if d == Digest.absent then "absent" else d.hex}
+  {digest := d, textThunk := Thunk.mk fun _ => if d == Digest.absent then "absent" else d.hex}
 
 /-- Whether a current answer holds a recorded one. The unvouched marker never holds, on either side. -/
 public def Answer.holds (now : Answer) (recorded : Digest) : Bool := now.digest.vouchedEq recorded
 
 /-- An answer this Lake cannot compute: it holds no recorded answer. -/
 public def Answer.unanswered (why : String) : Answer :=
-  {digest := unvouchedDigest, text := s!"unanswered ({why})"}
+  {digest := unvouchedDigest, textThunk := Thunk.mk fun _ => s!"unanswered ({why})"}
 
 /-- A closure module's whole `EffectiveImport` as people read it (C1 row 19): each modifier that holds, then its IR
 phases, such as `exported, data, IR, runtime`. -/
@@ -79,9 +83,10 @@ public def entryOfAnswer? (m : Name) (d : Digest) : Option ClosureEntry := Id.ru
 (`entryOfAnswer?`), so that a reason names the modifier that changed; else `Answer.ofDigest`. -/
 public def Answer.ofRecorded (q : Question) (d : Digest) : Answer :=
   if q.kind != .module || d == Digest.absent then Answer.ofDigest d else
-    match entryOfAnswer? q.names[0]! d with
-    | some e => {digest := d, text := s!"({entryText e})"}
-    | none => Answer.ofDigest d
+    {digest := d, textThunk := Thunk.mk fun _ =>
+      match entryOfAnswer? q.names[0]! d with
+      | some e => s!"({entryText e})"
+      | none => (Answer.ofDigest d).text}
 
 /-- Whether `cm` runs the initializers of its non-`meta` declarations (`runInitAttrForMod`'s `initRuntime`). -/
 def ClosureModule.initRuntime (cm : ClosureModule) (inServer : Bool) : Bool :=
@@ -224,18 +229,21 @@ def Answerer.closureLoads (a : Answerer) : BaseIO Digest := do
 def viewText : View → String
   | .plain => "plain" | .exported => "exported" | .private => "private" | .ir => "IR only"
 
-/-- What people read for an answer `d` to `q` that module `provider?` gives. -/
-def Answerer.text (a : Answerer) (q : Question) (d : Digest) (provider? : Option Name) : String := Id.run do
+/-- What people read for an answer `d` to `q` that module `provider?` gives, in closure `c` of a compile whose build
+githash is `githash`. It takes these two and not the answerer, which an answer's lazy text would then keep alive
+through the answerer's own map of answers. -/
+def answerText (c : Closure) (githash : String) (q : Question) (d : Digest) (provider? : Option Name) :
+    String := Id.run do
   if let some label := q.answerLabel? d then return label
   match q.kind, provider? with
   | .resolve, some m =>
-    let some cm := a.closure.find? m | return m.toString
+    let some cm := c.find? m | return m.toString
     let row? := (cm.viewFor q.selector).bind (cm.constRow? · q.names[0]!)
     return row?.elim m.toString fun r => s!"{m} ({kindsLabel r.kinds})"
   | .module, _ =>
-    return (a.closure.find? q.names[0]!).elim d.hex fun cm => s!"{viewText cm.loadedView} ({entryText cm.entry})"
-  | .moduleIdx, _ => return (a.closure.position[q.names[0]!]?).elim d.hex toString
-  | .toolchainInfo, _ => return a.githash
+    return (c.find? q.names[0]!).elim d.hex fun cm => s!"{viewText cm.loadedView} ({entryText cm.entry})"
+  | .moduleIdx, _ => return (c.position[q.names[0]!]?).elim d.hex toString
+  | .toolchainInfo, _ => return githash
   | _, some m => return s!"{d.hex} ({m})"
   | _, none => return d.hex
 
@@ -251,8 +259,14 @@ def Answerer.compute (a : Answerer) (q : Question) : BaseIO Answer := do
       else
         let held ← a.readHolders q (← a.holders q)
         pure (Question.combine q held, held[0]?.map (·.1))
-  -- what people read is the answer itself; what is compared is the answer with the closure's `outside` digest mixed in
-  return {digest := Lean.ModuleUsage.Answer.mixOutside digest a.outside?, provider?, text := a.text q digest provider?}
+  -- what people read is the answer itself, made only when printed; what is compared is the answer with the closure's
+  -- `outside` digest mixed in
+  let closure := a.closure
+  let githash := a.githash
+  return {
+    digest := Lean.ModuleUsage.Answer.mixOutside digest a.outside?
+    provider? := provider?
+    textThunk := Thunk.mk fun _ => answerText closure githash q digest provider? }
 
 /-- The answer to `q` in this decision's closure, computed once per decision. -/
 public def Answerer.answer (a : Answerer) (q : Question) : BaseIO Answer := do
