@@ -275,9 +275,13 @@ run_case() {
   mkdir -p "$UF_DIR"
   : > "$UF_OUT.fails"
   : > "$UF_OUT.planted"
-  if [[ " $s5a_keep_cases " == *" $c "* ]]; then
-    echo "TAG s5a-keep: this case's keep needs index precision (S5a); S1 requires the compile it checks"
-  fi
+  local s keep_var
+  for s in s5a s5e s5g s5i; do
+    keep_var="${s}_keep_cases"
+    if [[ " ${!keep_var} " == *" $c "* ]]; then
+      echo "TAG $s-keep: this case's keep needs ${s^^}'s finer question; S1 requires the compile it checks"
+    fi
+  done
   if ! (cd "$UF_DIR" && "${c}_s0"); then
     echo "FAILURE: $c: state 0's files could not be written"
     return 2
