@@ -110,13 +110,25 @@ private structure ExtInfo where
 private def ownTableNames : Array Name :=
   #[ext.name, extE.name, providesExt.name, tableExt.name, extDigestsExt.name, extDigestsExtE.name]
 
-/-- The questions and trace flags one recorded read gives, each question with the precision class of its site. -/
+/-- The questions the compile asked, each once, in the order first asked (`ids` gives each its index), with the
+attribution of each ask (repeats kept) and the precision classes of the sites that asked it; and the trace flags that
+the reads give. -/
 private structure Asked where
-  questions : Array (Question × Attribution × PrecisionClass) := #[]
+  ids : Std.HashMap Question Nat := {}
+  questions : Array Question := #[]
+  attributions : Array (Array Attribution) := #[]
+  classes : Array (Array PrecisionClass) := #[]
   io : Array String := #[]
 
-private def Asked.ask (a : Asked) (q : Question) (by_ : Attribution) (cls : PrecisionClass) : Asked :=
-  { a with questions := a.questions.push (q, by_, cls) }
+private def Asked.ask : Asked → Question → Attribution → PrecisionClass → Asked
+  | { ids, questions, attributions, classes, io }, q, by_, cls =>
+    match ids[q]? with
+    | some i =>
+      { ids, questions, io, attributions := attributions.modify i (·.push by_)
+        classes := classes.modify i fun cs => if cs.contains cls then cs else cs.push cls }
+    | none =>
+      { ids := ids.insert q questions.size, questions := questions.push q, io
+        attributions := attributions.push #[by_], classes := classes.push #[cls] }
 
 /-- The selectors a recorder kind's reads go through (R6): the union of the selectors of the accessors that call the
 kind's recorder (`tests/elab/usageAccessorCensus.lean` checks every call site against it). A read whose accessor the
@@ -469,16 +481,15 @@ private def Closure.resolveAnswer (c : Closure) (n : Name) (s : Selector) : Answ
 
 /-- For each `const` or `resolve` question of `questions` and each workspace declarer of its name whose IR the
 compile reads for it, the `modEntries` question of that module's IR declarations (`IR.declMapExt`) through `ir`, the
-array the interpreter read, with the attributions `byQuestion` gives the question that needs it: an import with no
-data, which the question's selector reads through the `ir` view (loaded for its IR alone), and a `module` file whose
-served view does not list the name, which the importer resolves through the module's IR part (a compiled helper that
-is not LCNF-public, such as `Array.empty._redArg`). `constAnswer` and `resolveAnswer` give neither an item, as the
-module's record does, so the IR array carries the dependency on the compiled declaration. -/
+array the interpreter read, with the attributions of the question that needs it (`attributions`, by index in
+`questions`): an import with no data, which the question's selector reads through the `ir` view (loaded for its IR
+alone), and a `module` file whose served view does not list the name, which the importer resolves through the module's
+IR part (a compiled helper that is not LCNF-public, such as `Array.empty._redArg`). `constAnswer` and `resolveAnswer`
+give neither an item, as the module's record does, so the IR array carries the dependency on the compiled declaration. -/
 private def Closure.irArrayQuestions (c : Closure) (questions : Array Question)
-    (byQuestion : Std.HashMap Question (Array Attribution × Array PrecisionClass)) :
-    Array (Question × Array Attribution) := Id.run do
+    (attributions : Array (Array Attribution)) : Array (Question × Array Attribution) := Id.run do
   let mut out := #[]
-  for q in questions do
+  for (q, j) in questions.zipIdx do
     unless q.kind == .const || q.kind == .resolve do continue
     let n := q.names[0]!
     for i in c.declarers n do
@@ -487,7 +498,7 @@ private def Closure.irArrayQuestions (c : Closure) (questions : Array Question)
       let unlisted := (c.providesIn? i v).any fun (kernel, extra) => kindsIn kernel extra n == 0
       if v == .ir || (c.entries[i]!.hasIR && unlisted) then
         out := out.push ({ kind := .modEntries, names := #[IR.declMapExt.name, c.name i], selector := .ir },
-          (byQuestion.getD q (#[], #[])).1)
+          attributions[j]!)
   return out
 
 /-- Module `i`'s module-entry digest of extension `extName` in view `v`: the stored row of a data view, the digest of
@@ -872,13 +883,6 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   -- a githash read before the hook reached no command's record, but its value can reach any of them
   if snap.githashReadUnhooked then
     asked := asked.ask { kind := .toolchainInfo } 0 WriterSite.githashUnhooked.cls
-  -- the table: attributions and the union of the sites' classes per question
-  let mut byQuestion : Std.HashMap Question (Array Attribution × Array PrecisionClass) := {}
-  for (q, a, c) in asked.questions do
-    byQuestion := byQuestion.alter q fun e? =>
-      let (as, cs) := e?.getD (#[], #[])
-      some (as.push a, if cs.contains c then cs else cs.push c)
-  let questions := (byQuestion.toArray.qsort (Question.cmp ·.1 ·.1 == .lt)).map (·.1)
   let moduleData := env.header.moduleDataSealed.get
   let publicData := env.importedPublicModuleDataRaw
   let entries : Array ClosureEntry := env.header.modulesRaw.mapIdx fun i m => {
@@ -887,7 +891,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   let isModule := env.header.modulesRaw.mapIdx fun i _ => moduleData[i]?.any (·.isModule)
   -- the toolchain modules' loaded views, each read once and only when a question reaches it
   let extOf (e : Name) := (exts.find? e).map (·.ext)
-  let scopeExts := sortDedup (questions.filterMap fun q => if q.kind == .scope then q.names[0]? else none)
+  let scopeExts := sortDedup (asked.questions.filterMap fun q => if q.kind == .scope then q.names[0]? else none)
     Name.quickLt
   let own : Array (Option (Thunk OwnLoaded)) := env.header.moduleNamesRaw.mapIdx fun i m =>
     if !inputs.toolchainModules.contains m then none else
@@ -902,7 +906,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   -- computes from the module's data (`OwnData.allConstsItem?`; usageAllConstsRecords compares the two, byte for byte)
   let records : Array (Option Contrib) ← match inputs.toolchainLibDir? with
     | some libDir =>
-      if !questions.any (·.kind == .allConsts) then pure #[] else
+      if !asked.questions.any (·.kind == .allConsts) then pure #[] else
       env.header.moduleNamesRaw.mapIdxM fun i m => do
         if own[i]!.isNone then return none
         let path := modToFilePath libDir m "qcontrib"
@@ -913,12 +917,13 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     | none => pure #[]
   let c : Closure := { env, s, exts, inServer := inputs.serverImports, entries, isModule, own, records }
   -- an import with no data gives `const` and `resolve` no item: its IR array stands in
-  for (m, as) in c.irArrayQuestions questions byQuestion do
-    byQuestion := byQuestion.alter m fun e? =>
-      let (as', cs) := e?.getD (#[], #[])
-      some (as' ++ as, if cs.contains WriterSite.irArray.cls then cs else cs.push WriterSite.irArray.cls)
-  let rows := byQuestion.toArray.qsort (Question.cmp ·.1 ·.1 == .lt)
-  let questions := rows.map (·.1)
+  for (m, as) in c.irArrayQuestions asked.questions asked.attributions do
+    for a in as do asked := asked.ask m a WriterSite.irArray.cls
+  -- the table: the questions in `Question.cmp` order, and the position there of each (`idOf`, by its index in `asked`)
+  let order := (Array.range asked.questions.size).qsort fun i j =>
+    Question.cmp asked.questions[i]! asked.questions[j]! == .lt
+  let questions := order.map (asked.questions[·]!)
+  let idOf : Array Nat := order.zipIdx.foldl (init := Array.replicate order.size 0) fun ids (j, k) => ids.set! j k
   let specs : Array (Nat × Array (Digest × Name)) :=
     if questions.any (·.kind == .spec) then
       (Array.range c.entries.size).filterMap fun i =>
@@ -944,30 +949,35 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     let (d, qio) := c.answer q inputs.githash specs
     io := io ++ qio
     table := table.push (q, Answer.mixOutside d outside?)
-  let ids : Std.HashMap Question Nat := questions.zipIdx.foldl (fun m (q, i) => m.insert q i) {}
-  let mut byAttribution : Std.HashMap Attribution (Array Nat) := {}
-  for (q, as, _) in rows do
-    for a in as do byAttribution := byAttribution.alter a fun is? => some ((is?.getD #[]).push ids[q]!)
+  -- per command, the ids of the questions it asked (the slot of attribution `k + 2`), and the ids of those asked while
+  -- no command ran on the asking thread (attribution 0) or by a command outside the table
+  let commandCount := cmds.size.toUInt64
+  let slots := cmds.foldl (fun n cmd => max n (cmd.idx + 3)) 2
+  let mut byCommand : Array (Array Nat) := Array.replicate slots #[]
+  let mut unattributedAt : Array Bool := Array.replicate order.size false
+  for (as, j) in asked.attributions.zipIdx do
+    let k := idOf[j]!
+    for a in as do
+      if a == 0 || (a ≥ 2 && a - 2 ≥ commandCount) then unattributedAt := unattributedAt.set! k true
+      if a ≥ 2 && a.toNat < slots then byCommand := byCommand.modify a.toNat (·.push k)
   -- per command, the questions it asked and their local parts
   let ownEntries ← IO.mkRef {}
   let mut commands := #[]
   for cmd in cmds do
-    let qs := sortDedup ((byAttribution[cmd.idx.toUInt64 + 2]?).getD #[]) (· < ·)
+    let qs := sortDedup byCommand[cmd.idx + 2]! (· < ·)
     let mut locals : Array (Nat × Digest) := #[]
     if let some cmdEnv := inputs.cmdEnvs[cmd.idx]? then
       for i in qs do
         if let some d ← localPart env cmdEnv questions[i]! ownEntries exts then
           if d != .absent then locals := locals.push (i, d)
     commands := commands.push { cmd with questions := qs, localAnswers := locals }
-  let commandCount := cmds.size.toUInt64
-  let unattributed := rows.filterMap fun (q, as, _) =>
-    if as.any fun a => a == 0 || (a ≥ 2 && a - 2 ≥ commandCount) then some ids[q]! else none
+  let unattributed := (Array.range order.size).filter (unattributedAt[·]!)
   return {
     module := env.mainModule, identity := inputs.identity, githash := inputs.githash
     runtimeDigest := inputs.runtimeDigest?, searchFree := inputs.searchFree && inputs.searchLoads.isEmpty
     searchLoads := inputs.searchLoads, flags := traceFlags snap inputs io
     sealedReaders := inputs.sealedReaders, questions := table
-    classes := rows.map (fun (_, _, cs) => PrecisionClass.normalize cs), commands, unattributed }
+    classes := order.map (fun j => PrecisionClass.normalize asked.classes[j]!), commands, unattributed }
 
 /-- Writes `traceOf env snap cmds inputs` to `path` (`Trace.encode`). Its only output is the file. -/
 @[noinline] def writeTrace (env : Environment) (snap : ReadSnapshot) (cmds : Array CommandInfo) (inputs : TraceInputs)
