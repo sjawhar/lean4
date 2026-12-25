@@ -3,13 +3,14 @@ open Lean
 
 /-!
 The exactness of LINUX-4034's heartbeat probe (`heartbeatReportProbe.lean`): compiled with `LEAN_HEARTBEAT_REPORT=1` and
-`-DElab.async=false` once with usage recording off and once on (`--qtrace`), every probe's `.hbreport` row is the same
-both ways, and each twin (`hbprobe.control.<the probe's full name>`, as `hbprobe.control.hbprobe.kind.simp`, and
-`hbprobe.control.base`, the +1 control alone) is exactly 1 heartbeat higher with recording on than off, as the harness's
-`hbcheck` reads them. A twin is not compared with its probe: a later command's fresh names can hash into other shapes
-of the same tables, so a read as large as simp's rewriting can count a heartbeat or two apart from the same read made
-one command earlier, with recording off alike. Every kind of read (`kinds`) and every recorded read site (`sites`: the
-finer keys' and the release's) has a probe and a twin; a site rule without a probe fails the test.
+`-DElab.async=false` once with usage recording off and once on (the question-trace flags `--qtrace` and `--qcontrib`),
+every probe's `.hbreport` row is the same both ways, and each twin (`hbprobe.control.<the probe's full name>`, as
+`hbprobe.control.hbprobe.kind.simp`, and `hbprobe.control.base`, the +1 control alone) is exactly 1 heartbeat higher
+with recording on than off, as the harness's `hbcheck` reads them. A twin is not compared with its probe: a later
+command's fresh names can hash into other shapes of the same tables, so a read as large as simp's rewriting can count a
+heartbeat or two apart from the same read made one command earlier, with recording off alike. Every kind of read
+(`kinds`) and every recorded read site (`sites`: the finer keys' and the release's) has a probe and a twin; a site rule
+without a probe fails the test.
 -/
 
 /-- The kinds of read that recording records, one probe each. -/
