@@ -303,7 +303,7 @@ instance : MonadQuotation CommandElabM where
 private def runCore (x : CoreM α) : CommandElabM α := do
   let s ← get
   let ctx ← read
-  let heartbeats ← IO.getNumHeartbeats
+  let heartbeats ← IO.getNumHeartbeatsUnobserved
   let env := Kernel.resetDiag s.env
   let scope := s.scopes.head!
   let coreCtx : Core.Context := {
