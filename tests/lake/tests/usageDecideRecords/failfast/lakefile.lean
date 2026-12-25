@@ -2,7 +2,7 @@ import Lake
 open Lake DSL
 
 /-!
-The fixture of `failFastImport`, for case 11 of `usageDecideRecords`: `Fail` fails quickly while `slowA` is in flight.
+The fixture of `failFastImport`, for step 7 of `usageDecideRecords`: `Fail` fails quickly while `slowA` is in flight.
 Under `--fail-fast`, `slowA` completes only once the cancellation token is set, so the build of `Slow`, which `needs`
 it, is canceled. The module `Importer` imports `Slow`; its job stops because another job failed.
 -/
