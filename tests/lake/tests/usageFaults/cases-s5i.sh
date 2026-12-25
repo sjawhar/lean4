@@ -4,8 +4,8 @@
 # `inits` of the closure's initializers as entries, each with the digest of its own IR declaration; it asks nothing of
 # a declaration it only closed over. Questions sort by kind tag (`const` 1, `resolve` 2, `code` 10, `inits` 16,
 # `extra` 17), so a required `code` question is the first answer that changed.
-s5i_cases="ci_closure ci_closure_run ci_callee ci_proof_body ci_init_code ci_fold ci_fold_twin ci_cpass_twin
-  ci_hk_body ci_hk_ctl ci_hk_fail ci_hk_opt ci_fold_env ci_cpass_env ci_run_twin"
+s5i_cases="ci_closure ci_closure_held ci_closure_repr ci_closure_run ci_callee ci_proof_body ci_init_code ci_fold
+  ci_fold_twin ci_cpass_twin ci_hk_body ci_hk_ctl ci_hk_fail ci_hk_opt ci_fold_env ci_cpass_env ci_run_twin"
 
 ## The closure fixture: `A`'s initializer makes a closure of `keyFn` (`IO.mkRef keyFn`) and runs none of it. `B` reaches
 ## `A`'s code only through `Lean.evalConst` of a name written as a `Name` literal, which resolves nothing and mentions no
@@ -58,6 +58,32 @@ ci_callee_s0() { ci_files "$ci_b_run"; }
 ci_callee_s1() { ci_a 'n + 2'; }
 ci_callee_check() { uf_expect T.B compile question '^code T\.helper$'; }
 ci_callee_obs=T.B
+
+# Twin of `ci_closure`: `B` evaluates `fnRef` and holds the closure, but neither applies nor serializes it: it keeps.
+ci_b_held='#eval show Lean.CoreM Unit from do
+  let r ← unsafe Lean.evalConst (IO.Ref (Nat → Nat)) `T.fnRef (checkMeta := false)
+  let _f ← r.get
+  Lean.logInfo "held"'
+ci_closure_held_s0() { ci_files "$ci_b_held"; }
+ci_closure_held_s1() { ci_a '' 'helper n + 10'; }
+ci_closure_held_check() { uf_keep_bc; }
+
+# Control: `B` serializes the closure (`CompactedRegion.save (allowClosures := true)`, which writes the IR declaration
+# the closure carries) and logs the file's size, never applying it: no `code` question sees `keyFn`, so the compile
+# is refused for reuse (`io`, the closure representation) and `B` compiles in every build.
+ci_b_repr='#eval show Lean.CoreM Unit from do
+  let r ← unsafe Lean.evalConst (IO.Ref (Nat → Nat)) `T.fnRef (checkMeta := false)
+  let f ← r.get
+  let dir ← IO.FS.createTempDir
+  let _ ← unsafe Lean.CompactedRegion.save (dir / "f.bin") `f f #[] none (allowClosures := true)
+  Lean.logInfo m!"size {(← (dir / "f.bin").metadata).byteSize}"'
+ci_closure_repr_s0() { ci_files "$ci_b_repr"; }
+ci_closure_repr_s1() { ci_a '' 'helper n + 10'; }
+ci_closure_repr_check() {
+  uf_expect T.B compile uncacheable:io
+  uf_expect_field T.B detail 'closure representation: CompactedRegion.save (allowClosures := true)'
+}
+ci_closure_repr_obs=T.B
 
 # A proof inside `keyFn`'s value changes: its kernel value changes and its IR (proofs erased) does not, so `B`, which
 # runs `keyFn`, keeps. On the base `B` compiles on `const T.keyFn semantic`.
