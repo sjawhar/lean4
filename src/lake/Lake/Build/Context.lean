@@ -15,6 +15,7 @@ public import Lean.Data.PersistentHashMap
 public import Lake.Build.RemoteStats
 public import Lake.Build.StampStore
 public import Lake.Build.Usage.Store
+public import Lake.Build.Usage.ToolchainIndex
 
 open System
 namespace Lake
@@ -198,6 +199,9 @@ public structure UsageContext where
   /-- The first failure to write the store (its path and why), after which the build writes no entry; reported once, at
   the build's end (`writeUsageEntries`). A lost entry loses keeps, never soundness. -/
   storeUnwritable : Std.Mutex (Option String)
+  /-- How the build found the store's toolchain index (`Lake.Usage.ToolchainIndex.load`), which seeded the store's memo;
+  the build saves a new one at its end if it indexed more (`Lake.Usage.ToolchainIndex.save`). -/
+  toolchainIndex : Lake.Usage.ToolchainIndexState := {}
 
 /-- The traces of the toolchain's files that its stamp (`BuildContext.leanTrace`) does not cover
 (`Lake.toolchainTraces`). -/

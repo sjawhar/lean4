@@ -429,11 +429,12 @@ def mkDecisionSink? : BaseIO (Option DecisionSink) := do
     discard <| (IO.eprintln s!"LAKE_USAGE_DECISIONS: cannot open {path}: {e}").toBaseIO
     return none
 
-/-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, the control it
-holds now, and the directory beside the store where the toolchain's verification goes when the toolchain's own
-directory is not writable. -/
+/-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, its memo
+seeded with the store's toolchain index (`Lake.Usage.ToolchainIndex.load`), the control it holds now, and the directory
+beside the store where the toolchain's verification goes when the toolchain's own directory is not writable. -/
 def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
   let store ← Lake.Usage.Store.local (usageStoreCache ws.lakeEnv ws.lakeCache) ws.root.dir
+  let toolchainIndex ← Lake.Usage.ToolchainIndex.load store.root ws.lakeEnv.lean.sysroot store.memo
   let control ← match ← store.control.toBaseIO with
     | .ok c => pure c
     | .error e => pure (.error (toString e))
@@ -441,6 +442,7 @@ def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
     store, control, admission := ← Std.Mutex.new none, toolchain := ← Std.Mutex.new none
     verifiedFallback := ws.lakeCache.dir / "usage" / "toolchain-verified"
     contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[], storeUnwritable := ← Std.Mutex.new none
+    toolchainIndex
   }
 
 def mkBuildContext
@@ -582,6 +584,21 @@ def writeUsageEntries (bctx : BuildContext) (logger : MonadLog BaseIO) : BaseIO 
     logger.logEntry (.warning s!"could not admit the toolchain at {tc.root} ({err}), so the build's \
       {entries.size} store entries are not written")
 
+/--
+Reports how the build found the store's toolchain index (`Lake.Usage.ToolchainIndex.load`), and saves a new one when the
+build's memo indexed more of the toolchain than it was seeded with (`Lake.Usage.ToolchainIndex.save`). A store that
+cannot be written saves none; a failed save fails no build, and is reported.
+-/
+def writeToolchainIndex (bctx : BuildContext) (logger : MonadLog BaseIO) : BaseIO Unit := do
+  let state := bctx.usage.toolchainIndex
+  unless state.note.isEmpty do logger.logEntry (.trace state.note)
+  if (← bctx.usage.storeUnwritable.atomically get).isSome then return
+  match ← (Lake.Usage.ToolchainIndex.save bctx.usage.store.root state bctx.usage.store.memo).toBaseIO with
+  | .ok (some note) => logger.logEntry (.trace note)
+  | .ok none => pure ()
+  | .error e => logger.logEntry (.warning s!"toolchain index: could not save it ({e}), so the next build indexes the \
+      toolchain's records again")
+
 def finalizeBuild
   (cfg : BuildConfig) (bctx : BuildContext) (mctx : MonitorContext) (result : BuildResult α)
 : IO α := do
@@ -594,6 +611,7 @@ def finalizeBuild
   reportResult cfg mctx.out result
   writeStamps
   writeUsageEntries bctx mctx.logger
+  writeToolchainIndex bctx mctx.logger
   -- The stats of the cache entries the build saved, read at rest now that their tick has passed
   storePendingEntryStats
   if let some mt := bctx.moduleTimes? then

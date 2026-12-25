@@ -109,26 +109,34 @@ public def Memo.new : BaseIO Memo := do
     indexLock := ← Std.Mutex.new () }
 
 /--
-The SHA-256 of the file at `path`, hashed once per build while its stamp holds. Only a stamp that stood for the bytes
-hashed is kept: the same before and after the hash, and its status-change time settled before the hash began
-(`stampSettled` by its general bound, since the file system's type and clock tick are not read here). A file changed
-again within one tick of the file system's clock can keep its stamp, so a stamp taken then is not kept and the file is
-hashed again. The file is streamed, not read whole.
+The SHA-256 of the file at `path`, streamed, with its stamp where that stamp stood for the bytes hashed: the same
+before and after the hash, and its status-change time settled before the hash began (`stampSettled` by its general
+bound, since the file system's type and clock tick are not read here). A file changed again within one tick of the file
+system's clock can keep its stamp, so a stamp taken then is not given.
 -/
-public def Memo.sha256File (m : Memo) (path : FilePath) : IO Sha256 := do
-  let key := path.toString
+public def sha256FileStamped (path : FilePath) : IO (Sha256 × Option FileStamp) := do
   -- the realtime clock, read before the first stat
   let start := (← Std.Time.Timestamp.now).toNanosecondsSinceUnixEpoch.val
   let stamp? ← fileStamp path
-  if let some stamp := stamp? then
+  let sha256 ← Lake.sha256File path
+  let some stamp := stamp? | return (sha256, none)
+  unless (← fileStamp path) == some stamp do return (sha256, none)
+  let ctime : Int := stamp.ctimeSec.toNat * 1000000000 + stamp.ctimeNsec.toNat
+  return (sha256, if stampSettled false 0 stamp.ctimeNsec 0 (Int64.ofInt (start - ctime)) then some stamp else none)
+
+/--
+The SHA-256 of the file at `path`, hashed once per build while its stamp holds: only a stamp that stood for the bytes
+hashed is kept (`sha256FileStamped`), so a file changed again within one tick of the file system's clock is hashed
+again. The file is streamed, not read whole.
+-/
+public def Memo.sha256File (m : Memo) (path : FilePath) : IO Sha256 := do
+  let key := path.toString
+  if let some stamp ← fileStamp path then
     if let some d := (← m.files.get).find? key then
       if d.stamp == stamp then return d.sha256
-  let sha256 ← Lake.sha256File path
+  let (sha256, stamp?) ← sha256FileStamped path
   if let some stamp := stamp? then
-    if (← fileStamp path) == some stamp then
-      let ctime : Int := stamp.ctimeSec.toNat * 1000000000 + stamp.ctimeNsec.toNat
-      if stampSettled false 0 stamp.ctimeNsec 0 (Int64.ofInt (start - ctime)) then
-        m.files.modify (·.insert key {stamp, sha256})
+    m.files.modify (·.insert key {stamp, sha256})
   return sha256
 
 /-- A store: its root (`…/usage/v1`), the workspace root that its entries' file checks name files under (`ws:` paths,

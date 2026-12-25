@@ -1277,6 +1277,15 @@ protected def usage : CliM PUnit := do
     let ws ← loadWorkspace (← mkLoadConfig opts)
     let json := match opts.outFormat with | .json => true | _ => false
     exit <| ← Lake.Usage.auditSampleCli ws (mkBuildConfig opts) opts.usage json
+  | "index" =>
+    let sub ← takeArg "index command"
+    unless sub == "verify" do throw <| CliError.unknownCommand s!"usage index {sub}"
+    noArgsRem do
+    let ws ← loadWorkspaceRoot (← mkLoadConfig opts)
+    let storeRoot := (usageStoreCache ws.lakeEnv ws.lakeCache).dir / "usage" / "v1"
+    let (lines, code) ← Lake.Usage.ToolchainIndex.verify storeRoot ws.lakeEnv.lean.sysroot
+    for l in lines do IO.println l
+    exit code
   | cmd => throw <| CliError.unknownCommand s!"usage {cmd}"
 
 protected def test : CliM PUnit := do
