@@ -1553,6 +1553,36 @@ hd_constnames_twin_s1() {
 }
 hd_constnames_twin_check() { uf_keep_bc; }
 
+# A handle another closure made (S3FinalReview; S1F2F3's `idx_foreign` fixture): H's compile stores its handle of A in
+# `T.Ext`'s extension, at A's position in H's closure, and B prints `constNamesOf` of that stored handle beside whether
+# it equals B's own handle of A. E joining before A in X moves A in B's closure only, so the stored position then holds
+# E, which declares nothing. `constNamesOf` reads the module the handle names (`ownHandle?`), so B still prints A's
+# names and keeps, with the clean build's messages; read at the handle's position, the clean build would print E's 0
+# names while the kept B prints A's. (A handle from `importModules` in B's own compile cannot show this: the import's
+# search-path probe makes B keyless.) Twin: B's own handle of A.
+hd_foreign_b() {
+  jr_files $'import T.H\nimport Lean\nopen Lean\ndef b0 : Nat := x0\n#eval show CoreM Unit from do
+  let env ← getEnv
+  let some h := env.getModuleHandle? `T.H | throwError "no T.H"
+  let some s := (handleExt.getModuleEntries env h)[0]? | throwError "no stored handle"
+  let a := '"$1"$'
+  logInfo m!"consts: {(env.header.constNamesOf a).size}, same: {env.getModuleHandle? `T.A == some a}"'
+  uf_w T/Ext.lean 'import Lean' 'open Lean Elab Command' \
+    'initialize handleExt : SimplePersistentEnvExtension ModuleHandle (Array ModuleHandle) ←' \
+    '  registerSimplePersistentEnvExtension { addEntryFn := Array.push, addImportedFn := fun _ => #[] }' \
+    'elab "store_handle_of_a" : command => do' \
+    '  let some a := (← getEnv).getModuleHandle? `T.A | throwError "no T.A"' \
+    '  modifyEnv (handleExt.addEntry · a)'
+  uf_w T/H.lean 'import T.A' 'import T.Ext' 'store_handle_of_a'
+  uf_w T/E.lean '-- no declarations'
+}
+hd_foreign_s0() { hd_foreign_b 's'; }
+hd_foreign_s1() { idx_shift_s1; }
+hd_foreign_check() { uf_expect_log 0 'consts: [1-9][0-9]*, same: true$'; uf_keep_bc; }
+hd_foreign_twin_s0() { hd_foreign_b '(env.getModuleHandle? `T.A).getD s'; }
+hd_foreign_twin_s1() { idx_shift_s1; }
+hd_foreign_twin_check() { uf_expect_log 0 'consts: [1-9][0-9]*, same: true$'; uf_keep_bc; }
+
 ## Keyed entries (PC-S3-entries, R2.6.2), machcsl-shaped: `Reg` registers `eciLike`, a keyed-entries extension keyed
 ## by its values' first component; `Add1` adds an entry under `k`; `Mid` imports `Add1`; `Imp` imports `Mid` only and
 ## prints the entries `findEntries eciLike k` gives, so it asks `entry eciLike k`.
@@ -1834,5 +1864,5 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ia_attr_join ia_attr_join_twin ek_map_nondecl ek_map_nondecl_twin io_unrelated io_unrelated_twin seal_evalraw
   seal_evalraw_twin seal_casesraw seal_regions hk_to_plain hk_to_plain_twin hk_to_module_plain hk_to_module_module
   cl_parser cl_parser_twin cl_det seal_regions_cases
-  hd_constnames hd_constnames_twin ke_join ke_join_twin ke_throw ke_key ke_allimp ke_irimp
+  hd_constnames hd_constnames_twin hd_foreign hd_foreign_twin ke_join ke_join_twin ke_throw ke_key ke_allimp ke_irimp
   ke_getstate tc_evalprim tc_evalprim_twin ds_stats ds_stats_twin oom_mirror"
