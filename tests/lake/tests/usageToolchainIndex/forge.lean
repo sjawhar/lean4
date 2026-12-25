@@ -25,8 +25,9 @@ def faults (t : ToolchainIndex) : IO ToolchainIndex := do
   let some (n, k) := t.declarers.toList.head? | throw <| IO.userError "no declarer count"
   let some slot := t.indexed.toList.head? | throw <| IO.userError "no view slot"
   let sha := (slot.takeWhile (· != ':')).copy
-  let dropped := cs1.back!
-  let added := {cs2[0]! with digest := {cs2[0]!.digest with lo := cs2[0]!.digest.lo + 1}}
+  let some dropped := cs1.back? | throw <| IO.userError "no contributor to leave out"
+  let some first := cs2[0]? | throw <| IO.userError "no contributor to copy"
+  let added := {first with digest := {first.digest with lo := first.digest.lo + 1}}
   IO.println s!"fault missing: {q1} {dropped.module} {dropped.view}"
   IO.println s!"fault extra: {q2} {added.module} {added.view}"
   IO.println s!"fault declarers: {n} stored {k + 5} fresh {k}"
