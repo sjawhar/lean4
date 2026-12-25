@@ -2500,14 +2500,15 @@ def remoteLauncher (s : RemoteSession) : JobM (Except String RemoteLauncher) := 
 /-- The runtime this build pins for the compiles of `mod` on the service (`pinnedRuntime`), of the worker selector
 its actions name (`RemoteSession.platformJson`), probed through the launcher in a compile's environment
 (`remoteLeanEnv`). -/
-def Module.pinnedRuntime (mod : Module) (s : RemoteSession) : JobM (Except PromotionError RuntimePin) := do
+def Module.pinnedRuntime (mod : Module) (s : RemoteSession) : JobM (Except PromotionError ServiceRuntimePin) := do
   let launcher ← match ← remoteLauncher s with
     | .ok l => pure l
     | .error e => return .error (.failed e)
   Lake.pinnedRuntime s launcher (← remoteLeanEnv s.sysroot.toString) (s.platformJson mod.name.toString)
 
 /-- The pin after `stale` for the compiles of `mod` (`repinRuntime`), probed as `Module.pinnedRuntime` probes. -/
-def Module.repinRuntime (mod : Module) (s : RemoteSession) (stale : Nat) : JobM (Except PromotionError RuntimePin) := do
+def Module.repinRuntime (mod : Module) (s : RemoteSession) (stale : Nat) :
+    JobM (Except PromotionError ServiceRuntimePin) := do
   let launcher ← match ← remoteLauncher s with
     | .ok l => pure l
     | .error e => return .error (.failed e)
@@ -3574,11 +3575,13 @@ job that made or kept that module recorded it (`UsageContext.contribs`), a toolc
 manifest lists it (its exact projection). A toolchain module whose entry names no record (a toolchain built without
 them) has none, and the decision keeps nothing over it (`Lake.Usage.contribSource`). Fails when the manifest cannot be
 read or lists no record that an entry names. Its runtime is this machine's (`tc`), or for a compile on the build
-service the runtime the build pinned for its compiles there (`pin?`, `RuntimePin`), which the compile requires, with the
+service the runtime the build pinned for its compiles there (`pin?`, `ServiceRuntimePin`), which the compile requires,
+with the
 SHA-256 of the launcher that every such compile runs through (`CompileSpec.launcher?`).
 -/
 def Module.compileSpec (mod : Module) (presetup : ModulePreSetup) (setup : ModuleSetup) (tc : UsageToolchain)
-    (digestInputs : Array (FilePath × String × RemoteExec.RecordOutput) := #[]) (pin? : Option RuntimePin := none) :
+    (digestInputs : Array (FilePath × String × RemoteExec.RecordOutput) := #[])
+    (pin? : Option ServiceRuntimePin := none) :
     JobM (Except String Lake.Usage.CompileSpec) := do
   let ctx ← getBuildContext
   let memo := ctx.usage.store.memo
@@ -3650,7 +3653,8 @@ service), or why the build can make none: its toolchain has no compiler digest (
 no record of a toolchain module of the setup. A compile with none writes no records.
 -/
 def Module.usageSpec (mod : Module) (presetup : ModulePreSetup) (setup : ModuleSetup)
-    (digestInputs : Array (FilePath × String × RemoteExec.RecordOutput) := #[]) (pin? : Option RuntimePin := none) :
+    (digestInputs : Array (FilePath × String × RemoteExec.RecordOutput) := #[])
+    (pin? : Option ServiceRuntimePin := none) :
     JobM (Except String Lake.Usage.CompileSpec) := do
   match ← usageToolchain with
   | .ok tc => mod.compileSpec presetup setup tc digestInputs pin?
@@ -3873,7 +3877,7 @@ one and its record: rule `binding` when the build can make no compile identity (
 and refuses without it. For a module that goes to the build service, `pin?` is the runtime the build pinned for its
 compiles there, so that a keep takes only an entry of that runtime. It writes nothing.
 -/
-def Module.usageDecision (mod : Module) (presetup : ModulePreSetup) (pin? : Option RuntimePin := none) :
+def Module.usageDecision (mod : Module) (presetup : ModulePreSetup) (pin? : Option ServiceRuntimePin := none) :
     JobM (Option Lake.Usage.CompileSpec × Lake.Usage.Verdict × Lake.Usage.DecisionRecord) := do
   let refuse (spec? : Option Lake.Usage.CompileSpec) (reason : Lake.Usage.Reason) :=
     (spec?, Lake.Usage.Verdict.compile reason, ({
@@ -3896,7 +3900,7 @@ its record goes to `LAKE_USAGE_DECISIONS`, and `lake build -v` prints `Kept <M> 
 `Compiling <M>: <reason>`. A selected entry must also restore its local blobs or verify its held outputs.
 -/
 def Module.decideModule (mod : Module) (presetup : ModulePreSetup) (depTrace : BuildTrace)
-    (pin? : Option RuntimePin := none) : JobM DecideOutcome := do
+    (pin? : Option ServiceRuntimePin := none) : JobM DecideOutcome := do
   let (spec?, verdict, record) ← mod.usageDecision presetup pin?
   match verdict with
   | .keep name =>
@@ -4507,7 +4511,7 @@ Whether the question trace at `qtrace`, returned by a service compile that requi
 runtime. A compile of another runtime (a worker that dropped the check, or a cached result of another runtime) is
 refused before anything of it is stored, published or kept; a trace that does not decode names no runtime.
 -/
-def traceRunsUnder (qtrace : FilePath) (pin : RuntimePin) : BaseIO Bool := do
+def traceRunsUnder (qtrace : FilePath) (pin : ServiceRuntimePin) : BaseIO Bool := do
   let .ok bytes ← (IO.FS.readBinFile qtrace).toBaseIO | return false
   let .ok trace := Lean.ModuleUsage.Trace.decode? bytes | return false
   return trace.runtimeDigest.map Lake.Usage.hexOfBytes == some pin.runtime.hex
@@ -4627,7 +4631,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     mod.withPublicationLock <| mod.restorePromoted? s (← mod.retrace handedOnly s)
   -- A promotion is a compile on the service: it requires the build's pinned runtime, pinned only once the promotion
   -- sends a request (no restore served it, `promotionRun`). A compile of another runtime pins again and runs again
-  let pinRef ← IO.mkRef (none : Option RuntimePin)
+  let pinRef ← IO.mkRef (none : Option ServiceRuntimePin)
   let stale ← IO.mkRef (none : Option Nat)
   let pin : JobM (Except PromotionError Unit) := do
     let r ← match ← stale.get with
@@ -4729,7 +4733,7 @@ that it takes by digest with its local path. An import's file whose digest is on
 dynlib of the head that the request takes by digest stays so. With `pin?`, the compile requires that runtime. -/
 partial def Module.serviceRequest (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (setup? : Option ModuleSetup)
-    (inputs? : Option (IO.Ref ModuleRequestInputs) := none) (pin? : Option RuntimePin := none)
+    (inputs? : Option (IO.Ref ModuleRequestInputs) := none) (pin? : Option ServiceRuntimePin := none)
     (byPath : Array (RemoteExec.Digest × FilePath)) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
   match ← remoteHead presetup s with
@@ -4757,14 +4761,15 @@ Lake's static launcher (`RemoteExec.launch`), staged as an executable input whos
 hashed, with the one declared environment (`remoteLeanEnv`, and `LEAN_PATH`) as NAME=VALUE arguments: the worker's own
 variables never reach the compile, and the request passes no variable any other way (its `env` is empty, and reclient
 would rewrite a variable whose value is a path under the exec root). The launcher writes the messages and digests
-sidecars. With `pin?`, the build's pinned runtime (`RuntimePin`), `lean` gets `--require-runtime=R` before every other
+sidecars. With `pin?`, the build's pinned runtime (`ServiceRuntimePin`), `lean` gets `--require-runtime=R` before every
+other
 option, so R is part of the action digest and `lean` refuses another runtime before any code of the compile runs. The
 COMPILE.json whose identity the records name has that runtime and the launcher's SHA-256 (`CompileSpec.launcher?`);
 with no launcher Lake sends no compile (`remoteLauncher`).
 -/
 partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (head : RemoteHead)
     (s : RemoteSession) (setup? : Option ModuleSetup)
-    (inputs? : Option (IO.Ref ModuleRequestInputs) := none) (pin? : Option RuntimePin := none)
+    (inputs? : Option (IO.Ref ModuleRequestInputs) := none) (pin? : Option ServiceRuntimePin := none)
     (byPath : Array (RemoteExec.Digest × FilePath)) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
   let setup ← setup?.getDM (mkModuleSetup mod presetup)
@@ -4999,7 +5004,7 @@ outputs and records, and the new ones are written: a kill at any point leaves no
 -/
 def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt) (setup? : Option ModuleSetup)
-    (lock : IO.Ref (Option IO.FS.Handle)) (pin? : Option RuntimePin := none) (skipCache := false)
+    (lock : IO.Ref (Option IO.FS.Handle)) (pin? : Option ServiceRuntimePin := none) (skipCache := false)
     (unrecorded := false) :
     JobK ρ RemoteBuild := do
   let pos ← getLogPos
@@ -5008,6 +5013,11 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   let runRequest (skip : Bool) : JobK ρ (Nat × Except RemoteExec.Error RemoteExec.RunResult) := do
     let answer ← runRetryingLost s (fun byPath => ofJobK (JobK.lift do
       let answer ← mod.serviceRequest presetup s setup? byPath (inputs? := some request) (pin? := pin?)
+      -- An unrecorded compile neither reads nor fills the action cache (the probe's form)
+      let answer := if unrecorded then
+        answer.map fun (params, inputs) =>
+          ((params.setObjVal! "skipCacheLookup" (true : Json)).setObjVal! "doNotCache" (true : Json), inputs)
+      else answer
       return if skip then
         answer.map fun (params, inputs) => (params.setObjVal! "skipCacheLookup" (true : Json), inputs)
       else answer))
@@ -5294,7 +5304,8 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
               heldEntry? := savedTrace.moduleOutputDescrs?.bind (·.heldEntry?)
             }
     if let some arts ← restore then return some arts
-  -- The runtime the build pins for its compiles on the service (`RuntimePin`): the module is decided only under a pin,
+  -- The runtime the build pins for its compiles on the service (`ServiceRuntimePin`): the module is decided only under
+  -- a pin,
   -- and the fallback's local build decides it again with this machine's runtime before any keep. A pin after the first
   -- follows a compile of another runtime (`stale?`)
   let noBuild ← getNoBuild
@@ -5302,7 +5313,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   let inUse ← if noBuild then pure false else buildUsesService s
   -- A probe the service did not answer leaves as a request does (`remoteUnavailable`): `wait` waits for the service and
   -- probes again, `fail` asks the service once more, `local` builds here (`none`)
-  let pinThrough (stale? : Option Nat) : JobK ρ (Option (Except String RuntimePin)) :=
+  let pinThrough (stale? : Option Nat) : JobK ρ (Option (Except String ServiceRuntimePin)) :=
     retryWhileUnavailable s line.outcome fun attempt => do
       let pos ← getLogPos
       let r ← match stale? with
@@ -5318,7 +5329,8 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   let repin ← IO.mkRef false
   -- One build action of the module on the service, with the key `presetup` makes and the runtime `pin?` required; an
   -- unrecorded one (`unrecorded`) gives this build its outputs only
-  let build (presetup : ModulePreSetup) (pin? : Option RuntimePin) (repin? : Option (IO.Ref Bool)) (skipCache : Bool)
+  let build (presetup : ModulePreSetup) (pin? : Option ServiceRuntimePin) (repin? : Option (IO.Ref Bool))
+      (skipCache : Bool)
       (unrecorded : Bool) : JobK ρ (Option RemoteBuild) := do
     let depTrace ← getTrace
     retryWhileUnavailable s line.outcome (repin? := repin?) fun attempt => do
@@ -5336,7 +5348,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         if let some h ← lock.swap none then discard <| h.unlock.toBaseIO
   let mut presetup := presetup
   for _ in [0:runtimeProbeAttempts] do
-    let mut pin? : Option RuntimePin := none
+    let mut pin? : Option ServiceRuntimePin := none
     if inUse then
       match ← pinThrough stale? with
       | none => return none
@@ -5381,12 +5393,19 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     stale? := some stalePin.epoch
     refused := true
   -- A refusal may cost reuse, never a build: still refused after the bound, the module compiles once more without the
-  -- runtime pin, past the action cache, and the build uses its outputs but records none of them (no store entry, no
-  -- saved trace, no Lake cache entry, no `-o` entry: `buildRemote`'s `unrecorded`). That compile's own exit is final
+  -- runtime pin, with the action cache neither read nor filled, and the build uses its outputs but records none of them
+  -- (no store entry, no saved trace, no Lake cache entry, no `-o` entry: `buildRemote`'s `unrecorded`). Its previous
+  -- saved trace goes first, and its job's trace is the key of no measured runtime (`withRuntime none`, a value no other
+  -- process has), so neither this module nor an importer's trace that mixes it matches anything a later build finds:
+  -- the next build compiles it again. An importer's records bind it by the record and outputs it actually returned. That
+  -- compile's own exit is final
   if built?.isNone && refused then
     logInfo s!"{mod.name}: no worker of the build service ran its compile under the pinned runtime in \
       {runtimeProbeAttempts} attempts, so it compiles once without the runtime pin, and nothing of that compile is \
       recorded (no store entry, no Lake cache entry, no publication): it can be neither kept nor restored"
+    removeFileIfExists mod.traceFile
+    presetup := presetup.withRuntime none
+    setTrace (s.mixTimeout presetup.trace)
     built? ← build presetup none none true true
   let some b := built?
     | return none

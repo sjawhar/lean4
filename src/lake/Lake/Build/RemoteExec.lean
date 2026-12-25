@@ -787,7 +787,7 @@ public structure ServiceAttempt where
   /-- Set when the attempt leaves through `remoteUnavailable` for the job to send its request again or take the
   fallback: the message, and `remoteEpoch` when the request was sent. -/
   why : IO.Ref (Option (String × Nat))
-  /-- For a module compile that requires the build's pinned runtime (`RuntimePin`): set when the attempt's compile
+  /-- For a module compile that requires the build's pinned runtime (`ServiceRuntimePin`): set when the attempt's compile
   exits with 78 (`lean --require-runtime`'s code for another runtime) or returns a trace of another runtime, so that the
   job pins the runtime again and decides the module again (`Module.fetchRemote`). -/
   repin? : Option (IO.Ref Bool) := none
@@ -900,7 +900,7 @@ inputs first, and releases it while it makes a lost input again (`promotionRun`)
 public inductive PromotionError
   /-- A request of the promotion answered `UNAVAILABLE`; `epoch` is `remoteEpoch`, read before it was sent. -/
   | unavailable (epoch : Nat) (msg : String)
-  /-- The promotion's compile required the build's pinned runtime (`RuntimePin`) and exited with 78, or returned a
+  /-- The promotion's compile required the build's pinned runtime (`ServiceRuntimePin`) and exited with 78, or returned a
   trace of another runtime: the promotion pins the runtime again and runs again (`Module.promote`). -/
   | runtime (msg : String)
   /-- Any other failure. -/
@@ -1028,17 +1028,17 @@ build's probe printed (`lean --runtime-digest`, C3's `runtimeDigest`), run throu
 compile of the build runs through; and the count of the pins this process made (`epoch`), which a compile of another
 runtime ends (`repinRuntime`).
 -/
-public structure RuntimePin where
+public structure ServiceRuntimePin where
   epoch : Nat
   runtime : Sha256
   launcher : RemoteLauncher
 
-/-- The epoch of this process's current pins (`RuntimePin.epoch`). -/
+/-- The epoch of this process's current pins (`ServiceRuntimePin.epoch`). -/
 builtin_initialize runtimePinEpoch : IO.Ref Nat ← IO.mkRef 1
 
 /-- Each worker selector's pin of each epoch, made once by a probe (`pinnedRuntime`). -/
 builtin_initialize runtimePins :
-    Std.Mutex (Std.HashMap (String × String × Nat) (IO.Promise (Except PromotionError RuntimePin))) ←
+    Std.Mutex (Std.HashMap (String × String × Nat) (IO.Promise (Except PromotionError ServiceRuntimePin))) ←
       Std.Mutex.new {}
 
 /-- How many attempts a module compile on the service gets in all when it runs under another runtime than the pinned
@@ -1073,7 +1073,7 @@ public def RemoteSession.runtimeProbeRequest (s : RemoteSession) (launcher : Rem
 `RemoteSession.runtimeProbeRequest`). The runtime is the first line the probe prints. A probe that the service did not
 answer is `unavailable`. -/
 def probeRuntime (s : RemoteSession) (launcher : RemoteLauncher) (env : Array (String × String)) (platform : Json)
-    (epoch : Nat) : JobM (Except PromotionError RuntimePin) := do
+    (epoch : Nat) : JobM (Except PromotionError ServiceRuntimePin) := do
   let nonce := String.join ((← IO.getRandomBytes 16).toList.map byteHex)
   let sent ← remoteEpoch
   match ← runAction s sent (s.runtimeProbeRequest launcher env platform nonce) with
@@ -1089,13 +1089,13 @@ def probeRuntime (s : RemoteSession) (launcher : RemoteLauncher) (env : Array (S
 
 /--
 The runtime that this process's module compiles on the service of the worker selector `platform` require
-(`RuntimePin`): probed once per build, selector, launcher and epoch (`probeRuntime`), with `env`, a module compile's
-environment, by the first job that needs it, while every other job waits for that probe. Only a pin is kept: after a
-probe that failed, or that the service did not answer, the jobs that waited for it get its error and the next job that
-needs the pin probes again.
+(`ServiceRuntimePin`): probed once per build, selector, launcher and epoch (`probeRuntime`), with `env`, a module
+compile's environment, by the first job that needs it, while every other job waits for that probe. Only a pin is kept:
+after a probe that failed, or that the service did not answer, the jobs that waited for it get its error and the next
+job that needs the pin probes again.
 -/
 public def pinnedRuntime (s : RemoteSession) (launcher : RemoteLauncher) (env : Array (String × String))
-    (platform : Json) : JobM (Except PromotionError RuntimePin) := do
+    (platform : Json) : JobM (Except PromotionError ServiceRuntimePin) := do
   let epoch ← runtimePinEpoch.get
   return (← promoteOnce runtimePins (platform.compress, launcher.sha256.hex, epoch)
     (probeRuntime s launcher env platform epoch) (keep := (· matches .ok _))).1
@@ -1105,7 +1105,7 @@ The pin after `stale`, whose runtime a compile did not run under: the next epoch
 first job that finds `stale` failing; a job that finds it later takes that same next pin.
 -/
 public def repinRuntime (s : RemoteSession) (launcher : RemoteLauncher) (env : Array (String × String))
-    (platform : Json) (stale : Nat) : JobM (Except PromotionError RuntimePin) := do
+    (platform : Json) (stale : Nat) : JobM (Except PromotionError ServiceRuntimePin) := do
   runtimePinEpoch.modify fun e => if e == stale then e + 1 else e
   pinnedRuntime s launcher env platform
 
