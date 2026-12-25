@@ -34,6 +34,26 @@ def Digest.absent : Digest := ⟨0, 0⟩
 def Digest.vouchedEq (a b : Digest) : Bool :=
   a != unvouchedDigest && b != unvouchedDigest && a == b
 
+/-- The read sites of the indexed extensions' recorder, as `<site rule>.<lookup>`: each a lookup of an indexed
+extension whose read the recorder records, and each with a probe command `hbprobe.site.<site>` and its twin in
+tests/elab/heartbeatReportProbe.lean, which tests/elab/heartbeatReportProbeCheck.lean holds to this list (LINUX-4034's
+c-heartbeats: recording adds no heartbeat). -/
+def recordedReadSites : Array String := #[
+  -- simp: the queries of the simp set's tries, the names rewriting asks about (a local definition's among them, in
+  -- `isLetDeclToUnfold`), the names erasing asks about (a declaration's equation list in `eraseCore`, the converse
+  -- orientation in `addSimpTheorem`'s `eraseIfExists`), rewriting itself (its queries and the entries they return), the
+  -- by-key reads of the set, and the running set's whole read and keyed retrieval (LINUX-4034's seal)
+  "simp.getMatchWithExtra", "simp.getMatchLiberal", "simp.erased", "simp.toUnfold", "simp.isLetDeclToUnfold",
+  "simp.isLemma", "simp.eraseCore", "simp.eraseIfExists", "simp.rewrite", "simp.tactic", "simp.contextWhole",
+  "simp.getMatchingSimpTheorems",
+  -- simprocs: the queries of their tries (their by-key read is the simp tactic's, `simp.tactic`)
+  "simprocs.getMatchWithExtra",
+  -- instances: a class's lookup, its unification query and the entries it returns, by synthesis and by the reader for
+  -- code outside synthesis
+  "inst.getInstances", "inst.getGlobalInstancesByKey",
+  -- grind: each theorem of a grind set its E-matching activates
+  "grind.activate"]
+
 /-- Per-module observations persisted in the private olean, separate from semantic declaration,
 provides and cross-table closure digests. -/
 structure ImportReadDigests where
@@ -50,6 +70,8 @@ structure ImportReadDigests where
 /-- A module's own read digests, with the digests of its declaration-keyed entries (`extDecls`), from which the
 contribution writer fills its `.qcontrib`'s `entries` rows. -/
 structure OwnReadDigests extends ImportReadDigests where
+  /-- The module's `entry` rows: per extension and key (a declaration of a declaration-keyed extension, or a stored
+  key of a keyed-entries one), the digest of its entries under that key. -/
   extDecls : Array (Name × Name × Digest) := #[]
   deriving Inhabited, BEq
 
