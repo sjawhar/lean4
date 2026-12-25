@@ -1130,9 +1130,9 @@ def Module.publishMapping (mod : Module) (publish : IO Unit) : JobM Unit := do
 
 /--
 The toolchain facts of the build's COMPILE.json files (`UsageContext.toolchain`), made once: the compiler digest from
-the toolchain's `lib/lean/compiler-digest`, the core contribution digest from its manifest
-(`Lake.Usage.coreContribDigest`), the githash, and the runtime that runs the compiles (`localRuntimeDigest`), `none`
-when it matches no mapping or cannot run.
+the toolchain's `lib/lean/compiler-digest`, the core contribution digest from its manifest as the build's admission read
+it (`UsageContext.manifest`, `Lake.Usage.coreContribDigest`), the githash, and the runtime that runs the compiles
+(`localRuntimeDigest`), `none` when it matches no mapping or cannot run.
 -/
 def usageToolchain : JobM (Except String UsageToolchain) := do
   let ctx ← getBuildContext
@@ -1147,7 +1147,8 @@ def usageToolchain : JobM (Except String UsageToolchain) := do
         | .error e => return .error e
       let some compilerDigest := Sha256.ofHex? digest
         | return .error s!"{root / Lean.Toolchain.digestFile} holds no SHA-256"
-      let coreContribDigest ← match ← Lean.Toolchain.readManifest root with
+      -- the manifest as the build's admission read it, once (`UsageContext.manifest`)
+      let coreContribDigest ← match ctx.usage.manifest with
         | .ok m => pure (Lake.Usage.coreContribDigest m.paths m.exact?)
         | .error e => return .error e
       -- The runtime that the module's key binds too (`localRuntimeDigest`)
