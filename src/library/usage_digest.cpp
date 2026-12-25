@@ -1415,7 +1415,7 @@ enum attributed_kind : uint8_t {
     read_found = 1, read_resolved, read_decl, read_module, read_scope, read_state, read_instance, read_header,
     read_body, read_found_all, read_all_resolved, read_module_member, read_module_list, read_module_idx,
     read_module_order, read_toolchain_info, read_modules_under_ir, read_found_public, read_found_private,
-    read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules,
+    read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules, read_decl_providers,
     // S3's kinds (25-27 are other slices'): a read by key of an indexed extension, a `modulesUnder` list
     read_tree_keyed = 28, read_modules_under_list = 29,
     // a module's IR array (`Lean.noteUsageModuleIR`) and an extension's state through its IR arrays
@@ -1590,14 +1590,17 @@ struct read_pair_hash {
 };
 using read_pairs = std::unordered_set<read_pair, read_pair_hash>;
 static read_pairs * g_decls = new read_pairs();
+static read_pairs * g_decl_providers = new read_pairs();
 static read_pairs * g_modules = new read_pairs();
 static read_pairs * g_scopes = new read_pairs();
 MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_decls_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_decl_providers_cmd);
 MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_modules_cmd);
 MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_scopes_cmd);
 MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_modules_ir_cmd);
 MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_states_ir_cmd);
 read_pairs & get_seen_decls() { return get_seen_decls_cmd().get(); }
+read_pairs & get_seen_decl_providers() { return get_seen_decl_providers_cmd().get(); }
 read_pairs & get_seen_modules() { return get_seen_modules_cmd().get(); }
 read_pairs & get_seen_scopes() { return get_seen_scopes_cmd().get(); }
 read_pairs & get_seen_modules_ir() { return get_seen_modules_ir_cmd().get(); }
@@ -1826,6 +1829,16 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_decl(b_obj_arg ext, b_obj_arg n, 
     if (atomic_load_explicit(&g_digested_ready, memory_order_acquire) && is_digested(ext))
         return lean_usage_note_found_private(n, x);
     note_pair(read_decl, get_seen_decls(), *g_decls, ext, n);
+    return x;
+}
+// A lookup that reads every closure module's entries under `n` (C1 row 4, field `providers`). A digested table's own
+// digests cover only its declaring module's entries, so no such lookup is redirected to them.
+extern "C" LEAN_EXPORT obj_res lean_usage_note_decl_providers(b_obj_arg ext, b_obj_arg n, obj_arg x) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    hb_plant();
+    compile_heap_keep(n);
+    compile_heap_keep(x);
+    note_pair(read_decl_providers, get_seen_decl_providers(), *g_decl_providers, ext, n);
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_module(b_obj_arg ext, b_obj_arg mod, obj_arg x) {

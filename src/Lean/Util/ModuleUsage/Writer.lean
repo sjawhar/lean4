@@ -7,6 +7,7 @@ prelude
 public import Lean.Util.ModuleUsage.ContribWriter
 import all Lean.Util.ModuleUsage.ContribWriter  -- for `valueDigest` and the toolchain modules' items (`OwnData`)
 public import Lean.ExtraModUses
+import all Lean.ExtraModUses  -- for `indirectModUseIdxs`, the providers the indirect lookup reads
 public import Lean.Language.Lean
 import all Lean.Util.ModuleUsage
 import all Lean.Util.ModuleUsage.Basic  -- for `objDigest`
@@ -125,7 +126,7 @@ def selectorsOf : UInt8 → Array Selector
   | 19 | 22 => #[.privateConst]
   | 2 | 11 | 20 => #[.provider]
   | 30 | 31 => #[.ir]
-  | 3 | 4 | 5 | 6 | 7 | 8 | 28 => #[.loaded]
+  | 3 | 4 | 5 | 6 | 7 | 8 | 24 | 28 => #[.loaded]
   | _ => #[.closure]
 
 /-- The questions of a read by key of the indexed extension `extName` (`noteTreeKeyed`, read kind 28), until S5a asks
@@ -190,6 +191,15 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo)
   | 16 => acc.ask { kind := .toolchainInfo } by_
   | 17 => acc.ask { kind := .modulesUnder, names := #[r.a], field := .anyRuntimeIR } by_
   | 23 => acc.ask { kind := .modules, field := .importAll } by_
+  | 24 =>
+    -- every holder's rows must be in the records: a declaration-keyed extension's (a digested table's entries are
+    -- folded into its declarations' digests instead, which cover only the declaring module's)
+    match exts.find? r.a with
+    | none => { acc with io := acc.io.push s!"unknown extension:{r.a}" }
+    | some x =>
+      if x.ext.usagePolicy.declKeyed && x.ext.entryKey?.isSome && !digestedOwnTables.contains r.a then
+        each acc fun s => { kind := .entry, names := #[r.a, r.b], selector := s, field := .providers }
+      else { acc with io := acc.io.push s!"undigested extension:{r.a}" }
   | 28 => treeKeyedQuestions indexed r.a wholeOf acc
   | 29 => acc.ask { kind := .modulesUnder, names := #[r.a], field := .list } by_
   | k => { acc with io := acc.io.push s!"unknown read kind {k}" }
@@ -344,19 +354,21 @@ private def Closure.keyedEntryItemIn (c : Closure) (x : ExtInfo) (extName decl :
   let group := (c.entriesIn x i v).filter (key · == decl)
   if group.isEmpty then none else some (entryDigest (keyedEntriesValue group))
 
-/-- The `entry` answer of extension `extName` and key `decl` (C1 row 4). A declaration-keyed extension holds `decl`'s
-entries only in its declaring module. A keyed-entries extension (`ImportReadPolicy.keyedEntries`) may hold entries
-under any key in every closure module, so its answer is `ordered` over the modules, in the view `s` chooses, that hold
-entries under `decl` (PC-S3-entries). -/
-private def Closure.entryAnswer (c : Closure) (s : Selector) (extName decl : Name) : Answered := Id.run do
-  if let some x := c.exts.find? extName then
-    if x.ext.usagePolicy.keyedEntries && x.ext.entryKey?.isSome then
-      let mut rows := #[]
-      for i in [0:c.entries.size] do
-        let some v := c.view? s i | continue
-        if v == .ir then continue
-        if let some d := c.keyedEntryItemIn x extName decl i v then rows := rows.push (c.name i, d)
-      return (Answer.ordered rows, #[])
+/-- `entry` of keyed-entries extension `x` (`extName`) and key `decl` with field `providers`, as
+`KeyedEntriesExtension.findEntries` reads it: every closure module that holds entries under `decl`, in import order,
+each through the view `s` chooses (C1 row 4, PC-S3-entries); a key need not name any declaration. -/
+private def Closure.keyedEntriesAnswer (c : Closure) (s : Selector) (x : ExtInfo) (extName decl : Name) : Answered :=
+    Id.run do
+  let mut rows := #[]
+  for i in [0:c.entries.size] do
+    let some v := c.view? s i | continue
+    if v == .ir then continue
+    if let some d := c.keyedEntryItemIn x extName decl i v then rows := rows.push (c.name i, d)
+  return (Answer.ordered rows, #[])
+
+/-- `entry` of `extName` and `decl` with field `none`: the entries of `decl`'s declaring module (`getModuleIdxFor?`), the
+one module a declaring-module reader reads (C1 row 4). -/
+private def Closure.entryAnswer (c : Closure) (extName decl : Name) : Answered := Id.run do
   let some i := (c.env.getModuleIdxFor? decl).map (·.idx) | return (.absent, #[])
   if c.own[i]!.isSome then
     let some h := (c.ownIn? i (c.loaded i)).bind (·.entryItem extName decl) | return (.absent, #[])
@@ -366,6 +378,22 @@ private def Closure.entryAnswer (c : Closure) (s : Selector) (extName decl : Nam
   let group := (c.entriesIn x i (c.loaded i)).filter (key · == decl)
   if group.isEmpty then return (.absent, #[])
   return (Answer.ordered #[(c.name i, entryDigest (keyedEntriesValue group))], #[])
+
+/-- `entry` of `indirectModUseExt` and `decl` with field `providers`, as `indirectExtraModUses` reads it: every closure
+module that gives `decl` a non-local attribute (`indirectModUseIdxs`, import order, each once), with its entries for
+`decl` in its loaded view. -/
+private def Closure.indirectAnswer (c : Closure) (decl : Name) : Answered := Id.run do
+  let extName := indirectModUseExt.name
+  let some x := c.exts.find? extName | return (.absent, #[s!"unknown extension:{extName}"])
+  let some key := x.ext.entryKey? | return (.absent, #[s!"unkeyed extension:{extName}"])
+  let mut rows := #[]
+  for i in ((indirectModUseIdxs c.env decl).map (·.idx)).eraseReps do
+    if c.own[i]!.isSome then
+      if let some h := (c.ownIn? i (c.loaded i)).bind (·.entryItem extName decl) then rows := rows.push (c.name i, h)
+      continue
+    let group := (c.entriesIn x i (c.loaded i)).filter (key · == decl)
+    unless group.isEmpty do rows := rows.push (c.name i, entryDigest (keyedEntriesValue group))
+  return (Answer.ordered rows, #[])
 
 /-- `ordered` over every closure module that has an item under the key in the view `s` chooses: `item i v`. -/
 private def Closure.fold (c : Closure) (s : Selector) (item : Nat → View → Option Digest) : Digest := Id.run do
@@ -416,7 +444,16 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
     | some .public => (Answer.visibility .public, #[])
     | some .private => (Answer.visibility .private, #[])
     | none => (.absent, #[])
-  | .entry => c.entryAnswer s n q.names[1]!
+  | .entry =>
+    if q.field != .providers then c.entryAnswer n q.names[1]!
+    else if n == indirectModUseExt.name then c.indirectAnswer q.names[1]!
+    else match c.exts.find? n with
+      | some x =>
+        if x.ext.usagePolicy.keyedEntries && x.ext.entryKey?.isSome then c.keyedEntriesAnswer s x n q.names[1]!
+        -- the writer folds only `indirectModUseExt`'s and the keyed-entries extensions' providers: another
+        -- extension's is unanswered, so no entry keeps
+        else (.absent, #[s!"no providers answer:{n}"])
+      | none => (.absent, #[s!"no providers answer:{n}"])
   | .modEntries =>
     let some i := c.env.header.moduleName2Idx[q.names[1]!]? | return (.absent, #[])
     let some v := c.view? s i | return (.absent, #[])
