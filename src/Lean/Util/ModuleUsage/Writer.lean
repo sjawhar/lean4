@@ -1069,24 +1069,34 @@ private partial def syntaxEnc (e : Enc) : Syntax → Enc
   | .atom _ v => e.u8 2 |>.str v
   | .ident _ raw v pre => (e.u8 3 |>.str raw.toString |>.name v).varray pre.toArray preresolvedEnc
 
-/-- The digest of the command state fields a command replays (C2): its scopes with their options, the used quotation
+/-- The command state fields a command replays (C2), as one value: its scopes with their options, the used quotation
 contexts (by the running digest of their insertions, `UsedQuotCtxts.digest`, which costs the same however many the file
-has used), the next macro scope, the recursion depth limit, the name generators and the stateful linters' states, each
-by object digest; the unvouched marker when one of them holds a reference. -/
-private def commandStateDigest (s : Elab.Command.State) : Digest :=
-  let linters := s.prevLinterStates.map (·.get)
-  valueDigest (s.scopes, s.usedQuotCtxts.digest, s.nextMacroScope, s.maxRecDepth, s.ngen, s.auxDeclNGen, linters)
+has used), the next macro scope, the recursion depth limit, the name generators and the stateful linters' states. -/
+private def commandStateValue (s : Elab.Command.State) : NonScalar :=
+  nonScalar (s.scopes, s.usedQuotCtxts.digest, s.nextMacroScope, s.maxRecDepth, s.ngen, s.auxDeclNGen,
+    s.prevLinterStates.map (·.get))
 
-/-- The command table row of a recorded command (`Language.Lean.UsageCommandRecord`), its questions to be filled by
-`traceOf`. `positionRead` and `nonPersistentWrite` are set, as no recorder tells them apart yet. -/
-private def commandInfoOf (r : Language.Lean.UsageCommandRecord) : CommandInfo where
-  idx := r.idx
-  syntaxDigest := (syntaxEnc {} r.stx).finish
-  startState := commandStateDigest r.startState
-  endState := commandStateDigest r.endState
-  startPos := (r.stx.getPos?.getD r.pos).byteIdx
-  stopPos := max (r.stx.getPos?.getD r.pos).byteIdx (r.stx.getTailPos?.getD r.pos).byteIdx
-  positionRead := true
-  nonPersistentWrite := true
+/-- The digest of a command state (`commandStateValue`), by object digest; the unvouched marker when it holds a
+reference. -/
+private def commandStateDigest (s : Elab.Command.State) : Digest :=
+  valueDigest (commandStateValue s)
+
+/-- The command table rows of the recorded commands `rs` (`Language.Lean.UsageCommandRecord`), their questions to be
+filled by `traceOf`. Every start and end state is digested in one pass with one memo (`objDigests`), each as
+`commandStateDigest` digests it, so that the scopes and linter states consecutive commands share are hashed once.
+`positionRead` and `nonPersistentWrite` are set, as no recorder tells them apart yet. -/
+private def commandInfosOf (rs : Array Language.Lean.UsageCommandRecord) : Array CommandInfo :=
+  let states := rs.foldl (init := Array.emptyWithCapacity (2 * rs.size)) fun acc r =>
+    (acc.push (commandStateValue r.startState)).push (commandStateValue r.endState)
+  let digests := (objDigests states).map (·.getD unvouchedDigest)
+  rs.mapIdx fun i r => {
+    idx := r.idx
+    syntaxDigest := (syntaxEnc {} r.stx).finish
+    startState := digests[2 * i]!
+    endState := digests[2 * i + 1]!
+    startPos := (r.stx.getPos?.getD r.pos).byteIdx
+    stopPos := max (r.stx.getPos?.getD r.pos).byteIdx (r.stx.getTailPos?.getD r.pos).byteIdx
+    positionRead := true
+    nonPersistentWrite := true }
 
 end Lean.ModuleUsage
