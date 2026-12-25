@@ -30,6 +30,10 @@
 #   --edit FILE           after the base build, the edit build: the same tree and Lake cache build again with a comment
 #                         line added at the end of FILE (a path in the tree); uploads edit/; the corpus is
 #                         CORPUS.eDIGEST; needs the base phase
+#   --step NAME=DIFF      an edit series (repeat it, in order): after the base build, each DIFF (git diff, paths from
+#                         the tree's root) is applied to the same tree and the targets build again with the same Lake
+#                         cache, uploaded under step-NN-NAME/; the corpus is CORPUS.sDIGEST; needs the base phase. Set
+#                         --deadline for every build of the Job
 #   --dry-run             render and dry-run the Job; create nothing
 # The session that owns the Job is CAPTURE_SESSION (default OMP_SESSION_ID), titled CAPTURE_SESSION_TITLE. Prints the
 # run directory (under CAPTURE_RUNS, default $TMPDIR/usage-capture): inputs.json, job.json and job-record.txt. An
@@ -49,8 +53,9 @@ OVERLAY_DEFAULT=c2c0ca2190ab0cf3a5ac8027d8078a22b3273e72..7e4899c03b7e6b998905e6
 die() { echo "submit.sh: $*" >&2; exit 2; }
 run='' base='' head='' rev='' aa=false dry=false source_from=store toolchain='' toolchain_from=release exts=$EXTS_DEFAULT
 kernel_facts=false overlay=$OVERLAY_DEFAULT phases=base,head profile='' edit=''
-targets=() envs=() patches=()
-cpu=60 memory=240Gi scratch=600Gi deadline=43200 klass=default
+targets=() envs=() patches=() steps=()
+# scratch: a full machcsl build with recording on filled 600 Gi (J5b2, linux2693-capture-v8wf7, 25 Dec)
+cpu=60 memory=240Gi scratch=1200Gi deadline=43200 klass=default
 while [ $# -gt 0 ]; do
   case $1 in
     --aa) aa=true; shift; continue ;;
@@ -68,6 +73,7 @@ while [ $# -gt 0 ]; do
     --toolchain-from) toolchain_from=$2 ;;
     --overlay) overlay=$2 ;;
     --patch) patches+=("$2") ;;
+    --step) steps+=("$2") ;;
     --source-from) source_from=$2 ;;
     --exts) exts=$2 ;;
     --env) envs+=("$2") ;;
@@ -107,6 +113,11 @@ for p in "${patches[@]+"${patches[@]}"}"; do
   [[ $p == *=* && ${p%%=*} != /* && /${p%%=*}/ != */../* ]] || die "--patch $p is not DIR=FILE with DIR inside the tree"
   [ -f "${p#*=}" ] || die "--patch $p: no file ${p#*=}"
 done
+for p in "${steps[@]+"${steps[@]}"}"; do
+  [[ $p =~ ^[a-z0-9][a-z0-9-]*=.+ ]] || die "--step $p is not NAME=DIFF with NAME of a-z, 0-9 and -"
+  [ -f "${p#*=}" ] || die "--step $p: no file ${p#*=}"
+done
+[ ${#steps[@]} -eq 0 ] || [[ $phases == base* ]] || die '--step needs the base phase'
 [[ $deadline =~ ^[0-9]+$ ]] || die "--deadline $deadline is not a number of seconds"
 for e in "${envs[@]+"${envs[@]}"}"; do [[ $e == [A-Za-z_]*=* ]] || die "--env $e is not K=V"; done
 [ ${#envs[@]} -gt 0 ] || envs=(LAKE_USAGE_CUTOFF=true)
@@ -171,6 +182,15 @@ for p in "${patches[@]+"${patches[@]}"}"; do
   printf '%s\t%s\t%s\t%s\n' "${p%%=*}" "$pobj" "$(describe "$pobj" generation)" "$psha" >> "$work/patches.tsv"
 done
 [ ! -s "$work/patches.tsv" ] || corpus=$corpus.p$(cut -f1,4 "$work/patches.tsv" | sort | sha256sum | cut -c1-8)
+# the edit series, in order, stored as the patches are
+: > "$work/steps.tsv"
+for p in "${steps[@]+"${steps[@]}"}"; do
+  psha=$(sha256sum < "${p#*=}" | cut -c1-64)
+  pobj=$IN/patches/$psha.diff
+  exists "$pobj" || gcloud storage cp -q "${p#*=}" "$(gs "$pobj")"
+  printf '%s\t%s\t%s\t%s\n' "${p%%=*}" "$pobj" "$(describe "$pobj" generation)" "$psha" >> "$work/steps.tsv"
+done
+[ ! -s "$work/steps.tsv" ] || corpus=$corpus.s$(cut -f1,4 "$work/steps.tsv" | sha256sum | cut -c1-8)
 [ "$kernel_facts" = false ] || corpus=$corpus.kf
 [ "$phases" = base,head ] || corpus=$corpus.h$phases
 [ -z "$profile" ] || corpus=$corpus.r$(printf '%s' "$profile" | sha256sum | cut -c1-8)
@@ -306,10 +326,10 @@ env RUN="$run" CORPUS="$corpus" BASE="$base" HEAD="$head" REV="$rev" AA="$aa" PH
   HEAD_SIZE="$(describe "$head_obj" size)" SOURCE_FROM="$source_from" PREFIX="$prefix" SESSION="$session" \
   TITLE="$title" CPU="$cpu" MEMORY="$memory" SCRATCH="$scratch" DEADLINE="$deadline" CLASS="$klass" TC_KIND="$tc_kind" \
   python3 - "$work/targets.txt" "$work/envs.txt" "$work/patches.tsv" "$work/kernel-facts.tsv" "$work/overlay-full.json" \
-  "$RUN_DIR/inputs.json" <<'PY'
+  "$RUN_DIR/inputs.json" "$work/steps.tsv" <<'PY'
 import json, os, sys
 e = os.environ
-targets, envs, patches, kernel_facts, overlay, out = sys.argv[1:]
+targets, envs, patches, kernel_facts, overlay, out, steps = sys.argv[1:]
 inputs = {
     'purpose': "LINUX-2693 usage capture: cold builds of a machcsl-riscv run's base and head (and A/A) with one toolchain",
     'run': e['RUN'] or None, 'corpus': e['CORPUS'], 'base': e['BASE'], 'head': e['HEAD'],
@@ -320,6 +340,8 @@ inputs = {
     'toolchain': {'object': e['TC_OBJ'], 'generation': e['TC_GEN'], 'sha256': e['TC_SHA'], 'kind': e['TC_KIND']},
     'patches': [dict(zip(('dir', 'object', 'generation', 'sha256'), line.split('\t')))
                 for line in open(patches).read().splitlines() if line],
+    'steps': [dict(zip(('name', 'object', 'generation', 'sha256'), line.split('\t')))
+              for line in open(steps).read().splitlines() if line],
     'sources': {side: {'object': e[f'{p}_OBJ'], 'generation': e[f'{p}_GEN'], 'size': e[f'{p}_SIZE']}
                 for side, p in (('base', 'BASE'), ('head', 'HEAD'))},
     'overlay': json.load(open(overlay)),

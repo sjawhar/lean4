@@ -76,6 +76,15 @@ dependent reads, so a toolchain with the usage cutoff decides every dependent an
 it compiles every dependent again. The edit build's keeps are its measure, so they do not fail the capture; a failed
 base build skips it.
 
+## An edit series
+
+`submit.sh --step NAME=DIFF` (repeat it; the corpus `CORPUS.sDIGEST`, base phase needed) measures an agent's series of
+edits. After the base build (and the edit build, with `--edit`), each step's DIFF, a git diff with paths from the tree's
+root, is applied to the same tree in order, and the targets build again with the same Lake cache: `step-NN-NAME/`
+holds that build's objects, as a build's above, with the diff (`step.diff`) and `apply.log`. A step whose diff does
+not apply ends the series and fails the capture. Each step's keeps are its measure, as the edit build's. The Job's
+`--deadline` must cover every build: a deadline that stops a step leaves only its `partial/`.
+
 ## The compatibility overlay
 
 A historical machcsl-riscv tree does not build on a toolchain whose `ModuleIdx` is an opaque handle. The overlay is

@@ -151,6 +151,14 @@ for i in $(seq 0 $((npatches - 1))); do
   get "$(input patches "$i" object)" "$(input patches "$i" generation)" "$S/in/patch-$i.diff" || exit 2
   echo "$(input patches "$i" sha256)  $S/in/patch-$i.diff" | sha256sum --check --strict || exit 2
 done
+# --step NAME=DIFF (README.md, "An edit series"): the series' diffs, each checked by SHA-256
+nsteps=$(input steps 2> /dev/null | python3 -c 'import json, sys
+try: print(len(json.load(sys.stdin) or []))
+except ValueError: print(0)')
+for i in $(seq 0 $((nsteps - 1))); do
+  get "$(input steps "$i" object)" "$(input steps "$i" generation)" "$S/in/step-$i.diff" || exit 2
+  echo "$(input steps "$i" sha256)  $S/in/step-$i.diff" | sha256sum --check --strict || exit 2
+done
 # The KernelFacts packages (kernel_facts.py): one per side whose inputs name one, checked by SHA-256
 for side in base head; do
   [ "$(input kernel_facts | python3 -c 'import json, sys; print(sys.argv[1] in json.load(sys.stdin))' "$side")" = True ] ||
@@ -373,6 +381,30 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
       edit_tree "$OUT/edit" && build edit "$OUT/edit" "$side" "$(date -u +%FT%TZ)" || failed=1
     fi
   fi
+  # --step NAME=DIFF...: after the base build, each step's diff applied to the same tree in order, then a build with
+  # the same Lake cache: an agent's series of edits. A step that does not apply ends the series.
+  if [ "$name" = base ] && [ "$nsteps" -gt 0 ]; then
+    if [ "$code" -ne 0 ]; then
+      stamp "series: not run, the base build failed"
+    else
+      local i sname sdir
+      for i in $(seq 0 $((nsteps - 1))); do
+        sname=step-$(printf '%02d' $((i + 1)))-$(input steps "$i" name)
+        sdir=$OUT/$sname
+        mkdir -p "$sdir"
+        if ! (cd "$TREE" && export GIT_CEILING_DIRECTORIES=$S && git apply --check "$S/in/step-$i.diff" &&
+          git apply "$S/in/step-$i.diff") > "$sdir/apply.log" 2>&1; then
+          stamp "$sname: its diff does not apply; the series ends"
+          failed=1
+          break
+        fi
+        cp "$S/in/step-$i.diff" "$sdir/step.diff"
+        cp "$OUT/base/overlay-rewrite.json" "$OUT/base/batteries-pin.txt" "$sdir/" 2> /dev/null
+        stamp "$sname: diff applied ($(git -C "$TREE" apply --numstat "$S/in/step-$i.diff" 2> /dev/null | wc -l) files)"
+        build "$sname" "$sdir" "$side" "$(date -u +%FT%TZ)" || failed=1
+      done
+    fi
+  fi
   rm -rf "$TREE" "$CACHE"
   return "$code"
 }
@@ -462,9 +494,9 @@ inputs = json.load(open('/scratch/inputs.json'))
 summary = {'inputs': inputs, 'machine': json.load(open(f'{out}/machine.json')),
            'lean_githash': open(f'{out}/lean-githash.txt').read().strip(),
            'lake_version': open(f'{out}/lake-version.txt').read().strip(), 'phases': {}}
-for p in ('base', 'head', 'head-aa', 'edit'):
-    if os.path.exists(f'{out}/{p}/result.json'):
-        summary['phases'][p] = json.load(open(f'{out}/{p}/result.json'))
+# every build's result: base, head, head-aa, edit and each step of a series (step-NN-NAME)
+for p in sorted(d for d in os.listdir(out) if os.path.exists(f'{out}/{d}/result.json')):
+    summary['phases'][p] = json.load(open(f'{out}/{p}/result.json'))
 summary['truth'] = (json.load(open(f'{out}/truth-summary.json')) if os.path.exists(f'{out}/truth-summary.json')
                     else 'none: a capture of ' + ', '.join(inputs['phases']) if inputs['phases'] != ['base', 'head']
                     else 'UNKNOWN: no truth, the base or the head was not built')
@@ -472,7 +504,8 @@ unknown = [p for p, r in summary['phases'].items() if isinstance(r['records'], s
 failed = [p for p, r in summary['phases'].items() if r['status'] != 'ok']
 # every module of a capture's build must be a fresh compile: a keep makes its outputs no truth. The edit build is a
 # measure of Lake's decisions, not a truth, so its keeps are what it measures
-kept = [p for p, r in summary['phases'].items() if p != 'edit' and isinstance(r['decisions'], dict)
+measures = lambda p: p == 'edit' or p.startswith('step-')
+kept = [p for p, r in summary['phases'].items() if not measures(p) and isinstance(r['decisions'], dict)
         and r['decisions']['keep']]
 # a build in which Lake could not check its lean against the toolchain's manifest wrote no store entry
 unverified = [p for p, r in summary['phases'].items() if isinstance(r.get('toolchain_unverified_lines'), int)
@@ -481,9 +514,11 @@ unverified = [p for p, r in summary['phases'].items() if isinstance(r.get('toolc
 summary['overlay'] = {'identity': inputs['overlay']['identity'], 'commits': inputs['overlay']['list'],
                       'phases': {p: r['overlay'] for p, r in summary['phases'].items()},
                       'unplaced_sites': sum(len(r['overlay']['unplaced']) for r in summary['phases'].values())}
-summary['status'] = 'failed' if failed or unknown or kept or unverified or summary['overlay']['unplaced_sites'] or set(
+summary['status'] = ('failed' if failed or unknown or kept or unverified or summary['overlay']['unplaced_sites'] or set(
     summary['phases']) != set(inputs['phases'] + (['head-aa'] if inputs['aa'] else [])
-                              + (['edit'] if inputs.get('edit') else [])) else 'ok'
+                              + (['edit'] if inputs.get('edit') else [])
+                              + [f'step-{i + 1:02d}-{s["name"]}' for i, s in enumerate(inputs.get('steps') or [])])
+    else 'ok')
 summary['failed_phases'], summary['records_unknown'], summary['phases_with_keeps'] = failed, unknown, kept
 summary['phases_toolchain_unverified'] = unverified
 json.dump(summary, open(f'{out}/summary.json', 'w'), indent=1, sort_keys=True)
