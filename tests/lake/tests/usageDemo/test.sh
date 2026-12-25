@@ -61,8 +61,16 @@ echo "step 1: Demo.C's entry $c1"
 
 step 2
 compiles 2 no-entry Demo.N Demo.A
-kept 2 Demo.B Demo.C
-# Index cost guard: Demo.C's keep is the first decision of the build over a plain file's (private) views of the
+kept 2 Demo.B
+# Demo.C compiles here, a known loss of this compiler: a module that reads a persistent extension's state, as `simp`
+# does, compiles again when any module joins its imports (Demo.N joins C's here), because the state's per-module
+# arrays ask `modules`. The next compiler's per-type narrowing removes it: `importedEntriesRaw` is sealed there, and
+# only the public getter asks `modules`.
+compiles 2 question Demo.C
+expect_re 2 Demo.C question '^modules'
+c2=$(python3 ../usageFaults/uftool.py entries "$store" Demo.C | grep -vxF "$c1") || fail "step 2: Demo.C's entry: $c2"
+echo "step 2: Demo.C's entry $c2"
+# Index cost guard: Demo.C's decision is the first of the build over a plain file's (private) views of the
 # 668-module toolchain closure, so its answer time (`answerNs`) holds that index's construction. The build's shared
 # maps once copied whole on each update: a minute for the exported views, past five minutes for the private ones.
 ans=$(usage_decision "$here/work/step2.dec" Demo.C answerNs) || :
@@ -87,7 +95,8 @@ if [ "$(c_msgs 3)" = "$(c_msgs 4)" ]; then fail "step 4: C's messages did not ch
 
 step 5
 kept 5 Demo.C
-expect 5 Demo.C entry "$c1"
+# C is kept from the entry step 2's compile wrote (step 2 compiled C, see there)
+expect 5 Demo.C entry "$c2"
 same_reason 5
 # A build with nothing changed right after step 5's keeps compiles nothing: each kept module's outputs, its question
 # trace included, are the ones its trace records, so the build replays them and no module compiles again
