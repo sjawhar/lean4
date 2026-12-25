@@ -141,7 +141,7 @@ Knobs, all through the environment:
                       platform names another `toolchain` answers INVALID before any cache lookup, as no
                       worker of the service runs an image other than the one its digest names
 """
-import datetime, hashlib, json, os, queue, shutil, signal, subprocess, sys, tempfile, threading, time
+import datetime, fcntl, hashlib, json, os, queue, shutil, signal, subprocess, sys, tempfile, threading, time
 
 CAS = os.environ["FAKE_CAS"]
 LOG = os.environ.get("FAKE_LOG")
@@ -611,6 +611,53 @@ def tree_bytes(root):
     return sum(os.lstat(os.path.join(d, f)).st_size for d, _, fs in os.walk(root) for f in fs)
 
 
+def pick_worker(p):
+    """The worker of FAKE_WORKERS that runs `p` (name, sysroot), or None without a pool. Each subdirectory of
+    FAKE_WORKERS is a worker whose `sysroot` stands for its host: the action runs with the session's sysroot in argv
+    replaced by the worker's, so the host files its `lean` maps (a test puts a copy of libm in `sysroot/lib/lean`) are
+    that worker's runtime, which no request names. FAKE_WORKER_SEQUENCE (`w1,w2,…`) gives the workers of the pool's
+    actions in order, across fakes (`<FAKE_WORKERS>/.seq` counts), its last name repeating; without it the first
+    worker runs everything."""
+    pool = os.environ.get("FAKE_WORKERS")
+    if not pool: return None
+    names = sorted(n for n in os.listdir(pool) if os.path.isdir(os.path.join(pool, n)))
+    sequence = [n for n in (os.environ.get("FAKE_WORKER_SEQUENCE") or "").split(",") if n]
+    name = names[0]
+    if sequence:
+        with open(os.path.join(pool, ".seq.lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            path = os.path.join(pool, ".seq")
+            n = int(open(path).read() or 0) if os.path.exists(path) else 0
+            with open(path, "w") as f: f.write(str(n + 1))
+        name = sequence[min(n, len(sequence) - 1)]
+    return name, os.path.join(pool, name, "sysroot")
+
+
+def worker_argv(p, worker):
+    """`p`'s argv as the worker `worker` runs it: the session's sysroot replaced by the worker's, and, for the worker
+    that FAKE_WORKER_DROP_REQUIRE names, without `--require-runtime` (a worker that skips the check)."""
+    argv = p["argv"]
+    if not worker: return argv
+    name, sysroot = worker
+    session = os.environ.get("LAKE_REMOTE_EXEC_SYSROOT") or ""
+    if session: argv = [a.replace(session, sysroot) for a in argv]
+    if named("FAKE_WORKER_DROP_REQUIRE", name):
+        argv = [a for a in argv if not a.startswith("--require-runtime=")]
+    return argv
+
+
+def log_staged(p, root):
+    """Logs the digest and executable bit of each file staged in the input root `root` (`{"answer": "staged"}`), as
+    the action's input tree holds them, apart from its argv."""
+    inputs = {}
+    for d, _, fs in os.walk(root):
+        for f in fs:
+            path = os.path.join(d, f)
+            inputs[os.path.relpath(path, root)] = [file_digest(path), os.stat(path).st_mode & 0o111 != 0]
+    append(LOG, {"answer": "staged", "target": p.get("target"), "mnemonic": p.get("mnemonic"), "inputs": inputs,
+                 "env": p.get("env") or {}, "t": time.time(), "pid": os.getpid()})
+
+
 def run_action(p):
     files = inline_files(p)
     key = action_key(p, files)
@@ -634,12 +681,17 @@ def run_action(p):
         enforce = enforced(p.get("target"))
         staged = tree_bytes(root) if enforce else 0
         check_gone()
+        log_staged(p, root)
+        worker = pick_worker(p)
+        if worker:
+            append(LOG, {"answer": "worker", "target": p.get("target"), "mnemonic": p.get("mnemonic"),
+                         "worker": worker[0], "t": time.time(), "pid": os.getpid()})
         started = time.time()
         env = dict(p.get("env") or {})
         for item in filter(None, (os.environ.get("FAKE_ACTION_ENV") or "").split(",")):
             name, _, value = item.partition("=")
             env[name] = value
-        proc = subprocess.Popen(p["argv"], cwd=root, env=env,
+        proc = subprocess.Popen(worker_argv(p, worker), cwd=root, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         deadline = time.monotonic() + p.get("timeoutSecs", DEFAULT_TIMEOUT_S) if enforce else None
         while True:
@@ -657,8 +709,9 @@ def run_action(p):
         res = {"action": action_digest(key), "cached": False, "exitCode": proc.returncode,
                "stdout": out.decode(), "stderr": err.decode(), **stream_digests(out, err),
                "outputs": outs or None, "metadata": metadata(queued, started, ended, time.time())}
-        # As the service: a failure is stored only when the action declares outputs, never a kill.
-        if proc.returncode == 0 or (proc.returncode > 0 and p["outputs"]):
+        # As the service: a failure is stored only when the action declares outputs, never a kill, and nothing when
+        # the request asks for no store (`doNotCache`)
+        if not p.get("doNotCache") and (proc.returncode == 0 or (proc.returncode > 0 and p["outputs"])):
             os.makedirs(os.path.dirname(ac), exist_ok=True)
             tmp = tmp_name(ac)
             with open(tmp, "w") as h: json.dump(res, h)
