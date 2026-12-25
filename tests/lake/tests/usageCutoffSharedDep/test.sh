@@ -72,13 +72,16 @@ race 'def sharedValue : Nat := 1\ndef other : Nat := 0\n'
 test_exp $rc = 0
 match_text "Replayed T.M" race.log
 
-# `sharedValue` changes after `a`'s build first read `D.usage`: `M` is checked against the
-# rewritten `D.usage`, so it is compiled against the new `D`, and its proof fails.
+# `sharedValue` changes after `a`'s build first read `D.usage`. The in-flight build aborts, and a
+# fresh build compiles against the new `D` and reports the invalid proof.
+test_cmd cp a/.lake/build/lib/lean/T/M.olean before-race.olean
 race 'def sharedValue : Nat := 2\n'
-test_exp $rc != 0
+test_exp "$rc" = 1
 no_match_text "Replayed T.M" race.log
-match_text "T/M.lean" race.log
-test_exp ! -f a/.lake/build/lib/lean/T/M.olean
+test_cmd grep -Fx 'error: D.lean: source file was modified during the build (build again to compile the current version)' race.log
+test_cmd cmp before-race.olean a/.lake/build/lib/lean/T/M.olean
+test_err 'error: T/M.lean' -d a build T.M
+test_cmd cmp before-race.olean a/.lake/build/lib/lean/T/M.olean
 
 # `T.X`, checked before `D` is rewritten, looks up the specialization key of `myMap k2` in `D`. `D` then
 # gains a specialization of `myMap k`, the key `M` looked up: `M`'s check reads the rewritten `D.usage`,
