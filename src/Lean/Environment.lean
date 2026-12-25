@@ -1334,8 +1334,7 @@ def const2ModHandle (env : Environment) : Std.HashMap Name ModuleHandle :=
 (`noteModuleList`), which decides every position. -/
 @[noinline]
 def const2ModIdx (env : Environment) : Std.HashMap Name ModuleIdx :=
-  -- usage selector: closure; class: wholeRead
-  noteModuleList <| env.const2ModHandle.fold (init := {}) fun m n h => m.insert n (h.idx : ModuleIdx)
+  env.const2ModHandle.fold (init := {}) fun m n h => m.insert n (h.idx : ModuleIdx)
 
 def isImportedConst (env : Environment) (declName : Name) : Bool :=
   env.getModuleHandleFor? declName |>.isSome
