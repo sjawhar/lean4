@@ -496,7 +496,7 @@ def noteTreeReturnedId {α : Type u} (tree : UInt64) (h : UInt64) (x : α) : α 
 @[never_extract, extern "lean_usage_note_tree_keyed"]
 def noteTreeKeyedNative {α : Type u} (ext : @& Name) (x : α) : α := x
 
-/-- Records that the state of indexed extension `ext` was read by key, attributed to the reading command (read kind 24,
+/-- Records that the state of indexed extension `ext` was read by key, attributed to the reading command (read kind 28,
 `AttributedRead`): the question trace's writer asks the extension's `whole` question for it until S5a asks `index`
 questions of the reader's recorded queries, names and symbols (`ModuleUsage.treeKeyedQuestions`). Only toolchain code
 that never lists a tree or hands the state on to other code reads by key (`SimpExtension.getTheoremsByKey` and its
@@ -644,7 +644,7 @@ that command. `kind` names the recorder (`src/library/usage_digest.cpp`, `attrib
 `noteToolchainInfo`, 17 `noteModulesUnderAnyRuntimeIR` (the prefix), 18 `noteFoundIn` through the public base's view,
 19 `noteFoundIn` through the private base's view and `noteFoundPrivate`, 20 `noteFoundProvider`, 21 `noteResolvedIn`
 (and the lookup of 18) through the public base's view, 22 `noteResolvedIn` (and the lookup of 19) through the private
-base's view, 23 `noteImportAllModules`, 24 `noteTreeKeyed` (the indexed extension), 25 `noteModulesUnderList` (the
+base's view, 23 `noteImportAllModules`, 28 `noteTreeKeyed` (the indexed extension), 29 `noteModulesUnderList` (the
 prefix). An absent key is `Name.anonymous`. -/
 structure AttributedRead where
   cmd : UInt64

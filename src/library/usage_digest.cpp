@@ -1415,8 +1415,9 @@ enum attributed_kind : uint8_t {
     read_found = 1, read_resolved, read_decl, read_module, read_scope, read_state, read_instance, read_header,
     read_body, read_found_all, read_all_resolved, read_module_member, read_module_list, read_module_idx,
     read_module_order, read_toolchain_info, read_modules_under_ir, read_found_public, read_found_private,
-    read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules, read_tree_keyed,
-    read_modules_under_list
+    read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules,
+    // S3's kinds (25-27 are other slices'): a read by key of an indexed extension, a `modulesUnder` list
+    read_tree_keyed = 28, read_modules_under_list = 29
 };
 
 void note_attributed(uint8_t kind, object * a, object * b) {

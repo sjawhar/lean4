@@ -124,11 +124,11 @@ def selectorsOf : UInt8 → Array Selector
   | 18 | 21 => #[.publicConst]
   | 19 | 22 => #[.privateConst]
   | 2 | 11 | 20 => #[.provider]
-  | 4 | 6 | 24 => #[.loaded, .ir]
+  | 4 | 6 | 28 => #[.loaded, .ir]
   | 3 | 5 | 7 | 8 => #[.loaded]
   | _ => #[.closure]
 
-/-- The questions of a read by key of the indexed extension `extName` (`noteTreeKeyed`, read kind 24), until S5a asks
+/-- The questions of a read by key of the indexed extension `extName` (`noteTreeKeyed`, read kind 28), until S5a asks
 `index` questions of the reader's recorded queries (C1 row 8): the extension's `whole` questions, those a public
 getter's read gives (`whole`), unless its readers by key also record the classes they looked up
 (`IndexedExtension.classReads`, the instance table), whose `inst` questions then stand for the read. An extension
@@ -190,8 +190,8 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo)
   | 16 => acc.ask { kind := .toolchainInfo } by_
   | 17 => acc.ask { kind := .modulesUnder, names := #[r.a], field := .anyRuntimeIR } by_
   | 23 => acc.ask { kind := .modules, field := .importAll } by_
-  | 24 => treeKeyedQuestions indexed r.a wholeOf acc
-  | 25 => acc.ask { kind := .modulesUnder, names := #[r.a], field := .list } by_
+  | 28 => treeKeyedQuestions indexed r.a wholeOf acc
+  | 29 => acc.ask { kind := .modulesUnder, names := #[r.a], field := .list } by_
   | k => { acc with io := acc.io.push s!"unknown read kind {k}" }
 
 /-- A toolchain module's loaded view (`OwnData`) with the rows the writer reads per question, each computed once:
