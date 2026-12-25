@@ -116,6 +116,11 @@ while True:
     time.sleep(1)
 PY
 )
+profile_file() {  # the profiled module's source in TREE: the root package's, else the shortest path ending in it
+  [ -f "$TREE/$PROFILE_SRC" ] && { echo "$TREE/$PROFILE_SRC"; return; }
+  find "$TREE" -path '*/.lake/build' -prune -o -type f -path "*/$PROFILE_SRC" -print 2> /dev/null |
+    awk '{print length, $0}' | sort -n | head -n 1 | cut -d' ' -f2-
+}
 profile_source() {  # FILE: Lean's profiler on in FILE, after its header's last import
   python3 - "$1" <<'PY'
 import re, sys
@@ -345,10 +350,17 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
     stamp "$name: $npatches patch(es) applied"
   fi
   if [ -n "$PROFILE_SRC" ]; then
-    if [ -f "$TREE/$PROFILE_SRC" ]; then
-      stamp "$name: profile: Lean's profiler on in $PROFILE_SRC, $(profile_source "$TREE/$PROFILE_SRC")"
+    # the module's source is in the root package or in a dependency's (vendor/, model/, or .lake/packages/, which
+    # Lake fetches when it loads the workspace)
+    found=$(profile_file)
+    if [ -z "$found" ]; then
+      (cd "$TREE" && benv lake env true) > "$dir/deps.log" 2>&1 || { echo "$name: Lake did not fetch the dependencies"; return 2; }
+      found=$(profile_file)
+    fi
+    if [ -n "$found" ]; then
+      stamp "$name: profile: Lean's profiler on in ${found#"$TREE"/}, $(profile_source "$found")"
     else
-      stamp "$name: profile: no file $PROFILE_SRC in the tree, nothing profiled"
+      stamp "$name: profile: no file */$PROFILE_SRC in the tree or its dependencies, nothing profiled"
     fi
   fi
   build "$name" "$dir" "$side" "$start"
