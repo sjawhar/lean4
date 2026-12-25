@@ -4,11 +4,11 @@ open Lean
 
 /-- `r` passes of `read` over every module of `env`'s closure: the closure's size, the reads, the time in nanoseconds
 and the allocations (heartbeats). -/
-def measure (env : Environment) (r : Nat) (read : Environment → Nat → Nat) : IO (Nat × Nat × Nat × Nat) := do
+def measureReads (env : Environment) (r : Nat) (read : Environment → Nat → Nat) : IO (Nat × Nat × Nat × Nat) := do
   let n := env.header.moduleNames.size
   let h0 ← IO.getNumHeartbeats
   let t0 ← IO.monoNanosNow
-  let mut acc := 0
+  let mut acc : Nat := 0
   for _ in [0:r] do
     for i in [0:n] do
       acc := acc + read env i
@@ -24,21 +24,21 @@ reads ratio (about the reads ratio when a read costs O(1), about its square when
 per module). -/
 def row (name : String) (small big : Environment) (r : Nat) (allocs : Bool) (read : Environment → Nat → Nat) :
     IO Bool := do
-  let (n1, r1, t1, a1) ← measure small r read
-  let (n2, r2, t2, a2) ← measure big r read
-  if n2 ≤ n1 || t1 == 0 then
+  let (n1, r1, t1, a1) ← measureReads small r read
+  let (n2, r2, t2, a2) ← measureReads big r read
+  if decide (n2 ≤ n1) || t1 == 0 then
     IO.println s!"UNKNOWN: {name}: closures {n1} and {n2}, time {t1} ns: no ratio"
     return false
   let s := r2.toFloat / r1.toFloat
   let ratio := t2.toFloat / t1.toFloat
   IO.println s!"{name}: closure {n1}: {r1} reads in {t1 / 1000000} ms, {a1} allocations; closure {n2}: {r2} reads in \
     {t2 / 1000000} ms, {a2} allocations; reads ratio {s}, time ratio {ratio} (fails at {2 * s})"
-  let mut ok := ratio < 2 * s
+  let mut ok := decide (ratio < 2 * s)
   if allocs then
     let p1 := a1.toFloat / r1.toFloat
     let p2 := a2.toFloat / r2.toFloat
     IO.println s!"{name}: allocations per read {p1} and {p2} (fails at {p1 + 1})"
-    ok := ok && p2 < p1 + 1
+    ok := ok && decide (p2 < p1 + 1)
   return ok
 
 /-- `lean --run cost.lean R_IDXS R_DATA`: rows 1 and 2 of moduleListCost, with recording on (`enableUsageReads`), so
