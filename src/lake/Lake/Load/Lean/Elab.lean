@@ -10,6 +10,7 @@ public import Lake.Load.Config
 import Lean.Compiler.IR.CompilerM
 import Lean.Elab.Frontend
 import Lake.DSL.Extensions
+import Lake.Util.IO
 import Lake.Util.JsonObject
 import Init.System.Platform
 import Lake.DSL.AttributesCore
@@ -172,6 +173,11 @@ structure ConfigTrace where
   options : NameMap String
   deriving ToJson, FromJson
 
+structure ConfigFailure where
+  attempt : String
+  log : Log
+  deriving ToJson, FromJson
+
 /--
 Import the `.olean` for the configuration file if `reconfigure` is not set and
 an up-to-date one exists (i.e., one with matching configuration and on the same
@@ -184,116 +190,97 @@ public def importConfigFile (cfg : LoadConfig) : LogIO Environment := do
   IO.FS.createDirAll configDir
   let olean := configDir / configName.withExtension "olean"
   let traceFile := configDir / configName.withExtension "olean.trace"
-  let lockFile := configDir / configName.withExtension "olean.lock"
-  /-
-  Remark:
-  To prevent race conditions between the `.olean` and its trace file
-  (i.e., one process writes a new configuration while another reads an old one
-  and vice versa), Lake performs file locking to ensure exclusive access.
-
-  To check if the trace is up-to-date, Lake opens a read-only handle on the
-  trace file and acquires a shared lock on it. The lock is held while the
-  trace is read and compared to the expected value. If it matches, the olean is
-  imported and the (shared) lock is then released.
-
-  If the trace is out-of-date, Lake upgrades the trace to read-write handle
-  with an exclusive lock. Lake does this by first acquiring an exclusive lock to
-  configuration's lock file (i.e. `olean.lock`). While holding this lock, Lake
-  releases the shared lock on the trace, re-opens the trace with a read-write
-  handle, and acquires an exclusive lock on the trace. It then releases its
-  lock on the lock file. writes the new lock data.
-  -/
-  let acquireTrace h : IO IO.FS.Handle := id do
-    let hLock ← IO.FS.Handle.mk lockFile .write
-    /-
-    Remark:
-    We do not wait for a lock here, because that can lead to deadlock.
-
-    This is because we are already holding a shared lock on the trace.
-    If multiple process race for this lock, one will get it and then
-    wait for an exclusive lock on the trace file, but be blocked by the
-    other process with a shared lock waiting on this file.
-
-    While there is likely a way to sequence this to avoid erroring,
-    simultaneous reconfigures are likely to produce unexpected results
-    anyway, so the error seems wise nonetheless.
-    -/
-    if (← hLock.tryLock) then
-      h.unlock
-      let h ← IO.FS.Handle.mk traceFile .readWrite
-      h.lock
-      hLock.unlock
-      return h
+  let attemptFile := configDir / configName.withExtension "olean.attempt"
+  let readAttempt : BaseIO (Option String) := do
+    return (← (IO.FS.readFile attemptFile).toBaseIO).toOption
+  let previousAttempt ← if cfg.reconfigure then readAttempt else pure none
+  let reuseSuccess : BaseIO Bool := do
+    if !cfg.reconfigure then
+      return true
+    -- A forced reconfiguration can reuse a result that completed after this invocation started.
+    let attempt ← readAttempt
+    return attempt.isSome && attempt != previousAttempt
+  let readTrace (h : IO.FS.Handle) : IO (Json × Option ConfigFailure) := do
+    let json := (Json.parse (← h.readToEnd)).toOption.getD .null
+    let failure := (JsonObject.fromJson? json >>= (·.get "failure")).toOption
+    return (json, failure)
+  let writeTrace (h : IO.FS.Handle) (json : Json) : IO Unit := do
+    h.rewind
+    h.putStrLn json.pretty
+    h.flush
+    h.truncate
+  let reuse (json : Json) (failure : Option ConfigFailure) (configHash : Hash)
+      (previousFailure : Option String) (reuseSuccess : Bool) : LogIO (Option Environment) := do
+    let .ok (trace : ConfigTrace) := fromJson? json | return none
+    unless trace.idx == cfg.pkgIdx && trace.name == cfg.pkgName && trace.configHash == configHash &&
+        trace.platform == System.Platform.target && trace.leanHash == cfg.lakeEnv.leanGithash &&
+        (!cfg.reconfigure || toJson trace.options == toJson cfg.lakeOpts) do
+      return none
+    if let some failure := failure then
+      -- A new invocation may retry a previous error. Waiters use the result of the attempt they joined.
+      if some failure.attempt != previousFailure then
+        errorWithLog failure.log.replay
+      return none
+    if reuseSuccess && (← olean.pathExists) then
+      some <$> importConfigFileCore olean cfg.leanOpts
     else
-      h.unlock
-      error <| s!"could not acquire an exclusive configuration lock; " ++
-        "another process may already be reconfiguring the package"
-  let configHash ← computeTextFileHash cfg.configFile
-  let elabConfig h (lakeOpts : NameMap String) : LogIO Environment := id do
-    /-
-    Remark:
-    We write the trace before elaborating the configuration file
-    to enable automatic reconfiguration on the next `lake` invocation if
-    elaboration fails. To ensure a failure triggers a reconfigure, we must also
-    remove any previous out-of-date `.olean`. Otherwise, Lake will treat the
-    older `.olean` as matching the new trace.
-
-    See the related PR and Zulip discussion for more details:
-    [leanprover/lean4#3069](https://github.com/leanprover/lean4/pull/3069).
-    -/
-    match (← IO.FS.removeFile olean |>.toBaseIO) with
-    | .ok _ | .error (.noFileOrDirectory ..) =>
-      h.putStrLn <| Json.pretty <| toJson
-        {platform := System.Platform.target, leanHash := cfg.lakeEnv.leanGithash,
-          configHash, idx := cfg.pkgIdx, name := cfg.pkgName, options := lakeOpts : ConfigTrace}
-      -- Flush before `truncate` (which sets the file size without flushing buffered
-      -- writes) and before the slow elaboration below, so a process killed
-      -- mid-elaboration leaves a valid trace rather than a NUL-byte size placeholder.
-      h.flush
-      h.truncate
-      let env ← elabConfigFile
-        cfg.pkgIdx cfg.pkgName cfg.pkgDir lakeOpts cfg.leanOpts cfg.configFile
-      Lean.writeModule env olean
-      h.unlock
-      return env
-    | .error e => errorWithLog do
-      logError <| toString e
-      h.unlock
-      IO.FS.removeFile traceFile
-  let validateTrace h : LogIO Environment := id do
-    if cfg.reconfigure then
-      elabConfig (← acquireTrace h) cfg.lakeOpts
-    else
-      h.lock (exclusive := false)
-      let contents ← h.readToEnd
-      match Json.parse contents with
-      | .ok json =>
-        match fromJson? json with
-        | .ok (trace : ConfigTrace) =>
-          let upToDate := (← olean.pathExists) ∧
-            trace.idx = cfg.pkgIdx ∧ trace.name = cfg.pkgName ∧  trace.configHash = configHash ∧
-            trace.platform = System.Platform.target ∧  trace.leanHash = cfg.lakeEnv.leanGithash
-          if upToDate then
-            let env ← importConfigFileCore olean cfg.leanOpts
-            h.unlock
-            return env
-          else
-            elabConfig (← acquireTrace h) trace.options
-        | .error _ => -- trace has unexpected format, try to just read the one necessary field
-          match JsonObject.fromJson? json >>= (·.get "options") with
-          | .ok (opts : NameMap String) =>
-            elabConfig (← acquireTrace h) opts
-          | .error _ =>
-            elabConfig (← acquireTrace h) cfg.lakeOpts
-      | .error _ =>
-        elabConfig (← acquireTrace h) cfg.lakeOpts
-  if (← traceFile.pathExists) then
-    validateTrace <| ← IO.FS.Handle.mk traceFile .read
-  else
-    IO.FS.createDirAll cfg.lakeDir
-    match (← IO.FS.Handle.mk traceFile .writeNew |>.toBaseIO) with
-    | .ok h =>
-      h.lock; elabConfig h cfg.lakeOpts
-    | .error (.alreadyExists ..) =>
-      validateTrace <| ← IO.FS.Handle.mk traceFile .read
+      return none
+  let elabConfig (h : IO.FS.Handle) (configHash : Hash) (lakeOpts : NameMap String) : LogIO Environment := do
+    -- Remove the old output before updating the trace so an interrupted compile cannot make it current.
+    match ← (IO.FS.removeFile olean).toBaseIO with
+    | .ok _ | .error (.noFileOrDirectory ..) => pure ()
     | .error e => error e.toString
+    let trace : ConfigTrace := {
+      platform := System.Platform.target
+      leanHash := cfg.lakeEnv.leanGithash
+      configHash
+      idx := cfg.pkgIdx
+      name := cfg.pkgName
+      options := lakeOpts}
+    let json := toJson trace
+    writeTrace h json
+    let pos ← getLogPos
+    let attempt := s!"{← IO.Process.getPID}:{← IO.monoNanosNow}"
+    try
+      let env ← elabConfigFile cfg.pkgIdx cfg.pkgName cfg.pkgDir lakeOpts cfg.leanOpts cfg.configFile
+      Lean.writeModule env olean
+      writeBinFileReplacing attemptFile attempt.toUTF8
+      return env
+    catch e =>
+      let log := (← getLog).takeFrom pos
+      let failure : ConfigFailure := {attempt, log}
+      discard <| (writeTrace h (json.setObjVal! "failure" (toJson failure))).toBaseIO
+      throw e
+  let h ← match ← (IO.FS.Handle.mk traceFile .read).toBaseIO with
+    | .ok h => pure h
+    | .error (.noFileOrDirectory ..) =>
+      discard <| IO.FS.Handle.mk traceFile .append
+      IO.FS.Handle.mk traceFile .read
+    | .error e => error e.toString
+  let waited := !(← h.tryLock (exclusive := false))
+  if waited then
+    h.lock (exclusive := false)
+  let (env?, previousFailure) ← try
+    let configHash ← computeTextFileHash cfg.configFile
+    let (json, failure) ← readTrace h
+    let previousFailure := failure.map (·.attempt)
+    let env? ← reuse json failure configHash (if waited then none else previousFailure)
+      (← reuseSuccess)
+    pure (env?, previousFailure)
+  finally
+    h.unlock
+  if let some env := env? then
+    return env
+  -- Release the reader before waiting for the writer, then re-read on the same trace inode.
+  let h ← IO.FS.Handle.mk traceFile .readWrite
+  h.lock
+  try
+    let configHash ← computeTextFileHash cfg.configFile
+    let (json, failure) ← readTrace h
+    if let some env ← reuse json failure configHash previousFailure (← reuseSuccess) then
+      return env
+    let lakeOpts := if cfg.reconfigure then cfg.lakeOpts else
+      ((JsonObject.fromJson? json >>= (·.get "options")).toOption.getD cfg.lakeOpts)
+    elabConfig h configHash lakeOpts
+  finally
+    h.unlock
