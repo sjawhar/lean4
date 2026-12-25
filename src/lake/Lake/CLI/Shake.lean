@@ -722,7 +722,8 @@ public def run (args : Args) (srcSearchPath : SearchPath := {}) : IO UInt32 := d
         it is not imported by any of the checked modules"
   -- the one env ext we want to initialize
   let is := indirectModUseExt.toEnvExtension.getState env
-  let newState ← indirectModUseExt.addImportedFn is.importedEntries { env := env, opts := {} }
+  let newState ← indirectModUseExt.addImportedFn (indirectModUseExt.importCallbackInput is.importedEntries)
+    { env := env, opts := {} }
   env := indirectModUseExt.toEnvExtension.setState (asyncMode := .sync) env { is with state := newState }
 
   StateT.run' (s := initStateFromEnv env) do

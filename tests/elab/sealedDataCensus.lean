@@ -762,6 +762,15 @@ def unrecordedSeeds : List (Name × Name × String) := [
     native over `@& α`, whose type names no sealed type, ModuleUsage/Basic.lean:92-93"),
   (`Lean.Util.ModuleUsage.Basic, `Lean.ModuleUsage.objDigests,
     "objDigest of each element of an array, with no record, ModuleUsage/Basic.lean:101-102"),
+  (`Lean.Util.CollectAxioms, `Lean.ExportedAxiomsState.importedModuleEntries,
+    "the axioms extension's per-module arrays, one per closure module at its position, which its recording getState \
+    hands out with the state: whole answers for the modules with entries only, not their order or count, \
+    CollectAxioms.lean:124-127"),
+  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.State.importedModuleEntries,
+    "the usage digests' per-module arrays, one per closure module at its position, which `ext`'s getState hands out \
+    with no record (its policy reads no state), ModuleUsage.lean:234-241"),
+  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ExportedState.importedModuleEntries,
+    "the exported usage digests' per-module arrays, as State.importedModuleEntries, ModuleUsage.lean:320-322"),
   (`Lean.Environment, `Lean.EnvExtension.getStateRaw,
     "an extension's state, imported data included, with no noteUsageState, Environment.lean:2335-2337"),
   (`Lean.Environment, `Lean.EnvExtension.getStateRawUnsafe, "getStateRaw's implementation, Environment.lean:2271-2273"),
