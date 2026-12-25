@@ -61,8 +61,8 @@ w Esc/GlobalCell.lean 'import Lean' \
   'unsafe def gRefImpl : IO.Ref Nat := unsafeBaseIO (IO.mkRef 0)' \
   '@[implemented_by gRefImpl] opaque gRef : IO.Ref Nat' \
   '#eval show IO Unit from do gRef.modify (· + 1)'
-# The same two without `unsafeCast` or `unsafeBaseIO`: a cast through `cast lcProof`, and a cell made by running the
-# `BaseIO` action on `()` (`IO.RealWorld` is `Unit`) in a definition.
+# The same two without `unsafeCast` or `unsafeBaseIO`: a cast through `cast lcProof`, and a cell made in a definition
+# by running `ST` actions at state `Unit` on the public `Void.mk ()`, as `runST` does inside.
 w Esc/MirrorCast.lean 'import Lean' 'open Lean' \
   'structure FakeHeader where' '  trustLevel : UInt32' '  mainModule : Name' '  isModule : Bool' \
   '  imports : Array Import' '  regions : Array USize' '  modulesRaw : Array EffectiveImport' \
@@ -72,9 +72,9 @@ w Esc/MirrorCast.lean 'import Lean' 'open Lean' \
   '@[implemented_by peekImpl] opaque peek (h : EnvironmentHeader) : Nat' \
   '#eval show CoreM Unit from do logInfo m!"mods: {peek (← getEnv).header}"'
 w Esc/WorldCell.lean \
-  'def gRef : IO.Ref Nat :=' '  match (IO.mkRef 0 : BaseIO (IO.Ref Nat)) () with' '  | .ok r _ => r' \
-  '  | .error e _ => nomatch e' \
-  '#eval show IO Unit from do gRef.modify (· + 1)'
+  'def gRef : ST.Ref Unit Nat := ((ST.Prim.mkRef 0 : ST Unit (ST.Ref Unit Nat)) (Void.mk ())).val' \
+  'def bump (_ : Unit) : Nat := ((ST.Prim.Ref.modifyGet gRef fun n => (n, n + 1) : ST Unit Nat) (Void.mk ())).val' \
+  '#eval bump ()'
 # A whole read of an extension a strict module registers inside a structure of its own.
 w Esc/WrapReg.lean 'import Lean' 'open Lean' \
   'structure Reg where' '  ext : SimplePersistentEnvExtension Nat (Array Nat)' 'deriving Inhabited' \
