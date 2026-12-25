@@ -1454,19 +1454,19 @@ protected def clean : CliM PUnit := do
       | some pkg => pure pkg
     pkgs.forM (·.clean)
 
-private def copyImportName : Lean.Name → Lean.Name
+def copyImportName : Lean.Name → Lean.Name
   | .str parent name => .str (copyImportName parent) name.toSlice.copy
   | .num parent index => .num (copyImportName parent) index
   | .anonymous => .anonymous
 
 -- The caller must copy the names before freeing the region that stores them.
-@[noinline] private def finishOLeanImports (region : Lean.CompactedRegion) (imports : Array Lean.Name) :
+@[noinline] def finishOLeanImports (region : Lean.CompactedRegion) (imports : Array Lean.Name) :
     IO (Array Lean.Name) := do
   unsafe Lean.CompactedRegion.free region
   return imports
 
 /-- The direct imports saved in a compiled object can differ from its edited source. -/
-private def readOLeanImports (file : FilePath) : IO (Array Lean.Name) := do
+def readOLeanImports (file : FilePath) : IO (Array Lean.Name) := do
   let (data, region) ← Lean.readModuleData file
   let imports := data.imports.foldl (·.push <| copyImportName ·.module) (Array.mkEmpty data.imports.size)
   finishOLeanImports region imports
