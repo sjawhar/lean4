@@ -206,10 +206,12 @@ export STUB_LOG="$PWD/t14.log"
 LAKE_KEPT_CHECKER="$STUB" test_status 3 -d t14 build P --no-build
 test_exp ! -e t14.log
 
-# The trace written for an accepted module is for the source as Lake read it: a source rewritten
-# (under its old modification time) while the check is outstanding is compiled by the next build
+# An edit while the checker is outstanding, even with the old mtime, aborts the check's
+# publication. A new build compiles the edited source.
 mkp t15
 test_run -d t15 build P
+test_cmd cp "t15/$OUT/B.olean" t15-B.olean
+test_cmd cp "t15/$OUT/B.trace" t15-B.trace
 seta t15 2
 export STUB_LOG="$PWD/t15.log" STUB_GO="$PWD/t15.go"
 ( if LAKE_KEPT_CHECKER="$STUB" STUB_MODE=wait-go "$LAKE" -d t15 build P > t15.out 2>&1
@@ -223,7 +225,11 @@ test_cmd touch -r t15.mtime t15/P/B.lean
 test_cmd touch "$STUB_GO"
 wait
 test_cmd cat t15.out
-test_exp "$(cat t15.rc)" = 0
+test_exp "$(cat t15.rc)" = 1
+test_cmd grep -Fx 'error: P/B.lean: source file was modified during the build (build again to compile the current version)' t15.out
+test_cmd grep -Fx 'error: build failed' t15.out
+test_cmd cmp t15-B.olean "t15/$OUT/B.olean"
+test_cmd cmp t15-B.trace "t15/$OUT/B.trace"
 test_out 'Built P.B' -d t15 build P
 
 # Every input of a module except its imports is part of its local inputs (`localTrace`): when one
@@ -645,8 +651,8 @@ test_exp -e "$gate/started"
 # `Sh.K` is kept right now; the `shared` tree rebuilds it normally, giving it an ordinary key
 usepack_part "$KPACK" k > kkey.tmp
 test_cmd grep -q '"kept":true' kkey.tmp
-rm -f t62/shared/Sh/K.lean; printf 'import Sh.A\nnoncomputable def K.u : Nat := A.w\n-- edited in round 1\n' > t62/shared/Sh/K.lean
-test_run -d t62/shared build Sh.K
+printf 'Sh.K\n' > exclude62
+LAKE_KEPT_EXCLUDE="$PWD/exclude62" test_out 'Built Sh.K' -d t62/shared build Sh.K
 test_cmd usepack_has "$KPACK" k
 usepack_part "$KPACK" k > kkey.tmp
 test_cmd_fails grep -q '"kept":true' kkey.tmp
