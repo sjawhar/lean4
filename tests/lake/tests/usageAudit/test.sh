@@ -11,7 +11,14 @@ here=$(pwd)
 rm -rf work
 mkdir -p work/ws
 ws=$here/work/ws
-export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
+# With AUDIT_CACHE=1 (tests/lake/tests/usageAuditCache) the same rows run with Lake's artifact cache on, so the
+# audit's `--no-build` builds meet outputs the cache could restore: they still write nothing of the workspace.
+if [ "${AUDIT_CACHE:-}" = 1 ]; then
+  mkdir -p "$here/work/cache"
+  export LAKE_CACHE_DIR=$here/work/cache LAKE_ARTIFACT_CACHE=true
+else
+  export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
+fi
 fails=0
 fail() {
   echo "FAILURE: $*"
