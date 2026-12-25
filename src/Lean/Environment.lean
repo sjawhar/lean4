@@ -2063,8 +2063,9 @@ private unsafe def modifyStateImpl {σ : Type} (ext : EnvExtension σ) (exts : A
     have : Inhabited (Array EnvExtensionState) := ⟨exts⟩
     panic! invalidExtMsg
 
-/-- `modifyStateImpl` for safe code (`modifyStateCore`): a declaration of its own, not an inline `unsafe` term, whose
-generated name (`unsafe_N`) the sealed lists (`Lean.sealedDataReaders`) would have to follow. -/
+/-- `modifyStateImpl` for safe code (`modifyStateCore`): a declaration of its own, not an inline `unsafe` term. The
+sealed lists (`Lean.sealedDataReaders`) would have to name such a term's generated `unsafe_N`, whose number moves when a
+declaration above reuses or stops providing one of its caller's matchers (the module's matcher cache). -/
 @[implemented_by modifyStateImpl]
 private opaque modifyStateExts {σ : Type} (ext : EnvExtension σ) (exts : Array EnvExtensionState) (f : σ → σ) :
     Array EnvExtensionState
@@ -2074,6 +2075,10 @@ private unsafe def getStateImpl {σ} [Inhabited σ] (ext : EnvExtension σ) (ext
     unsafeCast exts[ext.idx]
   else
     panic! invalidExtMsg
+
+/-- `getStateImpl` for safe code (`replayConsts`), a declaration of its own for the reason `modifyStateExts` gives. -/
+@[implemented_by getStateImpl]
+private opaque getStateExts {σ} [Inhabited σ] (ext : EnvExtension σ) (exts : Array EnvExtensionState) : σ
 
 /-- Panics about a read of `ext` that `Environment.isRecordingDeps` forbids. -/
 -- Out of line with a borrowed `ext`, so that `getStateImpl` stays small enough to be inlined.
@@ -2932,6 +2937,24 @@ private def ModuleData.setupTries (data : ModuleData) (extraTrie : Bool) : Modul
     constTrie      := .ofArrays data.constNames data.constants
     extraConstTrie := if extraTrie then .ofNames data.extraConstNames else default }
 
+private unsafe def saveModuleDataRegionUnsafe (fname : System.FilePath) (mod : Name) (data : ModuleData)
+    (prev : Option Compactor) : IO Compactor :=
+  CompactedRegion.save fname mod data #[] prev
+
+/-- `CompactedRegion.save` of a module data part, a declaration of its own for the reason `modifyStateExts` gives. -/
+@[implemented_by saveModuleDataRegionUnsafe]
+private opaque saveModuleDataRegion (fname : System.FilePath) (mod : Name) (data : ModuleData)
+    (prev : Option Compactor) : IO Compactor
+
+private unsafe def readModuleDataRegionUnsafe (fname : System.FilePath) (depRegions : Array CompactedRegion) :
+    IO (ModuleData × CompactedRegion) :=
+  CompactedRegion.read fname depRegions
+
+/-- `CompactedRegion.read` of a module data part, a declaration of its own for the reason `modifyStateExts` gives. -/
+@[implemented_by readModuleDataRegionUnsafe]
+private opaque readModuleDataRegion (fname : System.FilePath) (depRegions : Array CompactedRegion) :
+    IO (ModuleData × CompactedRegion)
+
 /--
 Stores each given module data in the respective file name. Objects shared with prior parts are not
 duplicated. Thus the data cannot be loaded with individual `readModuleData` calls but must loaded by
@@ -2949,7 +2972,7 @@ def saveModuleDataParts (mod : Name) (parts : Array (System.FilePath × ModuleDa
   let mut cs : Option Compactor := none
   for h : i in [:parts.size] do
     let (fname, data) := parts[i]
-    cs := some (← unsafe CompactedRegion.save fname mod data #[] cs)
+    cs := some (← saveModuleDataRegion fname mod data cs)
 
 /--
 Loads the module data from the given file names. The files must be (a prefix of) the result of a
@@ -3330,15 +3353,15 @@ Loads every `.olean` part of the module whose `.olean` is `mFile`, as an import 
 -/
 @[noinline]
 def readModuleDataPartsOfFile (mFile : System.FilePath) : IO (Array (ModuleData × CompactedRegion)) := do
-  let main ← unsafe CompactedRegion.read (α := ModuleData) mFile #[]
+  let main ← readModuleDataRegion mFile #[]
   if !main.1.isModule then
     return #[main]
   -- Opportunistically load all available parts.
   -- Necessary because the import level may be upgraded a later import.
   let sFile := OLeanLevel.server.adjustFileName mFile
-  let server ← unsafe CompactedRegion.read (α := ModuleData) sFile #[main.2]
+  let server ← readModuleDataRegion sFile #[main.2]
   let pFile := OLeanLevel.private.adjustFileName mFile
-  let priv ← unsafe CompactedRegion.read (α := ModuleData) pFile #[main.2, server.2]
+  let priv ← readModuleDataRegion pFile #[main.2, server.2]
   return #[main, server, priv]
 
 private def readModuleDataPartsOfMod (mod : Name) : IO (Array (ModuleData × CompactedRegion)) := do
@@ -3354,11 +3377,11 @@ private def readIRPartsOfMod (mod : Name) : IO (Array (ModuleData × CompactedRe
   -- checks are not great in the face of module-ness changes
   unless (← irSigFile.pathExists) do
     return #[]
-  let irSig ← unsafe CompactedRegion.read (α := ModuleData) irSigFile #[]
+  let irSig ← readModuleDataRegion irSigFile #[]
   -- Opportunistically load all available parts.
   -- Necessary because the import level may be upgraded a later import.
   let irFile := mFile.withExtension "ir"
-  let ir ← unsafe CompactedRegion.read (α := ModuleData) irFile #[irSig.2]
+  let ir ← readModuleDataRegion irFile #[irSig.2]
   return #[irSig, ir]
 
 partial def importModulesCore
@@ -3946,11 +3969,11 @@ where
               kenv := noteUsageState ext.idx ext.name usageStateWrapper kenv
         kenv := { kenv with
           -- safety: like in `modifyState`, but that one takes an elab env instead of a kernel env
-          extensions := unsafe (ext.modifyStateImpl kenv.extensions <|
+          extensions := ext.modifyStateExts kenv.extensions <|
             replay
-              (ext.getStateImpl oldEnv.extensions)
-              (ext.getStateImpl newEnv.extensions)
-              (consts.map (·.constInfo.name))) }
+              (ext.getStateExts oldEnv.extensions)
+              (ext.getStateExts newEnv.extensions)
+              (consts.map (·.constInfo.name)) }
     for c in consts do
       if skipExisting && (kenv.find? c.constInfo.name).isSome then
         continue
