@@ -176,6 +176,125 @@ private structure PlantedStates where
 /-- An update that copies the state array unchanged: a move, not a read, so it stays out of S. -/
 private def plantedCopy (s : PlantedStates) : PlantedStates := { s with other := 1 }
 
+/-- A type that hides a field from user code (a private field) and is neither sealed by its form nor explained: the
+scan's planted failure. -/
+structure PlantedHandle where
+  private pos : Nat
+  name : Lean.Name
+
+/-- A declaration of this file, which the scan of types that hide a field takes as a sealed module, naming `Std.Mutex`:
+the outside rule's control, so that `Std.Mutex` needs a row. -/
+def plantedMutexMention (m : Std.Mutex Nat) : Std.Mutex Nat := m
+
+/--
+The types that hide a field from user code (a private field, or a private constructor with fields), are not sealed by
+their form, and lie in a sealed module or are named by a declaration of one, each with its module and the reason that
+taking it apart reads no import data without a record. `this` names this file's module. A type that hides a field and
+lies outside the sealed modules, named by none of them, needs no row: code that reads the imports only through the
+recording readers (checks 1 and 2) builds its values, and holds its fields' data openly. File:line at the commit that
+last changed this list.
+-/
+def privateDataAllowed : List (Name × Name × String) := [
+  (`Init.Dynamic, `TypeName, "the name of a type, which `deriving TypeName` writes from the type's own declaration, \
+    Dynamic.lean:39-40"),
+  (`Init.System.CancelToken, `IO.CancelToken, "a cancellation flag; the kernel's add functions take one from their \
+    caller and read only whether it is set (Environment.lean:572, 1093, 1106), CancelToken.lean:31"),
+  (`Init.System.Promise, `IO.Promise, "a promise cell; the environment's branch promises hold values sealed by their \
+    form (Kernel.Environment, ConstPromiseVal, AsyncConst) or the caller's own signature (Environment.lean:1405, \
+    1474-1477), Promise.lean:32"),
+  (`Lean.CompactedRegion, `Lean.CompactedRegion, "an import's compacted region: the imports' regions reach code only \
+    through the header's regions field, private and sealed in every form (sealedHeaderFields; usageFaults reg_bytes \
+    and reg_count), a region code reads itself (CompactedRegion.read, readModuleData) is a direct read of an .olean \
+    file, outside the cutoff's guarantee, and the hidden root is a pointer that only unsafeCast reads, \
+    CompactedRegion.lean:27-49"),
+  (`Lean.Compiler.LCNF.Specialize, `Lean.Compiler.LCNF.Specialize.Cache, "the state of specCacheExt: code gets it \
+    through the recording getState or through getStateRaw, a member of S; its keys and names are no position, \
+    Specialize.lean:26-30"),
+  (`Lean.Compiler.LCNF.Specialize, `Lean.Compiler.LCNF.Specialize.Context, "the specializer's scope over this \
+    compile's declarations, Specialize.lean:92-105"),
+  (`Lean.Compiler.LCNF.Specialize, `Lean.Compiler.LCNF.Specialize.State, "the specializer's work lists over this \
+    compile's declarations, Specialize.lean:108-120"),
+  (`Lean.ConstTrie, `Lean.ConstTrie.Builder, "a prefix tree under construction from the names its caller adds, \
+    ConstTrie.lean:182-186"),
+  (`Lean.ConstTrie, `Lean.ImportedConsts, "its one field, root, is SealedData: casesOn and recOn hand on a still-sealed \
+    value, and SealedData.get is a member of S, ConstTrie.lean:349-351"),
+  (`Lean.ConstTrie, `Lean.ImportedConsts.Duplicate, "built only by collectDuplicates from the trees and indices its \
+    caller passes (ConstTrie.lean:686); the import's own duplicates go to kernelDeclarersExt, read raw only by \
+    getImportedKernelDuplicatesRaw (S) and publicly as ModuleHandles after noteAllResolved, ConstTrie.lean:609-612"),
+  (`Lean.ConstTrie, `Lean.ImportedNode, "every node of the environment's views sits behind ImportedConsts.root, a \
+    SealedData whose get is a member of S; a node a caller builds holds the caller's own trees, ConstTrie.lean:313"),
+  (`Lean.CoreM, `Lean.OptionFlags, "bits computed from the compile's own options, CoreM.lean:181-183"),
+  (`Lean.Data.Options, `Lean.Options, "the compile's own option settings, Options.lean:18-24"),
+  (`Lean.Elab.Frontend, `Lean.Elab.IncrSnapshot, "built by runFrontend only to save it to the --incr-save file and \
+    read back by loadIncrSnapshot (Frontend.lean:205); no compile's code is handed one, and a compile loaded from it \
+    is marked incrLoaded, Frontend.lean:163-166"),
+  (`Lean.Environment, `Lean.AsyncConsts, "the constants this compile added on its branches; each AsyncConst, which \
+    holds raw extension states, is sealed by its form, Environment.lean:720-727"),
+  (`Lean.Environment, `Lean.AsyncContext, "the branch's declaration prefix and realization stack: the compile's own \
+    names, Environment.lean:674-686"),
+  (`Lean.Environment, `Lean.Environment.AddConstAsyncResult, "its hidden fields are the caller's constant name and \
+    kinds and promises the caller fills, of a ConstantVal, a ConstPromiseVal (sealed by form), a Kernel.Environment \
+    (sealed by form) and AsyncConsts, Environment.lean:1470-1477"),
+  (`Lean.Environment, `Lean.Environment.PromiseCheckedResult, "its hidden field is a promise of a Kernel.Environment, \
+    which is sealed by its form; the caller resolves it, Environment.lean:1405"),
+  (`Lean.Environment, `Lean.Environment.RealizeConstKey, "the realized constant's name only, \
+    Environment.lean:4239-4241"),
+  (`Lean.Environment, `Lean.Environment.RealizeConstResult, "this compile's realized constants (AsyncConst, sealed by \
+    form), their replay, which records as replayConsts does, and the realizer's own result, \
+    Environment.lean:4244-4248"),
+  (`Lean.Environment, `Lean.ImportReadMetadata, "a registration's read policy and functions, kept in a private \
+    reference; its function over a raw state needs a state that only a member of S gives, \
+    Environment.lean:2011-2014"),
+  (`Lean.Environment, `Lean.ImportState, "the state of one importModules run; a compile's own import state is not \
+    kept, and code that runs importModules itself reads .olean files, outside the cutoff's guarantee (as \
+    readModuleData), Environment.lean:3445-3450"),
+  (`Lean.Environment, `Lean.ImportedModule, "the .olean parts one importModules run read from disk, reached only \
+    through that run's ImportState (see ImportState), Environment.lean:3394-3401"),
+  (`Lean.Environment, `Lean.RealizationContext, "a saved environment as NonScalar (only unsafeCast reads it), the \
+    compile's options and a reference to this compile's realizations, Environment.lean:803-815"),
+  (`Lean.Environment, `Lean.VisibilityMap, "a private and a public value, each sealed by its own form \
+    (Kernel.Environment) or the compile's own (AsyncConsts), Environment.lean:797-800"),
+  (`Lean.Meta.Basic, `Lean.Meta.PersistentSynthInstanceCache, "the persistent tier of this compile's instance cache: \
+    results of this compile's searches, each recorded when searched, Meta/Basic.lean:443-447"),
+  (`Lean.Meta.Basic, `Lean.Meta.RealizeConstantResult, "a realization's snapshot tree and error: this compile's own \
+    elaboration output, Meta/Basic.lean:2885-2888"),
+  (`Lean.Meta.Basic, `Lean.Meta.RealizeValueResult, "a realization's result and snapshot tree: this compile's own \
+    elaboration output, Meta/Basic.lean:2797-2800"),
+  (`Lean.Meta.SynthInstance, `Lean.Meta.PreprocessResult, "a query's normalized type and cache key: this compile's own \
+    terms, SynthInstance.lean:750-753"),
+  (`Lean.Meta.SynthInstance, `Lean.Meta.SynthNorm.Context, "the normalized query and local instances of this \
+    compile's query context, SynthInstance.lean:1110-1114"),
+  (`Lean.Meta.SynthInstance, `Lean.Meta.SynthNorm.State, "the free variables and types of this compile's query \
+    context, SynthInstance.lean:1058-1071"),
+  (`Lean.MetavarContext, `Lean.SynthNormMemoSlot, "a memo of this compile's query normalization, \
+    MetavarContext.lean:351-353"),
+  (`Lean.Structure, `Lean.StructureState, "the current module's structures only: structureExt's addImportedFn starts \
+    it empty, and imported ones are read through getStructureInfo?, which records, Structure.lean:85-96"),
+  (`Lean.Util.CollectAxioms, `Lean.CollectAxioms.State, "the walk's axioms per constant, filled from lookups that \
+    record (ExportedAxiomsState.find?: noteFound), CollectAxioms.lean:16-26"),
+  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ExportedCompiled, "the current module's own exported compiler \
+    declarations, ModuleUsage.lean:954-958"),
+  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ExportedLocal, "the current module file's own exported digests and table \
+    record, ModuleUsage.lean:1076-1080"),
+  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ExtExport, "an extension with the current module's exported entries, \
+    from exportedEntriesForOutput, which records, ModuleUsage.lean:785-787"),
+  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.TableEntries, "one imported module's compiler tables, built only by \
+    TableEntries.ofModule and ofExports, members of S, ModuleUsage.lean:572-581"),
+  (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.ViewData, "the current module's own local data for one data \
+    view, ContribWriter.lean:156-163"),
+  (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.Asked, "the questions and trace flags the trace writer computes \
+    for one recorded read, inside writeTrace, whose only output is the .qtrace file, Writer.lean:111-113"),
+  (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.Closure, "the writer's view of the compile's closure: every \
+    builder reads raw (moduleNamesRaw, getModuleEntriesRaw: members of S) after the compile's reads are taken, and no \
+    public declaration returns one, Writer.lean:331-340"),
+  (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.ExtInfo, "a persistent extension's descriptor: registration \
+    data, no import data, Writer.lean:103-104"),
+  (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.OwnLoaded, "a toolchain module's loaded view with its rows, built \
+    by the trace writer from raw reads (members of S); no public declaration returns one, Writer.lean:323-326"),
+  (`Std.Sync.Mutex, `Std.Mutex, "a mutex over a value its creator passes; this file names it (plantedMutexMention), \
+    Mutex.lean:119"),
+  (`this, `PlantedBox, "its one field is SealedData, which stays sealed when taken apart, sealedDataCensus.lean:168")]
+
 /-- A public declaration that returns a position as a number (r25's `ModuleIdx`) with no record: the inventory's planted
 failure, with one that hides the number behind a type alias and one that hides it in a structure's field. -/
 def plantedPos (_ : Lean.Environment) : Option Lean.ModuleIdx := none
@@ -1387,15 +1506,53 @@ run_cmd do
   let seeds := dedup (o.get "SEED")
   IO.println s!"unrecorded seeds found: \
     {(unrecordedSeeds.filter fun (m, u, _) => !seeds.contains s!"{m} {u}").map (fun (m, u, _) => s!"{m} {u}") |>.isEmpty}"
-  -- every private field of the header (the closure's modules, their names and positions, its `import all` subset and
-  -- the sealed module data) is shipped as a reader: code that names one, by `open private` or `evalConst`, reads the
-  -- closure with no record
+  -- every private field of the header (the closure's modules, their names and positions, its `import all` subset, the
+  -- imports' compacted regions and the sealed module data) is shipped as a reader: code that names one, by
+  -- `open private` or `evalConst`, reads the closure with no record
   let hdrFields := (getStructureFieldsFlattened env ``Lean.EnvironmentHeader (includeSubobjectFields := false))
     |>.filterMap fun f => (getProjFnForField? env ``Lean.EnvironmentHeader f).filter isPrivateName
   IO.println s!"private fields of EnvironmentHeader: {hdrFields.size}; missing from Lean.sealedDataReaders: \
     {(hdrFields.filter fun p => !shipped.contains s!"Lean.Environment {(privateToUserName? p).getD p}").toList}"
   let fmt (ns : Array Name) : List String :=
     (ns.map fun n => toString ((privateToUserName? n).getD n)).qsort (· < ·) |>.toList
+  -- every type that hides a field from user code (a private field, or a private constructor with fields on a type that
+  -- is no structure) is sealed by its form (`holdsRawStates`), so that its eliminators, no-confusion principles and
+  -- matchers, which stay callable and read every field, are sealed reads; or it is explained (`privateDataAllowed`);
+  -- or it lies outside the sealed modules and no declaration of one names it or its constructors. This file's module
+  -- counts as sealed here, for the planted `PlantedHandle` and `plantedMutexMention`.
+  let hiders := env.constants.fold (init := #[]) fun acc n ci => Id.run do
+    let .inductInfo iv := ci | return acc
+    let hides := if isStructure env n then
+        (getStructureFields env n).any fun f => (getProjFnForField? env n f).any isPrivateName
+      else iv.ctors.any fun c => isPrivateName c && match env.find? c with
+        | some (.ctorInfo cv) => cv.numFields > 0
+        | _ => false
+    return if hides then acc.push n else acc
+  let hiderSet : NameSet := hiders.foldl (·.insert ·) {}
+  let scanSealed : NameSet := (sealedDataModules.push env.mainModule).foldl (·.insert ·) {}
+  let namedInSealed : NameSet := env.constants.fold (init := {}) fun acc n ci =>
+    if !(ci matches .defnInfo _ | .opaqueInfo _ | .inductInfo _ | .ctorInfo _) || !scanSealed.contains (modOf env n)
+    then acc
+    else (ci.type.getUsedConstants ++ ((valueOf? ci).map (·.getUsedConstants)).getD #[]).foldl (init := acc)
+      fun acc c =>
+        let t := match env.find? c with | some (.ctorInfo cv) => cv.induct | _ => c
+        if t != n && hiderSet.contains t then acc.insert t else acc
+  let rowFor? (n : Name) : Option (Name × Name × String) := privateDataAllowed.find? fun (m, t, _) =>
+    let m := if m == `this then env.mainModule else m
+    modOf env n == m && (n == t || n == mkPrivateNameCore m t)
+  let byForm := hiders.filter (Lean.ModuleUsage.holdsRawStates env)
+  let rest := hiders.filter (!Lean.ModuleUsage.holdsRawStates env ·)
+  let explained := rest.filter (rowFor? · |>.isSome)
+  let outside := rest.filter fun n =>
+    (rowFor? n).isNone && !scanSealed.contains (modOf env n) && !namedInSealed.contains n
+  let undecided := rest.filter fun n => (rowFor? n).isNone && !outside.contains n
+  let unusedRows := privateDataAllowed.filter fun (m, t, _) =>
+    !explained.any fun n => (rowFor? n).any fun (m', t', _) => m' == m && t' == t
+  IO.println s!"types hiding a field (a private field, or a private constructor with fields): {hiders.size}; sealed by \
+    their form: {fmt byForm}; explained: {explained.size}; outside the sealed modules and named by none: \
+    {outside.size}; neither: {fmt undecided}; rows matching no such type: {unusedRows.map (·.2.1)}"
+  IO.println s!"the outside rule's controls: Std.Barrier, named by no sealed module, outside: \
+    {outside.contains ``Std.Barrier}; Std.Mutex, named by plantedMutexMention, outside: {outside.contains ``Std.Mutex}"
   -- every public declaration whose result type names `ModuleIdx`, or a type that holds it (a type alias whose value
   -- names it, a structure or inductive whose constructor takes it, transitively; matched as constants, before any
   -- unfolding: it is `Nat`), is reviewed (`natPositionReturns`): each records the question that decides the number
