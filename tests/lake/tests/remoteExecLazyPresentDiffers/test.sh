@@ -11,26 +11,38 @@ source ../remoteExec/lazy.sh
 # they leave or print. A compile on this machine gives other bytes than the service's through `skew_toolchain`.
 export LAKE_REMOTE_EXEC_LAZY=1
 
-# skew_toolchain: the tested Lake beside a `lean` that, while the file $SKEW_ON exists, compiles T/B.lean with one more
-# definition, gives the source back its bytes and modification time, and appends its path to $SKEW_LOG. The fake service
-# compiles with the sysroot's own `lean`.
+# skew_toolchain: the tested Lake beside a Lean that compiles T/B.lean with one more definition while $SKEW_ON exists.
+# The fake service uses the sysroot's own Lean. $SKEW_LOG records the local .olean digest and source path.
 skew_toolchain() {
   with_toolchain skew
   rm "$W/skew/bin/lean"
   cat > "$W/skew/bin/lean" <<'SH'
 #!/usr/bin/env bash
 skew=
+stdin=
+olean=
 if [ -e "$SKEW_ON" ]; then
-  for a in "$@"; do case $a in */T/B.lean | T/B.lean) skew=$a ;; esac; done
+  prev=
+  for arg in "$@"; do
+    if [ "$prev" = -o ]; then olean=$arg; fi
+    case $arg in
+      --stdin) stdin=1 ;;
+      */T/B.lean | T/B.lean) skew=$arg ;;
+    esac
+    prev=$arg
+  done
 fi
-if [ -z "$skew" ]; then exec "$REAL_LEAN" "$@"; fi
-cp -p -- "$skew" "$skew.orig"
-printf '\ndef localSkew : Nat := 7\n' >> "$skew"
-st=0
-"$REAL_LEAN" "$@" || st=$?
-mv -f -- "$skew.orig" "$skew"
-echo "$skew" >> "$SKEW_LOG"
-exit "$st"
+if [ -z "$skew" ] || [ -z "$olean" ]; then exec "$REAL_LEAN" "$@"; fi
+# Lake may send captured source bytes or give Lean a path to read.
+if [ -z "$stdin" ]; then
+  exec < "$skew" || exit $?
+  set -- --stdin "$@"
+fi
+set -o pipefail
+{ cat && printf '\ndef localSkew : Nat := 7\n'; } | "$REAL_LEAN" "$@" || exit $?
+hash=$(sha256sum < "$olean") || exit $?
+size=$(stat -c %s -- "$olean") || exit $?
+printf '%s/%s %s\n' "${hash%% *}" "$size" "$skew" >> "$SKEW_LOG"
 SH
   chmod +x "$W/skew/bin/lean"
   export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean" SKEW_ON="$W/skew-on" SKEW_LOG="$W/skew.log"
@@ -234,13 +246,16 @@ present_c() {
 # machine with other bytes than its record, which the build refuses. T.B then keeps no output file with other bytes than
 # a service record that its trace names, and from that state the setting changes nothing.
 outage() {
-  local tree=$W/outage
+  local tree=$W/outage record compiled
   held_seed outage "$OUT/B.olean"
+  record=$(remote_digest "$tree" T.B olean)
   rm -f "$SKEW_LOG"
   touch "$SKEW_ON" "$W/outage.down"
   FAKE_DOWN_FILE="$W/outage.down" LAKE_REMOTE_EXEC_FALLBACK=local remote_build outage-build "$tree" T.C || true
   rm "$SKEW_ON" "$W/outage.down"
   match_text T/B.lean "$SKEW_LOG"
+  read -r compiled _ < "$SKEW_LOG"
+  test_exp "$compiled" != "$record"
   test_cmd record_bytes "$tree"
   on_off outage present_facts 'build T.B' 'build T.C'
 }
