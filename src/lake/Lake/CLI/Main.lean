@@ -33,6 +33,7 @@ import Lake.CLI.Build
 import LeanExport.Basic
 import Lake.CLI.CachePush
 import Lake.Config.PushQueue
+import Lake.Config.MountCache
 import Lake.CLI.Actions
 import Lake.CLI.Translate
 import Lake.CLI.Serve
@@ -835,6 +836,8 @@ protected def stage : CliM PUnit := do
     if (← configFileExists cfg.configFile) then
       return (← loadWorkspaceRoot cfg).lakeCache
     else if let some cache := cfg.lakeEnv.lakeCache? then
+      -- It reads artifacts, which an eviction must not remove meanwhile (a workspace load takes this lock)
+      holdCacheLock cache
       return cache
     else
       error "no workspace configuration found and no system cache detected"
@@ -977,14 +980,43 @@ protected def clean : CliM PUnit := do
   let opts ← getThe LakeOptions
   noArgsRem do
   let cfg ← mkLoadConfig opts
-  let dir ← id do
+  let cache ← id do
     if (← configFileExists cfg.configFile) then
-      return (← loadWorkspaceRoot cfg).lakeCache.dir
+      return (← loadWorkspaceRoot cfg (useCache := false)).lakeCache
     else if let some cache := cfg.lakeEnv.lakeCache? then
-      return cache.dir
+      return cache
     else
       error "no cache to delete; no workspace configuration found and no system cache detected"
-  removeDirAllIfExists dir
+  -- Others may use a shared cache at any time: an eviction, a push and the builds of other workspaces hold its files
+  -- and locks, and `lake cache evict` removes what no workspace uses
+  if ← cache.isShared then
+    error s!"'{cache.dir}' is a shared cache, which other Lake processes may use; `lake cache evict` removes what no \
+      workspace links, and deleting the directory when no Lake process uses it empties it"
+  removeDirAllIfExists cache.dir
+
+protected def evict : CliM PUnit := do
+  processOptions lakeOption
+  let opts ← getThe LakeOptions
+  noArgsRem do
+  let cfg ← mkLoadConfig opts
+  -- Neither a workspace load nor its shared lock: the eviction waits for the exclusive lock
+  let cache? ← id do
+    if cfg.lakeEnv.cacheDirSet then
+      pure cfg.lakeEnv.lakeCache?
+    else if cfg.lakeEnv.cachePerMount then
+      mountCache? cfg.wsDir
+    else
+      pure cfg.lakeEnv.lakeCache?
+  let some cache := cache?
+    | error "no cache to evict; set `LAKE_CACHE_DIR`"
+  unless ← cache.isShared do
+    error s!"'{cache.dir}' is no shared Lake cache: it holds no '{cache.useLockFile.fileName.getD ""}'"
+  let minutes := cfg.lakeEnv.cacheEvictMinutes?.getD (24 * 60)
+  let some result ← evictCache cache minutes
+    | IO.println "another eviction of this cache runs"
+  IO.println s!"listed {result.listed} artifacts, removed {result.removed} and {result.records} output records"
+  if result.stopped then
+    IO.println "stopped: no exclusive lock in 3 tries or within 55 minutes"
 
 protected def help : CliM PUnit := do
   IO.println <| helpCache <| ← takeArgD ""
@@ -999,6 +1031,7 @@ def cacheCli : (cmd : String) → CliM PUnit
 | "unstage"     => cache.unstage
 | "put-staged"  => cache.putStaged
 | "clean"       => cache.clean
+| "evict"       => cache.evict
 | "services"    => cache.services
 | "push"        => cache.push
 | "help"        => cache.help
