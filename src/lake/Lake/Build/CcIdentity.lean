@@ -339,11 +339,211 @@ def IdentityMemo.task [BEq κ] [Hashable κ]
 
 builtin_initialize programMemo : IdentityMemo String ← IO.mkRef {}
 
-/-- The hash of the bytes of the program file `file`, read once per Lake process and real path (a symbolic link and
-its target, e.g., `/usr/bin/clang` and the `clang-21` it names, are read once). -/
+builtin_initialize libraryMemo : IdentityMemo String ← IO.mkRef {}
+
+/-- The shared libraries the program `file` loads, as the dynamic loader resolves them with a native action's
+environment (`nativeSpawnArgs`): the loader's own listing (`LD_TRACE_LOADED_OBJECTS=1`, which runs no `main`), each
+as the path it resolves to, or the listing line itself for one it cannot find. None for a program that is no dynamic
+executable. -/
+def loadedLibraries (file : FilePath) : BaseIO (Array String) := do
+  let spawnArgs ← nativeSpawnArgs {cmd := file.toString, args := #[], stdin := .null}
+    #[("LD_TRACE_LOADED_OBJECTS", some "1")]
+  let .ok out ← (withBuildSlot (outputProc spawnArgs)).toBaseIO | return #[]
+  if out.exitCode != 0 then return #[]
+  let mut libs := #[]
+  for line in out.stdout.splitOn "\n" do
+    let l := line.trimAscii.copy
+    if l.isEmpty then continue
+    match l.splitOn " => " with
+    | [_, rest] => libs := libs.push ((rest.splitOn " (").headD rest)
+    | _ => if l.startsWith "/" then libs := libs.push ((l.splitOn " (").headD l)
+  return libs
+
+/-- The interpreter that a script's first line (`#!`) names, if the file at `file` is a script. -/
+def scriptInterpreter? (file : FilePath) : BaseIO (Option FilePath) := do
+  let .ok h ← (IO.FS.Handle.mk file .read).toBaseIO | return none
+  let .ok head ← (h.read 256).toBaseIO | return none
+  let some text := String.fromUTF8? head | return none
+  unless text.startsWith "#!" do return none
+  let line := ((text.drop 2).copy.splitOn "\n").headD ""
+  match (line.trimAscii.copy.splitOn " ").filter (!·.isEmpty) with
+  | prog :: _ => return some prog
+  | [] => return none
+
+/--
+The hash of the bytes of the program file `file`, of every shared library it loads (`loadedLibraries`), and, for a
+script, of the program its first line names, read once per Lake process and real path (a symbolic link and its target,
+e.g., `/usr/bin/clang` and the `clang-21` it names, are read once). A library that the loader does not find counts by
+its listing line. So the identity of a tool outside the toolchain holds what the tool runs and loads: another binary,
+or another library under the same path, gives another identity.
+-/
 def programHash (file : FilePath) : ExceptT String BaseIO Hash := do
   let real := (← (IO.FS.realPath file).toBaseIO).toOption.getD file
-  ExceptT.mk <| IO.wait (← programMemo.task real.toString (hashExecutable real))
+  ExceptT.mk <| IO.wait (← programMemo.task real.toString do
+    let mut hash ← binaryHash real
+    if let some interp ← scriptInterpreter? real then
+      let interpReal := (← (IO.FS.realPath interp).toBaseIO).toOption.getD interp
+      hash := hash.mix (← binaryHash interpReal)
+    return hash)
+where
+  /-- The bytes of the file `real` and of every shared library the loader resolves for it. -/
+  binaryHash (real : FilePath) : ExceptT String BaseIO Hash := do
+    let mut hash ← hashExecutable real
+    for lib in ← loadedLibraries real do
+      let path : FilePath := lib
+      if path.isAbsolute then
+        let libReal := (← (IO.FS.realPath path).toBaseIO).toOption.getD path
+        hash := hash.mix (← ExceptT.mk <| IO.wait (← libraryMemo.task libReal.toString (hashExecutable libReal)))
+      else
+        hash := hash.mix (.ofString lib)
+    return hash
+
+builtin_initialize dirTreeMemo : IdentityMemo String ← IO.mkRef {}
+
+/-- The hash of every file under the directory `dir`, by its path relative to `dir` and its bytes, in the order of those
+paths, read once per Lake process and real path. A directory that does not exist hashes as such. -/
+def dirTreeHash (dir : FilePath) : ExceptT String BaseIO Hash := do
+  let real := (← (IO.FS.realPath dir).toBaseIO).toOption.getD dir
+  ExceptT.mk <| IO.wait (← dirTreeMemo.task real.toString do
+    unless ← real.isDir do return Hash.ofString s!"no directory {real}"
+    let .ok paths ← (real.walkDir).toBaseIO
+      | throw s!"failed to list '{real}'"
+    let rel (p : FilePath) := (p.toString.drop (real.toString.length + 1)).copy
+    let mut hash := Hash.nil
+    for p in paths.qsort (fun a b => a.toString < b.toString) do
+      if ← p.isDir then continue
+      match ← (hashFileChunked p).toBaseIO with
+      | .ok h => hash := hash.mix (.ofString (rel p)) |>.mix h
+      | .error _ => hash := hash.mix (.ofString s!"{rel p}: unreadable")
+    return hash)
+
+/-- Whether `path` is under the directory `root` (both as given, after resolving symbolic links where they exist). -/
+def isUnder (path root : FilePath) : BaseIO Bool := do
+  if root.toString.isEmpty then return false
+  let r := (← (IO.FS.realPath root).toBaseIO).toOption.getD root
+  let p := (← (IO.FS.realPath path).toBaseIO).toOption.getD path
+  return p == r || p.toString.startsWith (r.toString ++ FilePath.pathSeparator.toString)
+
+/-- The include directories of a preprocessor's `-v` report `out`: the lines between `#include "..." search starts
+here:` or `#include <...> search starts here:` and `End of search list.`, in their order (GCC and Clang both print
+them, with the directories that `-I`, `-isystem`, `CPATH`, `C_INCLUDE_PATH`, their configuration and their built-in
+lists give; a framework directory's ` (framework directory)` suffix is dropped). -/
+def parseSearchDirs (out : String) : Array FilePath := Id.run do
+  let mut dirs := #[]
+  let mut inList := false
+  for line in out.crlfToLf.splitOn "\n" do
+    let l := line.trimAscii.copy
+    if l.startsWith "#include" && l.endsWith "search starts here:" then inList := true; continue
+    if l == "End of search list." then inList := false; continue
+    if inList && !l.isEmpty then
+      dirs := dirs.push (FilePath.mk ((l.splitOn " (framework directory)").headD l))
+  return dirs
+
+/--
+The hash of the include directories that the C compiler `cc` searches for a source of language `lang` compiled with
+`args`, outside the toolchain's directory `sysroot` (whose files the toolchain's traces hold) and the working directory
+(the workspace, whose headers a package's own traces hold): each by its path and every file in it (`dirTreeHash`), in
+the compiler's search order (`cc <args> -E -v -x <lang> -`, `parseSearchDirs`). So a system header added, removed or
+changed changes the identity, whichever header a compile reads or finds first. Fails if the compiler reports no search
+list, since no identity holds a compiler whose headers it cannot tell.
+-/
+def searchDirsHash (cc : FilePath) (lang : String) (args : Array String) (sysroot : FilePath) :
+    ExceptT String BaseIO Hash := do
+  let probeArgs := args ++ #["-E", "-v", "-x", lang, "-"]
+  let out ← match ← runCompiler cc probeArgs with
+    | .ok out => pure out
+    | .error e => throw s!"failed to execute '{cc} {" ".intercalate probeArgs.toList}': {e}"
+  let dirs := parseSearchDirs (out.stdout ++ "\n" ++ out.stderr)
+  if dirs.isEmpty then
+    throw s!"'{cc} {" ".intercalate probeArgs.toList}' reports no include search list"
+  let cwd := ((← (IO.currentDir).toBaseIO).toOption).getD ""
+  let mut hash := Hash.nil
+  for dir in dirs do
+    if (← isUnder dir sysroot) || (← isUnder dir cwd) then continue
+    hash := hash.mix (.ofString dir.toString) |>.mix (← dirTreeHash dir)
+  return hash
+
+builtin_initialize fileMemo : IdentityMemo String ← IO.mkRef {}
+
+/-- The hash of the bytes of the file `file`, read once per Lake process and real path. -/
+def fileHash (file : FilePath) : ExceptT String BaseIO Hash := do
+  let real := (← (IO.FS.realPath file).toBaseIO).toOption.getD file
+  ExceptT.mk <| IO.wait (← fileMemo.task real.toString (hashExecutable real))
+
+/-- The absolute paths that a linker script `text` names in its `INPUT`, `GROUP` and `AS_NEEDED` lists (as a C
+library's `libc.so` names `libc.so.6` and `libc_nonshared.a`). -/
+def linkerScriptInputs (text : String) : Array FilePath := Id.run do
+  let mut out := #[]
+  for word in (text.replace "(" " ").replace ")" " " |>.splitOn " " do
+    let w := word.trimAscii.copy
+    if w.startsWith "/" then out := out.push (FilePath.mk w)
+  return out
+
+/-- The hash of a library file `file` that a link reads: its bytes, and when it is a linker script (text, not an
+archive or an ELF object), the bytes of every absolute path it names. -/
+def linkInputHash (file : FilePath) : ExceptT String BaseIO Hash := do
+  let mut hash ← fileHash file
+  if let .ok h ← (IO.FS.Handle.mk file .read).toBaseIO then
+    if let .ok head ← (h.read 4096).toBaseIO then
+      if let some text := String.fromUTF8? head then
+        unless text.startsWith "\x7fELF" || text.startsWith "!<arch>" do
+          for p in linkerScriptInputs text do
+            if ← p.pathExists then hash := hash.mix (.ofString p.toString) |>.mix (← fileHash p)
+  return hash
+
+/--
+The hash of the files that the linker command `argv` of a link's `-###` output reads outside the toolchain's directory
+`sysroot` and the working directory (whose files the link's own inputs and the toolchain's traces hold): each existing
+absolute file argument (the C runtime's start files), each library a `-l` names, as the linker finds it in the `-L`
+directories in their order (`lib<name>.so`, else `lib<name>.a`; `-l:<file>` by that name), with what a linker script
+names, and, for each such `-L` directory, the names it holds, so that a library added in an earlier directory changes the
+identity too.
+-/
+def linkInputsHash (argv : Array String) (sysroot input : FilePath) : ExceptT String BaseIO Hash := do
+  let cwd := ((← (IO.currentDir).toBaseIO).toOption).getD ""
+  let outside (p : FilePath) : BaseIO Bool := do
+    return p != input && !(← isUnder p input) && !(← isUnder p sysroot) && !(← isUnder p cwd)
+  let mut dirs : Array FilePath := #[]
+  let mut libs : Array String := #[]
+  let mut files : Array FilePath := #[]
+  let mut i := 1
+  while h : i < argv.size do
+    let arg := argv[i]
+    if arg == "-L" && i + 1 < argv.size then
+      dirs := dirs.push (FilePath.mk argv[i + 1]!); i := i + 2; continue
+    if arg == "-l" && i + 1 < argv.size then
+      libs := libs.push argv[i + 1]!; i := i + 2; continue
+    if let some d := (arg.dropPrefix? "-L").map (·.copy) then
+      unless d.isEmpty do dirs := dirs.push (FilePath.mk d)
+    else if let some l := (arg.dropPrefix? "-l").map (·.copy) then
+      unless l.isEmpty do libs := libs.push l
+    else if (FilePath.mk arg).isAbsolute then
+      let p := FilePath.mk arg
+      if (← p.pathExists) && !(← p.isDir) then files := files.push p
+    i := i + 1
+  let mut hash := Hash.nil
+  for p in files do
+    if ← outside p then hash := hash.mix (.ofString p.toString) |>.mix (← linkInputHash p)
+  for d in dirs do
+    if (← outside d) && (← d.isDir) then
+      let .ok entries ← (d.readDir).toBaseIO | continue
+      let names := (entries.map (·.fileName)).qsort (· < ·)
+      hash := hash.mix (.ofString s!"{d}: {"\n".intercalate names.toList}")
+  for l in libs do
+    let names : Array String := match (l.dropPrefix? ":").map (·.copy) with
+      | some f => #[f]
+      | none => #[s!"lib{l}.so", s!"lib{l}.a"]
+    let mut found := false
+    for d in dirs do
+      if found then break
+      for n in names do
+        let p := d / n
+        if ← p.pathExists then
+          found := true
+          if ← outside p then hash := hash.mix (.ofString s!"-l{l}: {p}") |>.mix (← linkInputHash p)
+          break
+    unless found do hash := hash.mix (.ofString s!"-l{l}: not found")
+  return hash
 
 /--
 The plugins that a command `argv` of a driver's `-###` output loads: the files that `-plugin` (the
@@ -512,7 +712,7 @@ def computeCompilerHash (cc : FilePath) (lang : String) (args : Array String) (s
     let (h, files) ← commandHash argv cmdArgs
     hash := hash.mix h
     tools := tools ++ files
-  return (hash, tools)
+  return (hash.mix (← searchDirsHash cc lang args sysroot), tools)
 
 /--
 The hash of what the C compiler driver `cc` runs to link with the options `opts` (all of the link's
@@ -530,7 +730,7 @@ def computeLinkerHash (cc : FilePath) (opts : Array String) (input sysroot : Fil
   let roots := #[(input.toString, "<input>"), (sysroot.toString, "<sysroot>")]
   for (argv, cmdArgs) in ← driverCommands cc (opts.push input.toString) roots do
     let (h, files) ← commandHash argv cmdArgs
-    hash := hash.mix h
+    hash := hash.mix h |>.mix (← linkInputsHash argv sysroot input)
     tools := tools ++ files
     if isCollect2 argv then
       for (role, file) in ← collect2Linkers cc opts argv do
