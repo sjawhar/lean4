@@ -383,6 +383,23 @@ def main : IO UInt32 := do
   let whole ← answerIn recs #[rt `Other, {module := `Lean.X, importAll := true}] {kind := .modules}
     (rootIsModule := true)
   check failures (whole.digest != ia) "modules: the whole list is another question than its `importAll` part"
+  -- S5i: `code` and `inits` are read through `ir` alone (C1 rows 10, 16), so a question through another selector is
+  -- malformed and a trace that holds one does not decode (fail-closed); the same trace through `ir` decodes
+  for k in #[QKind.code, .inits] do
+    let names : Array Name := if k == .code then #[`X] else #[]
+    for s in #[Selector.loaded, .privateConst, .publicConst, .provider] do
+      check failures (({kind := k, names, selector := s} : Question).malformed?.isSome)
+        s!"{k.label} through {s.label} is malformed"
+    check failures (({kind := k, names, selector := .ir} : Question).malformed?.isNone)
+      s!"{k.label} through ir is well formed"
+  let traceWith (q : Question) : Trace :=
+    {module := `Root, identity := ⟨Array.replicate 32 0⟩, githash := "g", runtimeDigest := none,
+     questions := #[(q, dig 0)]}
+  let codeAt (s : Selector) : Question := {kind := .code, names := #[`X], selector := s}
+  check failures (Trace.decode? (traceWith (codeAt .ir)).encode).toBool
+    "a trace holding code X through ir decodes"
+  check failures !(Trace.decode? (traceWith (codeAt .loaded)).encode).toBool
+    "a trace holding code X through loaded does not decode"
   views failures
   let fs ← failures.get
   if fs.isEmpty then
