@@ -189,16 +189,30 @@ public def readStampFile (file : FilePath) : BaseIO (Array (String × String)) :
   let .ok bs ← (IO.FS.readBinFile file).toBaseIO | return #[]
   return (StampData.ofBytes bs).toArray
 
+-- A short sibling name preserves the destination's name-length limit and keeps the rename on
+-- the same filesystem. Exclusive creation keeps another writer's temporary file private.
+partial def withStampTempFile (file : FilePath) (write : FilePath → IO Unit) : IO Unit := do
+  let tmp ← uniqueTmpPath (file.parent.getD "." / ".lake-stamp")
+  try
+    discard <| IO.FS.Handle.mk tmp .writeNew
+  catch
+    | .alreadyExists .. => return ← withStampTempFile file write
+    | e => throw e
+  try
+    write tmp
+  finally
+    discard <| (removeFileIfExists tmp).toBaseIO
+
 /--
 Writes the stamp file `file` of `records` (whose keys must differ): a temporary file, renamed. For
 Lake's tests, which read and edit records.
 -/
 public def writeStampFile (file : FilePath) (records : Array (String × String)) : IO Unit := do
-  let tmp := file.addExtension s!"{← IO.Process.getPID}.tmp"
   createParentDirs file
   let pieces := mergeStamps {} (fun _ => false) ∅ (records.map fun (k, v) => newPiece k v)
-  IO.FS.writeBinFile tmp (encodeStamps .empty pieces)
-  IO.FS.rename tmp file
+  withStampTempFile file fun tmp => do
+    writeBinFileFlushed tmp (encodeStamps .empty pieces)
+    IO.FS.rename tmp file
 
 /--
 Each stamp file as this process last read or wrote it, as the task that reads it (`openStamps`) or
@@ -338,7 +352,6 @@ build skip work.
 -/
 def writeStampChanges (file : FilePath) (changes : Std.HashMap String StampChange) :
     BaseIO Unit := do
-  let tmp := file.addExtension s!"{← IO.Process.getPID}.tmp"
   let write : IO Unit := do
     createParentDirs file
     let lock? ← try
@@ -352,30 +365,27 @@ def writeStampChanges (file : FilePath) (changes : Std.HashMap String StampChang
       catch _ => pure none
     try
       let old ← readStamps file
-      IO.FS.writeFile tmp ""
-      let fileData ← tmp.metadata
-      let mut new := #[]
-      let mut changed := false
-      for (key, change) in changes do
-        if let .set value keep := change then
-          if ← keep fileData then
-            new := new.push (newPiece key value)
-            unless changed do changed := old.find? key != some value
-            continue
-        unless changed do changed := (old.find? key).isSome
-      unless changed do
-        IO.FS.removeFile tmp
-        return
-      let hashes := changes.fold (init := (∅ : Std.HashSet UInt64)) fun s k _ => s.insert (hash k)
-      let pieces := mergeStamps old changes.contains hashes new
-      let bytes := encodeStamps old.bytes pieces
-      IO.FS.writeBinFile tmp bytes
-      IO.FS.rename tmp file
-      stampFiles.atomically <| modify (·.insert file (.pure {bytes, count := pieces.size}))
+      withStampTempFile file fun tmp => do
+        let fileData ← tmp.metadata
+        let mut new := #[]
+        let mut changed := false
+        for (key, change) in changes do
+          if let .set value keep := change then
+            if ← keep fileData then
+              new := new.push (newPiece key value)
+              unless changed do changed := old.find? key != some value
+              continue
+          unless changed do changed := (old.find? key).isSome
+        unless changed do return
+        let hashes := changes.fold (init := (∅ : Std.HashSet UInt64)) fun s k _ => s.insert (hash k)
+        let pieces := mergeStamps old changes.contains hashes new
+        let bytes := encodeStamps old.bytes pieces
+        writeBinFileFlushed tmp bytes
+        IO.FS.rename tmp file
+        stampFiles.atomically <| modify (·.insert file (.pure {bytes, count := pieces.size}))
     finally
       if let some lock := lock? then lock.unlock
-  if let .error _ ← write.toBaseIO then
-    discard <| (removeFileIfExists tmp).toBaseIO
+  discard <| write.toBaseIO
 
 /--
 Writes each stamp file that `changes` (oldest first) names, the files at the same time, each on a

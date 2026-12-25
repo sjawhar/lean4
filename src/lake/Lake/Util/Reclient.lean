@@ -258,7 +258,7 @@ def runStaged (r : Reclient) (a : ReclientAction) (temp : FilePath) : IO Reclien
         unless data.size == expected.size && hash.hex == expected.hash do
           throw (IO.userError s!"staged input {i.rel} does not match {expected}")
       IO.FS.createDirAll dest.parent.get!
-      IO.FS.writeBinFile dest data
+      writeBinFileFlushed dest data
       writeMode dest executable
       return s!"{hash} {executable}"
     let contents ← match i.body with
