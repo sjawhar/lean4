@@ -282,13 +282,13 @@ func TestServiceOutputMutationBeforePublication(t *testing.T) {
 		output        integrityOutput
 		flip, badCAS  bool
 	}{
-		{"olean-truncate-replace-after-hash", "hash", "replace", integrityOlean, false, false},
-		{"olean-flip-replace-after-hash", "hash", "replace", integrityOlean, true, false},
-		{"olean-truncate-write-after-hash", "hash", "write", integrityOlean, false, false},
-		{"olean-flip-write-after-hash", "hash", "write", integrityOlean, true, false},
-		{"olean-replace-after-hash-and-bad-refetch", "hash", "replace", integrityOlean, false, true},
+		{"olean-truncate-replace-before-publish", "publish", "replace", integrityOlean, false, false},
+		{"olean-flip-replace-before-publish", "publish", "replace", integrityOlean, true, false},
+		{"olean-truncate-write-before-publish", "publish", "write", integrityOlean, false, false},
+		{"olean-flip-write-before-publish", "publish", "write", integrityOlean, true, false},
+		{"olean-replace-on-materialize-and-bad-refetch", "materialize", "replace", integrityOlean, false, true},
 		{"olean-replace-on-materialize", "materialize", "replace", integrityOlean, false, false},
-		{"object-replace-after-hash", "hash", "replace", integrityObject, false, false},
+		{"object-replace-before-publish", "publish", "replace", integrityObject, false, false},
 		{"object-replace-on-materialize", "materialize", "replace", integrityObject, false, false},
 		{"olean-replace-after-lazy-pin-read", "pin-read", "replace", integrityOlean, false, false},
 	} {
@@ -321,6 +321,10 @@ func TestServiceOutputMutationBeforePublication(t *testing.T) {
 			root, err := filepath.EvalSymlinks(integrityTree(t))
 			integrityOK(t, err)
 			file := filepath.Join(root, integrityBuildDir, tc.output.file)
+			if tc.at == "publish" {
+				integrityOK(t, os.MkdirAll(filepath.Dir(file), 0755))
+				integrityOK(t, os.WriteFile(file, []byte("from an earlier build"), 0644))
+			}
 			replacement := filepath.Join(scratch, "replacement")
 			integrityOK(t, os.WriteFile(replacement, bad, 0644))
 			log := filepath.Join(scratch, "lake.jsonl")
@@ -339,6 +343,9 @@ func TestServiceOutputMutationBeforePublication(t *testing.T) {
 			fired, markerErr := os.ReadFile(marker)
 			if markerErr != nil || string(fired) != tc.at {
 				t.Fatalf("no evidence of mutation at %s: %q (%v)\n%s", tc.at, fired, markerErr, out)
+			}
+			if tc.at == "publish" && err != nil {
+				t.Fatalf("editing the old file blocked publication of the new file: %v\n%s", err, out)
 			}
 			if strings.Contains(out, "could not save build-service outputs") {
 				t.Fatalf("reported changed output as a cache write error:\n%s", out)
@@ -371,9 +378,8 @@ func TestServiceOutputMutationBeforePublication(t *testing.T) {
 	}
 }
 
-// The marker is written only after the mutation and before control returns to
-// Lake. The matched paths discriminate the download rename, the .hash write,
-// and the lazy fetch's read of the private hard link from later publications.
+// Change the staged blob after a download, or the old checkout file before
+// publication. The marker records that the intended mutation took effect.
 const integrityPreload = `
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -394,9 +400,8 @@ static int ends(const char *s, const char *suffix) {
   return n >= m && strcmp(s + n - m, suffix) == 0;
 }
 
-static void mutate(const char *at) {
+static void mutate(const char *at, const char *path) {
   if (atomic_flag_test_and_set(&fired)) return;
-  const char *path = getenv("LAKE_TEST_MUTATE_FILE");
   const char *from = getenv("LAKE_TEST_MUTATE_FROM");
   int (*real_rename)(const char *, const char *) = dlsym(RTLD_NEXT, "rename");
   if (strcmp(getenv("LAKE_TEST_MUTATE_HOW"), "replace") == 0) {
@@ -427,14 +432,35 @@ static void mutate(const char *at) {
   }
 }
 
+static const char *staged_basename(const char *path, const char *target) {
+  const char *leaf = strrchr(target, '/');
+  if (!leaf) return NULL;
+  size_t dir = leaf - target;
+  if (strncmp(path, target, dir) != 0 || strncmp(path + dir, "/.lake-output.", 14) != 0)
+    return NULL;
+  const char *staged_leaf = strchr(path + dir + 1, '/');
+  if (!staged_leaf || strncmp(staged_leaf, leaf, strlen(leaf)) != 0) return NULL;
+  return staged_leaf + strlen(leaf);
+}
+
 int rename(const char *from, const char *to) {
   int (*real_rename)(const char *, const char *) = dlsym(RTLD_NEXT, "rename");
-  int result = real_rename(from, to), saved = errno;
   const char *at = getenv("LAKE_TEST_MUTATE_AT");
   const char *target = getenv("LAKE_TEST_MUTATE_FILE");
+  if (at && target && strcmp(at, "publish") == 0) {
+    char src[PATH_MAX], dst[PATH_MAX];
+    if (realpath(from, src) && realpath(to, dst) && strcmp(dst, target) == 0) {
+      const char *suffix = staged_basename(src, target);
+      if (suffix && *suffix == '\0') mutate(at, target);
+    }
+  }
+  int result = real_rename(from, to), saved = errno;
   if (result == 0 && at && target && strcmp(at, "materialize") == 0 && ends(from, "/blob")) {
     char path[PATH_MAX];
-    if (realpath(to, path) && strcmp(path, target) == 0) mutate(at);
+    if (realpath(to, path)) {
+      const char *suffix = staged_basename(path, target);
+      if (suffix && *suffix == '\0') mutate(at, path);
+    }
   }
   errno = saved;
   return result;
@@ -444,30 +470,28 @@ int fclose(FILE *stream) {
   int (*real_fclose)(FILE *) = dlsym(RTLD_NEXT, "fclose");
   const char *at = getenv("LAKE_TEST_MUTATE_AT");
   const char *target = getenv("LAKE_TEST_MUTATE_FILE");
+  char path[PATH_MAX];
   int match = 0;
-  if (at && target && strcmp(at, "materialize") != 0) {
-    char fd[64], path[PATH_MAX];
+  if (at && target && strcmp(at, "pin-read") == 0) {
+    char fd[64];
     int stream_fd = fileno(stream);
     snprintf(fd, sizeof(fd), "/proc/self/fd/%d", stream_fd);
     ssize_t n = readlink(fd, path, sizeof(path) - 1);
     if (n >= 0) {
       path[n] = '\0';
-      size_t size = strlen(target);
-      if ((size_t)n >= size && strncmp(path, target, size) == 0) {
-        const char *suffix = path + size;
-        char pin[64];
-        snprintf(pin, sizeof(pin), ".%ld.", (long)getpid());
-        int mode = fcntl(stream_fd, F_GETFL);
-        match = (strcmp(at, "hash") == 0 && mode >= 0 &&
-                 (mode & O_ACCMODE) != O_RDONLY && strcmp(suffix, ".hash") == 0) ||
-                (strcmp(at, "pin-read") == 0 && mode >= 0 &&
-                 (mode & O_ACCMODE) == O_RDONLY &&
-                 (*suffix == '\0' || (strncmp(suffix, pin, strlen(pin)) == 0 && ends(suffix, ".tmp"))));
+      const char *suffix = staged_basename(path, target);
+      char pin[64];
+      snprintf(pin, sizeof(pin), ".%ld.", (long)getpid());
+      int mode = fcntl(stream_fd, F_GETFL);
+      if (suffix && mode >= 0 && (mode & O_ACCMODE) == O_RDONLY &&
+          (*suffix == '\0' || (strncmp(suffix, pin, strlen(pin)) == 0 && ends(suffix, ".tmp")))) {
+        path[suffix - path] = '\0';
+        match = 1;
       }
     }
   }
   int result = real_fclose(stream), saved = errno;
-  if (result == 0 && match) mutate(at);
+  if (result == 0 && match) mutate(at, path);
   errno = saved;
   return result;
 }

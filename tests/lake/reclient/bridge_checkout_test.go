@@ -250,27 +250,23 @@ func TestLocalLeanReadersRefuseWrongServiceToolchain(t *testing.T) {
 	}
 }
 
-func requireServiceWorkspaceLock(t *testing.T, root string, held bool) {
-	t.Helper()
-	lock, err := os.OpenFile(filepath.Join(root, ".lake/build.lock"), os.O_RDWR, 0)
-	integrityOK(t, err)
-	defer lock.Close()
-	err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-	if held {
-		if err != syscall.EWOULDBLOCK {
-			t.Fatalf("build-lock control: want a held lock while Lake is running, got %v", err)
-		}
-	} else if err != nil {
-		t.Fatalf("a reclient child retained the workspace lock after Lake exited: %v", err)
-	}
+func TestLakeKilledDuringRemoteActionDoesNotPublish(t *testing.T) {
+	checkBuildBehindRemoteAction(t, true)
 }
 
-func TestLakeKilledDuringRemoteActionReleasesWorkspace(t *testing.T) {
+func TestChangedBuildFinishesWhileOlderRemoteActionIsInFlight(t *testing.T) {
+	checkBuildBehindRemoteAction(t, false)
+}
+
+func checkBuildBehindRemoteAction(t *testing.T, kill bool) {
+	t.Helper()
 	c := startCachePolicyCase(t)
 	arrived, release := make(chan struct{}, 1), make(chan struct{})
-	defer close(release)
+	allowAction := sync.OnceFunc(func() { close(release) })
+	defer allowAction()
 	const source = "def p : Nat := 9385\n"
-	root := writeCacheTestTree(t, "killedLake", map[string]string{"P.lean": source})
+	const changed = source + "def later := p\n"
+	root := writeCacheTestTree(t, "interruptedBuild", map[string]string{"P.lean": source})
 	observeSession(c, func(req sessionRequest) (*repb.ExecuteResponse, error) {
 		if req.target == "P" && req.attempt == 1 {
 			arrived <- struct{}{}
@@ -283,7 +279,12 @@ func TestLakeKilledDuringRemoteActionReleasesWorkspace(t *testing.T) {
 		return nil, nil
 	})
 	f := archivePromotionFixture{c: c, root: root}
-	build := startArchivePromotionBuild(t, f, []string{"LAKE_NO_BUILD_LOCK=0", "LAKE_ARTIFACT_CACHE=0"}, "build", "+P")
+	flags := []string{"LAKE_ARTIFACT_CACHE=1", "LAKE_REMOTE_EXEC_FALLBACK=fail"}
+	if kill {
+		flags[0] = "LAKE_ARTIFACT_CACHE=0"
+	}
+	oldLog := filepath.Join(t.TempDir(), "lake.jsonl")
+	build := startArchivePromotionBuild(t, f, append(flags, "LAKE_REMOTE_EXEC_LOG="+oldLog), "build", "+P")
 	select {
 	case <-arrived:
 	case <-build.done:
@@ -291,26 +292,113 @@ func TestLakeKilledDuringRemoteActionReleasesWorkspace(t *testing.T) {
 	case <-time.After(time.Minute):
 		t.Fatal("no in-flight action reached the worker")
 	}
-	requireServiceWorkspaceLock(t, root, true)
-	integrityOK(t, build.cmd.Process.Kill())
-	out, err := build.wait(t)
-	if err == nil {
-		t.Fatalf("killed Lake reported success:\n%s", out)
-	}
-	requireServiceWorkspaceLock(t, root, false)
 	const olean = ".lake/build/lib/lean/P.olean"
-	integrityAbsent(t, filepath.Join(root, olean))
-	integrityAbsent(t, filepath.Join(root, ".lake/build/lib/lean/P.trace"))
-	integrityOK(t, os.WriteFile(filepath.Join(root, "P.lean"), []byte(source+"def later := p\n"), 0644))
-	out, err = c.run(t, root, true, []string{"LAKE_NO_BUILD_LOCK=0"}, "build", "+P")
-	if err != nil || strings.Contains(out, "waiting for another Lake") {
-		t.Fatalf("new build could not proceed while the old service action was held: %v\n%s", err, out)
+	const trace = ".lake/build/lib/lean/P.trace"
+	if kill {
+		integrityOK(t, build.cmd.Process.Kill())
+		out, err := build.wait(t)
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+			t.Fatalf("expected SIGKILL: %v\n%s", err, out)
+		}
 	}
-	control := writeCacheTestTree(t, "killedLake", map[string]string{"P.lean": source + "def later := p\n"})
-	if out, err := c.run(t, control, false, nil, "build", "+P"); err != nil {
+	integrityAbsent(t, filepath.Join(root, olean))
+	integrityAbsent(t, filepath.Join(root, trace))
+	integrityOK(t, os.WriteFile(filepath.Join(root, "P.lean"), []byte(changed), 0644))
+	next := startArchivePromotionBuild(t, f, flags, "build", "+P")
+	select {
+	case <-next.done:
+	case <-time.After(time.Minute):
+		t.Fatal("the changed build did not finish while the older action was held")
+	}
+	if out, err := next.wait(t); err != nil {
+		t.Fatalf("changed build failed: %v\n%s", err, out)
+	}
+	control := writeCacheTestTree(t, "interruptedBuild", map[string]string{"P.lean": changed})
+	if out, err := c.run(t, control, false, []string{"LAKE_ARTIFACT_CACHE=0"}, "build", "+P"); err != nil {
 		t.Fatalf("reference compile: %v\n%s", err, out)
 	}
 	integrityEqual(t, filepath.Join(root, olean), integrityRead(t, filepath.Join(control, olean)))
+	if !kill {
+		before := snapshotFiles(t, filepath.Join(root, ".lake/build/lib"), filepath.Join(root, ".lake/build/ir"))
+		allowAction()
+		out, err := build.wait(t)
+		nativeRouteExit(t, out, err, 1)
+		if !strings.Contains(out, "source file was modified during the build") {
+			t.Fatalf("older build failed for a reason other than the source change:\n%s", out)
+		}
+		after := snapshotFiles(t, filepath.Join(root, ".lake/build/lib"), filepath.Join(root, ".lake/build/ir"))
+		if !reflect.DeepEqual(before, after) {
+			t.Fatalf("older action changed the replacement outputs: before %v, after %v", before, after)
+		}
+	}
+}
+
+func TestLazyFetchCannotReplaceChangedCheckout(t *testing.T) {
+	c := startCachePolicyCase(t)
+	const original = "def p : Nat := 9385\n"
+	const changed = "def p : Nat := 9386\n"
+	root := writeCacheTestTree(t, "lateFetch", map[string]string{"P.lean": original})
+	const cacheOff = "LAKE_ARTIFACT_CACHE=0"
+	lazy := []string{cacheOff, "LAKE_REMOTE_EXEC_LAZY=1"}
+	log := filepath.Join(t.TempDir(), "build.jsonl")
+	if out, err := c.run(t, root, true, append(lazy, "LAKE_REMOTE_EXEC_LOG="+log), "build", "+P"); err != nil {
+		t.Fatalf("seed held outputs: %v\n%s", err, out)
+	}
+	old, err := digest.NewFromString(nativeRouteLog(t, log)["P"].Outputs["olean"])
+	integrityOK(t, err)
+	const lib = ".lake/build/lib/lean/P."
+	file, trace := filepath.Join(root, lib+"olean"), filepath.Join(root, lib+"trace")
+	integrityAbsent(t, file)
+	arrived, release := make(chan struct{}, 1), make(chan struct{})
+	allowDownload := sync.OnceFunc(func() { close(release) })
+	defer allowDownload()
+	c.fake.CAS.byteStreamFault = func(d digest.Digest) error {
+		if d != old {
+			return nil
+		}
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return nil
+		case <-t.Context().Done():
+			return t.Context().Err()
+		}
+	}
+	f := archivePromotionFixture{c: c, root: root}
+	fetch := startArchivePromotionBuild(t, f, lazy, "build", "+P:olean")
+	select {
+	case <-arrived:
+	case <-fetch.done:
+		t.Fatalf("lazy fetch ended before the old bytes were requested: %v\n%s", fetch.err, integrityRead(t, fetch.log))
+	case <-time.After(time.Minute):
+		t.Fatal("the old output never reached the download barrier")
+	}
+	integrityOK(t, os.WriteFile(filepath.Join(root, "P.lean"), []byte(changed), 0644))
+	next := startArchivePromotionBuild(t, f, []string{cacheOff}, "build", "+P")
+	select {
+	case <-next.done:
+	case <-time.After(time.Minute):
+		t.Fatal("the changed build did not finish while the lazy fetch was held")
+	}
+	if out, err := next.wait(t); err != nil {
+		t.Fatalf("changed build failed: %v\n%s", err, out)
+	}
+	newBytes, newTrace := integrityRead(t, file), integrityRead(t, trace)
+	if digest.NewFromBlob(newBytes) == old {
+		t.Fatal("the changed source produced the old .olean")
+	}
+	allowDownload()
+	out, err := fetch.wait(t)
+	nativeRouteExit(t, out, err, 1)
+	if !strings.Contains(out, "its service record changed while Lake was fetching its outputs") {
+		t.Fatalf("lazy fetch failed for a reason other than the newer service record:\n%s", out)
+	}
+	integrityEqual(t, file, newBytes)
+	integrityEqual(t, trace, newTrace)
 }
 
 func TestLakeTerminatesDuringLocalSetupBeforeStartingReproxy(t *testing.T) {
@@ -403,7 +491,7 @@ func checkLateDownloadAfterLakeSignal(t *testing.T, sig syscall.Signal) {
 		return nil
 	}
 	f := archivePromotionFixture{c: c, root: root}
-	flags := []string{"LAKE_NO_BUILD_LOCK=0", "LAKE_ARTIFACT_CACHE=0"}
+	flags := []string{"LAKE_ARTIFACT_CACHE=0"}
 	build := startArchivePromotionBuild(t, f, flags, "build", "+P")
 	select {
 	case <-arrived:
@@ -412,7 +500,6 @@ func checkLateDownloadAfterLakeSignal(t *testing.T, sig syscall.Signal) {
 	case <-time.After(time.Minute):
 		t.Fatal("the old output never reached the download barrier")
 	}
-	requireServiceWorkspaceLock(t, root, true)
 	integrityOK(t, build.cmd.Process.Signal(sig))
 	select {
 	case <-build.done:
@@ -440,10 +527,10 @@ func checkLateDownloadAfterLakeSignal(t *testing.T, sig syscall.Signal) {
 			t.Fatalf("expected SIGKILL, got %v\n%s", err, out)
 		}
 	}
-	requireServiceWorkspaceLock(t, root, false)
 	integrityAbsent(t, published)
+	integrityAbsent(t, filepath.Join(root, ".lake/build/lib/lean/P.trace"))
 	integrityOK(t, os.WriteFile(filepath.Join(root, "P.lean"), []byte(changed), 0644))
-	if out, err := c.run(t, root, true, flags, "build", "+P"); err != nil || strings.Contains(out, "waiting for another Lake") {
+	if out, err := c.run(t, root, true, flags, "build", "+P"); err != nil {
 		t.Fatalf("next Lake did not build while the old download was held: %v\n%s", err, out)
 	}
 	newBytes := integrityRead(t, published)
@@ -460,7 +547,7 @@ func checkLateDownloadAfterLakeSignal(t *testing.T, sig syscall.Signal) {
 	tick := time.NewTicker(25 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		staged, err := filepath.Glob(filepath.Join(filepath.Dir(published), ".lake-re.*-*/blob"))
+		staged, err := filepath.Glob(filepath.Join(filepath.Dir(published), ".lake-output.*", ".lake-re.*-*/blob"))
 		integrityOK(t, err)
 		for _, path := range staged {
 			if data, err := os.ReadFile(path); err == nil && digest.NewFromBlob(data) == *oldOutput.Load() {

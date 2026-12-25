@@ -441,7 +441,7 @@ func TestConcurrentCheckoutsShareOneModulePromotion(t *testing.T) {
 	first, second := inputBridgeTree(t), inputBridgeTree(t)
 	var lockHash string
 	var seed os.FileInfo
-	lockEnv := []string{"LAKE_NO_BUILD_LOCK=0"}
+	lockEnv := []string{"LAKE_NO_INPUT_LOCK=0"}
 	for _, root := range []string{first, second} {
 		if out, err := c.run(t, root, false, lockEnv, "build", "+P.A"); err != nil {
 			t.Fatalf("ordinary seed: %v\n%s", err, out)

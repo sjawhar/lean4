@@ -1646,20 +1646,19 @@ public partial def NativeAction.promote (act : NativeAction) (s : RemoteSession)
         (log := savedTrace.log) (remote? := record)
     a.notePromoted depTrace savedTrace art record
     return .ok output
-  let materializeEpoch ← remoteEpoch
-  let materialized ← materializeFiles s materializeEpoch #[(out.digest, act.file, out.executable)]
-  -- The file can hold other bytes now
-  clearFileHash act.file
-  if let .error e := materialized then
-    return .error (.ofError e materializeEpoch (msg s!"materializing failed: {e.message}"))
-  -- This holds the input lock, under which no promotion may wait for another lock: no rerun of a lost blob here
-  let refetch : JobM Bool := do
-    let files := #[(out.digest, act.file, out.executable)]
-    return (← materializeFiles s (← remoteEpoch) files #[out.digest]) matches .ok _
-  let art ← saveNativeServiceOutput a.pkg depTrace.hash act.target act.file act.kind.cacheExt output record
-    savedTrace.log .link refetch
-  a.notePromoted depTrace savedTrace art record
-  return .ok output
+  withStagedFiles #[act.file] fun stage => do
+    let tmp := stage act.file
+    let materializeEpoch ← remoteEpoch
+    let files := #[(out.digest, tmp, out.executable)]
+    if let .error e ← materializeFiles s materializeEpoch files then
+      return .error (.ofError e materializeEpoch (msg s!"materializing failed: {e.message}"))
+    let refetch : JobM Bool := do
+      return (← materializeFiles s (← remoteEpoch) files #[out.digest]) matches .ok _
+    let art ← saveNativeServiceOutput a.pkg depTrace.hash act.target tmp act.kind.cacheExt output record
+      savedTrace.log .unpinned refetch
+    let art ← publishStagedArtifact act.file tmp art true
+    a.notePromoted depTrace savedTrace art record
+    return .ok output
 
 end
 
@@ -1772,36 +1771,56 @@ public def materializeHeldFiles? [MonadJobK m] (s : RemoteSession) (target : Str
       fetch outcome attempt (← getLogPos)
     return fetched == some true
 
+/-- A lazy fetch may fill a missing output only. A concurrent build can publish it while the fetch waits. -/
+public def publishFetchedOutput (file tmp : FilePath) (out : RemoteExec.RecordOutput)
+    (hash? : Option Hash := none) : JobM Unit := do
+  let useExisting : JobM Unit := do
+    let checked ← (serviceOutputBytes? file out).toBaseIO
+    unless checked matches .ok (some _) do
+      error s!"{file}: the build output changed while Lake was fetching it"
+  match ← (IO.FS.hardLink tmp file).toBaseIO with
+  | .ok _ => pure ()
+  | .error (.alreadyExists ..) => return ← useExisting
+  | .error _ =>
+    if ← file.pathExists then return ← useExisting
+    IO.FS.rename tmp file
+  if let some hash := hash? then
+    if ((← (tmp.isSameFile file).toBaseIO) matches .ok true) || !(← tmp.pathExists) then
+      writeFileHash file hash
+
 /-- Reuse verified local bytes while the caller holds the service output lock. -/
 def Cache.reuseHeldOutput (cache : Cache) (out : RemoteExec.RecordOutput) (descr : ArtifactDescr)
     (file : FilePath) : JobM Bool := do
   let entry := cache.artifactDir / descr.relPath
   if (← (entry.isSameFile file).toBaseIO) matches .ok true then return true
-  if ← cache.restoreServiceOutput out descr file then return true
-  unless (← file.pathExists) && (← saveMaterializedArtifact (some cache) out file descr) do return false
-  unless (← (entry.isSameFile file).toBaseIO) matches .ok true do
-    unless ← cache.restoreServiceOutput out descr file do
-      error s!"{file}: cannot link the verified service output to its cache entry"
-  return true
+  if ← file.pathExists then
+    return ← saveMaterializedArtifact (some cache) out file descr
+  withStagedFiles #[file] fun stage => do
+    let tmp := stage file
+    unless ← cache.restoreServiceOutput out descr tmp do return false
+    publishFetchedOutput file tmp out (some descr.hash)
+    return true
 
 /-- Publish one verified service blob as a shared cache inode before releasing its digest lock. -/
 public def Cache.materializeHeldOutput (cache : Cache) (s : RemoteSession) (epoch : Nat)
-    (out : RemoteExec.RecordOutput) (descr : ArtifactDescr) (file : FilePath) :
+    (out : RemoteExec.RecordOutput) (descr : ArtifactDescr) (file : FilePath) (admit : JobM Unit := pure ()) :
     JobM (Except RemoteExec.Error RemoteExec.MaterializeResult) :=
   cache.withServiceOutputLock out.digest.hash do
+    admit
     let entry := cache.artifactDir / descr.relPath
     if ← cache.reuseHeldOutput out descr file then return .ok {}
-    let result ← materializeFiles s epoch #[(out.digest, file, out.executable)] #[out.digest]
-    if result.isOk then
-      unless ← saveMaterializedArtifact (some cache) out file descr do
-        removeFileIfExists file
-        clearFileHash file
-        error s!"{file}: the fetched output does not match its service digest and Lake hash"
-    if result.isOk then
-      unless (← (entry.isSameFile file).toBaseIO) matches .ok true do
-        unless ← cache.restoreServiceOutput out descr file do
-          error s!"{file}: cannot link the verified service output to its cache entry"
-    return result
+    withStagedFiles #[file] fun stage => do
+      let tmp := stage file
+      let result ← materializeFiles s epoch #[(out.digest, tmp, out.executable)] #[out.digest]
+      if result.isOk then
+        admit
+        unless ← saveMaterializedArtifact (some cache) out tmp descr (writeHash := false) do
+          error s!"{file}: the fetched output does not match its service digest and Lake hash"
+        unless (← (entry.isSameFile tmp).toBaseIO) matches .ok true do
+          unless ← cache.restoreServiceOutput out descr tmp do
+            error s!"{file}: cannot link the verified service output to its cache entry"
+        publishFetchedOutput file tmp out (some descr.hash)
+      return result
 
 /--
 The Lake hashes of `files`, outputs of `target`'s service action, each under its key, from bytes read once and checked
@@ -1959,8 +1978,6 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (pkg : Pac
   let some out := out?
     | recordRemoteNative result.cached
       error s!"the build service's run of {act.target} made no output"
-  removeFileIfExists act.file
-  clearFileHash act.file
   let output : RemoteExec.RecordOutput := {digest := out.digest, executable := out.executable}
   let record := RemoteExec.Record.ofOutputs result.action #[(name, out.digest, out.executable)]
   if s.cfg.lazy then
@@ -1970,16 +1987,27 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (pkg : Pac
       | .error e => e.leave s outcome attempt pos
     finally
       if (← attempt.why.get).isNone then recordRemoteNative result.cached
+    removeFileIfExists act.file
+    clearFileHash act.file
     return {art, record, outcome := run, depTrace := ← act.retrace s depTrace}
-  try
-    materializeOrLeave s outcome attempt pos act.target #[(out.digest, act.file, out.executable)]
-  finally
-    if (← attempt.why.get).isNone then recordRemoteNative result.cached
-  let (hashes, _) ← checkServiceOutputs s pkg act.target #[(name, act.file, output)]
-  let some hash := hashes.get? name
-    | error s!"{act.target}: the check of the build service's output gave no hash"
-  let art ← computeArtifactOfHash act.file hash act.kind.cacheExt
-  return {art, record, outcome := run, depTrace := ← act.retrace s depTrace}
+  withStagedFiles #[act.file] fun stage => do
+    let tmp := stage act.file
+    let files := #[(out.digest, tmp, out.executable)]
+    try
+      materializeOrLeave s outcome attempt pos act.target files
+    finally
+      if (← attempt.why.get).isNone then recordRemoteNative result.cached
+    let (hashes, _) ← checkServiceOutputs s pkg act.target #[(name, tmp, output)]
+    let some hash := hashes.get? name
+      | error s!"{act.target}: the check of the build service's output gave no hash"
+    let depTrace ← act.retrace s depTrace
+    let log := (← getLog).takeFrom pos
+    let refetch : JobK ρ Bool := do
+      try materializeHeldFiles? s act.target files catch _ => pure false
+    let art ← saveNativeServiceOutput pkg depTrace.hash act.target tmp act.kind.cacheExt output record
+      log .unpinned refetch (expected? := some hash)
+    let art ← publishStagedArtifact act.file tmp art true
+    return {art, record, outcome := run, depTrace}
 
 /-- The plain route's trace of the action's output, from `base`, the trace of its job before
 `RemoteSession.mixNativeService`: for `CCompile`, `base` with the identity of the C compiler that this machine's
@@ -2079,20 +2107,11 @@ def NativeAction.fetch (act : NativeAction) (s : RemoteSession)
         (remote? := (some ·.record))
         (finalTrace := (·.depTrace))
     if let some b := built? then
-      if b.art.held?.isSome then
-        if ← pkg.isArtifactCacheWritable then
-          (← getLakeCache).writeOutputs pkg.cacheScope b.depTrace.hash b.art.descr
-            (log := (← readTraceFile traceFile).log) (remote? := b.record)
-        outcome.set b.outcome
-        return ← finish b.art (some b.record) b.depTrace
-      let some out := b.record.outputs.get? name
-        | error s!"{act.target}: the build service's record names no output {name}"
-      let refetch : JobK ρ Bool := do
-        try materializeHeldFiles? s act.target #[(out.digest, file, out.executable)] catch _ => pure false
-      let art ← saveNativeServiceOutput pkg b.depTrace.hash act.target file ext out b.record
-        (← readTraceFile traceFile).log .rename refetch (expected? := some b.art.descr.hash)
+      if b.art.held?.isSome && (← pkg.isArtifactCacheWritable) then
+        (← getLakeCache).writeOutputs pkg.cacheScope b.depTrace.hash b.art.descr
+          (log := (← readTraceFile traceFile).log) (remote? := b.record)
       outcome.set b.outcome
-      return ← finish art (some b.record) b.depTrace
+      return ← finish b.art (some b.record) b.depTrace
   error s!"the build service did not provide {act.target}"
 
 /-- Reuse or run a native action and record its service result in the trace and local artifact cache.
@@ -2125,10 +2144,18 @@ public def fetchNativeFiles (files : Array FilePath) : JobM Unit := do
       continue
     let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
     discard <| useService s outcome
-    let download? := cache?.map fun cache epoch => cache.materializeHeldOutput s epoch output descr file
-    unless ← materializeHeldFiles? s native.action.target #[(output.digest, file, output.executable)]
-        (download? := download?) do
-      error s!"{file}: the build service did not supply the native output"
+    if let some cache := cache? then
+      unless ← materializeHeldFiles? s native.action.target #[(output.digest, file, output.executable)]
+          (download? := some fun epoch => cache.materializeHeldOutput s epoch output descr file) do
+        error s!"{file}: the build service did not supply the native output"
+    else
+      withStagedFiles #[file] fun stage => do
+        let tmp := stage file
+        unless ← materializeHeldFiles? s native.action.target #[(output.digest, tmp, output.executable)] do
+          error s!"{file}: the build service did not supply the native output"
+        unless ← saveMaterializedArtifact none output tmp descr (writeHash := false) do
+          error s!"{file}: the fetched output does not match its service digest and Lake hash"
+        publishFetchedOutput file tmp output (some descr.hash)
 
 /-- Refresh the shared libraries that a local Lean invocation is about to load. -/
 public def fetchNativeLibraries (libs : Array Dynlib) : JobM Unit := do
@@ -2157,11 +2184,11 @@ public def buildModuleO (mod : Module) (facet : String) (oFile : FilePath) (cJob
     if (← getLakeEnv).remoteCache?.isSome then withCcIdentity lean.cc args cJob (timeLimited := true) else pure cJob
   cJob.mapK fun cFile => do
     Internal.addLeanOTrace traceArgs leanIncludeDir?
-    let compile := do
+    let compile file := do
       fetchSource
-      Internal.compileLeanO oFile cFile args srcName?
+      Internal.compileLeanO file cFile args srcName?
     let art ← match ← remoteSession? with
-      | none => buildArtifactUnlessUpToDate oFile compile (ext := "o")
+      | none => buildStagedArtifactUnlessUpToDate oFile compile (ext := "o")
       | some s =>
         -- A no-build check can reuse a local object, but only under the identity of its compiler.
         if (← getNoBuild) && (← oFile.pathExists) then

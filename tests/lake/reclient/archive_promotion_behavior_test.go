@@ -790,7 +790,7 @@ func TestArchivePromotionCancellationDoesNotPublish(t *testing.T) {
 			goFile := filepath.Join(f.root, "cancel.go")
 			cancelled := filepath.Join(f.root, "cancelled")
 			args := []string{"build", archivePromotionTarget}
-			env := []string{"LAKE_NO_BUILD_LOCK=0"}
+			env := []string{"LAKE_NO_INPUT_LOCK=0"}
 			if mode != "signal" {
 				args = []string{"-f", "cancel.lean", "--fail-fast", "build", archivePromotionTarget, "cancelPromotion"}
 				env = append(env, "PROMOTION_CANCEL_GO="+goFile, "PROMOTION_CANCELLED="+cancelled)
@@ -814,7 +814,6 @@ func TestArchivePromotionCancellationDoesNotPublish(t *testing.T) {
 				if socket == "" {
 					t.Fatal("no live reproxy socket recorded for the build about to receive SIGTERM")
 				}
-				requireServiceWorkspaceLock(t, f.root, true)
 				if err := build.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 					t.Fatal(err)
 				}
@@ -835,7 +834,6 @@ func TestArchivePromotionCancellationDoesNotPublish(t *testing.T) {
 				if _, err := os.Stat(socket + ".pid"); !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("Lake exited without stopping its reproxy at %s: %v", socket, err)
 				}
-				requireServiceWorkspaceLock(t, f.root, false)
 				assertUnpublished()
 				return
 			}

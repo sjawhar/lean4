@@ -14,7 +14,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestR25LazyWrongHashRecoversAfterTraceRemoval(t *testing.T) {
+func TestR25LazyWrongHashRecoversAfterRecordRejection(t *testing.T) {
 	for _, mode := range []string{"facet", "importer"} {
 		t.Run(mode, func(t *testing.T) {
 			f := startLostReaderCase(t)
@@ -71,9 +71,7 @@ func TestR25LazyWrongHashRecoversAfterTraceRemoval(t *testing.T) {
 			fault.Store(false)
 			f.fake.cache.Put(p.action, p.clean)
 			trace := filepath.Join(root, ".lake", "build", "lib", "lean", "P", "B.trace")
-			if _, err := os.Stat(trace); err != nil {
-				t.Fatal(err)
-			}
+			plantedTrace := integrityRead(t, trace)
 			integrityAbsent(t, lostReaderFile(root, "B", "olean"))
 			args := []string{"build", "+P.B:olean"}
 			if mode == "importer" {
@@ -84,7 +82,10 @@ func TestR25LazyWrongHashRecoversAfterTraceRemoval(t *testing.T) {
 			if !strings.Contains(out, "bytes do not match the digest or hash recorded for P.B") {
 				t.Fatalf("wrong failure:\n%s", out)
 			}
-			integrityAbsent(t, trace)
+			integrityEqual(t, trace, plantedTrace)
+			if len(r25LostMarkers(t, root, "B")) != 1 {
+				t.Fatal("a wrong hash did not reject its service record")
+			}
 			integrityAbsent(t, lostReaderFile(root, "B", "olean"))
 			integrityAbsent(t, lostReaderFile(root, "C", "olean"))
 			out = f.mustRun(t, root, flags, args...)
