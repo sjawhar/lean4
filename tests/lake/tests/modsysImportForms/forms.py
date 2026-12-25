@@ -16,9 +16,11 @@ A case is a route, `n` (the build's level: `.exported` for a `module` root, `.pr
 `metapriv` the root `meta import`s `P`, which imports `A` (plain), so that `A` is reached only for its IR. Each chain
 module is a `module` with a docstring and a definition that is not exposed: an edit changes neither's public `.olean`,
 and changes the `.olean.server`, `.olean.private` and `.ir` of the module edited. Each edit is of one level of the
-chain alone, so that the modules above it keep their outputs, and an importer's key holds the edited parts only where
-its trace keys them for that level. The root's reader logs, by part, the hash of each file that the setup
-(`lean --setup`) hands of each chain module of its case.
+chain alone, so that the modules above it keep their outputs. The root's reader logs, by part, the hash of each file
+that the setup (`lean --setup`) hands of each chain module of its case. Those reads are compile-time byte reads of
+handed import artifacts, which Lake never keys (`Lake.ModuleReads.classify`: the key holds the import's answers to the
+compile's questions, not its bytes, S1 `fb5f54a5`): every root has no key and compiles on every build, which `judge`
+requires, with the incremental and fresh values equal.
 """
 import hashlib, json, os, re, sys
 from pathlib import Path
@@ -70,8 +72,9 @@ def chain_module(name, tag, imports):
 
 
 # The reader reads the setup at its path in the build directory (`Module.setupFile`), whose bytes the key holds, and the
-# files it hands, which the key holds as imports: a read of anything else (such as `/proc/self/cmdline`, to find the
-# setup's path) would leave the root with no key, so that it compiles on every build and no GAP could show
+# files it hands. Those are compile-time byte reads of import artifacts, which the key does not hold (it holds the
+# imports' answers to the compile's questions, not their bytes): the root gets no key and compiles on every build
+# (fail-closed), and the read is named in Lake's warning, which `judge` requires
 READER = '''open Lean Elab Command in
 run_cmd do
   let j ← IO.ofExcept <| Json.parse (← IO.FS.readFile "SETUP")
@@ -120,6 +123,14 @@ def make(d):
         assert '"' not in str(setup) and "\\" not in str(setup)
         put(d / lib / f"{f1}_{f2}.lean", header + reader)
         roots[route].append(f"{lib}.{f1}_{f2}")
+    # The positive control: a root in the same fixture that reads no handed import bytes, only a question (whether a
+    # constant of `n.plain_plain`'s `A` exists), so Lake keys it; `judge` requires it kept on a build with no change and
+    # after every edit (each edit leaves `A`'s public `.olean`, the one part a plain import of `A` is handed, as it was)
+    a = chain("n", "plain", "plain", "A")
+    put(d / "N" / "control.lean",
+        "module\nimport Lean\nmeta import Lean\n" + import_line("plain", a) + "\nopen Lean Elab Command in\n"
+        "run_cmd logInfo m!\"KEYS-CONTROL: {(← getEnv).contains `" + a + ".h}\"\n")
+    roots["n"].append(CONTROL_ROOT)
     put(d / "N.lean", "".join(f"import {r}\n" for r in roots["n"]))
     put(d / "S.lean", "".join(f"import {r}\n" for r in roots["s"]))
 
@@ -240,10 +251,11 @@ def loaded(route, f1, f2):
 
 # The levels edited one after another, the deepest first
 EDITS = ["C", "B", "A", "P"]
-# The control: a root that is handed no hidden part of any chain module (it imports `A`, which imports `B` privately,
-# so the loader reads `A`'s public `.olean` alone), so no edit may compile it again; otherwise the test cannot see a
-# kept root, and a GAP could never show
-CONTROL = "n.plain_plain"
+# The positive control (`make`): the root that reads only a question, which must have a key and be kept on a build with
+# no change and after every edit, so that an unkeyed row fails for its compile-time byte read, not because Lake keys
+# nothing
+CONTROL_ROOT = "N.control"
+CONTROL = root_case(CONTROL_ROOT)
 
 
 def unsettled(log):
@@ -260,17 +272,33 @@ def judge(d, work):
     rows = {cid: [] for cid in (case_id(*c) for c in cases())}
     seen = {cid: [] for cid in rows}
     unkeyed = keyless(w / "0.out")
-    blind = []
+    control = []
+    if "KEYS-CONTROL: true" not in (w / "0.out").read_text():
+        control.append("the control root logged no `KEYS-CONTROL: true` in state 0 (it did not run, or saw no constant)")
+    # The build with no change after the settled one: the control is kept, every case root compiles again
+    kept0 = rebuilt(w / "keep-0.out")
+    if CONTROL in kept0:
+        control.append("a build with no change compiled the control root again: it has no key")
+    for route, f1, f2 in cases():
+        cid = case_id(route, f1, f2)
+        if cid not in kept0:
+            rows[cid].append("KEPT: a build with no change kept the root, which reads handed import bytes at compile "
+                             "time and so has no key")
+    for k, v in keyless(w / "keep-0.out").items():
+        unkeyed.setdefault(k, v)
     prev, prev_parts, base = v0, json.loads((w / "parts-0.json").read_text()), "settle-0.out"
     for tag in EDITS:
         inc, fresh = values(w / f"{tag}-inc.out"), values(w / f"{tag}-fresh.out")
         compiled = rebuilt(w / f"{tag}-inc.out")
         restless = unsettled(w / base)
         if CONTROL in compiled:
-            root = "N." + CONTROL.split(".", 1)[1]
-            lines = [l for f in (w / base, w / f"{tag}-inc.out") for l in f.read_text().splitlines()
-                     if f"{root}:" in l or f"Built {root}" in l or f"Replayed {root}" in l]
-            blind.append(f"the edit of {tag} compiled the control {CONTROL} again: " + " | ".join(lines[:30]))
+            control.append(f"the incremental build after the edit of {tag} compiled the control root again")
+        # Fail-closed: every root reads handed bytes at compile time, so it has no key and compiles on every build
+        for route, f1, f2 in cases():
+            cid = case_id(route, f1, f2)
+            if cid not in compiled:
+                rows[cid].append(f"KEPT: the incremental build after the edit of {tag} kept the root, which reads "
+                                 f"handed import bytes at compile time and so has no key")
         for k, v in keyless(w / f"{tag}-inc.out").items():
             unkeyed.setdefault(k, v)
         after = json.loads((w / f"parts-{tag}.json").read_text())
@@ -314,24 +342,34 @@ def judge(d, work):
                  f"loaded {json.dumps({t: sorted(x) for t, x in sorted(need.items())})}; {' '.join(seen[cid])}")
         if cid not in v0:
             out = "INVALID: the state-0 build gave no value"
-        elif cid in unkeyed:
-            out = f"INVALID: the root got no key, so it compiles on every build (it observed {unkeyed[cid]}); {facts}"
+        elif cid not in unkeyed:
+            out = (f"KEYED: the root got a key, although its reader opens handed import artifacts at compile time, "
+                   f"which Lake never keys; {facts}")
+        elif f"/T/{route}/{f1}_{f2}/" not in unkeyed[cid]:
+            out = (f"INVALID: the root has no key, but the observation named ({unkeyed[cid]}) is no handed part of "
+                   f"its chain; {facts}")
         elif rows[cid]:
             out = "; ".join(rows[cid]) + f"; {facts}"
         elif short:
             out = f"UNDERHANDED: the loader reads parts the setup does not hand: {json.dumps(short)}; {facts}"
         else:
-            out = f"OK: {facts}"
+            out = f"OK: unkeyed (it observed {unkeyed[cid]}); {facts}"
         print(f"FORMS-RESULT[{cid}]: {out}", flush=True)
         if not out.startswith("OK"):
             failed.append(cid)
     if n == 0:
         print("FORMS-SUMMARY: FAIL: no case")
         return 2
-    for b in blind:
-        print(f"FORMS-CONTROL: BLIND: {b}")
-    if failed or blind:
-        print(f"FORMS-SUMMARY: FAIL: {' '.join(failed)}{' (control blind)' if blind else ''} (of {n})")
+    if CONTROL in unkeyed:
+        control.append(f"the control root got no key (it observed {unkeyed[CONTROL]})")
+    if control:
+        for c in control:
+            print(f"FORMS-CONTROL: BAD: {c}")
+    else:
+        print("FORMS-CONTROL: OK: the question-only root had a key and was kept on the build with no change and after "
+              "every edit")
+    if failed or control:
+        print(f"FORMS-SUMMARY: FAIL: {' '.join(failed)}{' (control bad)' if control else ''} (of {n})")
         return 1
     print(f"FORMS-SUMMARY: PASS: {n} cases")
     return 0

@@ -9,11 +9,17 @@
 # The importer N.N reads Dep at elaboration and logs `KEYS-VALUE: <value>`, by one of two routes:
 #   path    (default options) the bytes of each file the setup (`lean --setup`) hands for T.Dep, by the paths in the
 #           setup file, which it reads at its path in the build directory: a compile that reads a handed path directly.
-#           The reader fails the compile when it finds no entry for T.Dep, or no `.olean` in it
+#           That is a compile-time byte read of an import artifact, which Lake never keys (`Lake.ModuleReads.classify`:
+#           the key holds the import's answers to the compile's questions, not its bytes; S1 `fb5f54a5`), so the
+#           importer fails closed: no key, compiled on every build. The reader fails the compile when it finds no entry
+#           for T.Dep, or no `.olean` in it
 #   api     (`Elab.inServer = true` in N's lean options, which a package may set) the docstring of T.g
 #           (`findDocString?`) and the value of T.f (`evalConst`, no meta check): the loader's own reads at the level
 #           that option selects, `.server`. State 0 must show them (`KEYS-LEVEL`, `api_level`): a build that imports
-#           below that level reads `none`
+#           below that level reads `none`. These read only through questions, so the importer has a key: the api rows'
+#           `KEYS-KEYED` (kept on a build with no change) are the positive control in the same run for the path routes'
+#           `KEYS-UNKEYED`, which then fail for their compile-time byte reads, not because Lake keys nothing; a run of a
+#           path or spath case with no api row kept fails (`KEYS-CONTROL`)
 #   spath   the path reader with `Elab.inServer = true`: at the `.server` level a build hands what the importer's
 #           server trace keys (`ModuleImportInfo.serverTrace`), where the class-1 hand and the server-trace member
 #           meet: the `.olean`, `.olean.server` and IR of a module whose data the loader reads, the IR alone of one it
@@ -32,9 +38,11 @@
 #              `nf`, whose borrow annotation (in L.N's `.ir.sig`, written by `leanir`) the edit `sig` flips. The
 #              value is the SHA-256 of L.B's `.c`, which `leanir` writes from the signatures it loads.
 # Each case runs each of its edits: state 0 is built, built again with no change (the importer's first compile in a
-# tree has no key: see `run`), and once more, which must not compile the importer (`KEYS-KEYED`: it has a key, so a GAP
-# can show); the edit is made, the tree is built again (the incremental build), then `.lake` is removed and the tree is
-# built from nothing (the fresh build), in the same directory.
+# tree has no key: see `run`), and once more. On the api route and leanir that build must not compile the importer
+# (`KEYS-KEYED`: it has a key, so a GAP can show); on the path and spath routes it must compile it again, with Lake's
+# warning naming a handed part of T.Dep that the reader opened (`KEYS-UNKEYED`: fail-closed). The edit is made, the
+# tree is built again (the incremental build, which on the path routes must compile the importer again), then `.lake`
+# is removed and the tree is built from nothing (the fresh build), in the same directory.
 # A line `KEYS-RESULT[CASE/EDIT]: OUTCOME: ...` per run. Outcomes:
 #   GAP        the incremental build's value differs from the fresh build's (the importer kept a stale result)
 #   NO GAP     the two values are equal
@@ -46,7 +54,9 @@
 # T.Dep; for leanir, of L.M and L.N in L.B's `leanir` setup) must be exactly those its importer's trace keys
 # (`allowed`).
 # The test fails unless every server/ir/sig run gives NO GAP, every keyed run RECOMPILED, the misnamed run INVALID with
-# the reader's message, and every KEYS-PARTS, KEYS-LEVEL and KEYS-KEYED line OK; it fails on an empty case set.
+# the reader's message, and every KEYS-PARTS, KEYS-LEVEL, KEYS-KEYED and KEYS-UNKEYED line OK; it fails on an empty case
+# set. Control for KEYS-UNKEYED: the mutant `linux-2693/s1-mutant-import-read-keyed`, which keys such a read, keeps the
+# path importers.
 : "${CASES=path-plain path-public path-meta path-all path-nonmodule path-misnamed api-plain api-public api-meta api-all api-trans api-transdirect spath-plain spath-trans leanir}"
 if [ -z "${CASES// /}" ]; then echo "KEYS-SUMMARY: FAIL: no case to run"; exit 2; fi
 # Lake's own keys only: every build turns the decision off for its workspace's store (`usage_cutoff_off` of common.sh:
@@ -70,9 +80,9 @@ public def T.mid : Nat := T.f + 100
 '
 # The importer's reader. PATH_READ: the file bytes of each part the setup hands for ENTRY (T.Dep; `olean` included, so
 # that the keyed edit shows in the value too). It reads the setup at its path in the build directory (SETUP,
-# `Module.setupFile`), whose bytes the importer's key holds, and the files it hands, which the key holds as imports: a
-# read of anything else (such as `/proc/self/cmdline`, to find the setup) would leave the importer with no key, so that
-# it compiles on every build and no GAP could show. It fails the compile when it cannot read: no entry for ENTRY, or no
+# `Module.setupFile`), whose bytes the importer's key holds, and the files it hands: compile-time byte reads of import
+# artifacts, which the key does not hold (it holds the import's answers, not its bytes), so the importer has no key and
+# compiles on every build (`KEYS-UNKEYED`). It fails the compile when it cannot read: no entry for ENTRY, or no
 # `.olean` among the parts. API_READ: what the environment shows of T.g's docstring and T.f's value.
 PATH_READ='open Lean Elab Command in
 run_cmd do
@@ -250,18 +260,31 @@ run() {
   mk "$d" "$c"
   build "$d" "$d-0.out" || rc0=$?
   # Settled: the importer's first compile in the tree read its setup file, which did not exist before that compile, so
-  # it has no key until it compiles once more; then a build with no change must keep it (it has a key: else it compiles
-  # on every build, and no GAP could show)
+  # it has no key until it compiles once more; then a build with no change must keep it on the api route and leanir (it
+  # has a key: else it compiles on every build, and no GAP could show), and must compile it again on the path routes,
+  # whose reader's compile-time byte read of an import artifact Lake never keys
   if [ "$rc0" -eq 0 ]; then build "$d" "$d-0s.out" || rc0=$?; fi
+  local route=${c%%-*}
   if [ "$rc0" -eq 0 ]; then
     build "$d" "$d-0k.out" || rc0=$?
-    if grep -qE 'Built (N\.N|L\.B)\b' "$d-0k.out"; then
+    if [ "$route" = path ] || [ "$route" = spath ]; then
+      # Fail-closed: the reader's compile-time byte read of a handed part of T.Dep leaves the importer with no key
+      if grep -qE 'Built N\.N\b' "$d-0k.out" &&
+          grep -qE "N\.N: its compile observed '[^']*/T/Dep\.(olean|olean\.server|olean\.private|ir|ir\.sig)' \(open\), which its key does not determine" "$d-0k.out"; then
+        echo "KEYS-UNKEYED[$c/$e]: OK: a build with no change compiled the importer again, naming its read of a handed part of T.Dep"
+      else
+        echo "KEYS-UNKEYED[$c/$e]: BAD: the importer reads handed import bytes at compile time, but a build with no change kept it, or named no read of T.Dep"
+        grep -E 'N\.N' "$d-0k.out" | head -n 12 | sed "s/^/  KEYS-WHY[$c\/$e]: /" || true
+        failed+=("$c/$e:unkeyed")
+      fi
+    elif grep -qE 'Built (N\.N|L\.B)\b' "$d-0k.out"; then
       echo "KEYS-KEYED[$c/$e]: BAD: a build with no change compiled the importer again: it has no key"
       # why: the build's own lines about the importer (its decision, a reuse route's refusal, an unkeyed read)
       grep -E 'N\.N|L\.B' "$d-0k.out" | head -n 12 | sed "s/^/  KEYS-WHY[$c\/$e]: /" || true
       failed+=("$c/$e:keyed")
     else
       echo "KEYS-KEYED[$c/$e]: OK: a build with no change kept the importer"
+      if [ "$route" = api ]; then api_kept=$((api_kept + 1)); fi
     fi
   fi
   local v0 o0 t0
@@ -326,17 +349,33 @@ run() {
     fi
   fi
   case "$out" in "$want:"*) ;; *) failed+=("$c/$e") ;; esac
+  # Fail-closed: on the path routes the incremental build compiled the importer again, whatever the edit
+  if { [ "$route" = path ] || [ "$route" = spath ]; } && [ "$c" != path-misnamed ] && [ "$rebuilt" != recompiled ]; then
+    echo "KEYS-UNKEYED[$c/$e]: BAD: the incremental build kept the importer, which has no key"
+    failed+=("$c/$e:kept")
+  fi
 }
 
-n=0
+n=0 api_kept=0 path_ran=0
 for c in $CASES; do
   for e in $(edits_of "$c"); do
     echo "=== $c/$e"
     run "$c" "$e"
+    if [ "${c%%-*}" = path ] || [ "${c%%-*}" = spath ]; then
+      if [ "$c" != path-misnamed ]; then path_ran=1; fi
+    fi
     n=$((n + 1))
   done
 done
 if [ "$n" -eq 0 ]; then echo "KEYS-SUMMARY: FAIL: no run"; exit 2; fi
+# The positive control for the path routes' unkeyed rows: an api row, which reads only through questions, kept its
+# importer in this run
+if [ "$path_ran" -eq 1 ]; then
+  if [ "$api_kept" -gt 0 ]; then echo "KEYS-CONTROL: OK: $api_kept api runs kept their importer (question-only reads)"
+  else echo "KEYS-CONTROL: BAD: no api run kept its importer, so the path rows' unkeyed outcome shows nothing"
+    failed+=("control:api-kept")
+  fi
+fi
 if [ "${#failed[@]}" -gt 0 ]; then
   echo "KEYS-SUMMARY: FAIL: ${failed[*]} (of $n runs)"
   exit 1
