@@ -1402,6 +1402,33 @@ pc_no_change_check() {
   else echo "EXPECT ok: T.A not decided again"; fi
 }
 
+# Row 5: an IR record with a forged row (the name `aFn` changed, its output binding intact) and, beside it, a file
+# `A.ir.qcontrib.sha256` holding its SHA-256. The producer digest is the code-generation job's trace's, never a file
+# beside the record, so `X` refuses the record.
+pc_forged_pair_s0() { pc_files; pc_a 1; }
+pc_forged_pair_s1() {
+  local r=.lake/build/lib/lean/T/A.ir.qcontrib out
+  mkdir -p "$UF_OUT.saved"
+  if out=$(uf_tool edit-contrib "$r" .lake/build/lib/lean/T/A.olean aFn aFx "$UF_OUT.saved/forged.ir.qcontrib") &&
+      cp "$UF_OUT.saved/forged.ir.qcontrib" "$r"; then
+    uf_planted lib/lean/T/A.ir.qcontrib
+    sha256sum "$r" | cut -d' ' -f1 > "$r.sha256"
+    echo "PLANT the forged IR record and its digest beside it: $out"
+  else
+    uf_fail "plant: $out"
+  fi
+  vw_touch
+}
+pc_forged_pair_check() {
+  uf_expect T.X compile binding; uf_expect_field T.X provider T.A
+  pc_detail T.X 'A\.ir\.qcontrib is not what its producer wrote'
+}
+# Liveness, not a red/green control: after `.lake/build` is removed, the build restores A (its code-generation job
+# writes the IR record again with its parts, which the cache does not hold) and X, handed A's IR, keeps.
+pc_restore_live_s0() { pc_files; pc_a 1; }
+pc_restore_live_s1() { rm -rf .lake/build; vw_touch; }
+pc_restore_live_check() { uf_expect T.X keep; }
+
 all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
   jr_depart_keep jr_depart_keep_off jr_depart_used jr_reorder jr_reorder_macro jr_csimp jr_tc_new jr_tc_same jr_scoped
   lk_entry lk_entry_twin lk_spec lk_spec_gain lk_spec_twin lk_derived lk_derived_twin lk_kdup lk_kdup_twin
@@ -1421,4 +1448,5 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
   ia_attr_join ia_attr_join_twin vw_meta_whole seal_evalraw seal_evalraw_twin seal_casesraw
-  pc_ir_record pc_ir_record_twin pc_core_record pc_ir_stale pc_core_mismatch pc_no_change"
+  pc_ir_record pc_ir_record_twin pc_core_record pc_ir_stale pc_core_mismatch pc_no_change pc_forged_pair
+  pc_restore_live"
