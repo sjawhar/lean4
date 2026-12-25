@@ -1893,7 +1893,7 @@ def Module.verifiedLocalLtar? (mod : Module) : JobM (Option Artifact) := do
       pure ((← computeFileHash mod.ltarFile) == hash)
     if intact then
       let bound ← match ← readTraceFile mod.traceFile with
-        | .ok data => do return (← mod.ltarCommit? data.depHash hash).isSome
+        | .ok data => pure (← mod.ltarCommit? data.depHash hash).isSome
         | _ => pure false
       if bound then
         let mtime := (← getMTime mod.ltarFile |>.toBaseIO).toOption.getD 0
