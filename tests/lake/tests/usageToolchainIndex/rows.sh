@@ -721,15 +721,12 @@ row_key_code() {
 # toolchain then maps its own
 row_digest() {
   need_seed
-  local tc=$W/digest/tc c tci p0 sha0 d
+  local tc=$W/digest/tc c tci p0 sha0
   c=$(store_copy digest)
   tci=$(tci_of "$c")
   p0=$(the_pointer "$tci") || return 0
   sha0=$(blob_of "$p0")
-  mkdir -p "$tc"
-  for d in bin lib include share; do
-    if [ -d "$ROOT/$d" ]; then tar -C "$ROOT" --exclude=lib/temp -cf - "$d" | tar -C "$tc" -xf -; fi
-  done
+  shadow "$tc"
   printf 'usageToolchainIndex: another compiler\n' >> "$tc/bin/lean"
   if ! python3 "$REPO/script/usage/compiler-digest.py" build "$tc" --githash "$(lean --githash)" --run-lean \
       --sources "$REPO/src" --sources "$REPO/src/lake" > "$W/digest-steps.log" 2>&1; then
@@ -760,15 +757,15 @@ row_digest() {
   verified digest 0 "verified: "
 }
 
-# shadow DIR: a copy of the toolchain under test at DIR whose files are hard links to its files (no bytes copied), but
-# its `.verified` file, which the copy's admission writes anew
+# shadow DIR: a copy at DIR of the toolchain under test (its `bin`, `lib` but `lib/temp`, `include` and `share`), but its
+# `.verified` file, which the copy's admission writes anew. The bytes are copied: a hard link would change the status-
+# change time of every file of the toolchain under test, which other tests running now use.
 shadow() {
   local d
   mkdir -p "$1"
   for d in bin lib include share; do
-    if [ -d "$ROOT/$d" ]; then cp -al "$ROOT/$d" "$1/"; fi
+    if [ -d "$ROOT/$d" ]; then tar -C "$ROOT" --exclude=lib/temp -cf - "$d" | tar -C "$1" -xf -; fi
   done
-  rm -rf "$1/lib/temp"
   rm -f "$1/lib/lean/compiler-digest.verified"
 }
 
@@ -783,7 +780,6 @@ row_projection() {
   shadow "$tc"
   rel=$(awk -F'\t' '$3 ~ /^lib\/lean\/Lake\/.*\.qcontrib$/ {print $3; exit}' "$ROOT/lib/lean/compiler-digest.manifest")
   [ -n "$rel" ] || { fail "UNKNOWN: the manifest lists no record of a Lake module"; return 0; }
-  cp --remove-destination "$ROOT/$rel" "$tc/$rel"
   python3 "$TCI_PY" flip "$tc/$rel"
   python3 "$TCI_PY" manifest-set "$tc" "$rel" "$(python3 "$TCI_PY" sha "$tc/$rel")" || return 0
   cmp -s "$tc/lib/lean/compiler-digest" "$ROOT/lib/lean/compiler-digest" || fail "the copy's compiler digest differs"
