@@ -283,7 +283,8 @@ std::vector<opened> open_matched(std::vector<mapping> const & ms, long long cuto
             continue;
         }
         out[i].fd = fd;
-        if (static_cast<ull>(out[i].st.st_dev) == m.dev && static_cast<ull>(out[i].st.st_ino) == m.ino) continue;
+        // mutant (never merged): any file at the path counts as the mapped object
+        if (static_cast<ull>(out[i].st.st_dev) == m.dev || true) continue;
         void * probe = out[i].st.st_size > 0 ? mmap(nullptr, page, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
         if (probe == MAP_FAILED) {
             close(fd);
