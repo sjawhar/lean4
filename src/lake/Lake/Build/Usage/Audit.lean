@@ -105,7 +105,7 @@ public def auditSamplePlan (n seed : Nat) (only? : Option (NameMap Json) := none
         unless mods.any (·.name == m.name) do mods := mods.push m
   let kept : Array (Module × Option UsageKeep) ← match only? with
     | some only => pure <| (mods.filter (only.contains ·.name)).map (·, none)
-    | none => do return (← keptModules mods).map fun (m, k) => (m, some k)
+    | none => do pure <| (← keptModules mods).map fun (m, k) => (m, some k)
   let jobs ← (sampleOf kept n seed).mapM fun (mod, keep?) => do
     let pick (plan : Except String CompilePlan) : SamplePick :=
       {module := mod.name, keep?, keepFile := mod.keepRecordFile, keepRecord? := only?.bind (·.find? mod.name)
