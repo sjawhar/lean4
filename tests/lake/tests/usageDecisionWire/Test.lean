@@ -94,7 +94,7 @@ def main : IO UInt32 := do
     check failures (compileBinding {spec with imports := swapped} != b0)
       "two imports swapped in the header give another compile binding (through the identity)"
   else check failures false s!"UNKNOWN: COMPILE.json's header has {spec.imports.size} imports, fewer than two"
-  match spec.setup.importArts.toList.find? (fun (_, a) => (a.toArrays[0]?.map (·.size > 0)).getD false) with
+  match spec.setup.importArts.toList.find? (fun (_, a) => (a.toArrays[0]?.map (·.size != 0)).getD false) with
   | some (n, a) =>
     let fewer := {a with toArrays := a.toArrays.modify 0 (·.pop)}
     let arts := spec.setup.importArts.insert n fewer
