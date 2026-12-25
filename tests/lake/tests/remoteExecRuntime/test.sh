@@ -10,7 +10,8 @@
 # of libm, so each has a runtime of its own that no request names. `CASES` names the rows (all by default):
 #   keep           one worker: every compile carries --require-runtime=R, starts through the staged launcher (its
 #                  digest in the input tree, apart from argv) with an empty environment, and an unused edit keeps
-#   injected       a worker that adds a variable a module reads: the compile sees it unset
+#   injected       a worker that adds a variable a module reads: the compile sees it unset, and a keep under that worker
+#                  gives the outputs of a clean worker's build
 #   mixed          a pool of two runtimes: a compile that lands on the other one exits with 78, Lake probes again and
 #                  sends it again; nothing of the other runtime is stored or published
 #   mixedbound     a pool of two runtimes where one module lands on the other runtime on all three attempts: it compiles
@@ -23,17 +24,19 @@
 #   replaced       the pool is replaced between the probe and the decisions: the first compile exits with 78, Lake
 #                  probes again and keeps no entry of the old runtime for an unfinished module
 #   cached         a build after the pool was replaced, from an empty tree: a new probe, no cached result of the old one
-#   promotion      a promotion whose compile exits with 78 pins again and runs again
+#   promotion      a promotion (T.A's job reused its outputs with no service record, so T.B's request promotes it)
+#                  whose compile exits with 78 pins again and runs again, keyed under the pin
 #   probewait      under the fallback `wait`, two probes find the service not answering: Lake waits and probes again
+#   startdown      a build that starts while the service does not answer (`wait` and `fail`): every compile is pinned
+#                  and nothing is reused or recorded under the local key
+#   lostblob       a lazy build's held blob the service lost comes back by a replay that sends the pin again
+#   noqtrace       a pinned compile that returns no question trace fails the runtime check
 #   (no local-fallback row: the reclient route's fallbacks, `wait` and `fail`, never compile here)
 #   launcher       a launcher-only change, lean, the runtime and the arguments unchanged: no keep, no action-cache
 #                  hit, no trace replay, and no Lake cache restore
 #   nolauncher     no launcher: Lake sends no compile, names why, and stands nothing in for it (no python3)
-# Mutants (each must fail its row; patches in /work/checkpoints/S4Lead/reports/S4Service-r27-mutants/): no launcher
-# env clearing (injected), no R in argv (replaced), no trace check (dropflag), a cached probe (replaced, cached), the
-# local runtime for a service compile (keep), the launcher's
-# digest out of the identity (launcher), out of the restore key (launcher), out of the inputs (keep), and a python3
-# fallback (nolauncher).
+#   nobuild, down, downkeep, downup, malformed, otherservice, tornrecord: the no-probe rule (see its section below)
+# Each row has a mutant (a one-change patch to Lake that must fail it), listed with its row in the S4 report.
 
 source ../common.sh
 ./clean.sh
@@ -43,7 +46,7 @@ if [ "$UNAME" != Linux ]; then
   echo "SKIPPED: the runtime digest reads /proc/self/maps (Linux only)"
   exit 0
 fi
-: "${CASES=keep injected mixed mixedbound exit78 dropflag replaced cached promotion probewait launcher nolauncher nobuild down downkeep downup malformed otherservice tornrecord}"
+: "${CASES=keep injected startdown lostblob noqtrace mixed mixedbound exit78 dropflag replaced cached promotion probewait launcher nolauncher nobuild down downkeep downup malformed otherservice tornrecord}"
 want() { case " $CASES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 SYSROOT=$LAKE_REMOTE_EXEC_SYSROOT
@@ -159,13 +162,90 @@ if want keep; then (
 if want injected; then (
   export LAKE_CACHE_DIR="$W/inj-cache" FAKE_CAS="$W/inj-cas" FAKE_WORKERS="$W/inj-pool"
   make_worker "$FAKE_WORKERS/w1"
+  # T.I's olean holds what its compile saw of a variable that only the injecting worker sets
+  write_inj() {
+    make_pkg "$1"
+    printf 'def a : Nat := 1\n' > "$1/T/A.lean"
+    cat > "$1/T/I.lean" <<'LEAN'
+import Lean
+import T.A
+open Lean Elab Term in
+elab "injected%" : term => return mkStrLit ((← IO.getEnv "LAKE_TEST_INJECTED").getD "unset")
+def inj : String := injected%
+def i : Nat := a
+#eval IO.println s!"INJ {inj}"
+LEAN
+  }
   tree="$W/inj"
-  make_pkg "$tree"
-  printf '/-! Reads a variable that only the worker sets. -/\n%s\ndef i : Nat := 1\n' \
-    '#eval show IO Unit from do IO.println s!"INJ {(← IO.getEnv "LAKE_TEST_INJECTED").getD "unset"}"' > "$tree/T/I.lean"
+  write_inj "$tree"
   FAKE_ACTION_ENV=LAKE_TEST_INJECTED=worker remote_build inj "$tree" T.I
   match_text 'INJ unset' "$W/inj.out"
   no_match_text 'INJ worker' "$W/inj.out"
+  # I5: an unused edit under the injecting worker keeps T.I, and the kept outputs are a clean worker's build
+  unused_edit "$tree"
+  FAKE_ACTION_ENV=LAKE_TEST_INJECTED=worker remote_build inj-edit "$tree" -v T.I
+  test_cmd usage_kept "$(decisions inj-edit)" T.I
+  clean="$W/inj-clean"
+  write_inj "$clean"
+  unused_edit "$clean"
+  LAKE_CACHE_DIR="$W/inj-clean-cache" FAKE_CAS="$W/inj-clean-cas" remote_build inj-clean "$clean" T.I
+  test_cmd cmp "$tree/$OUT/I.olean" "$clean/$OUT/I.olean"
+); fi
+
+# C1: a build that starts while the service does not answer. No module is reused or compiled under the local key: each
+# waits (`wait`) or checks again (`fail`) until the service answers, then probes and compiles under the pin. Every
+# compile carries --require-runtime=R, every trace names R, and the next build sends no compile
+if want startdown; then (
+  export FAKE_WORKERS="$W/sd-pool"
+  make_worker "$FAKE_WORKERS/w1"
+  R1=$(runtime_of "$FAKE_WORKERS/w1")
+  for fb in wait fail; do
+    export LAKE_CACHE_DIR="$W/sd-$fb-cache" FAKE_CAS="$W/sd-$fb-cas"
+    tree="$W/sd-$fb"
+    make_chain "$tree"
+    : > "$W/sd-$fb.down"
+    FAKE_DOWN_FILE="$W/sd-$fb.down" FAKE_UP_AFTER_HELLOS=2 LAKE_REMOTE_EXEC_FALLBACK=$fb \
+      remote_build "sd-$fb" "$tree" T.C
+    test_exp ! -e "$W/sd-$fb.down"
+    test_cmd check_actions "sd-$fb" "$R1" "$W/reclient/lake-launch"
+    test_exp "$(module_runs "sd-$fb")" = "T.A T.B T.C"
+    for m in A B C; do test_exp "$(trace_runtime "$tree/$OUT/$m")" = "$R1"; done
+    remote_build "sd-$fb-again" "$tree" T.C
+    test_cmd_eq '' module_runs "sd-$fb-again"
+  done
+); fi
+
+# I1: a lazy build's held blob that the service lost comes back by a replay of its action, which sends the pin again
+# (the same request, so the same action and outputs)
+if want lostblob; then (
+  export LAKE_CACHE_DIR="$W/lb-cache" FAKE_CAS="$W/lb-cas" FAKE_WORKERS="$W/lb-pool" LAKE_REMOTE_EXEC_LAZY=1
+  make_worker "$FAKE_WORKERS/w1"
+  R1=$(runtime_of "$FAKE_WORKERS/w1")
+  tree="$W/lb"
+  make_chain "$tree"
+  remote_build lb-seed "$tree" T.C
+  b=$("$PYTHON" "$HERE/../remoteExec/lazy_check.py" digest "$tree" T.B olean)
+  test_cmd rm -- "$FAKE_CAS/${b%%/*}"
+  remote_build lb-recover "$tree" +T.B:olean
+  test_exp "$(module_runs lb-recover)" = "T.B"
+  test_cmd check_actions lb-recover "$R1" "$W/reclient/lake-launch"
+  test_exp -f "$FAKE_CAS/${b%%/*}"
+  test_exp -f "$tree/$OUT/B.olean"
+); fi
+
+# M1: a pinned compile that returns no question trace fails the runtime check, as one of another runtime does: three
+# attempts, then the unpinned compile, of which nothing is recorded (the next build compiles T.B again)
+if want noqtrace; then (
+  export LAKE_CACHE_DIR="$W/nq-cache" FAKE_CAS="$W/nq-cas" FAKE_WORKERS="$W/nq-pool"
+  make_worker "$FAKE_WORKERS/w1"
+  tree="$W/nq"
+  make_chain "$tree"
+  FAKE_NO_QTRACE_TARGET=T.B remote_build nq "$tree" T.C
+  test_exp "$(runs_of nq T.B | wc -l)" = 4
+  test_exp "$(probes nq)" = 3
+  test_cmd usage_no_entry_binds "$(usage_store)" "$tree" T.B
+  remote_build nq-again "$tree" T.C
+  test_exp "$(module_runs nq-again)" != ""
 ); fi
 
 if want mixedbound; then (
@@ -329,6 +409,9 @@ PY
   for m in A B C; do test_exp "$(trace_runtime "$tree/$OUT/$m")" = "$R3"; done
 ); fi
 
+# I2, I3: a promotion. T.A's trace loses its service record, so T.A's own job reuses its outputs with none and sends
+# nothing, and T.B's request promotes it: the promotion pins first, its first compile lands on w2 and exits with 78, it
+# pins again and runs on w1. Every key of the promotion binds the pin: the next build sends nothing
 if want promotion; then (
   export LAKE_CACHE_DIR="$W/pro-cache" FAKE_CAS="$W/pro-cas" FAKE_WORKERS="$W/pro-pool"
   make_worker "$FAKE_WORKERS/w1"
@@ -336,12 +419,27 @@ if want promotion; then (
   R1=$(runtime_of "$FAKE_WORKERS/w1")
   tree="$W/pro"
   make_chain "$tree"
-  # A compiled here: B's request promotes it; the promotion's first compile lands on w2 and exits with 78
-  build_at pro-local "$tree" T.A
+  remote_build pro-seed "$tree" T.B
+  test_cmd "$PYTHON" - "$tree/$OUT/A.trace" <<'PY'
+import json, sys
+t = json.load(open(sys.argv[1])); t.pop('remote'); json.dump(t, open(sys.argv[1], 'w'))
+PY
+  printf '\ndef bEdit : Nat := 0\n' >> "$tree/T/B.lean"
+  rm -f "$FAKE_WORKERS/.seq"
   FAKE_WORKER_SEQUENCE=w1,w2,w1,w1 remote_build pro "$tree" T.B
   test_exp "$(runs_of pro T.A | tr '\n' ' ')" = "w2 78 w1 0 "
   test_exp "$(probes pro)" = 2
-  test_exp "$(trace_runtime "$tree/$OUT/B")" = "$R1"
+  test_cmd check_actions pro "$R1" "$W/reclient/lake-launch"
+  # T.A's own line is no compile of its job: its runs are the promotion's
+  test_cmd "$PYTHON" - "$W/pro.jsonl" <<'PY'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+a = [r for r in rows if r.get('target') == 'T.A']
+assert a and all(r.get('result') not in ('executed', 'cached') for r in a), a
+PY
+  for m in A B; do test_exp "$(trace_runtime "$tree/$OUT/$m")" = "$R1"; done
+  remote_build pro-again "$tree" T.B
+  test_cmd_eq '' module_runs pro-again
 ); fi
 
 if want probewait; then (

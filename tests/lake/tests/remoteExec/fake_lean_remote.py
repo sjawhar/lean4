@@ -102,6 +102,10 @@ Knobs, all through the environment:
   FAKE_DROP_ONCE      digests, space-separated: the first `run` that gives one of them as an input by digest
                       answers as if the CAS lacked it, once per digest (the marker
                       `<FAKE_CAS>.dropped-<hash>` records it), as a service that lost blobs
+  FAKE_NO_QTRACE_TARGET a target name: its result leaves out the question trace (an output ending in `.qtrace`), as a
+                      worker that returned none; the action cache keeps the original result
+  FAKE_UP_AFTER_HELLOS N: with FAKE_DOWN_FILE, the Nth `hello` (counted in `<FAKE_DOWN_FILE>.hellos`) removes the file
+                      before it answers, as a service that comes back while a build waits or checks again
   FAKE_DOWN_FILE      a path: while it exists, the service is down: `hello` answers `reachable: false`
                       and every `run` and `materialize` answers UNAVAILABLE; a test removes it to
                       bring the service back
@@ -329,7 +333,10 @@ def undeclared():
 
 
 def tamper_reads(res, target):
-    """`res` as FAKE_READS_TARGET changes it for `target` (see the top); the action cache keeps the original."""
+    """`res` as FAKE_READS_TARGET and FAKE_NO_QTRACE_TARGET change it for `target` (see the top); the action cache keeps
+    the original."""
+    if os.environ.get("FAKE_NO_QTRACE_TARGET") == target and res.get("outputs"):
+        res = dict(res, outputs=[o for o in res["outputs"] if not o["rel"].endswith(".qtrace")])
     reads_target, _, mode = (os.environ.get("FAKE_READS_TARGET") or "").rpartition(":")
     if not reads_target or reads_target != target or not res.get("outputs"): return res
     outs = [o for o in res["outputs"] if o["rel"] != "reads.json"]
@@ -803,6 +810,12 @@ def hello_answer(p):
     if later:
         with _lock, open(later, "a+") as f:
             f.seek(0); nth = len(f.read().splitlines()) + 1; f.write("hello\n")
+    up_after = os.environ.get("FAKE_UP_AFTER_HELLOS")
+    if DOWN_FILE and up_after:
+        with _lock, open(DOWN_FILE + ".hellos", "a+") as f:
+            f.seek(0); n = len(f.read().splitlines()) + 1; f.write("hello\n")
+        if n >= int(up_after) and os.path.exists(DOWN_FILE):
+            os.remove(DOWN_FILE)
     if down():
         return {"daemonVersion": "fake", "daemonPid": os.getpid(), "reachable": False,
                 "reason": "fake: the service is down", "toolchainVerified": False}
