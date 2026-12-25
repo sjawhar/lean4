@@ -355,6 +355,8 @@ public def queueRemotePush
   let cache := ws.lakeCache
   publishAfterAdmission s!"the remote cache queue line of `{target}`" (abort := abort) do
     try cache.appendPushQueue entry
-    catch e => abort; throw e
+    catch e =>
+      abort
+      throw e
   return true
 

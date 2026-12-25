@@ -1893,7 +1893,7 @@ def Module.verifiedLocalLtar? (mod : Module) : JobM (Option Artifact) := do
       pure ((← computeFileHash mod.ltarFile) == hash)
     if intact then
       let bound ← match ← readTraceFile mod.traceFile with
-        | .ok data => (·.isSome) <$> mod.ltarCommit? data.depHash hash
+        | .ok data => do return (← mod.ltarCommit? data.depHash hash).isSome
         | _ => pure false
       if bound then
         let mtime := (← getMTime mod.ltarFile |>.toBaseIO).toOption.getD 0
@@ -2051,8 +2051,9 @@ def Module.packLtar
   -- leantar writes the archive in place, and the old one can be a hard link to its Lake cache entry
   self.removeLtar
   withBuildSlot <| proc (quiet := true) (lend := true) {cmd := (← getLeantar).toString, args}
+  let restoreAll ← self.pkg.restoreAllArtifacts
   let art ← if (← self.pkg.isArtifactCacheWritable) then
-    cacheArtifact self.ltarFile "ltar" (useLocalFile := ← self.pkg.restoreAllArtifacts)
+    cacheArtifact self.ltarFile "ltar" (useLocalFile := restoreAll)
   else
     computeArtifact self.ltarFile "ltar"
   self.writeLtarCommit commit inputHash art.descr.hash
