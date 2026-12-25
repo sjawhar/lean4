@@ -745,7 +745,8 @@ The decision code is in `src/lake/Lake/Build/Usage/`, namespace `Lake.Usage`:
   Which parts `importArts` names must agree with the effective import, else `binding`.
 - `Answerer.ofClosure` and `Answerer.answer`: the answer to a question from the closure's contribs and the toolchain's,
   memoized per decision.
-- `firstChanged`: a trace's first question whose answer differs, with the old and new answers.
+- `firstChanged`: a trace's first question whose answer differs, with the old and new answers. `firstAmbiguous`: a
+  trace's first `const` or `resolve` question whose name's declarers are ambiguous (`Answerer.ambiguousDeclarer?`).
 - `decidePure`: the verdict over the candidate entries, given the answers and the `io` checks.
 - `decide`: the steps below, returning the verdict and the decision record.
 
@@ -758,7 +759,17 @@ The decision code is in `src/lake/Lake/Build/Usage/`, namespace `Lake.Usage`:
 | 3 | before any keep, for every closure module: its `.qcontrib` names the module and its own SHA-256 equals its digest in COMPILE.json's `contrib_digests` (C3: a workspace module's as its producer recorded it, a toolchain module's as the manifest lists it); a `workspace` module's output binding equals the digests of every part of it that `importArts` names (`olean`, `olean.server`, `olean.private`, `ir.sig`, `ir`; Lake hashes them, Buck has them bound by digest); a `toolchain` module's entry names every part and its record at that module's own path relative to the toolchain's `lib/lean`, each resolving, with its symbolic links, inside the admitted root, and the admission's manifest lists the record with its SHA-256 and each part, with the record's output binding equal to its lines; no toolchain part is hashed per decision: the bytes at those paths are the manifest's exact SHA-256 by the admission the decision takes ("Admission for decisions": one bound manifest, every caller admits first) and by C2's write discipline, which covers the toolchain installation and its files' resolved targets (PC14 r9's build-start snapshot and durable admission record are the defense in depth against a swap); a module is checked as its origin says, never by whether `importArts` names it | `binding` |
 | 4 | no `compiled` closure module has `sealedRead` or `complete = false`; no `reconstructed` closure module has `complete = false` (its items are rebuilt from bytes that `compilerDigest` or the manifest's exact projection binds, so its absent seal names keep nothing); and no closure module imports with `all` a module whose contrib has `sealedInternals` | `sealed-closure`, `incomplete-closure`, `seal-breach` |
 | 5 | the identity's entries are looked up (local store, then shared); each entry's trace decodes (version, count, table digest), names the entry's identity, carries its `runtimeDigest` and has `searchFree` (C2), never taken from the current setup or COMPILE.json | `binding`, `store-unreadable` or `version` |
-| 6 | `decidePure`: the newest candidate with no flag whose questions all hold and whose `io` checks hold gives `keep` | the newest candidate's first failure: `uncacheable`, `question` or `io`; with no candidate, `no-entry` |
+| 6 | `decidePure`: the newest candidate with no flag, no ambiguous declarer, whose questions all hold and whose `io` checks hold gives `keep` | the newest candidate's first failure: `uncacheable`, `ambiguous-declarer`, `question` or `io`; with no candidate, `no-entry` |
+
+`ambiguous-declarer` (r27.2, until the compiler's answer to rows 1 and 2 names both declarers): a candidate whose
+trace asks a `const` or `resolve` question of a name that, through the view the question's selector chooses, one
+closure module lists with the kernel bit and another lists only as compiled code (an IR-only declaration, or a name
+the compiler made, such as `foo._redArg`) never keeps, whatever the digests say. Such an answer is `Answer.first`'s,
+the first declarer of either kind, while the kernel reads the first declarer with the kernel bit, so a change to the
+kernel declaration could leave the answer as it was (`usageCutoffCompiled` `kern_body` and `collide_after`). A name
+that only compiled-only rows declare (`_redArg`, `_boxed` in several modules) is no such name. Lake's index keeps
+each contributor's kinds byte beside its `resolve` item (`Contributor.kinds`), so the check scans no record. Rows:
+`usageAnswer`'s `compile_ambiguous_*` and `keep_compiled_only_several`.
 
 Two more rules come from outside these steps: `toolchain-unverified`, from the build's toolchain admission (C3), and
 `version`, for a record of another format version at any step. No rule infers anything from a row missing in a trace:
@@ -779,9 +790,9 @@ rule outside the set below and any other combination of `record`, `verdict`, `ru
 | `module` | the module name |
 | `identity` | the compile identity, 64 hex digits |
 | `verdict` | `keep` or `compile` for a decision; `null` for a `selfCheck` record |
-| `rule` | a compile's rule, one of `cutoff-disabled`, `ineligible`, `binding`, `sealed-closure`, `incomplete-closure`, `seal-breach`, `store-unreadable`, `version`, `no-entry`, `uncacheable`, `question`, `io`, `toolchain-unverified`; `null` for a keep; `selfCheckMiss` for a `selfCheck` record |
+| `rule` | a compile's rule, one of `cutoff-disabled`, `ineligible`, `binding`, `sealed-closure`, `incomplete-closure`, `seal-breach`, `store-unreadable`, `version`, `no-entry`, `uncacheable`, `ambiguous-declarer`, `question`, `io`, `toolchain-unverified`; `null` for a keep; `selfCheckMiss` for a `selfCheck` record |
 | `flag` | the trace flag of rule `uncacheable` (`heartbeats`, `recorderHeap`, `incrLoaded`, `serverImports`, `sealed`, `treeIncomplete`, `io`, `runtime`); `null` with any other rule. People read the pair as `uncacheable:<flag>` |
-| `question` | the question whose answer changed |
+| `question` | the question whose answer changed, or for `ambiguous-declarer` the question whose name's declarers are ambiguous |
 | `old` | its recorded answer |
 | `new` | its current answer |
 | `provider` | the closure module that gives the new answer |

@@ -119,21 +119,23 @@ public def mayBeStrict (spec : CompileSpec) : IO Bool := do
   | .ok src => return names src
   | .error _ => return true
 
-/-- The first reason a candidate cannot be kept: a trace flag (`refusingFlags`), then a changed answer, then a changed
-file. -/
+/-- The first reason a candidate cannot be kept: a trace flag (`refusingFlags`), then a question whose name's declarers
+are ambiguous (`ambiguous-declarer`, whatever the digests say), then a changed answer, then a changed file. -/
 def candidateFailure (t : Trace) (answer : Question → Answer) (io : IoResult) (consumerStrict : Bool) :
     Option Reason :=
   if let some (flag, detail) := (refusingFlags consumerStrict t)[0]? then
     some {rule := .uncacheable flag, detail}
+  else if let some (q, why) := firstAmbiguous t answer then
+    some {rule := .ambiguousDeclarer, question? := some q, detail := why}
   else if let some (q, old, new) := firstChanged t answer then
     some {rule := .question, question? := some q, old? := some old, new? := some new, provider? := new.provider?}
   else match io with
     | .holds => none
     | .changed path what => some {rule := .io, path? := some path, detail := what}
 
-/-- C5 step 6: the newest candidate (first in `cands`) with no refusing flag whose questions all hold and whose file
-checks hold gives `keep`; else the newest candidate's first failure, or `no-entry`. `consumerStrict` is whether the
-compile may be strict (`mayBeStrict`; closed when unknown). -/
+/-- C5 step 6: the newest candidate (first in `cands`) with no refusing flag and no ambiguous declarer whose questions
+all hold and whose file checks hold gives `keep`; else the newest candidate's first failure, or `no-entry`.
+`consumerStrict` is whether the compile may be strict (`mayBeStrict`; closed when unknown). -/
 public def decidePure (cands : Array (EntryName × Entry × Trace)) (answer : Question → Answer) (io : IoCheck)
     (consumerStrict : Bool := true) : Verdict := Id.run do
   let mut first? : Option Reason := none
@@ -463,7 +465,8 @@ The decision for one candidate compile (C5), in this order, each failure a `comp
 5. the identity's entries (`entries?`, else the store's index): each must read, its trace decode, name this identity,
    carry this runtime and have `searchFree` (`searchFreeRefusal?`), and its file checks read: else `binding`,
    `store-unreadable` or `version`.
-6. `decidePure`, whose file checks are observed again under `Store.readRoots`.
+6. `decidePure`, whose file checks are observed again under `Store.readRoots`: `uncacheable`, `ambiguous-declarer`,
+   `question` or `io`.
 
 `files` gives the parts' digests and the file checks' observations (`DecideFiles.disk` for a build). `plant`
 rewrites each candidate's trace after step 5 bound it: an offline fault of `lake usage replay --plant`, never passed by
@@ -538,7 +541,8 @@ public def decide (admission : Except (FilePath × String) Admission) (spec : Co
   let mut ios : Std.HashMap String IoResult := {}
   for (cand?, _) in cands do
     let some cand := cand? | continue
-    if (refusingFlags consumerStrict cand.trace).isEmpty && (firstChanged cand.trace answer).isNone then
+    if (refusingFlags consumerStrict cand.trace).isEmpty && (firstAmbiguous cand.trace answer).isNone &&
+        (firstChanged cand.trace answer).isNone then
       ios := ios.insert cand.name.hex (← observe files roots cand)
   let io : IoCheck := fun n => ios.getD n.hex (.changed n.hex "not observed")
   let valid := cands.filterMap (·.1) |>.map fun c => (c.name, c.entry, c.trace)
