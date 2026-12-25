@@ -4393,9 +4393,15 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
       pinRef.set (some p)
       return .ok ()
     | .error e => return .error e
+  -- After a compile of another runtime, the promotion's request goes past the action cache, where that compile's result
+  -- may sit under the same action
   let request' (byPath : Array (RemoteExec.Digest × FilePath)) :
       JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
-    mod.serviceRequest presetup s incompatibleSetup? (inputs? := some request) (pin? := ← pinRef.get) byPath
+    match ← mod.serviceRequest presetup s incompatibleSetup? (inputs? := some request) (pin? := ← pinRef.get) byPath with
+    | .ok (params, digests) =>
+      if (← stale.get).isSome then return .ok (params.setObjVal! "skipCacheLookup" (true : Json), digests)
+      return .ok (params, digests)
+    | .error e => return .error e
   let promoteOn (finish : RemoteExec.RunResult → JobM (Except PromotionError ModuleService)) :
       JobM (Except PromotionError ModuleService) := do
     let mut last := ""
