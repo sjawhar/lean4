@@ -68,21 +68,16 @@ trace. -/
 /--
 **For internal use only.**
 Whether a native step whose tools are `tools` (the files that `addCcTrace`, `addLinkerTrace` or `addArchiverTrace`
-return) may reuse its output: when each one is a file of the admitted toolchain's native-tool bundle
-(`ToolchainTraces.bundle`), which admission checked against the manifest and whose files the native traces hold
-(`addNativeCompileTrace`). A step run by any other tool (a compiler outside the toolchain, a wrapper) refuses reuse, and
-logs why: Lake cannot key what such a tool runs or loads in turn, so its output is always built
-(`buildArtifactUnlessUpToDate` with `reuse := false`). No package and no build is exempt: Lean's own stage build, whose
-C compiler is not in the previous stage's bundle, builds its C objects on every build.
+return) may reuse its output: always. A tool of the toolchain's native-tool bundle is bound by the toolchain's traces;
+any other tool (an image's `clang-21` that `LEAN_CC` names, a wrapper) is bound by its identity in the step's trace,
+which holds what it runs and loads and what it reads outside the toolchain and the workspace: the bytes of the driver,
+of every program it runs and plugin it loads, and of every shared library the loader resolves for each of them, a
+script's interpreter, the driver's effective commands (`-###`), the files of every include directory the compiler
+searches (`searchDirsHash`), and the start files and libraries a link reads (`linkInputsHash`). So such a step replays,
+and a no-change build runs no compiler and no linker.
 -/
 public def Internal.nativeReuse (tools : Array FilePath) : JobM Bool := do
-  let bundle := (← getBuildContext).toolchainTraces.bundle
-  for tool in tools do
-    let real := ((← (IO.FS.realPath tool).toBaseIO).toOption.getD tool).toString
-    unless bundle.contains real do
-      logInfo s!"always built: '{tool}' is outside the toolchain's native-tool bundle, so no trace can hold what it \
-        runs or loads in turn"
-      return false
+  let _ := tools
   return true
 
 /-- The trace of a pure value. -/
