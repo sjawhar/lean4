@@ -35,9 +35,15 @@ def kept : CompileParts := {identity := id0, parts := #[("olean", h 1), ("ir.qco
 #guard kindOf (confirmMismatch kept #["olean", "ir.qcontrib"] {identity := id0, parts := #[("olean", h 1)]}
   {identity := id0, parts := #[("olean", h 1)]} among) == "nondeterministic"
 
--- a part a fresh compile lists as not made (`none`) is compared: the kept IR record is then a difference
+-- a part a fresh compile lists as not made (`none`, as `recompileInto` lists a part only the module's build wrote) is
+-- not compared either: the kept IR record is never confirmed against fresh compiles that do not make it
 #guard kindOf (confirmMismatch kept #["ir.qcontrib"] {identity := id0, parts := #[("olean", h 1), ("ir.qcontrib", none)]}
-  {identity := id0, parts := #[("olean", h 1), ("ir.qcontrib", none)]} among) == "confirmed"
+  {identity := id0, parts := #[("olean", h 1), ("ir.qcontrib", none)]} among) == "notComparable"
+
+-- a part the fresh compiles make and the kept outputs lack is a difference they confirm
+def keptNoIR : CompileParts := {identity := id0, parts := #[("olean", h 1), ("ir.qcontrib", none)]}
+#guard kindOf (confirmMismatch keptNoIR #["ir.qcontrib"] {identity := id0, parts := #[("olean", h 1), ("ir.qcontrib", h 5)]}
+  {identity := id0, parts := #[("olean", h 1), ("ir.qcontrib", h 5)]} among) == "confirmed"
 
 -- a fresh compile of another identity
 #guard kindOf (confirmMismatch kept #["olean"] {identity := h 9, parts := #[("olean", h 2)]}

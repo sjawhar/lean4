@@ -14,6 +14,9 @@
                                                          version 2 wrote it), put in STORE's cas/ and its index; prints
                                                          its name
     act.py v1manifest IN OUT                             IN with each kept row's entry at version 1, its digest redone
+    act.py fifo FIFO CONTROL SRC                         waits (at most 120 s) until a reader opens FIFO, then raises the
+                                                         generation of the `ctl/cutoff` CONTROL by one (its store kept),
+                                                         then writes SRC's bytes into FIFO
     act.py field FILE KEY...                             a value of FILE's JSON (strings bare)
 
 Every JSON written is canonical (keys sorted, no whitespace), as Lake writes its records.
@@ -23,6 +26,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 
 
 def canonical(obj):
@@ -117,6 +121,28 @@ def cmd_v1manifest(src, out):
         f.write(canonical(m))
 
 
+def cmd_fifo(fifo, control, src):
+    deadline = time.monotonic() + 120
+    while True:
+        try:
+            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            break
+        except OSError:
+            if time.monotonic() > deadline:
+                sys.exit(f"UNKNOWN: no reader opened {fifo} in 120 s")
+            time.sleep(0.05)
+    os.set_blocking(fd, True)
+    with open(control, encoding="utf-8") as f:
+        c = json.load(f)
+    c["generation"] += 1
+    with open(control, "w", encoding="utf-8") as f:
+        f.write(canonical(c))
+    with open(src, "rb") as f:
+        data = f.read()
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
 def cmd_field(path, *keys):
     with open(path, encoding="utf-8") as f:
         v = json.load(f)
@@ -127,7 +153,7 @@ def cmd_field(path, *keys):
 
 if __name__ == "__main__":
     cmds = {"manifest": (cmd_manifest, 5), "edit": (cmd_edit, 3), "evidence": (cmd_evidence, 8),
-            "v1entry": (cmd_v1entry, 2), "v1manifest": (cmd_v1manifest, 2)}
+            "v1entry": (cmd_v1entry, 2), "v1manifest": (cmd_v1manifest, 2), "fifo": (cmd_fifo, 3)}
     if len(sys.argv) > 1 and sys.argv[1] == "field" and len(sys.argv) > 3:
         cmd_field(*sys.argv[2:])
     elif len(sys.argv) > 1 and sys.argv[1] in cmds and len(sys.argv) - 2 == cmds[sys.argv[1]][1]:

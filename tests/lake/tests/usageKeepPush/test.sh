@@ -5,21 +5,23 @@ source ../common.sh
 
 ./clean.sh
 
-# Task 1.14: upload claims under keeps (C4). A build with keeps publishes each kept module's outputs by input hash, as a
-# compile's are, with the keep's control generation (`usageKeep`): to the write-back queue of the shared remote cache
-# and to the local mapping, after it checked each part the store entry lists against the entry's SHA-256
-# (`Module.publishKept`). Rows:
+# Upload claims under keeps (C4). A build with keeps publishes each kept module's outputs by input hash, as a
+# compile's are, with the keep's store identity and control generation (`usageKeep`): to the write-back queue of the
+# shared remote cache and to the local mapping, after it checked each part the store entry lists against the entry's
+# SHA-256 (`Module.publishKept`). Rows:
 # - publish: machine A builds `Keep` (A, B importing A, C importing B), changes A in a way B and C do not ask about, and
-#   builds again: A compiles, B and C are kept, and the queue holds A's outputs with no generation and B's and C's with
-#   the keep's; `lake cache push` uploads all three.
-# - restore: machine B, an empty tree with the same sources and an empty cache, restores every module from the remote
-#   cache and decides none.
+#   builds again: A compiles, B and C are kept, and the queue holds A's outputs with no keep and B's and C's with the
+#   keep's store and generation; `lake cache push` uploads all three.
+# - restore: machine B, an empty tree with the same sources and an empty cache, whose store has A's control (the same
+#   store identity, as machines that share one store), restores every module from the remote cache and decides none.
+# - restore-own-store: machine B2, the same with a store of its own (a fresh identity, made on first use): A restores,
+#   and B and C, whose mappings a keep under A's store published, are stale and go to the decision.
 # - disable: machine C, the same, with its store's cutoff disabled (which raises its control generation): A restores,
 #   and B and C, whose mappings a keep published, are stale, go to the decision and compile (`cutoff-disabled`).
 # - check: a keep one of whose parts changes between the restore and the publication (paused by `Interpose.c`)
 #   publishes nothing for that module and says why.
 # Controls (G4): a Lake that publishes a kept module without checking its parts fails the check row; one that publishes
-# it without the generation fails the disable row.
+# it without the generation fails the disable row; one that checks only the generation fails restore-own-store.
 
 source ../remoteCache/lib.sh
 
@@ -107,6 +109,8 @@ test_cmd_eq 0 queued "$A_QUEUE"
 echo "# ROW restore"
 B_DIR="$WORK_DIR/keep-b"
 keep_files "$B_DIR" 1 keep
+mkdir -p "$WORK_DIR/keep-cache-b/usage/v1/ctl"
+cp "$A_CACHE/usage/v1/ctl/cutoff" "$WORK_DIR/keep-cache-b/usage/v1/ctl/cutoff"
 rm -f "$WORK_DIR/b.dec"
 LAKE_CACHE_DIR="$WORK_DIR/keep-cache-b" LAKE_ARTIFACT_CACHE=true LAKE_REMOTE_CACHE=ok \
   LAKE_USAGE_DECISIONS="$WORK_DIR/b.dec" test_not_out 'Built ' -v --dir "$B_DIR" build
@@ -116,6 +120,20 @@ for m in A B C; do
     test_cmd cmp "$A_DIR/.lake/build/lib/lean/Keep/$m.$ext" "$B_DIR/.lake/build/lib/lean/Keep/$m.$ext"
   done
 done
+
+echo "# ROW restore-own-store"
+B2_DIR="$WORK_DIR/keep-b2"
+keep_files "$B2_DIR" 1 keep
+rm -f "$WORK_DIR/b2.dec"
+LAKE_CACHE_DIR="$WORK_DIR/keep-cache-b2" LAKE_ARTIFACT_CACHE=true LAKE_REMOTE_CACHE=ok \
+  LAKE_USAGE_DECISIONS="$WORK_DIR/b2.dec" test_run -v --dir "$B2_DIR" build
+expect_no_decision "$WORK_DIR/b2.dec" Keep.A
+expect_decision "$WORK_DIR/b2.dec" Keep.B verdict compile
+expect_decision "$WORK_DIR/b2.dec" Keep.C verdict compile
+test_cmd_eq true "$PYTHON" -c '
+import json, sys
+a, b = (json.load(open(p))["store"] for p in sys.argv[1:3])
+print(str(a != b).lower())' "$A_CACHE/usage/v1/ctl/cutoff" "$WORK_DIR/keep-cache-b2/usage/v1/ctl/cutoff"
 
 echo "# ROW disable"
 C_DIR="$WORK_DIR/keep-c"

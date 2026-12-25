@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# What Buck's gate hands `lake decide` beside COMPILE.json (C5, C6; S4 rulings R12 and R15), on a compile Buck describes
-# outside any Lake workspace (`../usageSharedStore/BuckWorld.lean`), recorded in a store directory that the gate's action
-# holds: `--graph-record`, the module's OneGraph record, which must bind COMPILE.json and the source bytes, and
+# What Buck's gate hands `lake decide` beside COMPILE.json (C5, C6), on a compile Buck describes outside any Lake
+# workspace (`../usageSharedStore/BuckWorld.lean`), recorded in a store directory that the gate's action holds:
+# `--graph-record`, the module's OneGraph record, which must bind COMPILE.json and the source bytes, and
 # `--part-digests`, the closure parts' digests Buck has bound, which the binding check takes instead of hashing. Each
-# row is judged from DECISION.json; each refusal row's control is the matching input, which keeps.
+# row is judged from DECISION.json; each refusal row's control is the matching input, which keeps. The compile's
+# toolchain is a fixture the decision admits (`../usageContracts/fixture.lean`).
 source ../common.sh
 here=$(pwd)
 work=$here/work
@@ -18,6 +19,7 @@ export LAKE_CACHE_DIR=$work/cache
 bw=$work/buck
 mkdir -p "$bw"
 lean --run ../usageSharedStore/BuckWorld.lean "$bw" > "$work/buck.world" || fail "BuckWorld.lean: $(cat "$work/buck.world")"
+lean --run ../usageContracts/fixture.lean "$bw/toolchain" > "$work/tc.out" 2>&1 || fail "the fixture toolchain"
 cp "$bw/handed-with.json" "$bw/out/handed.json"
 store=$work/store/usage/v1
 (cd "$bw" && "$LAKE" cache usage-record --compile COMPILE.json --outputs out --writer buck --store "$store") \
@@ -55,7 +57,7 @@ open(sys.argv[2], "w").write(json.dumps(r, sort_keys=True, separators=(",", ":")
 EOF
 }
 
-## R12: --graph-record
+## --graph-record
 
 decide base
 expect base keep
@@ -106,7 +108,7 @@ rm "$work/store-none/usage/v1/ctl/cutoff"
 STORE=$work/store-none/usage/v1 decide rec-none --graph-record "$work/rec-name.json"
 expect rec-none compile store-unreadable
 
-## R15: --part-digests
+## --part-digests
 
 a_sha=$(sha256sum < "$bw/A.olean" | cut -c1-64)
 a_size=$(wc -c < "$bw/A.olean")

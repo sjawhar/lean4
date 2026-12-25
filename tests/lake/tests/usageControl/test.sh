@@ -165,24 +165,32 @@ lake_in "$w" "$cache" usage control disable --reason again && rc=0 || rc=$?
   fail "second disable: exit $rc: $(cat "$work/last.out")"
 
 # With the cutoff off, `lake decide` gives `cutoff-disabled` before it reads anything of the compile; the control row
-# shows the same COMPILE.json gives another rule while the cutoff is on.
-lake_in "$w" "$cache" decide --compile "$here/../usageContracts/compile.json" --out "$work/decide-off.json" ||
+# shows the same COMPILE.json gives another rule while the cutoff is on. The COMPILE.json names a toolchain the
+# decision admits (`../usageContracts/fixture.lean`), so that admission, which comes first, passes.
+lean --run "$here/../usageContracts/fixture.lean" "$work/tc" > "$work/tc.out" 2>&1 || fail "the fixture toolchain"
+python3 - "$here/../usageContracts/compile.json" "$work/tc" "$work/compile-tc.json" <<'EOF'
+import json, sys
+j = json.load(open(sys.argv[1]))
+j["toolchain_root"] = sys.argv[2]
+open(sys.argv[3], "w").write(json.dumps(j, sort_keys=True, separators=(",", ":")) + "\n")
+EOF
+lake_in "$w" "$cache" decide --compile "$work/compile-tc.json" --out "$work/decide-off.json" ||
   fail "lake decide: $(cat "$work/last.out")"
 [ "$(field "$(cat "$work/decide-off.json")" rule)" = cutoff-disabled ] && ok "lake decide: cutoff-disabled" ||
   fail "lake decide with the cutoff off: $(cat "$work/decide-off.json")"
 # A store a command is handed (`--store DIR`, as a Buck action's) that has no ctl/cutoff keeps nothing, and the decision
 # creates none: rule `store-unreadable`. Once the store has a control, the same COMPILE.json gets past that step.
 mkdir -p "$work/on/usage/v1"
-lake_in "$w" "$cache" decide --compile "$here/../usageContracts/compile.json" --store "$work/on/usage/v1" \
+lake_in "$w" "$cache" decide --compile "$work/compile-tc.json" --store "$work/on/usage/v1" \
   --out "$work/decide-none.json" || fail "lake decide (no control): $(cat "$work/last.out")"
 [ "$(field "$(cat "$work/decide-none.json")" rule)" = store-unreadable ] && [ ! -e "$work/on/usage/v1/ctl/cutoff" ] &&
   ok "lake decide --store DIR with no ctl/cutoff: store-unreadable, and no control created" ||
   fail "lake decide with no control: $(cat "$work/decide-none.json"); $(ls "$work/on/usage/v1/ctl" 2> /dev/null)"
 lake_in "$w" "$cache" usage control init --store "$work/on/usage/v1" || fail "init: $(cat "$work/last.out")"
-lake_in "$w" "$cache" decide --compile "$here/../usageContracts/compile.json" --store "$work/on/usage/v1" \
+lake_in "$w" "$cache" decide --compile "$work/compile-tc.json" --store "$work/on/usage/v1" \
   --out "$work/decide-on.json" || fail "lake decide (on): $(cat "$work/last.out")"
 rule_on=$(field "$(cat "$work/decide-on.json")" rule)
-[ "$rule_on" != cutoff-disabled ] && [ "$rule_on" != store-unreadable ] &&
+[ "$rule_on" != cutoff-disabled ] && [ "$rule_on" != store-unreadable ] && [ "$rule_on" != toolchain-unverified ] &&
   ok "control: with an enabled control, lake decide gives $rule_on" ||
   fail "lake decide with the cutoff on: $(cat "$work/decide-on.json")"
 

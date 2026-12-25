@@ -629,10 +629,11 @@ An entry is one earlier compile's result, as canonical JSON named by the SHA-256
  "commit":sha|null,"createdAt":RFC3339}
 ```
 
-`outputs` lists every file the build makes for the module; an optional part that was not made, such as `.bc` without
-LLVM, is `null`. A restore writes every listed part, and `lake usage audit sample` compares every part. `commands`
-names the blob of per-command replay deltas. `reusedCommands` counts the commands the compile reused; like
-`createdAt`, it is metadata that can differ between two compiles of the same inputs.
+`outputs` lists every file the compile makes for the module; an optional part that was not made, such as `.bc` without
+LLVM, or the code-generation outputs of a module that postpones code generation (its code-generation job writes them),
+is `null`. A restore writes every listed part, and `lake usage audit sample` compares every part its fresh compile
+made. `commands` names the blob of per-command replay deltas. `reusedCommands` counts the commands the compile reused;
+like `createdAt`, it is metadata that can differ between two compiles of the same inputs.
 
 The store layout `usage/v1/` is the same in the local and the shared backend:
 
@@ -640,7 +641,8 @@ The store layout `usage/v1/` is the same in the local and the shared backend:
 | --- | --- | --- |
 | `cas/<sha256>` | immutable blobs: outputs, records, entries | Lake after each successful compile, local or on the build service (local); main's post-merge build (shared). A reader checks the SHA-256 of what it fetched. |
 | `idx/<identity>` | JSON array of at most 16 entry names, newest first | written after every blob it names, by the same writers; a lost concurrent update loses a candidate, never soundness |
-| `ctl/cutoff` | `{"enabled":bool,"generation":int,"reason":…,"commit":…,"toolchain":…,"at":RFC3339}` | `decide` reads it (C5 step 1); a missing file means enabled with generation 0, an unreadable one gives `store-unreadable`; Lake's build does not write it |
+| `ctl/cutoff` | `{"enabled":bool,"generation":int,"store":<32 hex>,"reason":…,"commit":…,"toolchain":…,"at":RFC3339}` | `decide` reads it (C5 step 1). `store` is the store's identity, 128 random bits, made only when the object is created (create-if-absent: `x-goog-if-generation-match: 0`, or an exclusive link locally) and kept by every later write; a writer that loses the create reads the winner's object and goes on under its identity. A workspace's own local store creates its control on first use; any other store with none (a `--store DIR` a command is handed, a shared store before its auditor's `lake usage control init`) reads as a control with no identity, and a control with no identity keeps nothing (`store-unreadable`); an unreadable one gives `store-unreadable`. Every write (`lake usage control init`, `disable`, `enable`, an audit's disable) is conditional on the object it read (its object generation on the shared store, its bytes under a lock locally) |
+| `ctl/audits/<run-id>` | one clean audit's record, below | created once (create-if-absent) by `lake usage audit clean --audit-run`; read by `lake usage control enable --audit-run`; never written by a pull request, the merge queue or ingestion |
 | `manifests/<commit>/<builder>.json` | module name to output digests | main's post-merge builds |
 
 Lake's local store is `usage/v1/` in the cache root that every toolchain shares (`Lake.usageStoreCache`):
@@ -652,15 +654,30 @@ depend on `LAKE_ARTIFACT_CACHE`. Each successful compile puts its blobs into `ca
 (each entry's blob, then `idx`) at its end, once it has admitted the toolchain again (C3). The shared store has the
 same layout; Lake's cache service (`Lake.CacheService`) serves it, and pull requests and the merge queue only read it.
 
-The control generation. Every keep writes the module's Lake build trace with `usageKeep: {generation: G}`. Lake's
-trace reuse treats a trace whose `usageKeep` generation is not the one the build read from `ctl/cutoff` (or a trace
-with one, when the build could not read the control) as stale, so the module goes to `decide`. Outputs a keep restored
-get no Lake cache mapping, on the keep and on a later replay of its trace: only a compile's outputs are found by input
-hash, so no cache route reuses kept outputs without the decision. A compile carries no generation, and a change of
-generation never invalidates it. Disabling the cutoff sets `enabled: false` and raises `generation`; enabling it raises
-`generation` again. So turning the cutoff off invalidates every keep at once. Buck gets the generation as
-`--config usage.generation=G`, which the CI job reads from `ctl/cutoff` before `buck2 build`, so the keys of the
-decision and keep-bind actions change with it and no cached decision survives a change.
+The control generation. Every keep writes the module's Lake build trace with `usageKeep: {store: S, generation: G}`,
+the store identity and generation of the control the build read, and so do the cache mappings and queue lines a keep
+publishes. A generation means something only inside one store's control lineage, so Lake's trace reuse, a Lake cache
+mapping and a remote cache mapping all take outputs that carry a keep only when the control this build read is
+enabled, names the keep's store, and has the keep's generation (`Lake.usageKeepCurrent`); else, and when the build
+could not read the control, they are stale and the module goes to `decide`. Outputs a keep restored get no entry in a
+build's `-o` outputs file. A compile carries no keep, and a change of generation never invalidates it. Disabling the
+cutoff sets `enabled: false` and raises `generation`; enabling it raises `generation` again. So turning the cutoff off
+invalidates every keep at once. Buck gets the control as an input bound by digest, so the keys of the decision and
+keep-bind actions change with it and no cached decision survives a change.
+
+A clean audit's record, `ctl/audits/<run-id>`, is the JSON object
+`{"v":1,"run","attempt","target","disableGeneration","disableAt","commit","toolchain","compiler","staging","stagingCreated","stagingGeneration","manifest":{"sha256","builder"},"kept","compared","notComparable","differ","nondeterministic","verdict","at"}`:
+the store it may re-enable (`target`), the disable in force when the audit started (`disableGeneration`, `disableAt`),
+the audited run (a cutoff build of `commit` with the cutoff on in a staging store of its own: `staging`, its
+`ctl/staging` nonce `stagingCreated`, its control generation, the audited manifest's SHA-256 and builder, and the one
+toolchain and compiler its kept entries name), the audit's counts, its verdict (`pass`, `fail`, `unknown`, or `stale`
+when the target's control changed during the audit) and its time. An audit writes no record while a mismatch waits
+for confirmation, nor when the target's cutoff is on, the staging store has no `ctl/staging` or no enabled control,
+or a kept row of the audited manifest does not bind its entry. `lake usage control enable --audit-run ID` re-enables
+only when the record's run is `ID`, its target is this store, the control is off at the record's generation and time,
+the counts pass (something kept, every kept module compared, none not comparable, nondeterministic or differing; the
+verdict alone is not enough), the staging store is neither this store nor its shared store and has a nonce, the
+toolchain is not the one the disable names, and the record is later than the disable.
 
 ## C5. The decision
 
@@ -682,7 +699,7 @@ The decision code is in `src/lake/Lake/Build/Usage/`, namespace `Lake.Usage`:
 
 | Step | Check | Rule on failure |
 | --- | --- | --- |
-| 1 | `ctl/cutoff` says enabled | `cutoff-disabled`, with the file's reason |
+| 1 | `ctl/cutoff` says enabled, and names a store identity | `cutoff-disabled`, with the file's reason; `store-unreadable` for a control with no identity |
 | 2 | the module is not `precompile` | `ineligible` |
 | 3 | before any keep, for every closure module: its `.qcontrib` names the module and its own SHA-256 equals its digest in COMPILE.json's `contrib_digests` (C3: a workspace module's as its producer recorded it, a toolchain module's as the manifest lists it); a `workspace` module's output binding equals the digests of every part of it that `importArts` names (`olean`, `olean.server`, `olean.private`, `ir.sig`, `ir`; Lake hashes them, Buck has them bound by digest); a `toolchain` module's entry names every part and its record at that module's own path relative to the toolchain's `lib/lean`, each resolving, with its symbolic links, inside the admitted root, and the admission's manifest lists the record with its SHA-256 and each part, with the record's output binding equal to its lines; no toolchain part is hashed per decision: the bytes at those paths are the manifest's exact SHA-256 by the admission the decision takes ("Admission for decisions": one bound manifest, every caller admits first) and by C2's write discipline, which covers the toolchain installation and its files' resolved targets (PC14 r9's build-start snapshot and durable admission record are the defense in depth against a swap); a module is checked as its origin says, never by whether `importArts` names it | `binding` |
 | 4 | no `compiled` closure module has `sealedRead` or `complete = false`; no `reconstructed` closure module has `complete = false` (its items are rebuilt from bytes that `compilerDigest` or the manifest's exact projection binds, so its absent seal names keep nothing); and no closure module imports with `all` a module whose contrib has `sealedInternals` | `sealed-closure`, `incomplete-closure`, `seal-breach` |
@@ -733,10 +750,20 @@ evaluations giving the unvouched marker agree (the decision never keeps on that 
 | --- | --- |
 | `lake build -v` | prints `Kept <M> (<N> questions hold)` for a keep and `Compiling <M>: <reason>` for a compile |
 | `lake explain MODULE [--json]` | builds MODULE's imports as `lake build` would, describes its compile (COMPILE.json), decides whatever its Lake trace says, and prints the verdict line or, with `--json`, the DECISION.json line; writes nothing of the module; exit 0 either way |
-| `lake decide --compile COMPILE.json [--entry ENTRY.json]... [--store DIR] --out DECISION.json` | the Buck gate's call: decides against the store `DIR` (by default the local store of the workspace in the current directory) with the given entries as candidates (each put into `cas/` first) or, without `--entry`, the store's index; writes the DECISION.json line |
+| `lake decide --compile COMPILE.json [--entry ENTRY.json]... [--graph-record RECORD] [--part-digests FILE] [--store URL\|DIR] --out DECISION.json` | the Buck gate's call: admits the compile's toolchain, then decides against the store `--store` names (a `usage/v1` directory alone, or a shared store read through the local one; by default the local store of the workspace in the current directory) with the given entries as candidates (each put into `cas/` first) or, without `--entry`, the store's index; writes the DECISION.json line. `--graph-record`: the module's OneGraph record (C6); one of another `version` gives `version`, one whose `name`, `components`, `is_module`, `prelude`, `precompile`, `imports` or `source` do not bind COMPILE.json and the source bytes gives `binding`, after the rules before step 3. `--part-digests FILE`: a JSON object from each part path `importArts` names to `<sha256 hex>` or `<sha256 hex>:<size>`, which step 3 takes instead of hashing that part |
 | `lake usage dump FILE` | prints a `.qtrace`, a `.qcontrib` or an entry for people |
 | `lake usage identity --compile COMPILE.json` | prints the compile identity |
 | `lake usage audit sample --n N [--seed S] [--json]` | compiles N kept modules (those whose Lake trace a keep wrote), chosen by the seed, again in a scratch directory and compares every output part; prints `audit: <M>: same` or `audit: <M>: differs: <parts>` and `audit: sampled <K> of <M> kept modules; <D> differ` (with `--json`, `{"seed","kept","sampled","differ"}`); exit 0 when none differs, 1 when one does, 2 with `audit: UNKNOWN: no kept module to sample` |
+| `lake usage audit clean --commit SHA --manifest M... [--clean-manifest FILE [--confirm-manifest A --confirm-manifest B]] [--audit-run ID --target URL\|DIR --staging URL\|DIR [--attempt N]] [--toolchain HASH] [--json] [--store URL\|DIR]` | compares every module a cutoff build of `SHA` kept (each `M`: a manifest file or a shared store's manifest URL; with `--audit-run`, a builder whose manifest the staging store holds) with a clean compile of the same identity: in Lake mode a clean `lake build` of the workspace, which must be at `SHA` with no build directory, whose entries give each compile's parts, and two fresh compiles (`Module.recompileInto`) for a mismatch, comparing every part but the log and the contribution record; in manifest mode `--clean-manifest` and the two `--confirm-manifest`s (all of `SHA`), comparing every part but the log. Only parts a fresh compile made are confirmed. A mismatch both fresh compiles agree on disables the cutoff (keeping the store identity read at the start, whatever the generation), with the toolchain of its entry, else `--toolchain`, else this Lake's. Lines: `usage audit: differs: <M>: <parts> (confirmed)`, `nondeterministic: <M>: <parts>`, `not comparable: <M>: <why>`, `needs confirmation: <M>`, then `usage audit: <N> kept modules recompiled, <D> differ` or `usage audit: UNKNOWN: …`; with `--json`, `{"kept","compared","notComparable","differ","nondeterministic","confirm":[M…],"modules":[{"module","source","outcome","detail"}]}`. Exit 0 nothing confirmed, 1 confirmed and the cutoff is off now, 2 nothing compared, 3 mismatches wait for confirmation, 4 a record of the run is there already, 5 confirmed but the disable was not written, 6 `--audit-run` wrote no record where the exit would be 0 |
+| `lake usage audit ingest --evidence FILE --commit SHA --run RUN --attempt N --toolchain HASH [--json] [--store URL\|DIR]` | reads the merge-queue sample's evidence `{"v":1,"run","attempt","commit","toolchain","generation","modules":{M:{"identity":<64 hex>,"entry":<entry name>,"fresh":[{part:<64 hex>\|null},{part:<64 hex>\|null}]}}}`; refuses it whole (exit 4) unless run, attempt, commit and toolchain are the flags' and its generation is the store's control's now; reads each entry from the store (in the identity's index, of that module and toolchain, else not comparable); compares only the parts a fresh compile made (a part `null` or left out is not compared); a mismatch both fresh compiles agree on disables the cutoff, conditionally on the control's identity and generation. Lines, `--json` and exits as `audit clean` (1, 2, 5) |
+| `lake usage control show [--json] [--store URL\|DIR]` | prints `ctl/cutoff` (`--json`: the object; a store with none: enabled at generation 0 with no `store`, and nothing is created); exit 2 with `usage control: UNKNOWN: …` when it cannot be read |
+| `lake usage control init [--store-id ID] [--json] [--store URL\|DIR]` | creates `ctl/cutoff` if absent: enabled, generation 0, a fresh store identity; one that is there stays |
+| `lake usage control disable --reason R [--commit SHA] [--toolchain HASH] [--generation G] [--store-id ID] [--json] [--store URL\|DIR]` | turns the cutoff off one generation later (only at generation `G` when given), with the toolchain of the wrong keep (by default this Lake's) |
+| `lake usage control enable --audit-run ID [--json] [--store URL\|DIR]` | re-enables on the record `ctl/audits/ID` (its checks above) |
+
+The control commands exit 0 when the control is as asked (also when nothing needed writing), 2 when it cannot be read,
+3 when it moved and nothing was written, and 4 when the request was refused: a `--store-id` that is not the stored
+identity, or an `enable` whose record is missing or fails a check, naming the record and the field.
 
 `tests/lake/examples/usageDemo` shows these lines on a three-module package: `./demo.sh 1` to `./demo.sh 8` make
 scripted edits, and `tests/lake/tests/usageDemo` runs the same steps as a test.

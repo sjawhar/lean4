@@ -322,9 +322,9 @@ USAGE:
   lake usage audit clean --commit <SHA> --manifest <M>... [--json]
     [--clean-manifest <file> [--confirm-manifest <file> --confirm-manifest <file>]]
     [--audit-run <ID> --target <dir>|<url> --staging <dir>|<url> [--attempt <N>]]
-    [--store <dir>|<url>]
+    [--toolchain <githash>] [--store <dir>|<url>]
   lake usage audit ingest --evidence <file> --commit <SHA> --run <RUN>
-    --attempt <N> [--json] [--store <dir>|<url>]
+    --attempt <N> --toolchain <githash> [--json] [--store <dir>|<url>]
   lake usage control show [--json] [--store <dir>|<url>]
   lake usage control init [--store-id <ID>] [--json] [--store <dir>|<url>]
   lake usage control disable --reason <R> [--commit <SHA>] [--toolchain <githash>]
@@ -336,8 +336,8 @@ dump       prints a question trace (.qtrace), a contribution record
 identity   prints the compile identity of a COMPILE.json (64 hex digits)
 audit sample
            compiles N kept modules of the workspace again in a scratch
-           directory and compares every output part with the kept one;
-           prints `audit: <module>: same` or `audit: <module>: differs:
+           directory and compares every output part its compile made with the
+           kept one; prints `audit: <module>: same` or `audit: <module>: differs:
            <parts>` for each, then `audit: sampled <K> of <M> kept modules;
            <D> differ` (with --json, one object with `seed`, `kept`,
            `sampled` and `differ`). Exits 0 when none differs, 1 when one
@@ -348,26 +348,34 @@ audit clean
            a manifest file or a shared store's manifest URL) with a clean
            compile of the same identity: a clean `lake build` of the workspace,
            which must be at <SHA> and have no build directory, with the cutoff
-           and every cache off; or --clean-manifest, an external builder's clean
-           build. A mismatch is compiled twice more (in Lake mode by Lake; else
-           the two --confirm-manifest files): when the two agree with each other
-           and differ from the kept outputs, it is confirmed and the cutoff is
-           disabled; when they differ from each other, the module is
-           nondeterministic. Prints one line per mismatch, nondeterministic or
-           not comparable module, then `usage audit: <N> kept modules
-           recompiled, <D> differ`. With --audit-run, each --manifest is the
-           builder whose manifest of <SHA> the --staging store holds, and the
-           audit records its result as `ctl/audits/<ID>` in the --target store,
-           once. Exits 0, 1 (confirmed; disabled), 2 (`UNKNOWN`: nothing could be
-           compared), 3 (mismatches wait for --confirm-manifest: `usage audit:
-           needs confirmation: <module>`) or 4 (a record of the run is there).
+           and every cache off, whose store entries give the parts each compile
+           made; or --clean-manifest, an external builder's clean build (every
+           manifest must be of <SHA>). A mismatch is compiled twice more (in
+           Lake mode by Lake; else the two --confirm-manifest files), and only
+           the parts those compiles made are compared: when the two agree with
+           each other and differ from the kept outputs, it is confirmed and the
+           cutoff is disabled (with the kept entry's toolchain, else
+           --toolchain, else this Lake's); when they differ from each other, the
+           module is nondeterministic. Prints one line per mismatch,
+           nondeterministic or not comparable module, then `usage audit: <N>
+           kept modules recompiled, <D> differ`. With --audit-run, each
+           --manifest is the builder whose manifest of <SHA> the --staging store
+           holds, and the audit records its result as `ctl/audits/<ID>` in the
+           --target store, once. Exits 0, 1 (confirmed, and the cutoff is off
+           now), 2 (`UNKNOWN`: nothing could be compared), 3 (mismatches wait
+           for --confirm-manifest: `usage audit: needs confirmation: <module>`),
+           4 (a record of the run is there), 5 (confirmed, but the disable was
+           not written: the control moved, could not be read, or the store
+           refused) or 6 (--audit-run wrote no record: `usage audit: no record:
+           <why>`).
 audit ingest
            the merge-queue sample's evidence, made by a job that ran the merge
-           group's code: refused whole (exit 4) unless its run, attempt and
-           commit are the given ones and its control generation is the store's
-           now; each module's kept entry is read from the store itself, and only
-           a mismatch its two fresh compiles agree on disables the cutoff. Lines
-           and exits as `audit clean`.
+           group's code: refused whole (exit 4) unless its run, attempt, commit
+           and toolchain are the given ones and its control generation is the
+           store's now; each module's kept entry is read from the store itself,
+           only the parts a fresh compile made are compared, and only a mismatch
+           its two fresh compiles agree on disables the cutoff. Lines and exits
+           as `audit clean`.
 control show
            prints the store's `ctl/cutoff`: `usage control: enabled,
            generation <G>` or `usage control: disabled, generation <G>: <reason>
