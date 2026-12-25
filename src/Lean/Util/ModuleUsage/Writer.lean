@@ -193,6 +193,9 @@ private structure Closure where
   inServer : Bool
   /-- Per closure module, its loaded view's own data if it is a toolchain module. -/
   own : Array (Option (Thunk OwnLoaded))
+  /-- Per closure module, its entries of each declaration-keyed extension an `entry` question names, grouped by
+  declaration, in its loaded view (`Closure.groupEntries`): computed once, when a question first reaches the module. -/
+  entryGroups : Array (Thunk (NameMap (Std.HashMap Name (Array EnvExtensionEntry)))) := #[]
 
 private def Closure.name (c : Closure) (i : Nat) : Name := c.env.header.moduleNamesRaw[i]!
 
@@ -309,15 +312,41 @@ private def Closure.modEntriesIn (c : Closure) (extName : Name) (i : Nat) (v : V
     let ds ← c.reads? i
     (ds.extMods.binSearch (extName, default) nameDigestLt).map (·.2)
 
+/-- Module `i`'s entries in its loaded view of each extension of `extNames` that an `entry` question can read, grouped
+by declaration in their order: through its own data for a toolchain module (the guards of `OwnData.entryItem`), else
+through the extension's arrays (`entriesIn`). An extension without a key, or one the module's view does not serve,
+gets no map. -/
+private def Closure.groupEntries (c : Closure) (extNames : Array Name) (i : Nat) :
+    NameMap (Std.HashMap Name (Array EnvExtensionEntry)) := Id.run do
+  let group (key : EnvExtensionEntry → Name) (es : Array EnvExtensionEntry) :=
+    es.foldl (init := ({} : Std.HashMap Name (Array EnvExtensionEntry))) fun gs e =>
+      gs.alter (key e) fun g? => some ((g?.getD #[]).push e)
+  let mut out : NameMap (Std.HashMap Name (Array EnvExtensionEntry)) := {}
+  for e in extNames do
+    if c.own[i]!.isSome then
+      let some d := c.ownIn? i (c.loaded i) | continue
+      unless d.keyed && d.view != .ir do continue
+      let some x := d.ext? e | continue
+      unless x.usagePolicy.declKeyed do continue
+      let some key := x.entryKey? | continue
+      out := out.insert e (group key (d.entriesOf e))
+    else
+      let some x := c.exts.find? e | continue
+      let some key := x.ext.entryKey? | continue
+      out := out.insert e (group key (c.entriesIn x i (c.loaded i)))
+  return out
+
+/-- An `entry` question's answer: the declaration's module's entries of the extension for it, read from the module's
+grouped entries (`entryGroups`), so a question costs one lookup, not a pass over the module's entries. -/
 private def Closure.entryAnswer (c : Closure) (extName decl : Name) : Answered := Id.run do
   let some i := (c.env.getModuleIdxFor? decl).map (·.idx) | return (.absent, #[])
+  let groups := c.entryGroups[i]!.get.find? extName
   if c.own[i]!.isSome then
-    let some h := (c.ownIn? i (c.loaded i)).bind (·.entryItem extName decl) | return (.absent, #[])
-    return (Answer.ordered #[(c.name i, h)], #[])
+    let some group := groups.bind (·[decl]?) | return (.absent, #[])
+    return (Answer.ordered #[(c.name i, entryDigest (keyedEntriesValue group))], #[])
   let some x := c.exts.find? extName | return (.absent, #[s!"unknown extension:{extName}"])
-  let some key := x.ext.entryKey? | return (.absent, #[s!"unkeyed extension:{extName}"])
-  let group := (c.entriesIn x i (c.loaded i)).filter (key · == decl)
-  if group.isEmpty then return (.absent, #[])
+  let some _ := x.ext.entryKey? | return (.absent, #[s!"unkeyed extension:{extName}"])
+  let some group := groups.bind (·[decl]?) | return (.absent, #[])
   return (Answer.ordered #[(c.name i, entryDigest (keyedEntriesValue group))], #[])
 
 /-- `ordered` over every closure module that has an item under the key in the view `s` chooses: `item i v`. -/
@@ -667,6 +696,10 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
         { data, insts := Thunk.mk fun _ => data.instRows
           scopes := Thunk.mk fun _ => scopeExts.foldl (fun acc x => acc.insert x (data.scopeRows x)) {} }
   let c : Closure := { env, s, exts, inServer := inputs.serverImports, entries, isModule, own }
+  let entryExts := (questions.filterMap fun q => if q.kind == .entry then q.names[0]? else none).qsort Name.quickLt
+    |>.eraseReps
+  let c := { c with
+    entryGroups := (Array.range entries.size).map fun i => Thunk.mk fun _ => c.groupEntries entryExts i }
   let specs : Array (Nat × Array (Digest × Name)) :=
     if questions.any (·.kind == .spec) then
       (Array.range c.entries.size).filterMap fun i =>
