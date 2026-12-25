@@ -96,7 +96,7 @@ structure ContribInputs where
 
 /-- `xs ++ ys`, two arrays sorted by `Name.quickLt`, sorted and with each name once. -/
 private def mergeNames (xs ys : Array Name) : Array Name :=
-  (xs ++ ys).qsort Name.quickLt |>.eraseReps
+  sortDedup (xs ++ ys) Name.quickLt
 
 private def findRow (rows : Array (Name × Digest)) (n : Name) : Option Digest :=
   (rows.binSearch (n, default) nameDigestLt).map (·.2)
@@ -316,7 +316,7 @@ def headerItem (d : OwnData) : Digest :=
 def namespaces (d : OwnData) : Array Name :=
   if d.view == .ir then #[] else
   let ns : Array Name := unsafe unsafeCast (d.entriesOf namespacesExt.name)
-  ns.qsort Name.quickLt |>.eraseReps
+  sortDedup ns Name.quickLt
 
 /-- The specialization-cache keys of the view's entries (`specKeysOf`), sorted by key. -/
 def specKeys (d : OwnData) : Array (Digest × Name) :=
@@ -415,7 +415,7 @@ private def initRowsOwn (d : OwnData) : Array (Name × Name × Digest × Digest 
 
 /-- Those of the extensions `names` the view holds entries of, sorted, each once. -/
 private def extNames (d : OwnData) (names : Array Name) : Array Name :=
-  (names.filter fun n => !(d.entriesOf n).isEmpty).qsort Name.quickLt |>.eraseReps
+  sortDedup (names.filter fun n => !(d.entriesOf n).isEmpty) Name.quickLt
 
 end OwnData
 

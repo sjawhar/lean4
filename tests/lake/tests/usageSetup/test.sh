@@ -73,8 +73,20 @@ test_cmd python3 parity.py outB/plans config.json .
 # the generated module, its importer, the shadowed module and the module files are among them
 test_cmd python3 parity.py outB/plans config.json . Gen.G Main.W Main.S Main.MB Main.T
 
+# Lake's own shared library goes first among a plan's plugins on macOS only: on Linux the loader finds it through the
+# toolchain's `lib/lean` on the compile's `LD_LIBRARY_PATH` (C3), as Lake's own setups have it (parity above)
+if [ "$UNAME" = Darwin ]; then LAKE_SHARED='Lake_shared '; else LAKE_SHARED=; fi
+
+echo "# TEST: on Linux no plan loads Lake's shared library (C3)"
+if [ "$UNAME" != Darwin ]; then
+  test_cmd python3 -c "import glob, json, sys
+plans = glob.glob('outA/plans/*.json') + glob.glob('outB/plans/*.json')
+loads = [r for f in plans for r in json.load(open(f)).get('loads', {}).get('plugins', [])]
+sys.exit(0 if plans and loads and not any(r.get('kind') == 'lakeShared' for r in loads) else 1)"
+fi
+
 echo "# TEST: Main.X loads Meta's shared library after P1's and P2's (plugins), in Meta's dep order"
-test_cmd_out 'plugins: Lake_shared P1 P2' python3 records.py loads outB/plans Main.X
+test_cmd_out "plugins: ${LAKE_SHARED}P1 P2" python3 records.py loads outB/plans Main.X
 test_cmd_out 'dynlibs: Meta' python3 records.py loads outB/plans Main.X
 
 echo "# TEST: eligibility, the rule the build applies (UsagePlan.usageEligible): a module-system file is eligible (the"
@@ -91,7 +103,7 @@ test_cmd_out 'dynlib-order' cat outNoLib/plans/Main.X.json
 echo "# TEST: control: Meta's deps swapped in its record change Main.X's planned order, and parity fails"
 test_cmd python3 records.py swap-deps outA/libraries Meta libsSwapped
 test_run usage-setup config.json inventory.json manB.json hdrB outA/summaries libsSwapped outSwapped
-test_cmd_out 'plugins: Lake_shared P2 P1' python3 records.py loads outSwapped/plans Main.X
+test_cmd_out "plugins: ${LAKE_SHARED}P2 P1" python3 records.py loads outSwapped/plans Main.X
 test_cmd_fails python3 parity.py outSwapped/plans config.json . Main.X
 
 echo "# TEST: a header edit in a Meta module that Main.X does not reach changes Meta's record; a body edit does not"

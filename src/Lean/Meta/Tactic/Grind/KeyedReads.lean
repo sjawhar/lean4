@@ -26,8 +26,7 @@ it so (`Grind.mkParamsByKey`, `Grind.getLiaExtensionsByKey`); code that lists th
 uses a whole-read getter.
 -/
 @[noinline] private def Extension.getStateByKey (ext : Extension) (env : Environment) : ExtensionState :=
-  -- usage precision: coarsePending(index, S5a)
-  -- usage selector: loaded
+  -- usage selector: loaded; class: coarsePending(index, S5a)
   noteTreeKeyed ext.ext.name (ext.getStateRaw env)
 
 end Lean.Meta.Grind

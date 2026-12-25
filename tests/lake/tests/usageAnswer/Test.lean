@@ -34,8 +34,9 @@ def modRecord (m : Name) (imports : Array Import := #[]) : Contrib :=
 part. -/
 def viewsOf (c : Contrib) : Array View := if c.isModule then #[.exported, .private, .ir] else #[.plain]
 
-/-- The answer to `q` for a root that imports `imports`, over the records `recs`; no module has artifacts, so each is a
-toolchain module, whose manifest lists the exact SHA-256 `exact?` of each file. -/
+/-- The answer to `q` for a root that imports `imports`, over the records `recs`; each module's `importArts` entry has
+origin `toolchain` (its parts as a toolchain module has them: a `module` file's three `.olean` parts and its IR, any
+other file's `.olean`), whose manifest lists the exact SHA-256 `exact?` of each file. -/
 def answerIn (recs : Array Contrib) (imports : Array Import) (q : Question) (githash := "g")
     (rootIsModule := false) (exact? : String → Option String := fun _ => none) : IO Answer := do
   let memo ← Memo.new
@@ -43,7 +44,13 @@ def answerIn (recs : Array Contrib) (imports : Array Import) (q : Question) (git
     let some c := recs.find? (·.module == m) | throw <| IO.userError s!"no record of {m}"
     let c := c.withViews (viewsOf c)
     return {contrib := c, sha256 := sha256Bytes c.encode, path := s!"{m}.qcontrib"}
-  let closure ← Closure.ofSetup {name := `Root} src imports rootIsModule
+  let importArts : NameMap ImportArtifacts := recs.foldl (init := {}) fun arts c =>
+    let f (ext : String) : System.FilePath := s!"{c.module}.{ext}"
+    arts.insert c.module {
+      toArrays := if c.isModule then #[#[f "olean", f "olean.server", f "olean.private"], #[f "ir.sig", f "ir"]]
+        else #[#[f "olean"]]
+      origin? := some .toolchain }
+  let closure ← Closure.ofSetup {name := `Root, importArts} src imports rootIsModule
   let a ← Answerer.ofClosure closure githash memo exact?
   a.answer q
 
@@ -384,6 +391,18 @@ def main : IO UInt32 := do
   let privImport ← answerIn #[modRecord `L] #[{module := `L, isExported := false}] qmL (rootIsModule := true)
   check failures (plainImport.digest != allImport.digest) "module L: `import all` changes its answer"
   check failures (plainImport.digest != privImport.digest) "module L: a private import changes its answer"
+  -- What people read of a changed `module` answer names the modifier that changed: the current answer gives the loaded
+  -- view and the modifiers, a recorded one the modifiers it answers (`Answer.ofRecorded`, found among the 96
+  -- combinations), so a private import reads as losing `exported`; any other kind's recorded answer stays its hex
+  let hasSub (s t : String) : Bool := (s.splitOn t).length > 1
+  let recPlain := (Answer.ofRecorded qmL plainImport.digest).text
+  let recPriv := (Answer.ofRecorded qmL privImport.digest).text
+  check failures (plainImport.text.endsWith recPlain && privImport.text.endsWith recPriv && recPlain != recPriv &&
+      hasSub recPlain "exported" && !hasSub recPriv "exported")
+    s!"module L: the private import's render names `exported`: recorded {recPlain} → current {privImport.text}"
+  check failures ((Answer.ofRecorded {kind := .tables} (dig 3)).text == (dig 3).hex &&
+      (Answer.ofRecorded qmL Digest.absent).text == "absent")
+    "a recorded answer of another kind reads as its hex, an absent one as absent"
   -- `modulesUnder Lean` (C1 row 24), a root `module` file whose imports are `module` files
   let recs := #[modRecord `Lean, modRecord `Lean.X, modRecord `LeanX, modRecord `Other, modRecord `Lean.Y]
   let anyIR : Question := {kind := .modulesUnder, names := #[`Lean], field := .anyRuntimeIR}

@@ -242,14 +242,11 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
     | none   => throwError "type class instance expected{indentExpr type}"
     | some className =>
       let keyClass? ← indexKeyClass? type className
-      -- usage precision: exact
-      -- usage selector: loaded
+      -- usage selector: loaded; class: coarsePending(index, S5a)
       let env := noteUsageInstance className (← getEnv)
-      -- usage precision: coarsePending(index, S5a)
-      -- usage selector: loaded
+      -- usage selector: loaded; class: coarsePending(index, S5a)
       let env := noteTreeKeyed instanceExtension.ext.name env
-      -- usage precision: exact
-      -- usage selector: loaded
+      -- usage selector: loaded; class: coarsePending(index, S5a)
       let env := if let some c := keyClass? then noteUsageInstance c env else env
       let instances := instanceExtension.getStateRaw (genRecorded := true) env
       let globalInstances := instances.discrTree
@@ -297,14 +294,11 @@ def _root_.Lean.Meta.getGlobalInstancesByKey (type : Expr) : MetaM (Array Instan
   forallTelescopeReducing type fun _ type => do
     let some className ← isClass? type | throwError "type class instance expected{indentExpr type}"
     let keyClass? ← indexKeyClass? type className
-    -- usage precision: exact
-    -- usage selector: loaded
+    -- usage selector: loaded; class: coarsePending(index, S5a)
     let env := noteUsageInstance className (← getEnv)
-    -- usage precision: coarsePending(index, S5a)
-    -- usage selector: loaded
+    -- usage selector: loaded; class: coarsePending(index, S5a)
     let env := noteTreeKeyed instanceExtension.ext.name env
-    -- usage precision: exact
-    -- usage selector: loaded
+    -- usage selector: loaded; class: coarsePending(index, S5a)
     let env := if let some c := keyClass? then noteUsageInstance c env else env
     let tree := usageTreeId (usageTreeTag instanceExtension.ext.name) 0
     let index := (instanceExtension.getStateRaw (genRecorded := true) env).discrTree

@@ -1,4 +1,5 @@
 import Lake.Build.Usage.SelfCheck
+import Lean.Util.ToolchainDigest
 
 /-!
 The decisions of `usageDecide`'s rows (its `cases.json` at `764f1d7a`, which ran fixtures through the deleted decision),
@@ -111,7 +112,7 @@ def writeRecords (dir : FilePath) (recs : Array Contrib) : IO (NameMap ImportArt
       toArrays := if c.isModule then
           #[#[file "olean", file "olean.server", file "olean.private"], #[file "ir.sig", file "ir"]]
         else #[#[file "olean"]]
-      contrib? := some (file "qcontrib") }
+      contrib? := some (file "qcontrib"), origin? := some .workspace }
     digests := digests.insert c.module (sha256Bytes bytes)
   return (arts, digests)
 
@@ -125,6 +126,18 @@ def specOf (dir : FilePath) (r : Row) (arts : NameMap ImportArtifacts) (digests 
   toolchainGithash := "g", toolchainDigest := "", release := ""
   toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
   contribDigests := digests }
+
+/-- A toolchain at `root` that `Memo.admit` admits: a manifest that lists no file, and a `.verified` file (format 2)
+holding the manifest's stamp and the SHA-256 of its bytes, written after it (as `Decide.lean`'s). -/
+def admittedToolchain (root : FilePath) : IO Unit := do
+  IO.FS.createDirAll (root / "lib" / "lean")
+  let manifest := s!"{Lean.Toolchain.manifestHeader}\ngithash\t-\ndigest\t{"".pushn '0' 64}\n"
+  IO.FS.writeFile (root / Lean.Toolchain.manifestFile) manifest
+  let some stamp ← Lean.Toolchain.stampOf (root / Lean.Toolchain.manifestFile)
+    | throw <| IO.userError "the fixture's manifest has no stamp"
+  let sha := Lean.Toolchain.hex (Lean.Toolchain.bytesSha256 manifest.toUTF8)
+  IO.FS.writeFile (root / Lean.Toolchain.verifiedFile)
+    s!"{Lean.Toolchain.verifiedHeader}\n{stamp}\t{Lean.Toolchain.manifestFile}\t{sha}\n"
 
 def ruleOf : Verdict → String
   | .keep _ => "keep"
@@ -144,8 +157,9 @@ def runRow (r : Row) : IO (Option String) := IO.FS.withTempDir fun dir => do
   for q in r.asked do asked := asked.push (q, (← answerer.answer q).digest)
   let trace : Trace := {
     module := r.root, identity := bytesOfHex (compileIdentity spec0).hex, githash := "g"
-    runtimeDigest := spec0.runtimeDigest.map (bytesOfHex ·.hex), flags := r.flags
-    questions := asked.qsort fun x y => compare x.1 y.1 == .lt }
+    runtimeDigest := spec0.runtimeDigest.map (bytesOfHex ·.hex), searchFree := true, flags := r.flags
+    questions := asked.qsort fun x y => compare x.1 y.1 == .lt
+    classes := asked.map fun _ => #[.exact] }
   let entry : Entry := {
     module := r.root, identity := compileIdentity spec0, trace := ← store0.putBytes trace.encode
     contrib := ← store0.putBytes "root record".toUTF8, reads := none, times := none, commands := none
@@ -155,7 +169,9 @@ def runRow (r : Row) : IO (Option String) := IO.FS.withTempDir fun dir => do
   discard <| store0.write entry
   let (arts1, d1) ← writeRecords dir r.after
   let spec1 := specOf dir r arts1 d1
-  let (v, _) ← decide spec1 (← Store.ofDir (dir / "store") dir)
+  admittedToolchain spec1.toolchainRoot
+  let store1 ← Store.ofDir (dir / "store") dir
+  let (v, _) ← decide (← store1.memo.admit spec1.toolchainRoot (dir / "verified")) spec1 store1
   let got := ruleOf v
   let failingOk := match r.failing?, v with
     | some q, .compile reason => reason.question? == some q

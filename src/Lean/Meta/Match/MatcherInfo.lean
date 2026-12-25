@@ -147,7 +147,7 @@ def getMatcherInfo? (env : Environment) (declName : Name) : Option MatcherInfo :
   -- avoid blocking on async decls whose names look nothing like matchers
   let .str _ s := declName.eraseMacroScopes | none
   guard <| s.startsWith "match_"
-  -- usage selector: privateConst
+  -- usage selector: privateConst; class: coarsePending(const sig, S5h)
   noteFoundPrivate declName <|
     (PersistentEnvExtension.getStateRaw (asyncDecl := declName) extension env).2.map.find? declName
 

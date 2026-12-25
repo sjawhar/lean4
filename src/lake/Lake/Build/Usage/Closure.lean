@@ -19,9 +19,9 @@ import graph is kept (D17).
 
 The walk is `Lean.importModulesCore`'s, flag for flag: which modules a compile loads at all, and which of their imports
 it follows, depend on the module system's import levels, and a module joins the order at its first discovery, which a
-later import that raises a module's level can make (it walks the module's imports again). Toolchain modules get no
-slot in `importArts`; the walk reaches them through their importers' records like any other module, so membership,
-and not only order, needs it.
+later import that raises a module's level can make (it walks the module's imports again). Every module the walk visits
+must have an `importArts` entry with its origin (`ModuleSetup.importArtsComplete`): the toolchain's modules are named
+like the workspace's, and a module is a toolchain module because its entry says so, never because it has no entry.
 -/
 
 open Lean Lean.ModuleUsage System
@@ -34,7 +34,7 @@ public structure LoadedContrib where
   sha256 : Sha256
   path : FilePath
 
-/-- Where a decision gets each closure module's record: `importArts` for a workspace module, the toolchain otherwise. -/
+/-- Where a decision gets each closure module's record: the `.qcontrib` its `importArts` entry names. -/
 public abbrev ContribSource := Name → IO LoadedContrib
 
 /-- A module the compile loads, with what the loader made of it (`Lean.EffectiveImport`). -/
@@ -49,14 +49,16 @@ public structure ClosureModule where
   hasData : Bool
   /-- Whether the loader read its `.ir.sig`/`.ir` parts. -/
   hasIR : Bool
-  /-- The parts `importArts` names, or `none` for a toolchain module. -/
-  arts? : Option ImportArtifacts
+  /-- The parts its `importArts` entry names. -/
+  arts : ImportArtifacts
+  /-- Where they are, as its entry says. -/
+  origin : ImportOrigin
   loaded : LoadedContrib
 
 /-- `cm`'s effective import, as the compile's environment holds it (`Lean.EffectiveImport`). -/
 public def ClosureModule.entry (cm : ClosureModule) : ClosureEntry := {
   module := cm.name, importAll := cm.importAll, isExported := cm.isExported, isMeta := cm.isMeta
-  irPhases := cm.irPhases, hasData := cm.hasData, hasIR := cm.hasIR }
+  irPhases := cm.irPhases, hasData := cm.hasData, hasIR := cm.hasIR, isModule := cm.loaded.contrib.isModule }
 
 /-- The view of `cm` that a read through `s` sees (C1 R6, `Selector.view?`), or `none` when `cm` serves no such read. -/
 public def ClosureModule.viewFor (cm : ClosureModule) (s : Selector) : Option View :=
@@ -82,7 +84,7 @@ public def Closure.find? (c : Closure) (m : Name) : Option ClosureModule :=
 public def Closure.contains (c : Closure) (m : Name) : Bool := c.position.contains m
 
 /-- What the walk knows of a module it visited: the loader's flags (`ImportedModule`), whether its IR parts are
-loaded, and its record. -/
+loaded, its record, and its `importArts` entry. -/
 structure Visit where
   importAll : Bool
   isExported : Bool
@@ -92,7 +94,8 @@ structure Visit where
   irPhases : IRPhases
   irLoaded : Bool
   loaded : LoadedContrib
-  arts? : Option ImportArtifacts
+  arts : ImportArtifacts
+  origin : ImportOrigin
 
 structure WalkState where
   visits : Std.HashMap Name Visit := {}
@@ -100,26 +103,18 @@ structure WalkState where
 
 abbrev WalkM := StateT WalkState IO
 
-/-- Whether the loader's `mainModule?` is some for `v`, whose module the loader gives the parts it can read: the
-`importArts` parts for a workspace module (`oleanParts`, with the server part when `serverParts`); every part on disk
-for a toolchain module (`readModuleDataPartsOfMod` loads all three `.olean` parts of a `module` file,
-`readIRPartsOfMod` its IR when its `.ir.sig` exists). -/
+/-- Whether the loader's `mainModule?` is some for `v`, whose module the loader gives the parts `importArts` names
+(`oleanParts`, with the server part when `serverParts`). -/
 def Visit.hasMain (v : Visit) (serverParts : Bool) : Bool :=
   if v.hasData then
-    if !v.loaded.contrib.isModule then true
-    else if !v.importAll then true
-    else match v.arts? with
-      | some arts => (arts.oleanParts serverParts).size ≥ 3
-      | none => true
-  else if !v.irLoaded then false
-  else match v.arts? with
-    | some arts => !arts.irParts.isEmpty
-    | none => v.loaded.contrib.isModule
+    !v.loaded.contrib.isModule || !v.importAll || (v.arts.oleanParts serverParts).size ≥ 3
+  else v.irLoaded && !v.arts.irParts.isEmpty
 
 /--
 The closure of a compile whose header imports are `imports`, loaded at `importModulesCore`'s global level for a root
 that is a `module` file or not (`isModule`), with `setup`'s `importArts` and options. Fails if a module the loader
-visits has no record, or if `importArts` lacks a part the walk's level needs.
+visits has no `importArts` entry, an entry without its origin or no record, or if `importArts` lacks a part the walk's
+level needs.
 -/
 public partial def Closure.ofSetup (setup : ModuleSetup) (contrib : ContribSource) (imports : Array Import)
     (isModule : Bool) : IO Closure := do
@@ -156,11 +151,14 @@ public partial def Closure.ofSetup (setup : ModuleSetup) (contrib : ContribSourc
             importAll, isExported, irPhases, needsIRTrans, hasData := needsData, irLoaded := v.irLoaded || needsIR}}
           goRec v
         continue
-      let arts? := setup.importArts.find? i.module
+      let some arts := setup.importArts.find? i.module
+        | throw <| IO.userError s!"importArts names no {i.module}, which the compile loads"
+      let some origin := arts.origin?
+        | throw <| IO.userError s!"the importArts entry of {i.module} names no origin (importArtsComplete is not set)"
       let loaded ← contrib i.module
       let v : Visit := {
         importAll, isExported, isMeta := i.isMeta, hasData := needsData, needsIRTrans, irPhases, irLoaded := needsIR
-        loaded, arts? }
+        loaded, arts, origin }
       goRec v
       modify fun s => {s with visits := s.visits.insert i.module v, order := s.order.push i.module}
   let ((), s) ← (go imports true isModule true false).run {}
@@ -168,17 +166,13 @@ public partial def Closure.ofSetup (setup : ModuleSetup) (contrib : ContribSourc
   let mut position := {}
   for m in s.order do
     let some v := s.visits[m]? | throw <| IO.userError s!"closure: lost the visit of {m}"
-    if v.hasData && v.importAll && v.loaded.contrib.isModule then
-      if let some arts := v.arts? then
-        if arts.oleanPrivate?.isNone then
-          throw <| IO.userError s!"closure: {m} loads with `import all`, and importArts names no .olean.private"
-    let hasIR := v.irLoaded && match v.arts? with
-      | some arts => !arts.irParts.isEmpty
-      | none => v.loaded.contrib.isModule
+    if v.hasData && v.importAll && v.loaded.contrib.isModule && v.arts.oleanPrivate?.isNone then
+      throw <| IO.userError s!"closure: {m} loads with `import all`, and importArts names no .olean.private"
+    let hasIR := v.irLoaded && !v.arts.irParts.isEmpty
     position := position.insert m modules.size
     modules := modules.push {
       name := m, importAll := v.importAll, isExported := v.isExported, isMeta := v.isMeta
-      irPhases := v.irPhases, hasData := v.hasData, hasIR, arts? := v.arts?, loaded := v.loaded }
+      irPhases := v.irPhases, hasData := v.hasData, hasIR, arts := v.arts, origin := v.origin, loaded := v.loaded }
   return {root := setup.name, modules, position, inServer}
 
 end Lake.Usage

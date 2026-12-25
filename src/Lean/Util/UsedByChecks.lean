@@ -202,8 +202,9 @@ def noteFoundIn {α : Type u} {β : Type v} (root : @& α) (n : @& Name) (x : β
 @[never_extract, extern "lean_usage_note_found_private"]
 def noteFoundPrivateNative {α : Type u} (n : @& Name) (x : α) : α := x
 
-/-- `noteFound` for a read of `n`'s loaded data whatever the exporting scope, such as an extension's imported state
-keyed by declaration: selector `privateConst`. -/
+/-- `noteFound` for a read of `n`'s entry in an own table through the loaded state whatever the exporting scope, such
+as an extension's imported state keyed by declaration: selector `privateConst`, its own read kind (precision class
+`coarsePending(const sig, S5h)`, `ModuleUsage.classOfRead`). -/
 @[inline, never_extract]
 def noteFoundPrivate {α : Type u} (n : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteFoundPrivateNative n x
@@ -215,6 +216,25 @@ def noteFoundProviderNative {α : Type u} (n : @& Name) (x : α) : α := x
 @[inline, never_extract]
 def noteFoundProvider {α : Type u} (n : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteFoundProviderNative n x
+
+@[never_extract, extern "lean_usage_note_own_table_provider"]
+def noteOwnTableProviderNative {α : Type u} (n : @& Name) (x : α) : α := x
+
+/-- `noteFoundProvider` for a read of `n`'s entry in an own table through the module that provides it (a structure's
+info, a reducibility status): its own read kind, as `noteFoundPrivate` has (precision class
+`coarsePending(const sig, S5h)`). -/
+@[inline, never_extract]
+def noteOwnTableProvider {α : Type u} (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteOwnTableProviderNative n x
+
+@[never_extract, extern "lean_usage_note_axioms_provider"]
+def noteAxiomsProviderNative {α : Type u} (n : @& Name) (x : α) : α := x
+
+/-- `noteFoundProvider` for a read of the axioms stored for `n` through the module that provides it: its own read kind
+(precision class `coarsePending(entry, S5h)`). -/
+@[inline, never_extract]
+def noteAxiomsProvider {α : Type u} (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteAxiomsProviderNative n x
 
 @[never_extract, extern "lean_usage_note_found_all"]
 def noteFoundAllNative {α : Type u} (x : α) : α := x
@@ -368,6 +388,15 @@ def noteModuleMemberNative {α : Type u} (mod : @& Name) (x : α) : α := x
 @[inline, never_extract]
 def noteModuleMember {α : Type u} (mod : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteModuleMemberNative mod x
+
+@[never_extract, extern "lean_usage_note_module_header_kind"]
+def noteModuleHeaderKindNative {α : Type u} (mod : @& Name) (x : α) : α := x
+
+/-- Records the `module` question's field `isModule` (C1 row 19): the header kind of `mod`, a direct import, which
+decides whether a `module` root may import it and whether it imported everything privately. -/
+@[inline, never_extract]
+def noteModuleHeaderKind {α : Type u} (mod : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteModuleHeaderKindNative mod x
 
 @[never_extract, extern "lean_usage_note_module_list"]
 def noteModuleListNative {α : Type u} (x : α) : α := x
@@ -566,8 +595,7 @@ when it declines. A simproc reads the running simp set only through its recorded
 run records nothing else. One call, not inlined, so the simp loop that tries simprocs keeps its code. -/
 @[noinline, never_extract]
 def noteSimprocTried {α : Type u} (decl : @& Name) (x : α) : α :=
-  -- usage precision: exact
-  -- usage selector: publicConst, privateConst, provider
+  -- usage selector: publicConst, privateConst, provider; class: exact
   noteFound decl x
 
 @[extern "lean_usage_found_names"]
@@ -649,11 +677,13 @@ that command. `kind` names the recorder (`src/library/usage_digest.cpp`, `attrib
 8 `noteUsageHeaders` (one row per module), 9 a kernel unfolding (`lean_usage_note_body_read`), 10 `noteFoundAll`, 11
 `noteAllResolved`, 12 `noteModuleMember`, 13 `noteModuleList`, 14 `noteModuleIdx`, 15 `noteModuleOrder`, 16
 `noteToolchainInfo`, 17 `noteModulesUnderAnyRuntimeIR` (the prefix), 18 `noteFoundIn` through the public base's view,
-19 `noteFoundIn` through the private base's view and `noteFoundPrivate`, 20 `noteFoundProvider`, 21 `noteResolvedIn`
-(and the lookup of 18) through the public base's view, 22 `noteResolvedIn` (and the lookup of 19) through the private
-base's view, 23 `noteImportAllModules`, 24 `noteUsageDeclProviders` (extension, key), 28 `noteTreeKeyed` (the indexed
-extension), 29 `noteModulesUnderList` (the prefix), 30 `noteUsageModuleIR` (extension, module), 31 `noteUsageStateIR`
-(extension). An absent key is `Name.anonymous`. -/
+19 `noteFoundIn` through the private base's view and `noteUsageDecl` of a digested extension, 20 `noteFoundProvider`,
+21 `noteResolvedIn` (and the lookup of 18) through the public base's view, 22 `noteResolvedIn` (and the lookup of 19
+and 25) through the private base's view, 23 `noteImportAllModules`, 24 `noteUsageDeclProviders` (extension, key), 25
+`noteFoundPrivate`, 26 `noteOwnTableProvider`, 27 `noteAxiomsProvider`, 28 `noteTreeKeyed` (the indexed extension), 29
+`noteModulesUnderList` (the prefix), 30 `noteUsageModuleIR` (extension, module), 31 `noteUsageStateIR` (extension), 43
+`noteModuleHeaderKind` (module). An absent key is `Name.anonymous`. Every call site of one kind has one precision class
+(`ModuleUsage.classOfRead`). -/
 structure AttributedRead where
   cmd : UInt64
   kind : UInt8

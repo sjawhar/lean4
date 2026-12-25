@@ -100,8 +100,10 @@ public def writeUsageSetup (config inventory manifest headerDir summaryDir libra
   let planOnly? ← planOnly?.mapM fun f => do
     let lines := (← IO.FS.readFile f).splitOn "\n" |>.filter (!·.isEmpty)
     return lines.foldl (init := ({} : Std.HashSet Name)) fun s l => s.insert l.toName
+  -- Lake's own shared library is preloaded on macOS only, as `Module.computeModuleDeps` does: on Linux the compile's
+  -- `LD_LIBRARY_PATH` holds the toolchain's `lib/lean`, where the loader finds it for a library that needs it (C3)
   let st ← ofRefusal <| UsagePlan.prepare
-    {config, inventory, manifest, headers, summaries, libraries, loadsLakeShared := Platform.isLinux || Platform.isOSX,
+    {config, inventory, manifest, headers, summaries, libraries, loadsLakeShared := Platform.isOSX,
       planOnly?}
     System.Platform.target
   -- the plans go to a directory of their own, renamed into place once every plan is written

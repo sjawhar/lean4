@@ -168,7 +168,7 @@ interpreter names the reader for the module it runs for (LINUX-2693).
 -/
 @[noinline, nospecialize] public def indirectExtraModUses (env : Environment) (declName : Name) :
     BaseIO (Array Name) := do
-  -- usage selector: loaded
+  -- usage selector: loaded; class: exact
   let mods := (noteUsageDeclProviders indirectModUseExt.name declName (indirectModUseIdxs env declName)).map (·.module)
   if (← usageRecordingEnabled) then
     for mod in mods do

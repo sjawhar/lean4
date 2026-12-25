@@ -776,6 +776,10 @@ def stateExplained : List (Name × Name × String) := [
   (`Lean.Compiler.MetaAttr, `Lean.metaExt, "an extension: code reads it through the extension API, whose accessors \
     record (EnvExtension.getState, Environment.lean:2318-2323; PersistentEnvExtension.getState, :2783-2788; \
     getModuleEntries, :2674-2679); its raw accessors are members of S"),
+  (`Lean.Environment, `Lean.headerSearchLoadsRef, "the modules the header phase loaded through the search path \
+    (headerSearchLoads?), module names and no data; under importArtsComplete, the only setup whose compile a route \
+    reuses (searchFree), a search load fails the compile, so compile-time code that reads it sees some #[] in every \
+    compile whose result is reused"),
   (`Lean.Environment, `Lean.kernelDeclarersExt, "an extension: code reads it through the extension API, whose \
     accessors record (EnvExtension.getState, Environment.lean:2318-2323; PersistentEnvExtension.getState, \
     :2783-2788; getModuleEntries, :2674-2679); its raw accessors are members of S"),

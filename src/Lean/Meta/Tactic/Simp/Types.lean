@@ -211,8 +211,7 @@ extension's state as read whole (`noteTreeWhole`). Code that reads the set at a 
 @[noinline]
 def Context.simpTheorems (c : Context) : SimpTheoremsArray :=
   let s := c.simpTheoremsUnsealed
-  -- usage precision: wholeRead
-  -- usage selector: loaded
+  -- usage selector: loaded; class: wholeRead
   s.foldl (fun x t => noteTreeWhole t.usageTree x) s
 
 /-- Whether `thmId` is erased in the running simp set; records the name it asks about (`SimpTheoremsArray.isErased`). -/

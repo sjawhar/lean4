@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# PC17 (r4): a closure module the compile's setup does not name used to be loaded through the search path, where `lean`
+# PC17 (r5): a closure module the compile's setup does not name used to be loaded through the search path, where `lean`
 # puts the toolchain's `lib/lean` last, so a workspace library directory holding a toolchain-named file shadowed the
 # toolchain's module (for the compile, and for every reuse of its outputs). With `importArtsComplete`, the setup names
 # every closure module, toolchain modules at their admitted paths, and a compile never reads a shadow. Each row plants a
 # shadow in the library directory of `ws`'s dependency `dep` and requires what the shadow cannot change: a compile with
 # it present (the decision off, so it compiles) gives `T.K` the outputs of the unshadowed control compile, and a reuse
-# with it present leaves those outputs.
+# with it present leaves those outputs. Every build leaves `T.K` a question trace with `searchFree` and no search load.
 #   shadow    `Init/Prelude.olean` with other bytes (the toolchain's, one byte changed)
 #   shadowir  `Init/Prelude.olean` with the toolchain's bytes and an `Init/Prelude.ir` with other bytes beside it
 #   rootmiss  an `Init` directory without `Prelude.olean`: the search path's first root holding a package wins, so
@@ -16,6 +16,9 @@
 #             control's
 #   reorder   a second dependency, which holds no toolchain-named file, required first (the search path's order changes
 #             and nothing shadows): the decision keeps
+#   unlisted  `lean` run on Lake's own setup of `T.K` with the entry of one toolchain module (`Init.Prelude`) taken out
+#             fails, naming it, where the whole setup compiles: a module the setup does not name is never looked for
+#             on the search path (a `lean` that falls back to `findOLean` there passes it, and fails this row)
 source ../common.sh
 
 ./clean.sh
@@ -55,6 +58,8 @@ build control
 test_exp $rc = 0
 cp "$OUT.olean" "$W/control.olean"
 cp "$IR" "$W/control.c"
+# the setup of the control's compile, for the unlisted row (a later keep writes none)
+cp "$W/ws/.lake/build/ir/T/K.setup.json" "$W/control.setup.json"
 
 fails=0
 SH=$W/dep/.lake/build/lib/lean/Init
@@ -68,12 +73,21 @@ plant() {  # plant KIND: the shadow of row KIND
     rootmiss) printf 'not a module\n' > "$SH/README" ;;
   esac
 }
-# same NAME: the build of NAME succeeded and left `T.K` with the control's outputs
+# same NAME: the build of NAME succeeded and left `T.K` with the control's outputs, and with a question trace whose
+# compile loaded nothing through the search path (`searchFree`, no `search load` line of `lake usage dump`)
 same() {
+  local dump
+  dump=$("$LAKE" usage dump "$OUT.qtrace" 2>&1) || true
   if [ "$rc" = 0 ] && cmp -s "$W/control.olean" "$OUT.olean" && cmp -s "$W/control.c" "$IR"; then
     echo "EXPECT ok: $1: T.K has the control's outputs"
   else
     echo "FAILURE: $1: exit $rc; T.K's outputs are not the control's: $(cmp "$W/control.olean" "$OUT.olean" 2>&1 | head -n 1)"
+    fails=$((fails + 1))
+  fi
+  if grep -qx 'searchFree true' <<<"$dump" && ! grep -q '^search load ' <<<"$dump"; then
+    echo "EXPECT ok: $1: T.K's question trace has searchFree and no search load"
+  else
+    echo "FAILURE: $1: T.K's question trace is not searchFree: $(grep -m3 -e '^searchFree' -e '^search load' -e rror <<<"$dump")"
     fails=$((fails + 1))
   fi
 }
@@ -119,6 +133,33 @@ build reorder
 if usage_kept "$W/reorder.dec" T.K; then echo "EXPECT ok: reorder: T.K kept"
 else echo "FAILURE: reorder: T.K not kept"; fails=$((fails + 1)); fi
 same reorder
+
+# unlisted: `lean` on Lake's setup of `T.K`, whole (it compiles) and without the entry of `Init.Prelude` (it fails,
+# naming the module); both from `ws`, with the workspace's library directories on `LEAN_PATH` as a build has them;
+# the setup is the control compile's
+SETUP=$W/control.setup.json
+test_exp -f "$SETUP"
+python3 - "$SETUP" "$W/unlisted.setup.json" <<'EOF'
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s.get("importArtsComplete") is True, "Lake's setup of T.K does not set importArtsComplete"
+entry = s["importArts"].pop("Init.Prelude")
+assert entry.get("origin") == "toolchain", f"Init.Prelude's entry is {entry}"
+json.dump(s, open(sys.argv[2], "w"))
+EOF
+LP=$W/ws/.lake/build/lib/lean:$W/dep/.lake/build/lib/lean:$W/dep2/.lake/build/lib/lean
+mkdir -p "$W/unl"
+rc=0; (cd "$W/ws" && LEAN_PATH=$LP lean --setup "$SETUP" ./T/K.lean -o "$W/unl/whole.olean") > "$W/unl-whole.log" 2>&1 ||
+  rc=$?
+if [ "$rc" = 0 ]; then echo "EXPECT ok: unlisted: the whole setup compiles"
+else echo "FAILURE: unlisted: the whole setup does not compile: $(head -n 3 "$W/unl-whole.log")"; fails=$((fails + 1)); fi
+rc=0; (cd "$W/ws" && LEAN_PATH=$LP lean --setup "$W/unlisted.setup.json" ./T/K.lean -o "$W/unl/part.olean") \
+  > "$W/unl-part.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] && grep -q "module Init.Prelude is not in the setup's importArts" "$W/unl-part.log"; then
+  echo "EXPECT ok: unlisted: without Init.Prelude's entry the compile fails, naming it"
+else
+  echo "FAILURE: unlisted: without Init.Prelude's entry: exit $rc: $(head -n 3 "$W/unl-part.log")"; fails=$((fails + 1))
+fi
 
 if [ $fails -gt 0 ]; then echo "FAILURE: $fails rows failed"; exit 1; fi
 echo "no compile and no reuse depends on a shadow of a toolchain module"

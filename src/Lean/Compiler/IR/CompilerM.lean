@@ -149,7 +149,7 @@ def findEnvDecl (env : Environment) (declName : Name) : Option Decl :=
 @[export lean_ir_find_env_decl]
 private def findInterpDecl (env : Environment) (declName : Name) : Option Decl :=
   -- This function is never used in `leanir`, so no need for `findExtEntryByName?`
-  -- usage selector: provider
+  -- usage selector: provider; class: exact
   match noteFoundProvider declName (env.getModuleIdxFor? declName) with
   | some modIdx =>
     -- `meta import/import all` and additional server-mode IR
@@ -168,7 +168,7 @@ private def findInterpDeclBoxed (env : Environment) (declName : Name) : Option D
   -- latter's module index would be `none` and we may do an expensive blocking wait on the
   -- environment extension state even if in this situation we definitely know that `declName'` is
   -- not a local declaration.
-  -- usage selector: provider
+  -- usage selector: provider; class: exact
   match noteFoundProvider boxed (env.getModuleIdxFor? declName) with
   | some modIdx =>
     findAtSorted? (declMapExt.getModuleIREntriesRaw env modIdx) boxed <|>
