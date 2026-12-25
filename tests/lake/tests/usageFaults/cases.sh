@@ -583,7 +583,9 @@ idx_default_check() { uf_expect_log 0 'ranges: 0$'; }
 # `idx_foreign`: H's compile stores its handle of A in an extension (`T.Ext`), at A's position in H's closure, which is
 # A's position in B's closure too; B reads A's declaration ranges through that stored handle, and compares it with its
 # own handle of A. E joining before A in X moves A in B's closure only, so the stored handle's position then holds E,
-# which has no declarations: B must still log A's ranges and the same handle, and keeps.
+# which has no declarations: B must still log A's ranges and the same handle. `T.Ext`'s import callback is a workspace
+# one, which gets one array per closure module, so B also asks the closure's modules and compiles; the comparison with a
+# clean build checks the handle's answer.
 idx_foreign_s0() {
   jr_files $'import T.H\nimport Lean\nopen Lean\ndef b0 : Nat := x0\n#eval show CoreM Unit from do
   let env ← getEnv
@@ -600,7 +602,83 @@ idx_foreign_s0() {
   uf_w T/E.lean '-- no declarations'
 }
 idx_foreign_s1() { idx_shift_s1; }
-idx_foreign_check() { uf_expect_log 0 'ranges: [1-9][0-9]*, same: true$'; uf_keep_bc; }
+idx_foreign_check() { uf_expect_log 0 'ranges: [1-9][0-9]*, same: true$'; uf_expect T.B compile question '^modules( |$)'; }
+# A library extension's import callback gets one array per closure module, so it sees module positions and the
+# closure's size, which `whole` (only modules with entries) does not answer. E joins X's imports: a clean B logs another
+# count, so B must not keep.
+ext_count_s0() {
+  jr_package; jr_a
+  uf_w T/Ext.lean 'import Lean' 'open Lean' 'initialize countExt : SimplePersistentEnvExtension Unit Nat ←' \
+    '  registerSimplePersistentEnvExtension {' '    addEntryFn := fun n _ => n' '    addImportedFn := fun ess => ess.size' \
+    '  }'
+  jr_x 'import T.Ext'
+  jr_b $'import Lean\nopen Lean\ndef b0 : Nat := x0\n#eval show CoreM Unit from do\n  logInfo m!"count: {countExt.getState (← getEnv)}"'
+  jr_c
+  uf_w T/E.lean '-- no declarations'
+}
+ext_count_s1() { jr_x $'import T.Ext\nimport T.E'; }
+ext_count_check() { uf_expect T.B notkeep; }
+ext_count_obs=T.B
+# Twin: X gains a declaration instead, so the closure's modules stay as they were, and B keeps.
+ext_count_twin_s0() { ext_count_s0; }
+ext_count_twin_s1() { jr_x $'import T.Ext\ndef x1 : Nat := 1'; }
+ext_count_twin_check() { uf_keep_bc; }
+# The per-module arrays of a toolchain extension, whose import callback is pure, reach B through the extension's state
+# wrapper (`EnvExtension.getState` of `docStringExt.toEnvExtension`): by the field `importedEntriesRaw`
+# (`ext_wrap_raw`), the getter `importedEntries` (`ext_wrap_entries`), the eliminator (`ext_wrap_cases`), and a
+# `modifyState` callback that keeps their count in the state (`ext_wrap_modify`). No module of the case has a
+# docstring, so E joining before A in X changes only the arrays' count: B must not keep.
+ext_wrap_b() {
+  jr_files $'import Lean\nopen Lean\ndef b0 : Nat := x0\n#eval show CoreM Unit from do\n  let env ← getEnv\n  '"$1"
+  uf_w T/E.lean '-- no declarations'
+}
+ext_wrap_raw_s0() { ext_wrap_b 'logInfo m!"n: {(docStringExt.toEnvExtension.getState env).importedEntriesRaw.size}"'; }
+ext_wrap_entries_s0() { ext_wrap_b 'logInfo m!"n: {(docStringExt.toEnvExtension.getState env).importedEntries.size}"'; }
+ext_wrap_cases_s0() {
+  ext_wrap_b 'logInfo m!"n: {(docStringExt.toEnvExtension.getState env).casesOn (motive := fun _ => Nat) fun es _ => es.size}"'
+}
+ext_wrap_modify_s0() {
+  ext_wrap_b $'let env := docStringExt.toEnvExtension.modifyState (asyncMode := .local) env fun s =>\n    { s with state := s.state.insert `T.n (toString s.importedEntriesRaw.size) }\n  logInfo m!"n: {(docStringExt.getState (asyncMode := .local) env).find? `T.n}"'
+}
+ext_wrap_raw_s1() { idx_shift_s1; }
+ext_wrap_entries_s1() { idx_shift_s1; }
+ext_wrap_cases_s1() { idx_shift_s1; }
+ext_wrap_modify_s1() { idx_shift_s1; }
+ext_wrap_raw_check() { uf_expect T.B notkeep; }
+ext_wrap_entries_check() { uf_expect T.B notkeep; }
+ext_wrap_cases_check() { uf_expect T.B notkeep; }
+ext_wrap_modify_check() { uf_expect T.B notkeep; }
+ext_wrap_raw_obs=T.B
+ext_wrap_entries_obs=T.B
+ext_wrap_cases_obs=T.B
+ext_wrap_modify_obs=T.B
+# The axioms extension's state (`ExportedAxiomsState`, private to `Lean.Util.CollectAxioms`) keeps the per-module
+# arrays as its pure import callback gets them; B gets the state through the recording `getState` and counts them
+# through the eliminator, so E joining before A in X changes the count: B must not keep. Twin: B asks for A's `myF`
+# through the public `collectAxioms`, which E's joining leaves alone, and keeps.
+ax_b() {
+  jr_files $'import Lean\nopen Lean\ndef b0 : Nat := x0\nelab "priv% " m:ident n:ident : term =>\n  Lean.Elab.Term.mkConst (mkPrivateNameCore m.getId.eraseMacroScopes n.getId.eraseMacroScopes)\n#eval show CoreM Unit from do\n  let env ← getEnv\n  let _ : Inhabited (priv% Lean.Util.CollectAxioms Lean.ExportedAxiomsState) :=\n    priv% Lean.Util.CollectAxioms Lean.instInhabitedExportedAxiomsState\n  let s := (priv% Lean.Util.CollectAxioms Lean.exportedAxiomsExt).getState env\n  '"$1"
+  uf_w T/E.lean '-- no declarations'
+}
+ax_count_s0() {
+  ax_b 'logInfo m!"axiom modules: {((priv% Lean.Util.CollectAxioms Lean.ExportedAxiomsState.casesOn) (motive := fun _ => Nat) s fun ms _ => ms.size : Nat)}"'
+}
+ax_count_s1() { idx_shift_s1; }
+ax_count_check() { uf_expect T.B notkeep; }
+ax_count_obs=T.B
+ax_count_twin_s0() { ext_wrap_b 'logInfo m!"myF axioms: {(← collectAxioms `myF).size}"'; }
+ax_count_twin_s1() { idx_shift_s1; }
+ax_count_twin_check() { uf_keep_bc; }
+# The usage digests' state (`ModuleUsage.State`, of the private extension `ModuleUsage.ext`, whose state reads record
+# nothing) keeps one digest payload per closure module; B gets the state through `getState` and counts the payloads
+# through the eliminator, so E joining before A in X changes the count: B must not keep.
+mu_count_s0() {
+  jr_files $'import Lean\nopen Lean\ndef b0 : Nat := x0\nelab "priv% " m:ident n:ident : term =>\n  Lean.Elab.Term.mkConst (mkPrivateNameCore m.getId.eraseMacroScopes n.getId.eraseMacroScopes)\n#eval show CoreM Unit from do\n  let s := (priv% Lean.Util.ModuleUsage Lean.ModuleUsage.ext).getState (← getEnv)\n  logInfo m!"digest modules: {(s.casesOn (motive := fun _ => Nat) fun es _ _ => es.size : Nat)}"'
+  uf_w T/E.lean '-- no declarations'
+}
+mu_count_s1() { idx_shift_s1; }
+mu_count_check() { uf_expect T.B notkeep; }
+mu_count_obs=T.B
 # The positions of the modules that gave a declaration an indirect use (`IndirectModUseIdxs`, the state of
 # `indirectModUseExt`), read through its eliminator: X gives A's `myF` a non-local attribute, and B takes the state
 # apart for `myF`'s positions, which E joining before A in X moves. The type's position field is sealed in every form,
@@ -1172,8 +1250,9 @@ ro_none_check() { uf_keep_bc; }
 ## Environment.lean:1747 is `ic_attr_red`; the other three follow.
 
 # Environment.lean:3083 (an impure import callback): `E` registers an environment extension (registered outside the
-# toolchain, so its import callback is not pure) and B prints its imported state; J joins with an entry of it. Twin: J
-# imports `E` and adds no entry.
+# toolchain, so its import callback is not pure) and B prints its imported state; J joins with an entry of it. Twin: J,
+# imported from state 0, gains a plain declaration, which leaves the closure's modules and the entries alone, so B
+# keeps (a module joining is a change the callback, which gets one array per closure module, can see).
 fk_e() {
   cat > T/E.lean <<'EOF'
 import Lean
@@ -1194,8 +1273,8 @@ fk_impure_s0() {
 fk_impure_s1() { uf_w T/J.lean 'import T.E' 'open Lean in' 'run_cmd modifyEnv (myExt.addEntry · 5)'; fk_impure_x 'import T.J'; }
 fk_impure_check() { uf_expect T.B compile question; }
 fk_impure_obs=T.B
-fk_impure_twin_s0() { fk_impure_s0; }
-fk_impure_twin_s1() { uf_w T/J.lean 'import T.E' 'def jPlain : Nat := 1'; fk_impure_x 'import T.J'; }
+fk_impure_twin_s0() { fk_impure_s0; uf_w T/J.lean 'import T.E' 'def jPlain : Nat := 1'; fk_impure_x 'import T.J'; }
+fk_impure_twin_s1() { uf_w T/J.lean 'import T.E' 'def jPlain : Nat := 1' 'def jPlain2 : Nat := 2'; }
 fk_impure_twin_check() { uf_keep_bc; }
 
 # Environment.lean:3797 (an impure `replay?`): B realizes `b0.real` (`realizeConst`) as the value of `MyC.v` at `Nat`,
@@ -1838,7 +1917,8 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ic_attr_simp ic_attr_simp_twin ic_attr_red ic_attr_red_twin ic_scoped ic_scoped_twin
   ic_incstr ic_incstr_twin ic_incstr_alone ic_allconsts ic_allconsts_twin ic_heartbeat ic_heartbeat_twin
   ic_tie ic_tie_twin ic_export ic_export_twin ic_dot ic_dot_twin ic_aux ic_aux_twin
-  mm_assert mm_assert_twin idx_shift idx_shift_twin idx_casesraw idx_casesraw_twin idx_default idx_foreign
+  mm_assert mm_assert_twin idx_shift idx_shift_twin idx_casesraw idx_casesraw_twin idx_default idx_foreign ext_count
+  ext_count_twin ext_wrap_raw ext_wrap_entries ext_wrap_cases ext_wrap_modify ax_count ax_count_twin mu_count
   idx_moduse idx_moduse_twin
   nat_idx nat_c2m nat_entries nat_twin reg_bytes reg_bytes_twin reg_count reg_count_twin
   ns_join ns_join_twin
