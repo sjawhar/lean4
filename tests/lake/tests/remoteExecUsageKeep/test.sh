@@ -351,6 +351,28 @@ PY
   test_cmd entry_binds "$(usage_store)" "$shared/first" T.M
 )
 
+# Control for race-key: the same held request, with D unchanged, compiles M with a store entry, so race-key's missing
+# entry comes from the replaced D, not from the barrier.
+(
+  shared="$W/race-key-ctl"
+  export FAKE_CAS="$shared-cas"
+  make_shared "$shared"
+  printf 'module\n/-! A shared module-system input. -/\npublic def sharedValue : Nat := 1\n' > "$shared/dep/D.lean"
+  printf 'import D\n/-! A proof over the shared input. -/\ntheorem m : sharedValue = 1 := rfl\n' > "$shared/first/T/M.lean"
+  remote_build race-key-ctl-seed "$shared/first" T.M
+  printf 'import D\n/-! The same proof, compiled again. -/\ntheorem m : sharedValue = 1 := rfl\n' > "$shared/first/T/M.lean"
+  barrier="$W/race-key-ctl.input"
+  FAKE_INPUT_BARRIER="$barrier" FAKE_INPUT_BARRIER_TARGET=T.M remote_build race-key-ctl "$shared/first" T.M &
+  pid=$!
+  trap 'touch "$barrier.go"; wait "$pid" || true' EXIT
+  await_marker "$pid" race-key-ctl test -f "$barrier.ready"
+  touch "$barrier.go"
+  wait "$pid"
+  trap - EXIT
+  test_cmd_eq 'executed T.M' remote_results race-key-ctl executed
+  test_cmd entry_binds "$(usage_store)" "$shared/first" T.M
+)
+
 # The same race, but the service lost D's blobs, so the request is made again with D's files by path (`remakeLost`).
 # Lake takes the closure's evidence when it makes that second request; the second workspace replaces D after it, while
 # the service holds the second run (`FAKE_INPUT_BARRIER_AFTER=1`), so the compiler reads a D other than the one Lake
