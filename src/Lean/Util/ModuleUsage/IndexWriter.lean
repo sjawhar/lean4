@@ -264,6 +264,7 @@ private def IndexWriter.part (w : IndexWriter) (rows : Array (Array UInt64 × Ar
   let mut questions : Array (Question × UInt64) := #[]
   for (q, cmds) in asked.toArray do
     unless answers.contains q do continue
+    if q.names[0]! == `Lean.Meta.simpExtension then continue
     for c in cmds do
       unless fallback.contains (c, q.names[0]!) do questions := questions.push (q, c)
   return { questions, answers, fallback, io }
