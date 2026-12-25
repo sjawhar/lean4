@@ -363,9 +363,12 @@ class ModuleRef (μ : Type) where
 
 instance : ModuleRef ModuleHandle := ⟨fun _ h => some h⟩
 
-instance : ModuleRef ModuleIdx := ⟨fun hdr p => hdr.moduleIdxsRaw[p.toNat]?⟩
+/-- MUTANT (never merge): the handles with no record. -/
+def EnvironmentHeader.moduleIdxsUnrecorded (self : EnvironmentHeader) : Array ModuleHandle := self.moduleIdxsRaw
 
-instance : ModuleRef Nat := ⟨fun hdr p => hdr.moduleIdxsRaw[p]?⟩
+instance : ModuleRef ModuleIdx := ⟨fun hdr p => hdr.moduleIdxsUnrecorded[p.toNat]?⟩
+
+instance : ModuleRef Nat := ⟨fun hdr p => hdr.moduleIdxsUnrecorded[p]?⟩
 
 /--
 The modules of `modules` for which `importAll` is `true`, in their order; in a non-`module` file, all of them. A read
