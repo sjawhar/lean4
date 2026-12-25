@@ -165,18 +165,19 @@ def check (inp : Input) : IO MessageLog := do
     if let some (kind, detail) := judged? then found := keepLeast found cmd kind detail
   for (cmd, kind, detail) in ← observations do
     if let some cmd := charge cmd then found := keepLeast found cmd kind detail
+  -- every finding is reported, in command order and then in `kinds` order (a kind `kinds` does not list, last): a
+  -- kind or a command key with no row of its own must not drop a read
+  let rank (k : String) : Nat := (kinds.findIdx? (· == k)).getD kinds.size
+  let byCmd : Std.HashMap UInt64 Language.Lean.UsageCommandRecord :=
+    inp.records.foldl (init := {}) fun m r => m.insert (r.idx.toUInt64 + 2) r
+  let rows := found.toArray.qsort fun ((c₁, k₁), _) ((c₂, k₂), _) =>
+    c₁ < c₂ || (c₁ == c₂ && (rank k₁ < rank k₂ || (rank k₁ == rank k₂ && k₁ < k₂)))
   let mut log : MessageLog := {}
-  if first?.isNone then
-    for kind in kinds do
-      if let some detail := found[((0 : UInt64), kind)]? then
-        log := log.add (inp.error 0 s!"this module {describe kind detail} outside its commands ({kind})")
-  for r in inp.records do
-    let cmd := r.idx.toUInt64 + 2
-    let allow := allowed (commandOptions r)
-    for kind in kinds do
-      if let some detail := found[(cmd, kind)]? then
-        unless allow.contains kind do
-          log := log.add (inp.error (posOf r) s!"this command {describe kind detail} ({kind})")
+  for ((cmd, kind), detail) in rows do
+    match byCmd[cmd]? with
+    | some r => unless (allowed (commandOptions r)).contains kind do
+        log := log.add (inp.error (posOf r) s!"this command {describe kind detail} ({kind})")
+    | none => log := log.add (inp.error 0 s!"this module {describe kind detail} outside its commands ({kind})")
   return log
 
 end Lean.ModuleUsage.Strict

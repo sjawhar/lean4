@@ -924,10 +924,12 @@ end ConstMap
 
 /--
 The primitives only the toolchain's own code may run, each `(module, name, kind)` (a private name when `module` is
-not anonymous): each reads what its observed twin reads, or hides reads, without a record or a strict-mode report. A
-strict module's own declaration that names one is a strict-mode error of `kind` (`Lean.addDecl`), and a compile whose
-terms or interpreted code name or run one (`evalConst` by name included) writes it in its usage record
-(`sealedReads`, as `toolchainOnly.<name>`), so that Lake keeps neither it nor any importer (LINUX-2693).
+not anonymous): each reads what its observed twin reads, hides or moves reads (a command's attribution, an extension's
+registrar), or reports import data no record covers (`displayStats` prints the imports' region count and sizes),
+without a record or a strict-mode report. A strict module's own declaration that names one is a strict-mode error of
+`kind` (`Lean.addDecl`), and a compile whose terms or interpreted code name or run one (`evalConst` by name included)
+writes it in its usage record (`sealedReads`, as `toolchainOnly.<name>`), so that Lake keeps neither it nor any
+importer (LINUX-2693).
 -/
 public def toolchainOnlyPrimitives : Array (Name × Name × String) := #[
   (.anonymous, `IO.monoNanosNowUnobserved, "clock"),
@@ -936,6 +938,8 @@ public def toolchainOnlyPrimitives : Array (Name × Name × String) := #[
   (.anonymous, `IO.withoutBoundaryObservation, "unsafe"),
   (.anonymous, `Lean.usageSetCommand, "unsafe"),
   (.anonymous, `Lean.withUsageCommand, "unsafe"),
+  (.anonymous, `Lean.withInitializingModule, "unsafe"),
+  (.anonymous, `Lean.Environment.displayStats, "unsafe"),
   (`Lean.Util.UsedByChecks, `Lean.usageSetCommandNative, "unsafe")]
 
 /--

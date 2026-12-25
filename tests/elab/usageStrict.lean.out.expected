@@ -32,4 +32,6 @@ Unsafe (-Dusage.strict=true): exit 1, .olean written: false
   Unsafe.lean:11:0: error: usage.strict: this command reads the heartbeat counter through IO.getNumHeartbeatsUnobserved (heartbeats)
   Unsafe.lean:12:0: error: usage.strict: this command declares hideClock (uses IO.withoutBoundaryObservation), which a strict module may not use (unsafe)
   Unsafe.lean:13:0: error: usage.strict: this command declares recharge (uses Lean.withUsageCommand), which a strict module may not use (unsafe)
+  Unsafe.lean:14:0: error: usage.strict: this command declares forge (uses Lean.withInitializingModule), which a strict module may not use (unsafe)
+  Unsafe.lean:15:0: error: usage.strict: this command declares stats (uses Lean.Environment.displayStats), which a strict module may not use (unsafe)
 Unsafe: exit 0, .olean written: true

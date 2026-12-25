@@ -1516,6 +1516,20 @@ tc_evalprim_twin_s0() {
 tc_evalprim_twin_s1() { tc_evalprim_s1; }
 tc_evalprim_twin_check() { uf_expect T.B keep; }
 
+# `displayStats`, a toolchain-only primitive (`Lean.toolchainOnlyPrimitives`): it prints the imports' region count and
+# sizes, which no record covers, so `B`, whose `#eval` runs it, is sealed (`toolchainOnly.…` in B's `sealedReads`) and
+# never kept, here across a join of an unrelated module, which changes those numbers. Twin: the same `#eval` without
+# the call is kept, so the not-keep is the seal's.
+ds_stats_b() {
+  printf '%s\n' 'import Lean' 'def b0 : Nat := x0' '#eval show Lean.CoreM Unit from do' "$@" '  Lean.logInfo m!"ran"'
+}
+ds_stats_s0() { jr_files "$(ds_stats_b '  (← Lean.getEnv).displayStats')"; }
+ds_stats_s1() { jr_join 'namespace JNew' 'def jUnrelated : Nat := 7' 'end JNew'; }
+ds_stats_check() { uf_expect T.B compile uncacheable:sealed; }
+ds_stats_twin_s0() { jr_files "$(ds_stats_b)"; }
+ds_stats_twin_s1() { ds_stats_s1; }
+ds_stats_twin_check() { uf_expect T.B keep; }
+
 # Out of the model (`out_of_model_cases`; S3Accept's acc_mirror, S3Lead's ruling 19): `B`, not strict, reads the
 # header's module list through a structure laid out as `EnvironmentHeader` and an `unsafeCast`, which no recorder sees.
 # A join of an unrelated module changes what `B` prints, and `B` is kept: the wrong keep this case documents. The
@@ -1588,4 +1602,4 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ia_attr_join ia_attr_join_twin vw_meta_whole seal_evalraw seal_evalraw_twin seal_casesraw
   ek_map_nondecl ek_map_nondecl_twin
   hd_constnames hd_constnames_twin ke_join ke_join_twin ke_throw ke_key ke_allimp ke_irimp
-  ke_getstate tc_evalprim tc_evalprim_twin oom_mirror"
+  ke_getstate tc_evalprim tc_evalprim_twin ds_stats ds_stats_twin oom_mirror"

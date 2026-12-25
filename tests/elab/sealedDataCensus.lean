@@ -329,7 +329,8 @@ def allowed : List (Name × String) := [
     (ConstPromiseVal.exts) and reads none, Environment.lean:1581"),
   (`Lean.Environment.displayStats, "prints the `lean --stats` report and returns IO Unit: the number of states \
     (extensions.size), each state through the recording getState (Environment.lean:3911, 3918), and the imports' \
-    region count and sizes (Environment.lean:3906-3908), which no record covers"),
+    region count and sizes (Environment.lean:3906-3908), which no record covers: it is a toolchain-only primitive \
+    (Lean.toolchainOnlyPrimitives, ConstTrie.lean:934-943), so a compile that names or runs it is never kept"),
   (`Lean.Environment.ofKernelEnv, "copies the kernel environment's states into serverBaseExts (its default) and \
     reads none, Environment.lean:958-959"),
   (`Lean.mkEmptyEnvironment, "builds an environment from the initial states (mkInitialExtensionStates), which hold no \

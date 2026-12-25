@@ -111,11 +111,12 @@ the option. -/
 def weakSrc : String := "#eval show IO Unit from do discard <| IO.monoMsNow
 "
 
-/-- The `unsafe` kind (plan task 3.3, astra's conditions): a private unsafe helper, a local `implemented_by` target, a
-global cell made with `unsafeBaseIO` (S3Accept's GlobalCell) each fail at their own command; `usage.strictAllow
-"unsafe"` covers only its command, so the same construct in the next command fails again. The toolchain-only
-primitives (`Lean.toolchainOnlyPrimitives`) fail too: the unobserved clock and heartbeat reads as `clock` and
-`heartbeats`, the observation exemption and the attribution switch as `unsafe`. -/
+/-- The `unsafe` kind: a private unsafe helper, a local `implemented_by` target, a global cell made with
+`unsafeBaseIO` each fail at their own command; `usage.strictAllow "unsafe"` covers only its command, so the same
+construct in the next command fails again. The toolchain-only primitives (`Lean.toolchainOnlyPrimitives`) fail too:
+the unobserved clock and heartbeat reads as `clock` and `heartbeats`; the observation exemption, the attribution
+switch, the registrar switch (`withInitializingModule`, which would forge an extension's registrar) and `displayStats`
+(which prints the imports' region sizes) as `unsafe`. -/
 def unsafeSrc : String := "import Lean
 open Lean
 private unsafe def peekImpl (n : Nat) : Nat := unsafeCast n
@@ -129,6 +130,8 @@ def peekClock : BaseIO Nat := IO.monoNanosNowUnobserved
 def peekBeats : BaseIO Nat := IO.getNumHeartbeatsUnobserved
 def hideClock : IO Nat := IO.withoutBoundaryObservation IO.monoMsNow
 def recharge : IO Nat := withUsageCommand 1 IO.monoMsNow
+def forge : IO Unit := withInitializingModule `Lean.Elab (pure ())
+def stats : CoreM Unit := do (← getEnv).displayStats
 "
 
 /-- `lean` on `mod` in the package root `pkg`, where Lake runs it, with the options `opts`: the exit code and every
