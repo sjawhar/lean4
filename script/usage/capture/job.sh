@@ -73,6 +73,33 @@ done
 "$TC/bin/lean" --githash > "$OUT/lean-githash.txt" && "$TC/bin/lake" --version > "$OUT/lake-version.txt" || exit 2
 stamp "toolchain $(cat "$OUT/lean-githash.txt") at $TC"
 
+# --profile MODULE: the toolchain's lean becomes a wrapper that runs the module's compile, Lake's own command, with
+# Lean's profiler on and keeps its output and time under $S/profile (each build moves them into its directory, and a
+# terminated build uploads them with its partial log); every other compile runs lean as it is
+PROFILE_SRC=$(input profile | python3 -c 'import sys; m = sys.stdin.read().strip()
+print("" if m in ("", "None", "null") else m.replace(".", "/") + ".lean")')
+if [ -n "$PROFILE_SRC" ]; then
+  mv "$TC/bin/lean" "$TC/bin/lean.real" || exit 2
+  cat > "$TC/bin/lean" <<EOF || exit 2
+#!/usr/bin/env bash
+for a in "\$@"; do
+  case \$a in
+    $PROFILE_SRC | */$PROFILE_SRC)
+      mkdir -p $S/profile
+      start=\$(date +%s.%N)
+      "\$0.real" -Dprofiler=true -Dprofiler.threshold=1000 "\$@" > >(tee -a $S/profile/profile-stdout.txt) \\
+        2> >(tee -a $S/profile/profile-stderr.txt >&2)
+      rc=\$?
+      echo "\$* exit \$rc, \$(python3 -c "import sys; print(round(float(sys.argv[2]) - float(sys.argv[1]), 1))" "\$start" "\$(date +%s.%N)") s" >> $S/profile/profile-time.txt
+      exit \$rc ;;
+  esac
+done
+exec "\$0.real" "\$@"
+EOF
+  chmod +x "$TC/bin/lean"
+  stamp "profile: $PROFILE_SRC compiles with -Dprofiler=true -Dprofiler.threshold=1000 (perf: $(command -v perf || echo none))"
+fi
+
 # The sources: `git archive` trees as tar.zst, of the size Cloud Storage holds for their generation (zstd's frame
 # checksums then check the bytes as they unpack; a composite object has no MD5)
 for side in base head; do
@@ -223,6 +250,7 @@ partial() {  # NAME DIR: on SIGTERM (the deadline, or a delete), the build log's
   [ -f "$2/build.log" ] && tail -n 400 "$2/build.log" > "$2/partial/build-tail.log"
   running > "$2/partial/running.txt" 2>&1
   date -u +%FT%TZ > "$2/partial/terminated-at.txt"
+  [ -d "$S/profile" ] && cp "$S/profile"/* "$2/partial/"
   publish "$1/partial"
   exit 143
 }
@@ -296,6 +324,7 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
   code=$?
   stamp "$name: build exit $code"
   [ -f "$TREE/.lake/module-times.tsv" ] && cp "$TREE/.lake/module-times.tsv" "$dir/module-times.tsv"
+  [ -d "$S/profile" ] && mv "$S/profile"/* "$dir/" && rmdir "$S/profile"
   python3 "$S/truth.py" outputs "$TREE" "$dir/outputs.json"
   python3 "$S/truth.py" records "$TREE" "$dir/records.tar.zst" "${EXTS[@]}" > "$dir/records-packed.json"
   python3 "$S/truth.py" count --json "$dir/records.tar.zst" > "$dir/records-count.json"

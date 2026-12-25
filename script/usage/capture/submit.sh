@@ -23,6 +23,9 @@
 #                         CORPUS.kf. Refused when no producer Job (kernel_facts_submit.sh) made the package
 #   --phases base,head|head|base  the cold builds the Job runs (default both); a capture of one side has no truth.tsv
 #                         and is the corpus CORPUS.hONE (`.hhead`, `.hbase`); --aa needs head
+#   --profile MODULE      the module's compile, Lake's own command, runs with Lean's profiler
+#                         (-Dprofiler=true -Dprofiler.threshold=1000); its output and time go up with the build, or
+#                         with the partial log of a terminated build; the corpus is CORPUS.rDIGEST, no truth of the run
 #   --dry-run             render and dry-run the Job; create nothing
 # The session that owns the Job is CAPTURE_SESSION (default OMP_SESSION_ID), titled CAPTURE_SESSION_TITLE. Prints the
 # run directory (under CAPTURE_RUNS, default $TMPDIR/usage-capture): inputs.json, job.json and job-record.txt. An
@@ -41,7 +44,7 @@ OVERLAY_DEFAULT=c2c0ca2190ab0cf3a5ac8027d8078a22b3273e72..7e4899c03b7e6b998905e6
 
 die() { echo "submit.sh: $*" >&2; exit 2; }
 run='' base='' head='' rev='' aa=false dry=false source_from=store toolchain='' toolchain_from=release exts=$EXTS_DEFAULT
-kernel_facts=false overlay=$OVERLAY_DEFAULT phases=base,head
+kernel_facts=false overlay=$OVERLAY_DEFAULT phases=base,head profile=''
 targets=() envs=() patches=()
 cpu=60 memory=240Gi scratch=600Gi deadline=43200 klass=default
 while [ $# -gt 0 ]; do
@@ -70,6 +73,7 @@ while [ $# -gt 0 ]; do
     --deadline) deadline=$2 ;;
     --class) klass=$2 ;;
     --phases) phases=$2 ;;
+    --profile) profile=$2 ;;
     *) die "unknown argument '$1' (see the header of $0)" ;;
   esac
   shift 2
@@ -89,6 +93,8 @@ case $toolchain_from in release|tree) ;; *) die "--toolchain-from $toolchain_fro
 overlay_base=${BASH_REMATCH[1]} overlay_tip=${BASH_REMATCH[2]}
 case $phases in base,head|head|base) ;; *) die "--phases $phases: base,head, head or base" ;; esac
 [ "$aa" = false ] || [[ $phases == *head* ]] || die '--aa needs the head phase'
+[ -z "$profile" ] || [[ $profile =~ ^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$ ]] ||
+  die "--profile $profile is not a module name"
 for p in "${patches[@]+"${patches[@]}"}"; do
   [[ $p == *=* && ${p%%=*} != /* && /${p%%=*}/ != */../* ]] || die "--patch $p is not DIR=FILE with DIR inside the tree"
   [ -f "${p#*=}" ] || die "--patch $p: no file ${p#*=}"
@@ -159,6 +165,7 @@ done
 [ ! -s "$work/patches.tsv" ] || corpus=$corpus.p$(cut -f1,4 "$work/patches.tsv" | sort | sha256sum | cut -c1-8)
 [ "$kernel_facts" = false ] || corpus=$corpus.kf
 [ "$phases" = base,head ] || corpus=$corpus.h$phases
+[ -z "$profile" ] || corpus=$corpus.r$(printf '%s' "$profile" | sha256sum | cut -c1-8)
 
 # The compatibility overlay: the range's commits in order, each with its mode and its diff under in/. The first submit
 # of a range stores its diffs and in/overlay/BASE-TIP.json from CAPTURE_MACHCSL_REPO; later ones read that JSON.
@@ -274,7 +281,8 @@ mkdir -p "${CAPTURE_RUNS:-${TMPDIR:-/tmp}/usage-capture}"
 RUN_DIR=$(mktemp -d "${CAPTURE_RUNS:-${TMPDIR:-/tmp}/usage-capture}/$corpus-$rev12-$overlay12.XXXXXX")
 printf '%s\n' "${targets[@]}" > "$work/targets.txt"
 printf '%s\n' "${envs[@]}" > "$work/envs.txt"
-env RUN="$run" CORPUS="$corpus" BASE="$base" HEAD="$head" REV="$rev" AA="$aa" PHASES="$phases" EXTS="$exts" \
+env RUN="$run" CORPUS="$corpus" BASE="$base" HEAD="$head" REV="$rev" AA="$aa" PHASES="$phases" PROFILE="$profile" \
+  EXTS="$exts" \
   TC_OBJ="$tc_obj" TC_GEN="$tc_gen" TC_SHA="$tc_sha" BASE_OBJ="$base_obj" BASE_GEN="$(describe "$base_obj" generation)" \
   BASE_SIZE="$(describe "$base_obj" size)" HEAD_OBJ="$head_obj" HEAD_GEN="$(describe "$head_obj" generation)" \
   HEAD_SIZE="$(describe "$head_obj" size)" SOURCE_FROM="$source_from" PREFIX="$prefix" SESSION="$session" \
@@ -288,7 +296,7 @@ inputs = {
     'purpose': "LINUX-2693 usage capture: cold builds of a machcsl-riscv run's base and head (and A/A) with one toolchain",
     'run': e['RUN'] or None, 'corpus': e['CORPUS'], 'base': e['BASE'], 'head': e['HEAD'],
     'targets': open(targets).read().split(), 'rev': e['REV'], 'rev12': e['REV'][:12], 'aa': e['AA'] == 'true',
-    'phases': e['PHASES'].split(','),
+    'phases': e['PHASES'].split(','), 'profile': e['PROFILE'] or None,
     'exts': e['EXTS'].split(),
     'build_env': dict(line.split('=', 1) for line in open(envs).read().splitlines() if line),
     'toolchain': {'object': e['TC_OBJ'], 'generation': e['TC_GEN'], 'sha256': e['TC_SHA'], 'kind': e['TC_KIND']},

@@ -50,7 +50,8 @@ of each build is compiled in it. It then writes, under
 | `{base,head,head-aa}/result.json` | the build's exit code, times, source tree manifest (of the commit, before the overlay), the overlay's result (`overlay`: status, the Batteries commit the tree pins, lines rewritten, sites not placed), the pod's memory peak so far, and the counts of its records (read back from the archive), its store and its decisions; a build the overlay stopped reads its outputs, records, store and decisions `UNKNOWN: not built` |
 | `{base,head,head-aa}/overlay-rewrite.json`, `batteries-pin.txt`, `overlay-N.log` | the checked rewrite's record of the tree's sites (below), the Batteries commit the tree pins, and what applying overlay commit N printed |
 | `{base,head,head-aa}/build.log.zst`, `build-tail.log`, `module-times.tsv` | the build's log and Lake's module times |
-| `{base,head,head-aa}/partial/` | when the pod is terminated mid-build (its deadline, or a delete): `build-tail.log` (the log's last 400 lines), `running.txt` (the lean processes running for over 5 min) and `terminated-at.txt` |
+| `{base,head,head-aa}/partial/` | when the pod is terminated mid-build (its deadline, or a delete): `build-tail.log` (the log's last 400 lines), `running.txt` (the lean processes running for over 5 min), `terminated-at.txt`, and the profile files below when the profiled module has started |
+| `{base,head,head-aa}/profile-{stdout,stderr,time}.txt` | with `--profile MODULE`: what the module's compile printed with Lean's profiler on, and its command, exit code and seconds |
 | `truth.tsv` | one line per module of either build (below); none for a capture of one side (`--phases head`), nor when the overlay stopped the base or the head |
 | `summary.json` | the inputs, machine, toolchain, each build's result, the truth's figures (`none` for a capture of one side, `UNKNOWN` when the base or the head was not built) and the overlay's (`overlay`: identity, commits, each build's result and the sites not placed, summed over the builds); `status` is `ok` only when every build passed, every records archive holds records, no build kept a module and the overlay placed every site |
 | `log.txt`, `timeline.txt` | the Job's own log |
@@ -58,7 +59,10 @@ of each build is compiled in it. It then writes, under
 Each build's objects go up as the build ends. While a build runs, the pod's log shows Lake's last `[done/total]` every
 2 min, with each lean process that has run for over 5 min (its elapsed seconds and source file): a build whose count
 stops names the modules it waits on. `submit.sh --phases head` (or `base`) runs one side only, the corpus `CORPUS.hhead`:
-a quick look at one tree, such as the errors its build reports, without the other side's build.
+a quick look at one tree, such as the errors its build reports, without the other side's build. `submit.sh --profile
+MODULE` (the corpus `CORPUS.rDIGEST`) runs that module's compile, Lake's own command, with `-Dprofiler=true
+-Dprofiler.threshold=1000`, through a wrapper in place of the toolchain's `lean`: where a slow module's time goes. Its
+outputs are not a run's truth, since the profiler's messages are part of them.
 
 ## The compatibility overlay
 
