@@ -1372,22 +1372,23 @@ protected def usage : CliM PUnit := do
     noArgsRem do
     let json := match opts.outFormat with | .json => true | _ => false
     -- an audit that fails, here or inside, ends UNKNOWN (exit 2), never with exit 1, which says the cutoff is off
-    let unknown (why : String) : CliM UInt32 := Lake.Usage.auditUnknown sub json opts.usage.report? why
-    let orUnknown (x : CliM α) : CliM (Except String α) :=
+    let unknown (why : String) : CliM UInt32 := do return ← Lake.Usage.auditUnknown sub json opts.usage.report? why
+    let orUnknown {α : Type} (x : CliM α) : CliM (Except String α) :=
       tryCatchThe CliError (.ok <$> x) fun e => pure (.error (toString e))
     let loaded : CliM (Except String Workspace) := do
-      match ← orUnknown (mkLoadConfig opts) with
+      match ← orUnknown (do return ← mkLoadConfig opts) with
       | .error e => return .error e
       | .ok cfg => return (← (loadWorkspace cfg).toBaseIO).elim (.error "the workspace could not be loaded") .ok
+    let selection : CliM (Except String Lake.Usage.StoreSelection) := orUnknown (do return ← usageStoreSelection opts)
     match sub with
     | "sample" =>
-      let .ok sel ← orUnknown (usageStoreSelection opts) | exit (← unknown "the store selection failed")
+      let .ok sel ← selection | exit (← unknown "the store selection failed")
       match ← loaded with
       | .error why => exit (← unknown why)
       | .ok ws => exit <| ← Lake.Usage.auditUnknownOnError sub json opts.usage.report?
           (Lake.Usage.auditSampleCli ws sel opts.usage json)
     | "clean" =>
-      let .ok sel ← orUnknown (usageStoreSelection opts) | exit (← unknown "the store selection failed")
+      let .ok sel ← selection | exit (← unknown "the store selection failed")
       let lakeMode? : Option Lake.Usage.CleanLakeMode ← if opts.usage.cleanManifest?.isSome then pure none else do
         match ← loaded with
         | .error why => exit (← unknown why)
@@ -1395,7 +1396,7 @@ protected def usage : CliM PUnit := do
       exit <| ← Lake.Usage.auditUnknownOnError sub json none
         (Lake.Usage.auditCleanCli sel opts.usage opts.usageStore.commit? json lakeMode?)
     | "ingest" =>
-      let .ok sel ← orUnknown (usageStoreSelection opts) | exit (← unknown "the store selection failed")
+      let .ok sel ← selection | exit (← unknown "the store selection failed")
       exit <| ← Lake.Usage.auditUnknownOnError sub json none
         (Lake.Usage.auditIngestCli sel opts.usage opts.usageStore.commit? json)
     | _ => throw <| CliError.unknownCommand s!"usage audit {sub}"
