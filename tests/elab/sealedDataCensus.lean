@@ -290,6 +290,7 @@ def allowed : List (Name × String) := [
     Environment.lean:347-350"),
   (`Lean.EnvironmentHeader.anyRuntimeIRUnder, "records noteModulesUnderAnyRuntimeIR of its prefix, \
     Environment.lean:365-369"),
+  (`Lean.EnvironmentHeader.modulesUnder, "records noteModulesUnderList of its prefix, Environment.lean:356-360"),
   (`Lean.Environment.getModuleIdx?, "records noteModuleMember of the module it looks up, Environment.lean:1751-1754"),
   (`Lean.allIndirectModUseIdxs, "records getState of indirectModUseExt and hands its positions out as handles, which \
     record a moduleIdx question when read (ModuleIdx.toNat), ExtraModUses.lean:66-69"),
@@ -326,8 +327,9 @@ def allowed : List (Name × String) := [
     async lookup reads, and reads none, Environment.lean:1489-1492"),
   (`Lean.Environment.AddConstAsyncResult.commitConst, "moves the branch's states into the constant's promise \
     (ConstPromiseVal.exts) and reads none, Environment.lean:1581"),
-  (`Lean.Environment.displayStats, "reads only the number of states (extensions.size), and each state through the \
-    recording getState, Environment.lean:3911, 3918"),
+  (`Lean.Environment.displayStats, "prints the `lean --stats` report and returns IO Unit: the number of states \
+    (extensions.size), each state through the recording getState (Environment.lean:3911, 3918), and the imports' \
+    region count and sizes (Environment.lean:3906-3908), which no record covers"),
   (`Lean.Environment.ofKernelEnv, "copies the kernel environment's states into serverBaseExts (its default) and \
     reads none, Environment.lean:958-959"),
   (`Lean.mkEmptyEnvironment, "builds an environment from the initial states (mkInitialExtensionStates), which hold no \
@@ -536,8 +538,9 @@ def allowed : List (Name × String) := [
   (`Lean.ModuleUsage.compiledNames, "the names in the module's own compiler states (addImportedFn, \
     LCNF/PhaseExt.lean:105, 153; SpecInfo.lean:118; ElimDeadBranches.lean:294), ModuleUsage/Compiled.lean:432-439"),
   -- drivers and file readers (public callers of the raw accessors)
-  (`Lean.Elab.runFrontend, "the frontend driver: it runs the imports' initializers (Frontend.lean:470) and digests \
-    the module's own declarations for the usage writer (Frontend.lean:556-557), and hands neither to elaborated code"),
+  (`Lean.Elab.runFrontend, "the frontend driver: it runs the imports' initializers (Frontend.lean:470), digests \
+    the module's own declarations for the usage writer (Frontend.lean:556-557) and saves an --incr-save snapshot \
+    against the imports' regions (Frontend.lean:509-510), and hands none of them to elaborated code"),
   (`Lean.runInitAttrsForModules, "returns IO Unit: it runs the imported modules' initializers for an --incr-load \
     snapshot, InitAttr.lean:221-229"),
   (`Lean.readModuleData, "reads an .olean file, not the environment's imports, Environment.lean:3032-3033 (a direct \
@@ -723,6 +726,9 @@ def unrecordedSeeds : List (Name × Name × String) := [
   (`Lean.Environment, `Lean.EnvironmentHeader.importAllModulesRaw,
     "the closure's `import all` modules, with no noteImportAllModules (a private field: `importAllModules` \
     records), Environment.lean:278"),
+  (`Lean.Environment, `Lean.EnvironmentHeader.regions,
+    "each imported module part's compacted region, whose size is a function of that part's data, with no record \
+    (a private field: freeRegions, displayStats and runFrontend read it), Environment.lean:255"),
   (`Lean.Environment, `Lean.EnvironmentHeader.moduleIdxAt!,
     "the handle at a position of the closure, with no record, Environment.lean:287"),
   (`Lean.Environment, `Lean.EnvironmentHeader.moduleIdxsRaw,

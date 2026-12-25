@@ -353,7 +353,7 @@ constant names in this order, of which the names at a lower level are the export
 included), in import order. Records the `list` field of the `modulesUnder` question about `pfx`
 (`noteModulesUnderList`): the ordered digest of those modules with their whole effective imports, so a module under
 another prefix joining or leaving changes nothing this read asked. -/
-def EnvironmentHeader.modulesUnder (self : EnvironmentHeader) (pfx : Name) : Array ModuleIdx :=
+@[noinline] def EnvironmentHeader.modulesUnder (self : EnvironmentHeader) (pfx : Name) : Array ModuleIdx :=
   -- usage precision: exact
   -- usage selector: closure
   noteModulesUnderList pfx <|
