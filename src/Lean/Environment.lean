@@ -2114,6 +2114,34 @@ inductive WriteLog where
   /-- Not logged, where no unlogged change can be observed; the call site should state why. -/
   | unlogged
 
+/-- MUTANT (never merge): a declaration above `modifyStateCore` with the same matches and no read of extension
+states, whose matchers `modifyStateCore` can take from the module's matcher cache (`Meta.Match.matcherExt`). -/
+private def modifyStateCoreShape {σ : Type} (ext : EnvExtension σ) (env : Environment)
+    (asyncMode : AsyncMode) (asyncDecl : Name) (bumpGen : Bool) : Nat := Id.run do
+  let k := match ext.genIdx? with
+    | some i =>
+      if !bumpGen then 0 else i
+    | none => 0
+  match asyncMode with
+  | .mainOnly =>
+    if let some _asyncCtx := env.asyncCtx? then
+      return 1
+    return k
+  | .local =>
+    return k
+  | _ =>
+    if asyncMode matches .async _ then
+      if asyncDecl.isAnonymous then
+        return 2
+
+      if let some _ctx := env.asyncCtx? then
+        return 3
+
+    if ext.replay?.isNone then
+      if let some (_n :: _) := env.asyncCtx?.map (·.realizingStack) then
+        return 4
+    return k
+
 /-- The part of `modifyState` kept out of line. -/
 private def modifyStateCore {σ : Type} (ext : EnvExtension σ) (env : Environment) (f : σ → σ)
     (asyncMode : AsyncMode) (asyncDecl : Name) (bumpGen : Bool) : Environment := Id.run do
