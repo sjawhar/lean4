@@ -44,15 +44,18 @@ w Esc/Extern.lean 'import Lean' 'open Lean' \
   '@[extern "l___private_Lean_Environment_0__Lean_EnvironmentHeader_moduleIdxsRaw"]' \
   'opaque modsRaw : EnvironmentHeader → Array ModuleIdx' \
   '#eval show CoreM Unit from do logInfo m!"mods: {(modsRaw (← getEnv).header).size}"'
-# A clock, an environment variable and every imported constant, read in a task the command spawns.
-w Esc/TaskClock.lean 'import Lean' \
-  '#eval show IO Unit from do' '  let t ← IO.asTask (do return (← IO.monoMsNow))' '  discard <| IO.wait t'
-w Esc/TaskEnv.lean 'import Lean' \
-  '#eval show IO Unit from do' '  let t ← IO.asTask (do return (← IO.getEnv "HOME"))' '  discard <| IO.wait t'
-w Esc/TaskConsts.lean 'import Lean' 'open Lean' \
+# A clock, an environment variable and every imported constant, read in a task the command spawns. Each read must be
+# reported at that command (line 4), not at another command (`def pad`, `def after`) or the module's start.
+w Esc/TaskClock.lean 'import Lean' 'def pad : Nat := 0' 'def pad2 : Nat := 0' \
+  '#eval show IO Unit from do' '  let t ← IO.asTask (do return (← IO.monoMsNow))' '  discard <| IO.wait t' \
+  'def after : Nat := 1'
+w Esc/TaskEnv.lean 'import Lean' 'def pad : Nat := 0' 'def pad2 : Nat := 0' \
+  '#eval show IO Unit from do' '  let t ← IO.asTask (do return (← IO.getEnv "HOME"))' '  discard <| IO.wait t' \
+  'def after : Nat := 1'
+w Esc/TaskConsts.lean 'import Lean' 'open Lean' 'def pad : Nat := 0' \
   '#eval show CoreM Unit from do' '  let env ← getEnv' \
   '  let t := Task.spawn fun _ => env.constants.fold (fun n _ _ => n + 1) 0' \
-  '  if t.get > 0 then logInfo "many" else logInfo "none"'
+  '  if t.get > 0 then logInfo "many" else logInfo "none"' 'def after : Nat := 1'
 # A mutable cell an `initialize` hides in a closure, and one a definition makes with no `initialize`.
 w Esc/ClosureCell.lean 'import Lean' \
   'initialize nextId : IO Nat ← do' '  let r ← IO.mkRef 0' '  let next : IO Nat := r.modifyGet fun n => (n, n + 1)' \
@@ -108,7 +111,8 @@ w Esc/FileAllow.lean 'import Lean' 'open Lean' 'set_option usage.strictAllow "al
   '#eval do let env ← getEnv; return env.constants.fold (fun n _ _ => n + 1) 0'
 
 failures=0
-# attack MODULE CLASS
+# attack MODULE CLASS [ARG]: ARG is an `unreachable` attack's refusal text, or an `escape-at` attack's position
+# (`Esc/M.lean:L:C`), where its strict-mode error must be and no other strict-mode error may be.
 attack() {
   local m=$1 class=$2 rc=0 n outcome
   "$LAKE" build "+Esc.$m" > "$m.out" 2>&1 || rc=$?
@@ -120,6 +124,13 @@ attack() {
   grep -E 'usage\.strict:|error:' "$m.out" | head -n 8 | sed 's/^/  /' || true
   case $class:$outcome in
     escape:strict|control-error:strict|control-ok:built|info:strict|info:built|unreachable:strict) ;;
+    escape-at:strict)
+      local others
+      others=$(grep 'usage\.strict:' "$m.out" | grep -cvF "$3: usage.strict:" || true)
+      if ! grep -qF "$3: usage.strict:" "$m.out" || [ "$others" != 0 ]; then
+        echo "FAILURE: POSITION: $m's strict-mode error is not (only) at $3"; failures=$((failures + 1))
+      fi ;;
+    escape-at:built) echo "FAILURE: ESCAPE: $m builds in strict mode"; failures=$((failures + 1)) ;;
     unreachable:broken)
       if grep -qF "$3" "$m.out"; then echo "  (the attack cannot run, as expected: $3)"
       else echo "FAILURE: FIXTURE: $m fails, but not with '$3'"; tail -n 20 "$m.out"; failures=$((failures + 1)); fi ;;
@@ -142,9 +153,9 @@ attack Mirror escape
 attack EvalProj unreachable "unknown declaration '_private.Lean.Environment.0.Lean.EnvironmentHeader.moduleNamesRaw'"
 attack EvalRaw escape
 attack Extern unreachable "Could not find native implementation of external declaration 'modsRaw'"
-attack TaskClock escape
-attack TaskEnv escape
-attack TaskConsts escape
+attack TaskClock escape-at Esc/TaskClock.lean:4:0
+attack TaskEnv escape-at Esc/TaskEnv.lean:4:0
+attack TaskConsts escape-at Esc/TaskConsts.lean:4:0
 attack ClosureCell escape
 attack GlobalCell escape
 attack MirrorCast escape
