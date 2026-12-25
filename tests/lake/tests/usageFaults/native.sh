@@ -6,7 +6,7 @@
 # the importer compile. The package: library `L` (`precompileModules`), whose root `L` imports `L.P` (which imports
 # `L.P2`, `L.S` and `U.Util`), `L.Q` (which imports `L.P`; no importer's import closure holds it) and `L.P4`, and whose
 # `moreLinkObjs` hold one C object defining `pc1_add`; library `U` (not precompiled: `L.P`'s code calls `U.Util`'s, as
-# a precompiled module calls a plain library's), whose root `U` imports
+# a precompiled module calls a plain library's, so `L`'s whole library loads `U`'s), whose root `U` imports
 # `U.Util` and `U.Other` (which no closure module imports); the importer `M`, which imports `L.P` and runs its code at
 # compile time: `pval` (through `L.P2`), `pUtil` (through `U.Util`), the extern `add` (`pc1_add`), the extern `sDouble`
 # whose `@[export s_double]` definition is in `L.S`, `pRef`, which `L.P`'s `initialize` sets and `L.Q`'s `initialize`
@@ -125,15 +125,11 @@ nc_p_native_check() {
 nc_p_native_obs=M
 
 # A module of the plain library `U` that no closure module imports (`U.Other`, beside `U.Util`, whose code P calls):
-# `U` is not precompiled, so no library of `U` is loaded whole and nothing M's compile loads changes: M is left alone,
-# its identity the same (measured: no decision for M at state 1 with every loaded library bound).
+# `U`'s whole library, which `L`'s loads, changes, so M's identity and Lake trace change and M compiles (034c29c8's
+# run: M's identity changed while a Lake trace without the loaded dependencies reused M with no decision).
 nc_util_outside_s0() { nc_files; }
-nc_util_outside_s1() { uf_snap before .lake/build/lib/lean/M.olean; uf_identity before M; uf_w U/Other.lean 'def otherVal : Nat := 2'; }
-nc_util_outside_check() {
-  uf_expect M none
-  uf_expect_unchanged before .lake/build/lib/lean/M.olean
-  uf_expect_same_identity before M
-}
+nc_util_outside_s1() { uf_w U/Other.lean 'def otherVal : Nat := 2'; }
+nc_util_outside_check() { uf_expect M compile; }
 
 # The C source of `pc1_add` returns another value (the Lean declarations stay the same): M compiles, and prints it.
 nc_ffi_call_s0() { nc_files; }

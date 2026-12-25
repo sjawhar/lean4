@@ -446,10 +446,11 @@ each other library in its native closure (`UsagePlan.importLibs`, `Module.fetchI
 (`mkLoadOrder`). Loading a whole library runs the initializers of every module in it, which can register options,
 linters, attributes, extensions and parsers that the compile reads without importing their modules (a plain file's
 `set_option linter.unreachableTactic` works because a precompiled import's package depends on Batteries, whose whole
-library registers it). So the module's Lake trace mixes each loaded library's trace, its COMPILE.json holds the digest
-of each (`ModulePreSetup.libFiles`), and the `dlopen` observations bind them again: an edit to any module of a loaded
-library, inside the import closure or not, makes the importer compile. Tests: `tests/lake/tests/usageImportedOption`
-(`plugin_only`) and `usageFaults` slice `s9`.
+library registers it). So the module's Lake trace holds the bytes of every library it loads, dependencies included, in
+load order (`loadedLibsTrace`), its COMPILE.json the digest of each (`ModulePreSetup.libFiles`), and the `dlopen`
+observations bind them again: an edit to any module of a loaded library, inside the import closure or not, makes the
+importer compile. Tests: `tests/lake/tests/usageImportedOption` (`plugin_only`, `plugin_only_iris`) and `usageFaults`
+slice `s9`.
 
 Toolchain admission, before every reuse route. `lean --verify-toolchain` hashes every file the manifest lists against
 the manifest's exact projection, checks that `lib/lean/compiler-digest` holds the manifest's digest, and writes
