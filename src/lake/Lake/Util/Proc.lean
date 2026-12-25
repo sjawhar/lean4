@@ -21,21 +21,39 @@ processes Lake spawns while it is held inherit it (see `spawnProc`).
 -/
 public builtin_initialize buildLockHandle : IO.Ref (Option IO.FS.Handle) ← IO.mkRef none
 
+/-- The shared cache lock inherited by children that may use the cache. -/
+public builtin_initialize cacheLockHandle : IO.Ref (Option IO.FS.Handle) ← IO.mkRef none
+
 /--
 Spawns a process. Every process Lake's own code starts is spawned here, one spawn at a time (code
 that a package's configuration runs, such as a custom target, may start processes itself). The
 processes a build spawns inherit the workspace build lock (`buildLockHandle`), so that the compilers
-of a killed Lake keep the workspace locked until they exit. Children that cannot publish build
-outputs, such as reclient, do not inherit the lock, so an interrupted Lake can release it while
-those processes shut down.
+of a killed Lake keep the checkout locked until they exit. They inherit the shared cache lock
+so eviction cannot remove an artifact they are reading. Use `inheritBuildLock := false` for
+children that need neither lock and may outlive the build.
 -/
 public def spawnProc (args : IO.Process.SpawnArgs) (inheritBuildLock := true) :
     IO (IO.Process.Child args.toStdioConfig) :=
   spawnMutex.atomically do
-    let lock? ← if inheritBuildLock then pure none else buildLockHandle.get
-    if let some h := lock? then h.setInheritable false
+    let mut locks := #[]
+    unless inheritBuildLock do
+      if let some h ← buildLockHandle.get then locks := locks.push h
+      if let some h ← cacheLockHandle.get then locks := locks.push h
+    for h in locks do h.setInheritable false
     try IO.Process.spawn args
-    finally if let some h := lock? then h.setInheritable true
+    finally for h in locks do h.setInheritable true
+
+/--
+Starts a detached command as `bash -c <script> sh <log> <command>…`. The shell closes inherited
+descriptors so a detached child does not hold locks that Lake or its wrapper passed down.
+-/
+public def detachedScript (name : String) : String :=
+  "log=$1; shift; " ++
+  "for fd in /proc/$$/fd/* /dev/fd/*; do n=${fd##*/}; case $n in " ++
+  "\"\"|*[!0-9]*|0|1|2) ;; *) eval \"exec $n>&-\" ;; esac; done; " ++
+  "exec >>\"$log\" 2>&1 </dev/null; " ++
+  "\"$@\" & " ++
+  s!"echo \"{name}: started, pid $!, by pid $PPID, at $(date -u +%Y-%m-%dT%H:%M:%SZ)\""
 
 /--
 Runs a process to completion, as `IO.Process.output` does, spawning it with `spawnProc`: its

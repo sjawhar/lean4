@@ -726,6 +726,7 @@ COMMANDS:
   push                  upload the outputs that builds queued for the remote cache
   add <mappings>        add input-to-output mappings to the Lake cache
   clean                 removes ALL from the local Lake cache
+  evict                 remove the artifacts of a shared cache that no workspace links
   services              print configured remote cache services
 
 STAGING COMMANDS:
@@ -1010,7 +1011,38 @@ USAGE:
 
 Deletes the configured Lake cache directory. If a workspace configuration
 exists, this will delete the cache directory it uses. Otherwise, it will
-delete the default Lake cache directory for the system."
+delete the default Lake cache directory for the system. It refuses a shared
+cache (see `lake cache help evict`), which other Lake processes may use: delete
+that directory when no Lake process uses it."
+
+def helpCacheEvict :=
+"Remove the artifacts of a shared Lake cache that no workspace links
+
+USAGE:
+  lake cache evict
+
+With LAKE_CACHE_PER_MOUNT=true and no LAKE_CACHE_DIR, Lake gives the
+workspaces of one user on one mount one shared cache: <mount>/.lake-cache-<uid>,
+or lake-shared in $XDG_CACHE_HOME (else ~/.cache) on the same mount, which no
+other user can reach, and none on tmpfs or ramfs. Set LAKE_ARTIFACT_CACHE=true and
+LAKE_RESTORE_ARTIFACTS=true with it, so that each workspace links the
+artifacts it uses. Each Lake process that uses a shared cache holds a shared
+lock on its .lake-wrapper.lock while it runs, and the processes it starts
+inherit it.
+
+This command removes from the cache (LAKE_CACHE_DIR, else the shared cache of
+the current directory's mount) each artifact that no workspace links and whose
+links have not changed for LAKE_CACHE_EVICT_MINUTES (default 1440), and the
+local output records that name one. It removes files only under the exclusive
+lock. To take it, it holds .lake-wrapper.gate, which new Lake processes wait
+for up to 10 s, so that overlapping ones end; after 3 tries 30 s apart it
+stops, so that a Lake that runs for long (`lake serve`) delays starts by at
+most 30 s an hour. One eviction runs at a time. It refuses a cache that
+another user could reach, and a run inside a Lake process that uses the cache
+(such as
+`lake env`). With LAKE_CACHE_EVICT_MINUTES set, a Lake process on a shared
+cache starts one in the background at most once an hour; it writes its output
+to .lake-wrapper.evict.log in the cache."
 
 def helpCacheServices :=
 "Print configured remote cache services
@@ -1360,6 +1392,7 @@ public def helpCache : (cmd : String) → String
 | "unstage"             => helpCacheUnstage
 | "put-staged"          => helpCachePutStaged
 | "clean"               => helpCacheClean
+| "evict"               => helpCacheEvict
 | "push"                => helpCachePush
 | "services"            => helpCacheServices
 | _                     => helpCacheCli
