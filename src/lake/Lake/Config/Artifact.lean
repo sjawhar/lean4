@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lake.Build.Trace
+public import Lake.Util.RemoteRecord
 
 open System Lean
 

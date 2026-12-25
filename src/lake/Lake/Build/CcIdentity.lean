@@ -12,6 +12,7 @@ import Init.Data.Array.QSort
 import Init.Data.String.Search
 import Init.Data.String.TakeDrop
 import Std.Data.HashMap
+import Lake.Util.IO
 import Lake.Util.Proc
 import Lake.Util.BuildSlots
 import Lake.Build.Actions
@@ -28,7 +29,8 @@ Likewise the trace of a link includes an identity of what links it: the driver's
 and executable, `gcc`'s `collect2`, and the linker that the link's arguments choose and the driver
 finds. An identity does not depend on where the compiler is installed or on the name it is run by.
 A Lake process computes the compiler's once per compiler and language, the macros once per set of
-arguments, and the linker's once per driver, linker and program search arguments.
+arguments, and the linker's once per driver, linker and program search arguments; each once more
+where service mode's lookup asks for it with a time limit (`runCompiler`).
 -/
 
 open System
@@ -92,21 +94,119 @@ def hashExecutable (file : FilePath) : ExceptT String BaseIO Hash := do
   | .error e => throw s!"failed to read '{file}': {e}"
 
 /--
+How long each run of the C compiler with `timeLimited` (`runCompiler`) may take: 10 s, in
+milliseconds. Service mode identifies the compiler only to look up a native output under the plain
+route's key, so a compiler that does not answer by then makes the lookup a miss. A run that
+identifies a compiler reads no source, and the lookup gives up on a shared cache that does not
+answer after 7 s (`remoteReadLimits`).
+-/
+def ccLookupTimeLimitMs : Nat := 10 * 1000
+
+/--
+Waits until `child` has exited or the monotonic clock reaches `deadline` (in milliseconds), looking
+every 20 ms, and returns its exit code if it has exited. No thread waits for the process: one that
+waited for a process that never ends would keep Lake from exiting.
+-/
+partial def tryWaitUntil {cfg : IO.Process.StdioConfig} (child : IO.Process.Child cfg) (deadline : Nat) :
+    IO (Option UInt32) := do
+  if let some exitCode ← child.tryWait then
+    return some exitCode
+  if (← IO.monoMsNow) ≥ deadline then
+    return none
+  IO.sleep 20
+  tryWaitUntil child deadline
+
+/--
+The text of `file` up to the size that the file has now, so that a process that still writes to it
+cannot make the read go on.
+-/
+def readCurrentText (file : FilePath) : IO String := do
+  let h ← IO.FS.Handle.mk file .read
+  let bytes ← h.read (← file.metadata).byteSize.toUSize
+  let some text := String.fromUTF8? bytes
+    | throw <| IO.userError "its output is not UTF-8"
+  return text
+
+/-- `outputWithin` on Windows, with the output read from pipes. -/
+def outputWithinPiped (args : IO.Process.SpawnArgs) (timeLimitMs : Nat) : IO IO.Process.Output := do
+  let child ← spawnProc (inheritBuildLock := false)
+    {args with stdin := .null, stdout := .piped, stderr := .piped}
+  let deadline := (← IO.monoMsNow) + timeLimitMs
+  let output ← IO.asTask (prio := .dedicated) do
+    let stdout ← IO.asTask child.stdout.readToEnd .dedicated
+    let stderr ← child.stderr.readToEnd
+    let exitCode ← child.wait
+    let stdout ← IO.ofExcept stdout.get
+    return ({exitCode, stdout, stderr} : IO.Process.Output)
+  if ← waitUntil output deadline then
+    return ← IO.ofExcept output.get
+  try child.kill catch _ => pure ()
+  -- Gives the reader a moment to reap the process, but never waits on a process that still holds a pipe
+  discard <| waitUntil output ((← IO.monoMsNow) + 1000)
+  throw <| IO.userError s!"it did not end within {timeLimitMs / 1000} seconds, so Lake stopped it"
+
+/--
+Runs a process to completion as `outputProc` does, with no standard input, and gives up on it if it
+has not exited `timeLimitMs` after it started: then Lake kills it and the run fails. It is spawned
+without the workspace build lock (`spawnProc` with `inheritBuildLock := false`), which a process
+that outlives Lake would keep.
+
+On POSIX, the process runs in a session and process group of its own, and `/bin/sh` (whatever `PATH` holds) sends
+its standard output and error to files in a new private temporary directory. Lake looks every 20 ms whether the
+process has exited, and then reads the files up to the sizes they have at that time. At the time
+limit, Lake sends `SIGKILL` to the process group (`IO.Process.Child.kill`). The run ends with the
+process itself: a process that it leaves behind, in its process group or in another, may keep the
+files open, but neither the run nor Lake's exit waits for it. However the run ends, Lake removes the
+directory.
+
+On Windows, there is no session, and the output is read from pipes (`outputWithinPiped`). At the
+time limit, Lake kills the process alone. A process that the run started keeps the pipes open while
+it runs: the thread that reads them stays blocked, and Lake's exit waits for it.
+-/
+def outputWithin (args : IO.Process.SpawnArgs) (timeLimitMs : Nat) : IO IO.Process.Output := do
+  if Platform.isWindows then
+    return ← outputWithinPiped args timeLimitMs
+  let dir ← IO.FS.createTempDir
+  try
+    -- The directory, the program and its arguments are the script's positional parameters
+    let script := "d=$1; shift; exec \"$@\" >\"$d/stdout\" 2>\"$d/stderr\""
+    let child ← spawnProc (inheritBuildLock := false) {args with
+      cmd := "/bin/sh", args := #["-c", script, "sh", dir.toString, args.cmd] ++ args.args
+      stdin := .null, stdout := .null, stderr := .null, setsid := true}
+    let deadline := (← IO.monoMsNow) + timeLimitMs
+    if let some exitCode ← tryWaitUntil child deadline then
+      let stdout ← readCurrentText (dir / "stdout")
+      let stderr ← readCurrentText (dir / "stderr")
+      return ({exitCode, stdout, stderr} : IO.Process.Output)
+    -- Kills the process group (it may have ended in the meantime)
+    try child.kill catch _ => pure ()
+    -- Reaps the process, unless it does not end at once
+    discard <| (tryWaitUntil child ((← IO.monoMsNow) + 1000)).toBaseIO
+    throw <| IO.userError s!"it did not end within {timeLimitMs / 1000} seconds, so Lake stopped it"
+  finally
+    discard <| (removeDirAllIfExists dir).toBaseIO
+
+/--
 Runs the compiler `cc` with `args` (with no standard input) and returns its output. As every C
 compiler command of a build, it runs in a build slot (`withBuildSlot`), and with a native action's
-environment (`nativeSpawnArgs`), so that the identity is the compiler's as a compile runs it.
+environment (`nativeSpawnArgs`), so that the identity is the compiler's as a compile runs it. With
+`timeLimited`, it runs with `outputWithin` and `ccLookupTimeLimitMs`, whose time starts once it holds
+the slot. (Because of its own session, a Ctrl-C that stops Lake does not reach it.)
 -/
 def runCompiler
-  (cc : FilePath) (args : Array String)
+  (cc : FilePath) (args : Array String) (timeLimited : Bool)
 : BaseIO (Except IO.Error IO.Process.Output) := do
   let spawnArgs ← nativeSpawnArgs {cmd := cc.toString, args}
   withBuildSlot (do
+    if timeLimited then return ← outputWithin spawnArgs ccLookupTimeLimitMs
     if (← lendingWorkers.get) then outputLending spawnArgs else outputProc spawnArgs) |>.toBaseIO
 
-/-- Runs the compiler `cc` with `args` and returns its standard output. -/
-def captureCompiler (cc : FilePath) (args : Array String) : ExceptT String BaseIO String := do
+/-- Runs the compiler `cc` with `args` (see `runCompiler`) and returns its standard output. -/
+def captureCompiler
+  (cc : FilePath) (args : Array String) (timeLimited : Bool)
+: ExceptT String BaseIO String := do
   let cmd := " ".intercalate (cc.toString :: args.toList)
-  match (← runCompiler cc args) with
+  match (← runCompiler cc args timeLimited) with
   | .error e =>
     throw s!"failed to execute '{cmd}': {e}"
   | .ok out =>
@@ -123,9 +223,9 @@ tool it looks up on its `PATH` (with `bare`, Lake looks it up there too: `native
 Clang prints a bare `cc1`, which it runs within itself. Fails if the driver cannot be run.
 -/
 def findDriverTool?
-  (cc : FilePath) (tool : String) (bare : Bool) (search : Array String := #[])
+  (cc : FilePath) (tool : String) (bare timeLimited : Bool) (search : Array String := #[])
 : ExceptT String BaseIO (Option FilePath) := do
-  let out ← match (← runCompiler cc (search.push s!"-print-prog-name={tool}")) with
+  let out ← match (← runCompiler cc (search.push s!"-print-prog-name={tool}") timeLimited) with
     | .ok out => pure out
     | .error e => throw s!"failed to execute '{cc} -print-prog-name={tool}': {e}"
   let path : FilePath := out.stdout.trimAscii.copy
@@ -151,12 +251,12 @@ program search arguments `search` (`programSearchArgs`): the driver and, if its 
 separate file, that file and the assembler (`as`).
 -/
 def findCompilerExecutables
-  (cc : FilePath) (lang : String) (search : Array String)
+  (cc : FilePath) (lang : String) (search : Array String) (timeLimited : Bool)
 : ExceptT String BaseIO (Array FilePath) := do
   let driver := (← findProgram? cc).toArray
-  let some proper ← findDriverTool? cc (compilerProper lang) (bare := false) search
+  let some proper ← findDriverTool? cc (compilerProper lang) (bare := false) timeLimited search
     | return driver
-  return driver.push proper ++ (← findDriverTool? cc "as" (bare := true) search).toArray
+  return driver.push proper ++ (← findDriverTool? cc "as" (bare := true) timeLimited search).toArray
 
 /-- Lines of Clang's `--version` text that name where it is installed. -/
 def isInstallPathLine (line : String) : Bool :=
@@ -199,10 +299,11 @@ public def programSearchArgs (args : Array String) : Array String := Id.run do
 
 /-- The hash of the compiler `cc` for language `lang`, with the program search arguments `search`
 (`programSearchArgs`): its `--version` text and executables. -/
-def computeCompilerHash (cc : FilePath) (lang : String) (search : Array String) : ExceptT String BaseIO Hash := do
-  let version ← captureCompiler cc #["--version"]
+def computeCompilerHash (cc : FilePath) (lang : String) (search : Array String) (timeLimited : Bool) :
+    ExceptT String BaseIO Hash := do
+  let version ← captureCompiler cc #["--version"] timeLimited
   let mut hash := Hash.ofString (normalizeVersion cc version)
-  for exe in (← findCompilerExecutables cc lang search) do
+  for exe in (← findCompilerExecutables cc lang search timeLimited) do
     hash := hash.mix (← hashExecutable exe)
   return hash
 
@@ -233,22 +334,23 @@ public def linkerProgram (args : Array String) : String := Id.run do
 /--
 The hash of what the C compiler driver `cc` runs to link with the program search arguments `search`
 (`programSearchArgs`) and the linker `linker` (`linkerProgram`): the driver's `--version` text and
-executable, `gcc`'s `collect2`, which runs the linker, and the linker's executable. A linker that
-the driver does not find fails, as the link would (on Windows, where Lake does not look a bare name
-up, its name alone is hashed).
+executable, `gcc`'s `collect2`, which runs the linker, and the linker's executable, each run with
+`timeLimited` (`runCompiler`). A linker that the driver does not find fails, as the link would (on
+Windows, where Lake does not look a bare name up, its name alone is hashed).
 -/
-def computeLinkerHash (cc : FilePath) (search : Array String) (linker : String) : ExceptT String BaseIO Hash := do
-  let version ← captureCompiler cc #["--version"]
+def computeLinkerHash (cc : FilePath) (search : Array String) (linker : String) (timeLimited : Bool) :
+    ExceptT String BaseIO Hash := do
+  let version ← captureCompiler cc #["--version"] timeLimited
   let mut hash := Hash.ofString (normalizeVersion cc version)
   for exe in (← findProgram? cc).toArray do
     hash := hash.mix (← hashExecutable exe)
-  if let some collect2 ← findDriverTool? cc "collect2" (bare := false) search then
+  if let some collect2 ← findDriverTool? cc "collect2" (bare := false) timeLimited search then
     hash := hash.mix (← hashExecutable collect2)
   let mut found : Option FilePath := none
   if linker.contains '/' then
     found ← findProgram? ⟨linker⟩
   else
-    found ← findDriverTool? cc linker (bare := true) search
+    found ← findDriverTool? cc linker (bare := true) timeLimited search
   match found with
   | some ld => return hash.mix (.ofString linker) |>.mix (← hashExecutable ld)
   | none =>
@@ -273,10 +375,10 @@ def withoutMacroArgs (args : Array String) : Array String := Id.run do
 
 /-- The hash of the macros the compiler `cc` predefines for `args` and source language `lang`. -/
 def computeMacrosHash
-  (cc : FilePath) (lang : String) (args : Array String)
+  (cc : FilePath) (lang : String) (args : Array String) (timeLimited : Bool)
 : ExceptT String BaseIO Hash := do
   -- `-` reads the (empty) standard input of `IO.Process.output`
-  let out ← captureCompiler cc (args ++ #["-dM", "-E", "-x", lang, "-"])
+  let out ← captureCompiler cc (args ++ #["-dM", "-E", "-x", lang, "-"]) timeLimited
   let lines := out.crlfToLf.split '\n' |>.filter (!·.isEmpty) |>.toStringArray
   return .ofString ("\n".intercalate (lines.qsort (· < ·)).toList)
 
@@ -306,11 +408,11 @@ def IdentityMemo.task [BEq κ] [Hashable κ]
   discard <| BaseIO.asTask (prio := .dedicated) do promise.resolve (← compute.run)
   return new
 
-builtin_initialize compilerMemo : IdentityMemo (String × String × Array String) ← IO.mkRef {}
+builtin_initialize compilerMemo : IdentityMemo (String × String × Array String × Bool) ← IO.mkRef {}
 
-builtin_initialize macrosMemo : IdentityMemo (String × String × Array String) ← IO.mkRef {}
+builtin_initialize macrosMemo : IdentityMemo (String × String × Array String × Bool) ← IO.mkRef {}
 
-builtin_initialize linkerMemo : IdentityMemo (String × Array String × String) ← IO.mkRef {}
+builtin_initialize linkerMemo : IdentityMemo (String × Array String × String × Bool) ← IO.mkRef {}
 
 /--
 The language (`-x`) in which the C compiler driver `cc` compiles `srcFile`, among C, C++,
@@ -331,15 +433,16 @@ public def ccLanguage (cc srcFile : FilePath) : String :=
 
 /--
 The task of the identity of the C compiler `cc` run with `args` on a source of language `lang`
-(see the module docstring), computed once per Lake process.
+(see the module docstring), computed once per Lake process and `timeLimited` (`runCompiler`).
 -/
 def ccIdentityTask
-  (cc : FilePath) (args : Array String) (lang : String)
+  (cc : FilePath) (args : Array String) (lang : String) (timeLimited : Bool)
 : BaseIO (Task (Except String Hash)) := do
   let search := programSearchArgs args
-  let compiler ← compilerMemo.task (cc.toString, lang, search) (computeCompilerHash cc lang search)
+  let compiler ← compilerMemo.task (cc.toString, lang, search, timeLimited)
+    (computeCompilerHash cc lang search timeLimited)
   let args := withoutMacroArgs args
-  let macros ← macrosMemo.task (cc.toString, lang, args) (computeMacrosHash cc lang args)
+  let macros ← macrosMemo.task (cc.toString, lang, args, timeLimited) (computeMacrosHash cc lang args timeLimited)
   return compiler.bind (sync := true) fun c =>
     macros.map (sync := true) fun m => return (← c).mix (← m)
 
@@ -347,15 +450,25 @@ def ccIdentityTask
 **For internal use only.**
 `job`, which produces the source file of a compile by the C compiler `cc` with the arguments
 `args`, made to finish only once the identity of `cc` for that source is known, so that
-`addCcTrace` in a job that continues it does not wait. Its result, state and trace are `job`'s.
+`addCcTrace` (or `ccTrace` with the same `timeLimited`) in a job that continues it does not wait.
+Its result, state and trace are `job`'s.
 -/
 public def withCcIdentity
-  (cc : FilePath) (args : Array String) (job : Job FilePath)
+  (cc : FilePath) (args : Array String) (job : Job FilePath) (timeLimited := false)
 : BaseIO (Job FilePath) := do
   let task ← BaseIO.bindTask (sync := true) job.task fun r => do
     let .ok srcFile _ := r | return .pure r
-    return (← ccIdentityTask cc args (ccLanguage cc srcFile)).map (sync := true) fun _ => r
+    return (← ccIdentityTask cc args (ccLanguage cc srcFile) timeLimited).map (sync := true) fun _ => r
   return {job with task}
+
+/--
+The trace that `addCcTrace` mixes in for the C compiler `cc` run with `args` on a source of language
+`lang`, or why `cc` could not report its version and predefined macros. With `timeLimited`, that
+includes a run of `cc` that did not end within `ccLookupTimeLimitMs` (`runCompiler`).
+-/
+public def ccTrace (cc : FilePath) (args : Array String) (lang : String) (timeLimited := false) :
+    BaseIO (Except String BuildTrace) := do
+  return (← IO.wait (← ccIdentityTask cc args lang timeLimited)).map (BuildTrace.ofHash · s!"C compiler: {cc}")
 
 /--
 Mixes the identity of the C compiler `cc` into the current job's trace, for a compile of a source
@@ -368,9 +481,22 @@ the compiler cannot report its version and predefined macros. The job should con
 identity on its thread.
 -/
 public def addCcTrace (cc : FilePath) (args : Array String) (lang : String) : JobM PUnit := do
-  match (← IO.wait (← ccIdentityTask cc args lang)) with
-  | .ok hash => addTrace <| .ofHash hash s!"C compiler: {cc}"
+  match ← ccTrace cc args lang with
+  | .ok trace => addTrace trace
   | .error e => error s!"failed to identify the C compiler: {e}"
+
+/--
+The trace that `addLinkerTrace` mixes in for what the C compiler driver `cc` runs to link with the
+arguments `args`, computed once per Lake process and `timeLimited` (`runCompiler`), or why the
+driver could not report its version or found no linker.
+-/
+public def linkerTrace (cc : FilePath) (args : Array String) (timeLimited := false) :
+    BaseIO (Except String BuildTrace) := do
+  let linker := linkerProgram args
+  let search := programSearchArgs args
+  let task ← linkerMemo.task (cc.toString, search, linker, timeLimited)
+    (computeLinkerHash cc search linker timeLimited)
+  return (← IO.wait task).map (BuildTrace.ofHash · s!"linker: {cc} running {linker}")
 
 /--
 Mixes the identity of what the C compiler driver `cc` runs to link with the arguments `args` (all of
@@ -379,9 +505,6 @@ linker (`linkerProgram`) and where the driver finds it (`programSearchArgs`). Th
 driver cannot report its version, or finds no linker.
 -/
 public def addLinkerTrace (cc : FilePath) (args : Array String) : JobM PUnit := do
-  let linker := linkerProgram args
-  let search := programSearchArgs args
-  let task ← linkerMemo.task (cc.toString, search, linker) (computeLinkerHash cc search linker)
-  match (← IO.wait task) with
-  | .ok hash => addTrace <| .ofHash hash s!"linker: {cc} running {linker}"
+  match ← linkerTrace cc args with
+  | .ok trace => addTrace trace
   | .error e => error s!"failed to identify the linker: {e}"
