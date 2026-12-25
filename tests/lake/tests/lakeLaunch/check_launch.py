@@ -235,7 +235,7 @@ def build(cc, source, dest, flags):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument('--launcher', default=os.environ.get('LAKE_REMOTE_EXEC_LAUNCHER'))
+    p.add_argument('--launcher', default=os.environ.get('LAKE_REMOTE_EXEC_STATIC_LAUNCHER'))
     p.add_argument('--source', required=True, help='lake-launch.c, for the mutants')
     p.add_argument('--cc', default=os.environ.get('CC', 'cc'))
     p.add_argument('--lean', required=True)
@@ -244,7 +244,7 @@ def main():
     p.add_argument('--mutants', help="comma-separated mutant names, or 'none' (default: every mutant)")
     args = p.parse_args()
     if not args.launcher:
-        raise SystemExit('pass --launcher or set LAKE_REMOTE_EXEC_LAUNCHER')
+        raise SystemExit('pass --launcher or set LAKE_REMOTE_EXEC_STATIC_LAUNCHER')
     work = Path(args.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
     fake = str(HERE / 'fake_lean.sh')

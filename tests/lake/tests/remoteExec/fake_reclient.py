@@ -45,12 +45,16 @@ def settings(directory):
         except FileExistsError:
             if path.resolve() != here / "fake_reclient.py":
                 raise
-    launcher = os.environ.get("LAKE_REMOTE_EXEC_LAUNCHER")
-    # A launcher that does not exist is passed on as named: Lake must refuse it
+    # Lake's launcher is `bin/lake-launch` beside Lake unless LAKE_REMOTE_EXEC_STATIC_LAUNCHER names another (Lake reads
+    # no LAKE_REMOTE_EXEC_LAUNCHER). The fake names the launcher built from the checkout, or the one the test names (a
+    # launcher that does not exist is passed on as named: Lake must refuse it); with FAKE_LAUNCHER_DEFAULT=1 it names
+    # none, so that Lake takes the one beside it (the test puts it there)
+    launcher = os.environ.get("LAKE_REMOTE_EXEC_STATIC_LAUNCHER")
     launcher = Path(launcher).absolute() if launcher else built_launcher(tools)
+    named = {} if os.environ.get("FAKE_LAUNCHER_DEFAULT") == "1" else {"LAKE_REMOTE_EXEC_STATIC_LAUNCHER": str(launcher)}
     return {
         "LAKE_REMOTE_EXEC_RECLIENT_DIR": str(tools),
-        "LAKE_REMOTE_EXEC_LAUNCHER": str(launcher),
+        **named,
         "LAKE_REMOTE_EXEC_TOOLCHAIN": os.environ.get("LAKE_REMOTE_EXEC_TOOLCHAIN", "sha256:" + "0" * 63 + "1"),
         "LAKE_REMOTE_EXEC_FALLBACK": os.environ.get("LAKE_REMOTE_EXEC_FALLBACK", "fail"),
     }

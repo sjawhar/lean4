@@ -1166,6 +1166,14 @@ public def noteRecordedPin (pin : RecordedPin) : JobM Unit := do
     probed {(nowMs - pin.probedAtMs) / 1000} s ago ({pin.runtime.hex}); they may come from a pool of workers since \
     replaced"
 
+/-- The static launcher this process read last (`remoteLauncher`): its path, size and modification time, and what was
+read, so that the file is read and hashed again only when one of them changed. -/
+public builtin_initialize launcherRead : IO.Ref (Option (FilePath × UInt64 × IO.FS.SystemTime × RemoteLauncher)) ←
+  IO.mkRef none
+
+/-- Whether this process said that it ignores `LAKE_REMOTE_EXEC_LAUNCHER` (`remoteLauncher`). -/
+public builtin_initialize ignoredLauncherNoticed : IO.Ref Bool ← IO.mkRef false
+
 /-- Probes the runtime of the service's workers of the selector `platform` for the pin of `epoch` (see
 `RemoteSession.runtimeProbeRequest`). The runtime is the first line the probe prints. A probe that the service did not
 answer is `unavailable`. -/

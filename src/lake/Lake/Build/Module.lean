@@ -2482,18 +2482,34 @@ def remoteLeanEnv (sysroot : String) : JobM (Array (String × String)) := do
     (← usageTestEnv) ++ (← leanRuntimeEnv)
 
 /--
-Lake's static launcher for this build's remote Lean actions (`RemoteLauncher`): `LAKE_REMOTE_EXEC_LAUNCHER`, else
-`bin/lake-launch` of this Lake's toolchain, which the route-lake overlay ships beside Lake, with its SHA-256. A
-toolchain without it can send no compile whose result Lake stores, and nothing stands in for it (no interpreter, no
-`env` of the worker's image): the error names why (`Module.fetchRemote` refuses remote reuse with it).
+Lake's static launcher for this build's remote Lean actions (`RemoteLauncher`): `bin/lake-launch` beside this Lake,
+which the route-lake overlay ships, or the file `LAKE_REMOTE_EXEC_STATIC_LAUNCHER` names, with its SHA-256. One path and
+one identity: `LAKE_REMOTE_EXEC_LAUNCHER`, which images set to the launcher of older Lakes, is not read, and the build
+says so once at verbose level. A toolchain without the launcher can send no compile whose result Lake stores, and nothing
+stands in for it (no interpreter, no `env` of the worker's image): the error names why (`Module.fetchRemote` refuses
+remote reuse with it), before any action is sent. The file is read and hashed again only when its path, size or
+modification time changed (`launcherRead`).
 -/
 def remoteLauncher (s : RemoteSession) : JobM (Except String RemoteLauncher) := do
-  let path := s.cfg.launcher?.getD ((← getLeanSysroot) / "bin" / "lake-launch")
-  unless (← path.pathExists) && !(← path.isDir) do
-    return .error s!"the build service's compiles run through Lake's static launcher, and this toolchain has none at \
-      {path} (the route-lake overlay ships bin/lake-launch; LAKE_REMOTE_EXEC_LAUNCHER names another)"
+  if let some old := s.cfg.ignoredLauncher? then
+    unless (← ignoredLauncherNoticed.swap true) do
+      logVerbose s!"LAKE_REMOTE_EXEC_LAUNCHER={old} is ignored: this Lake starts its remote Lean actions through its \
+        static launcher (LAKE_REMOTE_EXEC_STATIC_LAUNCHER names another)"
+  let path := s.cfg.launcher?.getD ((← getLakeEnv).lake.binDir / "lake-launch")
+  let st? ← match ← path.metadata.toBaseIO with
+    | .ok m => pure (if m.type == .file then some m else none)
+    | .error _ => pure none
+  let some st := st?
+    | return .error s!"the build service's compiles run through Lake's static launcher, and there is no launcher file \
+        at {path} (the route-lake overlay ships bin/lake-launch beside Lake; LAKE_REMOTE_EXEC_STATIC_LAUNCHER names \
+        another)"
+  if let some (p, size, mtime, l) ← launcherRead.get then
+    if p == path && size == st.byteSize && mtime == st.modified then return .ok l
   match ← (IO.FS.readBinFile path).toBaseIO with
-  | .ok bytes => return .ok {path, sha256 := sha256Bytes bytes, size := bytes.size}
+  | .ok bytes =>
+    let l : RemoteLauncher := {path, sha256 := sha256Bytes bytes, size := bytes.size}
+    launcherRead.set (some (path, st.byteSize, st.modified, l))
+    return .ok l
   | .error e => return .error s!"Lake's static launcher {path} cannot be read: {e}"
 
 /-- The runtime this build pins for the compiles of `mod` on the service (`pinnedRuntime`), of the worker selector

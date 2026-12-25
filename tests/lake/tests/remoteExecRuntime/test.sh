@@ -461,7 +461,7 @@ if want launcher; then (
   cp "$W/reclient/lake-launch" "$W/lake-launch-2"
   printf '\n' >> "$W/lake-launch-2"
   # No trace replay: every module is sent again, none from the action cache, none kept
-  LAKE_REMOTE_EXEC_LAUNCHER="$W/lake-launch-2" remote_build ln-2 "$tree" -v T.C
+  LAKE_REMOTE_EXEC_STATIC_LAUNCHER="$W/lake-launch-2" remote_build ln-2 "$tree" -v T.C
   test_exp "$(run_targets ln-2 | grep -vx lean-runtime-probe | sort | tr '\n' ' ')" = "T.A T.B T.C "
   test_cmd check_actions ln-2 "$(runtime_of "$FAKE_WORKERS/w1")" "$W/lake-launch-2"
   assert_no_keep ln-2
@@ -474,7 +474,7 @@ PY
   # No Lake cache restore or keep: a fresh tree with the seed's Lake cache and store (first launcher only) sends every
   # module again through the second launcher
   rm -rf "$tree/.lake/build"
-  LAKE_CACHE_DIR="$W/ln-cache-seed" LAKE_REMOTE_EXEC_LAUNCHER="$W/lake-launch-2" FAKE_CAS="$W/ln-cas-2" \
+  LAKE_CACHE_DIR="$W/ln-cache-seed" LAKE_REMOTE_EXEC_STATIC_LAUNCHER="$W/lake-launch-2" FAKE_CAS="$W/ln-cas-2" \
     remote_build ln-3 "$tree" -v T.C
   test_exp "$(run_targets ln-3 | grep -vx lean-runtime-probe | sort | tr '\n' ' ')" = "T.A T.B T.C "
 ); fi
@@ -593,13 +593,41 @@ if want tornrecord; then (
   no_match_text "runtime-pins" "$W/tr.out"
 ); fi
 
+# The launcher is `bin/lake-launch` beside Lake, or the file LAKE_REMOTE_EXEC_STATIC_LAUNCHER names; Lake does not read
+# LAKE_REMOTE_EXEC_LAUNCHER, which images set for older Lakes (to a Python script). (a) With that setting, a build passes
+# and keeps as usual, and says once at verbose level that it ignores it. (b) The default beside Lake passes. (c) An
+# override that names no file fails, naming the file, before any action is sent.
 if want nolauncher; then (
   export LAKE_CACHE_DIR="$W/nl-cache" FAKE_CAS="$W/nl-cas" FAKE_WORKERS="$W/nl-pool"
   make_worker "$FAKE_WORKERS/w1"
+  R1=$(runtime_of "$FAKE_WORKERS/w1")
   tree="$W/nl"
   make_chain "$tree"
-  LAKE_REMOTE_EXEC_LAUNCHER="$W/no-such-launcher" remote_status 1 nl-fail "$tree" T.A
-  match_text "Lake's static launcher" "$W/nl-fail.out"
+  # (a)
+  LAKE_REMOTE_EXEC_LAUNCHER=/opt/reclient/lean_messages.py remote_build nl-old "$tree" -v T.C
+  test_cmd check_actions nl-old "$R1" "$W/reclient/lake-launch"
+  test_exp "$(grep -c 'LAKE_REMOTE_EXEC_LAUNCHER=/opt/reclient/lean_messages.py is ignored' "$W/nl-old.out")" = 1
+  unused_edit "$tree"
+  LAKE_REMOTE_EXEC_LAUNCHER=/opt/reclient/lean_messages.py remote_build nl-old-edit "$tree" -v T.C
+  test_cmd usage_kept "$(decisions nl-old-edit)" T.B
+  # (b): the launcher beside this Lake, with no override
+  beside="$(dirname "$(realpath "$(command -v "$LAKE")")")/lake-launch"
+  test_exp ! -e "$beside"
+  cp "$W/reclient/lake-launch" "$beside"
+  printf '\ndef again : Nat := 0\n' >> "$tree/T/A.lean"
+  status=0
+  FAKE_LAUNCHER_DEFAULT=1 remote_build nl-default "$tree" T.C || status=$?
+  rm -f "$beside"
+  test_exp "$status" = 0
+  test_cmd check_actions nl-default "$R1" "$W/reclient/lake-launch"
+  # With no override and no launcher beside Lake, the build names the file it looked for
+  printf '\ndef again2 : Nat := 0\n' >> "$tree/T/A.lean"
+  FAKE_LAUNCHER_DEFAULT=1 remote_status 1 nl-nodefault "$tree" T.C
+  match_text "no launcher file at" "$W/nl-nodefault.out"
+  match_text "/lake-launch (the route-lake overlay ships bin/lake-launch beside Lake" "$W/nl-nodefault.out"
+  # (c)
+  LAKE_REMOTE_EXEC_STATIC_LAUNCHER="$W/no-such-launcher" remote_status 1 nl-fail "$tree" T.A
+  match_text "Lake's static launcher, and there is no launcher file at $W/no-such-launcher" "$W/nl-fail.out"
   test_exp "$(run_targets nl-fail | wc -l)" = 0
   if [ -e "$W/nl-fail.requests" ]; then no_match_text python3 "$W/nl-fail.requests"; fi
 ); fi
