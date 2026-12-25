@@ -347,7 +347,10 @@ def disableOnConfirmed (store : Store) (c : Control) (sameGeneration : Bool) (wh
     return match u with
       | .written _ | .unchanged .. => 1
       | _ => 5
-  | .ok (.error e) | .error e =>
+  | .ok (.error e) =>
+    IO.println s!"usage control: not written: {e}"
+    return 5
+  | .error e =>
     IO.println s!"usage control: not written: {e}"
     return 5
 
