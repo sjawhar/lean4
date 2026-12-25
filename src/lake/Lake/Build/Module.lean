@@ -2283,15 +2283,12 @@ structure ModuleLine where
   /-- When the job's work started. -/
   start : IO.Ref (Option RemoteLogStart)
   written : IO.Ref Bool
-  /-- The COMPILE.json of the job's decision when it said `compile` (`Module.fetchRemote`), so that the fallback's local
-  build compiles on that decision instead of deciding again. -/
-  compileDecided : IO.Ref (Option (Option Lake.Usage.CompileSpec))
   rerun : IO.Ref (Option RemoteOutcome)
 
 def ModuleLine.new (log? : Option FilePath) : BaseIO ModuleLine :=
   return {
     log?, outcome := ← IO.mkRef (.error "setup"), found := ← IO.mkRef none, start := ← IO.mkRef none
-    written := ← IO.mkRef false, compileDecided := ← IO.mkRef none, rerun := ← IO.mkRef none }
+    written := ← IO.mkRef false, rerun := ← IO.mkRef none }
 
 /-- Notes outputs found without a compile (`ModuleLine.found`): `bucket` when the shared remote cache's
 mapping named them, which is not the service, so with no record; else `local-cache` with `record?`. -/
@@ -2870,7 +2867,7 @@ def Module.saveServiceTrace (mod : Module) (_ : Recordable) (depTrace : BuildTra
 Ends a promotion of the module (`Module.promoteUnder`, `Module.restorePromoted?`), whose files now hold the outputs
 `arts` with the service's bytes and whose trace is written under `depTrace`, the module's trace after the promotion of
 its inputs (`Module.retrace`): the trace of a `--no-build` run goes. With the right to record the promotion's result
-(`rec?`, which only a pinned promotion has) and traced outputs, when the old `.ltar` existed (`hadLtar`) or the build
+(`grant?`, which only a pinned promotion has) and traced outputs, when the old `.ltar` existed (`hadLtar`) or the build
 writes `-o` mappings, it packs that archive after writing the trace, and the build publishes the replacement outputs
 and their archive key together. Otherwise (an untraced promotion, or one with no such right) the previous archive
 mapping goes. The contribution digest is also replaced because the importers' decisions read the new contribution
@@ -4406,17 +4403,10 @@ def Module.cacheCompiledArtifacts (mod : Module) (presetup : ModulePreSetup) (co
   else
     mod.computeArtifacts presetup.isModule presetup.postponeCompile
 
-/-- Writes the Lake cache's mapping of the outputs `arts` of a service compile, unless their cache entry is skipped. -/
-def Module.writeServiceOutputs (mod : Module) (inputHash : Hash) (arts : ModuleOutputArtifacts) (log : Log)
-    (remote? : Option RemoteExec.Record) : JobM Unit := do
-  unless arts.cacheSkipped do
-    mod.publishMapping <|
-      (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs (log := log) (remote? := remote?)
-
 /--
 Saves the outputs `arts` of a service action to the Lake cache and writes and publishes their mapping under `inputHash`
-with the service's record (`Module.writeServiceOutputs`), with the right to record the action's result (`Recordable`,
-which only a pinned action has); untraced outputs and outputs whose cache entry is skipped get none.
+with the service's record, with the right to record the action's result (`Recordable`, which only a pinned action
+has): the only writer of a service result's mapping. Untraced outputs and outputs whose cache entry is skipped get none.
 -/
 def Module.cacheRemoteOutputs [MonadJobK m] (mod : Module) (_ : Recordable) (presetup : ModulePreSetup)
     (inputHash : Hash) (arts : ModuleOutputArtifacts) (record : RemoteExec.Record) (inPromotion := false) :
@@ -4475,7 +4465,10 @@ def Module.cacheRemoteOutputs [MonadJobK m] (mod : Module) (_ : Recordable) (pre
     reads? := arts.reads?.map (select "reads.json")
     qcontrib? := arts.qcontrib?.map (select "qcontrib")
     qtrace? := arts.qtrace?.map (select "qtrace")}
-  mod.writeServiceOutputs inputHash cached (← readTraceFile mod.traceFile).log (some record)
+  unless cached.cacheSkipped do
+    let log := (← readTraceFile mod.traceFile).log
+    mod.publishMapping <|
+      (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash cached.descrs (log := log) (remote? := some record)
   return cached
 
 def Module.resultRecord (mod : Module) (presetup : ModulePreSetup) (result : RemoteExec.RunResult) :
@@ -4993,31 +4986,42 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
 /--
 Runs the action of `record` again to recover the lost blob `digest`, with the runtime requirement `req` of the compile
 that made the record: the same request, so the same action, whose outputs must be the record's. A pinned replay that
-ran under another runtime than its pin (exit 78) keeps the record (it says nothing about it) and fails as a refusal; an
-unpinned one (the record of a compile after the runtime bound) neither reads nor fills the action cache, as that compile
-did not; a replay with other outputs retires the record.
+ran under another runtime than its pin (exit 78) says nothing about the record: it runs again, past the action cache,
+up to `runtimeProbeAttempts` times in all (a refusal may cost reuse, never a build); refused every time, the record
+stays and the replay fails as a refusal. An unpinned one (the record of a compile after the runtime bound) neither
+reads nor fills the action cache, as that compile did not. A replay with other outputs retires the record.
 -/
 partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (record : RemoteExec.Record)
     (presetup : JobM ModulePreSetup) (req : RuntimeRequirement) (digest : RemoteExec.Digest)
     (line? : Option ModuleLine := none) : JobM (Except PromotionError Unit) := do
   let presetup ← presetup
-  let (epoch, answer) ← match ← runRetryingLost s (fun lost => ofJobK (JobK.lift do
-      return (← mod.serviceRequest presetup s none req (byPath := lost)).map fun (params, inputs) =>
-        let params := params.setObjVal! "skipCacheLookup" (true : Json)
-        (if req.records then params else params.setObjVal! "doNotCache" (true : Json), inputs))) with
-    | .ok answer => pure answer
-    | .error e => return .error e
-  let result ← match answer with
-    | .ok result => pure result
+  let runOnce : JobM (Except PromotionError RemoteExec.RunResult) := do
+    let (epoch, answer) ← match ← runRetryingLost s (fun lost => ofJobK (JobK.lift do
+        return (← mod.serviceRequest presetup s none req (byPath := lost)).map fun (params, inputs) =>
+          let params := params.setObjVal! "skipCacheLookup" (true : Json)
+          (if req.records then params else params.setObjVal! "doNotCache" (true : Json), inputs))) with
+      | .ok answer => pure answer
+      | .error e => return .error e
+    match answer with
+    | .ok result =>
+      recordRemoteModule result.cached
+      return .ok result
     | .error e =>
       unless e.code == .unavailable do
         if let some line := line? then line.outcome.set (.ofError e)
       if e.code == .timeout then recordRemoteModule false
       return .error (.ofError e epoch s!"rebuilding {mod.name}: {e.message}")
-  recordRemoteModule result.cached
+  let mut result? : Option RemoteExec.RunResult := none
+  for _ in [0:runtimeProbeAttempts] do
+    let r ← match ← runOnce with
+      | .ok r => pure r
+      | .error e => return .error e
+    result? := some r
+    unless req.pin?.isSome && r.exitCode == 78 do break
+  let some result := result? | return .error (.failed s!"{mod.name}: recovering {digest}: no replay ran")
   if req.pin?.isSome && result.exitCode == 78 then
     return .error (.runtime s!"{mod.name}: recovering {digest}: its original action ran under another runtime than \
-      the one it requires (exit code 78); the record stays")
+      the one it requires (exit code 78) in {runtimeProbeAttempts} attempts; the record stays")
   let run := RemoteOutcome.ofRun result
     (result.outputs.filterMap fun r => (mod.remoteOutputFiles.find? (·.1 == r.rel)).map fun (_, ext, _) =>
       (ext, r.digest))
@@ -6431,8 +6435,6 @@ where
   decideLocal (presetup : ModulePreSetup) (depTrace : BuildTrace) (line? : Option ModuleLine) :
       JobM DecideOutcome := do
     if (← getNoBuild) then return .compile none
-    if let some line := line? then
-      if let some spec? ← line.compileDecided.get then return .compile spec?
     let outcome ← mod.decideModule presetup depTrace
     if outcome matches .kept .. then ModuleLine.noteKept line? none
     return outcome

@@ -231,6 +231,18 @@ if want lostblob; then (
   test_cmd check_actions lb-recover "$R1" "$W/reclient/lake-launch"
   test_exp -f "$FAKE_CAS/${b%%/*}"
   test_exp -f "$tree/$OUT/B.olean"
+  # In a mixed pool the replay's first run lands on w2 and exits with 78: it says nothing about the record, so the replay
+  # runs again (on w1) and the reader succeeds; a refusal may cost reuse, never a build
+  tree="$W/lbm"
+  make_chain "$tree"
+  remote_build lbm-seed "$tree" T.C
+  make_worker "$FAKE_WORKERS/w2" changed
+  b=$("$PYTHON" "$HERE/../remoteExec/lazy_check.py" digest "$tree" T.B olean)
+  test_cmd rm -- "$FAKE_CAS/${b%%/*}"
+  rm -f "$FAKE_WORKERS/.seq"
+  FAKE_WORKER_SEQUENCE=w1,w2,w1 remote_build lbm-recover "$tree" +T.B:olean
+  test_exp "$(runs_of lbm-recover T.B | tr '\n' ' ')" = "w2 78 w1 0 "
+  test_exp -f "$tree/$OUT/B.olean"
 ); fi
 
 # M1: a pinned compile that returns no question trace fails the runtime check, as one of another runtime does: three
