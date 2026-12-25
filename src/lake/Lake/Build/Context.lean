@@ -76,6 +76,12 @@ public structure BuildConfig extends LogConfig where
   build sets this (`lake build`). A process that runs more builds must not.
   -/
   forgetContext : Bool := false
+  /--
+  Whether this build is the fetch of a reader: a command that reads outputs the build service holds (README, "Outputs
+  the service holds") and starts no build, `lake env`, `lake serve`, `lake pack`, `lake upload` or `lake shake`. Such a
+  run starts no build action and runs no producer of a lost held output (`getNoBuild`). `BuildConfig.asReader` sets it.
+  -/
+  heldReader : Bool := false
 
 /--
 Whether the build should show progress information.
@@ -85,6 +91,13 @@ Whether the build should show progress information.
 -/
 public def BuildConfig.showProgress (cfg : BuildConfig) : Bool :=
   (cfg.noBuild ∧ cfg.verbosity == .verbose) ∨ cfg.verbosity != .quiet
+
+/--
+`cfg` for the fetch of a reader (`BuildConfig.heldReader`). Under the user's `--no-build`, the run stays a plain
+`--no-build` run, which refuses the same actions and differs only in its messages and its exit code 3.
+-/
+public def BuildConfig.asReader (cfg : BuildConfig) : BuildConfig :=
+  {cfg with heldReader := !cfg.noBuild}
 
 /--
 Mutable reference of registered build jobs, the most recently registered first.
@@ -223,6 +236,21 @@ public structure BuildContext extends BuildConfig, Context where
   /-- Counts and state for the build-service end-of-build line (`lake: remote: …`, contract C5.1). -/
   remoteStats : IO.Ref RemoteStats
   /--
+  The build's module service and promotion state, which `Lake.Build.Module` keeps here (`moduleBuildState`). It is
+  `Dynamic` because its type is defined there, and `Workspace.startBuild` makes a new, empty cell for each build.
+  -/
+  moduleBuildState? : Option (Std.Mutex (Option Dynamic)) := none
+  /-- The build's native artifacts and promotions, which `Lake.Build.RemoteExec` keeps here (`nativeBuildState`), as
+  `moduleBuildState?` holds the modules'. -/
+  nativeBuildState? : Option (Std.Mutex (Option Dynamic)) := none
+  /--
+  The build's module lines of `LAKE_REMOTE_EXEC_LOG` that wait for its end, which `Lake.Build.RemoteExec` keeps here
+  (`deferModuleLine`), as `nativeBuildState?` holds its native state. `mkBuildContext` makes this cell, not
+  `Workspace.startBuild`, because the end of the build (`flushModuleLines`) gets the context from before
+  `startBuild`.
+  -/
+  deferredModuleLines : Std.Mutex (Option Dynamic)
+  /--
   Input-to-output(s) map for hashes of the tracked package's artifacts.
   If `none`, tracking outputs is disabled for this build.
   -/
@@ -296,9 +324,14 @@ public def getIsOldMode [Functor m] [MonadBuild m] : m Bool :=
 public def getTrustHash [Functor m] [MonadBuild m] : m Bool :=
   (·.trustHash) <$> getBuildConfig
 
-@[inline, inherit_doc BuildConfig.noBuild]
-public def getNoBuild [Functor m] [MonadBuild m] : m Bool :=
-  (·.noBuild) <$> getBuildConfig
+/-- Whether the build may start no build action: under the user's `--no-build` (`BuildConfig.noBuild`), or in a
+reader's run (`BuildConfig.heldReader`). -/
+@[inline] public def getNoBuild [Functor m] [MonadBuild m] : m Bool :=
+  (fun cfg => cfg.noBuild || cfg.heldReader) <$> getBuildConfig
+
+@[inline, inherit_doc BuildConfig.heldReader]
+public def getHeldReader [Functor m] [MonadBuild m] : m Bool :=
+  (·.heldReader) <$> getBuildConfig
 
 @[inline, inherit_doc BuildConfig.verbosity]
 public def getVerbosity [Functor m] [MonadBuild m] : m Verbosity :=
