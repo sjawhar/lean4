@@ -96,6 +96,19 @@ public structure Env where
   verifyRetrace : Bool := false
   /-- Log retrace CPU, snapshot CPU and closed-summary coverage (`LAKE_RETRACE_TRACE`). -/
   traceRetrace : Bool := false
+  /--
+  Whether Lake gives the workspaces of one user on one mount one shared artifact cache when `LAKE_CACHE_DIR` is unset
+  (i.e., `LAKE_CACHE_PER_MOUNT`, off unless set to a true value; see `Lake.mountCache?`).
+  -/
+  cachePerMount : Bool := false
+  /--
+  The minutes an artifact of a shared cache must be linked by no workspace before `lake cache evict` removes it (i.e.,
+  `LAKE_CACHE_EVICT_MINUTES`). Set, a Lake process on a shared cache starts a detached eviction at most once an hour
+  (`Lake.startCacheEviction`); unset, none starts, and `lake cache evict` takes a day.
+  -/
+  cacheEvictMinutes? : Option Nat := none
+  /-- Whether `LAKE_CACHE_DIR` is set, empty or not. -/
+  cacheDirSet : Bool := false
   /-- Whether the system cache has been disabled (`LAKE_CACHE_DIR` is set but empty). -/
   noSystemCache : Bool := false
   /--
@@ -316,6 +329,9 @@ public def compute
     claimTakeoverSecs := ← computeClaimTakeoverSecs
     claimDeferSecs := ← computeClaimDeferSecs
     claimSlots := ← computeClaimSlots
+    cachePerMount := ((← IO.getEnv "LAKE_CACHE_PER_MOUNT").bind envToBool?).getD false
+    cacheEvictMinutes? := (← IO.getEnv "LAKE_CACHE_EVICT_MINUTES").bind (·.trimAscii.copy.toNat?)
+    cacheDirSet := (← IO.getEnv "LAKE_CACHE_DIR").isSome
     pushShell := ((← IO.getEnv "LAKE_PUSH_SHELL").filter (!·.trimAscii.isEmpty)).map
       (FilePath.mk ·.trimAscii.copy) |>.getD "/bin/bash"
     githashOverride := (← IO.getEnv "LEAN_GITHASH").getD ""

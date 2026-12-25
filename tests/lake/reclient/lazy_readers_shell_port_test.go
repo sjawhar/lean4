@@ -1142,6 +1142,7 @@ func TestLazyReaderCommandInventoryAndNonReaders(t *testing.T) {
 		{"self-check", 0, []string{"self-check"}},
 		{"help", 0, []string{"help"}},
 		{"cache:clean", 0, []string{"cache", "clean"}},
+		{"cache:evict", 0, []string{"cache", "evict"}},
 		{"cache:services", 0, []string{"cache", "services"}},
 		{"cache:help", 0, []string{"cache", "help"}},
 		{"script:list", 0, []string{"-f", "script.lean", "script", "list"}},
@@ -1162,6 +1163,12 @@ func TestLazyReaderCommandInventoryAndNonReaders(t *testing.T) {
 				integrityOK(t, os.Mkdir(filepath.Join(root, "sample"), 0755))
 			case "unpack":
 				args[1] = archive
+			case "cache:evict":
+				cache := filepath.Join(t.TempDir(), "cache")
+				integrityOK(t, os.Mkdir(cache, 0700))
+				integrityOK(t, os.Mkdir(filepath.Join(cache, "artifacts"), 0700))
+				integrityOK(t, os.WriteFile(filepath.Join(cache, ".lake-wrapper.lock"), nil, 0600))
+				env = append(env, "LAKE_CACHE_DIR="+cache)
 			case "scripts", "run", "script:list", "script:run", "script:doc":
 				readerWrite(t, root, "script.lean", `import Lake
 open Lake DSL
