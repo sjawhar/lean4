@@ -178,7 +178,8 @@ if want exit78; then (
   remote_status 1 x78 "$tree" T.X
   test_exp "$(runs_of x78 T.X | tr '\n' ' ')" = "w1 78 w1 78 w1 78 "
   test_exp "$(probes x78)" = 3
-  test_cmd usage_no_entry "$(usage_store)" T.X
+  # No entry of T.X: the build wrote no store at all, or a store without one
+  if [ -d "$(usage_store)/idx" ]; then test_cmd usage_no_entry "$(usage_store)" T.X; fi
 ); fi
 
 if want dropflag; then (
