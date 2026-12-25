@@ -106,6 +106,9 @@ Knobs, all through the environment:
                       worker that returned none; the action cache keeps the original result
   FAKE_UP_AFTER_HELLOS N: with FAKE_DOWN_FILE, the Nth `hello` (counted in `<FAKE_DOWN_FILE>.hellos`) removes the file
                       before it answers, as a service that comes back while a build waits or checks again
+  FAKE_LOSE_OUTPUT_ONCE TARGET:REL: the first result of TARGET that names the output REL (for example `reads.json`)
+                      loses that output's blob from the CAS (the marker `<FAKE_CAS>.lost-<TARGET>` records it), as a
+                      service that lost a blob after the run; a run past the action cache writes it again
   FAKE_DOWN_FILE      a path: while it exists, the service is down: `hello` answers `reachable: false`
                       and every `run` and `materialize` answers UNAVAILABLE; a test removes it to
                       bring the service back
@@ -353,6 +356,21 @@ def tamper_reads(res, target):
     return dict(res, outputs=outs)
 
 
+def lose_output_once(res, target):
+    """FAKE_LOSE_OUTPUT_ONCE (see the top): the first result of TARGET that names the output REL loses its blob."""
+    lost_target, _, rel = (os.environ.get("FAKE_LOSE_OUTPUT_ONCE") or "").partition(":")
+    if lost_target != target or not res.get("outputs"): return res
+    for o in res["outputs"]:
+        if o["rel"] != rel: continue
+        marker = f"{CAS}.lost-{target}"
+        try:
+            os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            return res
+        if os.path.exists(blob_path(o["digest"])): os.remove(blob_path(o["digest"]))
+    return res
+
+
 def wait_at_barrier(kind, mark, release, target):
     var = f"FAKE_{kind.upper()}_BARRIER"
     prefix, only = os.environ.get(var), os.environ.get(var + "_TARGET")
@@ -549,7 +567,7 @@ def run(p):
             misreport_output_digests(res)
         if named("FAKE_EXTRA_OUTPUT_TARGET", target): res = dict(res, outputs=(res["outputs"] or []) + [undeclared()])
         if named("FAKE_MALFORMED_TARGET", target): res = dict(res, exitCode=str(res["exitCode"]))
-        res = tamper_reads(res, target)
+        res = lose_output_once(tamper_reads(res, target), target)
         wait_at_barrier("answer", "ran", "answer", target)
         return res
     finally:

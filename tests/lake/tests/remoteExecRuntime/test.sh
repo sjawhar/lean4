@@ -26,6 +26,8 @@
 #   cached         a build after the pool was replaced, from an empty tree: a new probe, no cached result of the old one
 #   promotion      a compile of T.A (after a plain build of it) that exits with 78 pins again and runs again
 #   promoreach     T.B's request promotes T.A: the promotion pins first, pins again on 78, and is keyed under the pin
+#   promobound     a promotion refused three times runs once unpinned, records nothing, and the build exits 0
+#   lostmeta       a lost record of a compile is recovered by a replay; a replay that exits 78 makes the build pin again
 #   probewait      under the fallback `wait`, two probes find the service not answering: Lake waits and probes again
 #   startdown      a build that starts while the service does not answer (`wait` and `fail`): every compile is pinned
 #                  and nothing is reused or recorded under the local key
@@ -46,7 +48,7 @@ if [ "$UNAME" != Linux ]; then
   echo "SKIPPED: the runtime digest reads /proc/self/maps (Linux only)"
   exit 0
 fi
-: "${CASES=keep injected startdown lostblob noqtrace mixed mixedbound exit78 dropflag replaced cached promotion promoreach probewait launcher nolauncher nobuild down downkeep downup malformed otherservice tornrecord}"
+: "${CASES=keep injected startdown lostblob noqtrace mixed mixedbound exit78 dropflag replaced cached promotion promoreach promobound lostmeta probewait launcher nolauncher nobuild down downkeep downup malformed otherservice tornrecord}"
 want() { case " $CASES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 SYSROOT=$LAKE_REMOTE_EXEC_SYSROOT
@@ -473,6 +475,52 @@ PY
   test_exp "$("$PYTHON" -c 'import json,sys; t=json.load(open(sys.argv[1])); print(t["depHash"] if t.get("remote") else "no-record")' "$tree/$OUT/A.trace")" = "$dep_seed"
   remote_build pr-again "$tree" T.B
   test_cmd_eq '' module_runs pr-again
+); fi
+
+# I2b: a promotion refused on all three pinned attempts runs once unpinned, and records nothing; the build exits 0 (a
+# refusal may cost reuse, never a build). With w2 gone, the next build compiles T.A again
+if want promobound; then (
+  export LAKE_CACHE_DIR="$W/pb-cache" FAKE_CAS="$W/pb-cas" FAKE_WORKERS="$W/pb-pool"
+  make_worker "$FAKE_WORKERS/w1"
+  make_worker "$FAKE_WORKERS/w2" changed
+  tree="$W/pb"
+  make_chain "$tree"
+  remote_build pb-seed "$tree" T.B
+  test_cmd "$PYTHON" - "$tree/$OUT/A.trace" <<'PY'
+import json, sys
+t = json.load(open(sys.argv[1])); t.pop('remote'); json.dump(t, open(sys.argv[1], 'w'))
+PY
+  rm -rf "$LAKE_CACHE_DIR/outputs" "$FAKE_CAS/ac"
+  printf '\ndef bEdit : Nat := 0\n' >> "$tree/T/B.lean"
+  rm -f "$FAKE_WORKERS/.seq"
+  FAKE_WORKER_SEQUENCE=w1,w2,w1,w2,w1,w2,w1,w1 remote_build pb "$tree" T.B
+  test_exp "$(runs_of pb T.A | tr '\n' ' ')" = "w2 78 w2 78 w2 78 w1 0 "
+  test_exp "$(probes pb)" = 3
+  match_text "T.A: no worker of the build service ran its promotion under the pinned runtime" "$W/pb.out"
+  test_exp ! -e "$tree/$OUT/A.trace"
+  test_cmd usage_no_entry_binds "$(usage_store)" "$tree" T.A
+  rm -rf "$FAKE_WORKERS/w2" "$FAKE_WORKERS/.seq"
+  remote_build pb-again "$tree" T.B
+  match_pat '(^| )T\.A( |$)' <(module_runs pb-again)
+); fi
+
+# M2: the service lost a record of T.B's compile right after it ran; the replay that recovers it lands on w2 and exits
+# with 78, which says nothing of the record: the build pins again and compiles T.B again under the pin, and T.B's record
+# is not retired (it is kept in the store)
+if want lostmeta; then (
+  export LAKE_CACHE_DIR="$W/lm-cache" FAKE_CAS="$W/lm-cas" FAKE_WORKERS="$W/lm-pool"
+  make_worker "$FAKE_WORKERS/w1"
+  make_worker "$FAKE_WORKERS/w2" changed
+  R1=$(runtime_of "$FAKE_WORKERS/w1")
+  tree="$W/lm"
+  make_chain "$tree"
+  rm -f "$FAKE_WORKERS/.seq"
+  FAKE_LOSE_OUTPUT_ONCE=T.B:reads.json FAKE_WORKER_SEQUENCE=w1,w1,w1,w2,w1,w1,w1 remote_build lm "$tree" T.C
+  test_exp "$(runs_of lm T.B | tr '\n' ' ')" = "w1 0 w2 78 w1 0 "
+  test_exp "$(probes lm)" = 2
+  test_exp "$(trace_runtime "$tree/$OUT/B")" = "$R1"
+  test_cmd usage_has_entry "$(usage_store)" T.B
+  no_match_text "returned different outputs on replay" "$W/lm.out"
 ); fi
 
 if want probewait; then (
