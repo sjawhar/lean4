@@ -40,7 +40,9 @@ ${2:+$2 }theorem zgR (n : Nat) : gR n = n := by unfold gR; rfl"
 }
 tk_grind_attr_hit_s0() { rd_package; tk_a; tk_grind_attr_z '' ''; tk_b grind 'gP 3 = 3'; }
 tk_grind_attr_hit_s1() { tk_grind_attr_z '@[grind =]' ''; }
-tk_grind_attr_hit_c_check() { tk_reason; rd_compiled && rd_message 2 0 && rd_message 1 && tk_index_from T.Z; }
+tk_grind_attr_hit_c_check() {
+  tk_reason; rd_compiled && rd_message 2 0 && rd_message 1 && tk_asked 'index Lean.Meta.Grind.grindExt pre symbol gP'
+}
 tk_grind_attr_other_s0() { tk_grind_attr_hit_s0; }
 tk_grind_attr_other_s1() { tk_grind_attr_z '' '@[grind =]'; }
 tk_grind_attr_other_c_check() { tk_reason; tk_keep && rd_message 2; }

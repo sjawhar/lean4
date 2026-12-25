@@ -44,16 +44,6 @@ tk_reason() { usage_decision_show "$(rd_dec 1)" T.B | sed 's/^/REASON /'; return
 # `scope `, ...), the question the case's change reaches. Not checked on a toolchain without `index` questions
 # (`TREEKEYS_BASE=1`), whose reads by key are `whole` questions.
 tk_asked() { [ "${TREEKEYS_BASE:-}" = 1 ] || usage_compiled "$(rd_dec 1)" T.B question "$1"; }
-# tk_index_from MODULE: B compiled on an `index` question whose new answer's provider is MODULE (the decision record's
-# `provider`), as `tk_asked`.
-tk_index_from() {
-  [ "${TREEKEYS_BASE:-}" = 1 ] && return 0
-  usage_compiled "$(rd_dec 1)" T.B question 'index ' || return 1
-  local p
-  p=$(usage_decision "$(rd_dec 1)" T.B provider) || return 1
-  echo "PROVIDER $p"
-  [ "$p" = "$1" ]
-}
 # tk_not_asked PREFIX: B compiled, and not on a question that starts with PREFIX.
 tk_not_asked() {
   local q
@@ -115,13 +105,15 @@ tk_root_simproc_s1() { tk_z '@[simp] theorem myQ_two : myQ 2 = 2 := rfl'; }
 tk_root_simproc_c_check() { tk_reason; tk_keep && rd_message 2; }
 
 # A new simp lemma that B's query `myF (myG 3)` returns, of higher priority, rewrites to `myQ 3`: B compiles again and
-# no longer closes its goal (`tk_simp_hit`), on that query's `index` question, whose answer gains Z's lemma. A new
+# no longer closes its goal (`tk_simp_hit`), on that query's `index` question, whose answer gains Z's lemma (the decision
+# record's `provider` is the module of the answer's first entry, A's lemma, so the check names the question). A new
 # structure (`mk.injEq`, `mk.sizeOf_spec`, a `SizeOf` instance) or a simp lemma about a constant B never queries: B is
 # kept (`tk_struct_other`, `tk_simp_other`); on the base, which reads the whole simp set, B compiles again.
 tk_simp_hit_s0() { tk_files simp 'myF (myG 3) = 3'; }
 tk_simp_hit_s1() { tk_z '@[simp high] theorem myF_myG2 (n : Nat) : myF (myG n) = myQ n := rfl'; }
 tk_simp_hit_c_check() {
-  tk_reason; rd_compiled && rd_message 1 0 && rd_message 2 && tk_index_from T.Z
+  tk_reason; rd_compiled && rd_message 1 0 && rd_message 2 &&
+    tk_asked 'index Lean.Meta.simpExtension post match myF/1 [myG/1 [3]]'
 }
 # A lemma that B's query `myF (myG 3)` returns, of lower priority than A's, so that simp never tries it (B uses nothing
 # of Z), removed from Z: B compiles again with the same result, on that query's `index` question, whose answer loses it

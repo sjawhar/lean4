@@ -77,8 +77,10 @@ run_case() {
   echo "=== $n"
   mkdir -p "$cut" "$fresh"
   local -a env=()
+  local cm=
   if [ "$mode" = cache ]; then
     env=(LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true "LAKE_CACHE_DIR=$PWD/cut/$n.cache")
+    cm=1
   fi
   if declare -F "${c}_env" > /dev/null; then
     local -a case_env
@@ -131,13 +133,13 @@ run_case() {
   (cd "$fresh" && "${c}_s0" && modulize && "${c}_s1" && modulize && "$LAKE" build -v > ../$n.log 2>&1) || rc=$?
   (cd "$fresh" && observe $rc ../$n.log) > fresh/$n.obs
   local ok=1 o t f
-  for o in cut/$n.obs ${mode:+cut/$n.obs2 cut/$n.shared.obs}; do
+  for o in cut/$n.obs ${cm:+cut/$n.obs2 cut/$n.shared.obs}; do
     if ! diff -u fresh/$n.obs "$o"; then
       ok=0
       echo "FAILURE: $n: $o (the cut tree) differs from a fresh build (fresh/$n.obs, above as ---)"
     fi
   done
-  for t in "$cut" ${mode:+"cut/$n.shared"}; do
+  for t in "$cut" ${cm:+"cut/$n.shared"}; do
     for f in $(cd "$fresh/.lake/build/ir" && find . -name '*.c' | LC_ALL=C sort); do
       if ! cmp -s "$fresh/.lake/build/ir/$f" "$t/.lake/build/ir/$f"; then
         ok=0
@@ -164,7 +166,7 @@ run_case() {
   # message embeds in its `.olean`, with the build directory and the tree's own store removed, so that it compiles
   # every module. When a build fails, the outputs both builds produced are compared.
   local kept trc name
-  for t in "$cut" ${mode:+"cut/$n.shared"}; do
+  for t in "$cut" ${cm:+"cut/$n.shared"}; do
     kept="$t.kept"
     name=${t##*/}
     trc=$cutrc
