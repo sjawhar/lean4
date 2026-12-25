@@ -149,6 +149,12 @@ public structure Env where
   -/
   cacheTokenCmd? : Option String := none
   /--
+  Whether the token command is the usage-store defaults' script (`remoteCacheSettings`), which no
+  caller chose: Lake then sends its token only to the default service's hosts
+  (`Lake.Usage.StoreSelection.urlSendsToken`).
+  -/
+  cacheTokenDefault : Bool := false
+  /--
   The name of the `s3` cache service that the cache token is sent to (i.e., `LAKE_REMOTE_CACHE`,
   else the usage-store default of `remoteCacheSettings`).
   Lake does not add it to `baseVars`; a process Lake starts inherits it from Lake's own
@@ -303,17 +309,18 @@ values of `LAKE_REMOTE_CACHE` (`remoteCache`), `LAKE_CONFIG` (`lakeConfig`) and
 `LAKE_CACHE_TOKEN_CMD` (`tokenCmd`) in its environment, with Lake's usage-store defaults from the
 directory `dir` (`buildServiceDir`).
 
-The defaults apply when `LAKE_REMOTE_CACHE` is unset or blank, `LAKE_CONFIG` is unset or names
-`dir/lake-usage.toml` itself (as a Lake process that took these defaults passes it to the processes
-it starts, through `baseVars`), and `dir/lake-usage.toml` and `dir/storage-token.sh` both pass
-Lake's trust check (`readTrustedFile`, with `roots`, which only tests change): then the service is
-`lake-usage`, the configuration `dir/lake-usage.toml` (its bytes as the check read them), and,
-unless `LAKE_CACHE_TOKEN_CMD` is set and not blank, the token script `dir/storage-token.sh`, which
-`CacheToken.get?` checks again before each run. When either file is there but a file fails the
-check, the defaults are off and `untrusted?` says which path failed and why; a host with neither
-file has no defaults and nothing to say. A `LAKE_CONFIG` that names `dir/lake-usage.toml` while the
-defaults are off for a failed check names no configuration: Lake never parses a file that failed
-the check, by this route or any other.
+A `LAKE_CONFIG` that names `dir/lake-usage.toml` itself counts as unset, whatever else is set (a Lake
+process that took these defaults passes it to the processes it starts, through `baseVars`): Lake
+reads that file only through its check, never by path, by this route or any other.
+
+The defaults apply when `LAKE_REMOTE_CACHE` is unset or blank, `LAKE_CONFIG` is unset, and
+`dir/lake-usage.toml` and `dir/storage-token.sh` both pass Lake's trust check (`readTrustedFile`,
+with `roots`, which only tests change): then the service is `lake-usage`, the configuration
+`dir/lake-usage.toml` (its bytes as the check read them), and, unless `LAKE_CACHE_TOKEN_CMD` is set
+and not blank, the token script `dir/storage-token.sh`, which `CacheToken.get?` checks again before
+each run. When either file is there but a file fails the check, the defaults are off and
+`untrusted?` says which path failed and why; a host with neither file has no defaults and nothing
+to say.
 
 Otherwise each is what its variable says, as before: an unset or blank `LAKE_REMOTE_CACHE` or
 `LAKE_CACHE_TOKEN_CMD` is none, and an unset `LAKE_CONFIG` is `~/.lake/config.toml`, while an empty
@@ -321,21 +328,20 @@ Otherwise each is what its variable says, as before: an unset or blank `LAKE_REM
 -/
 public def remoteCacheSettings (dir : FilePath) (roots : TrustRoots) (userHome? : Option FilePath)
     (remoteCache lakeConfig tokenCmd : Option String) : BaseIO RemoteCacheSettings := do
+  let config := dir / "lake-usage.toml"
+  let token := dir / "storage-token.sh"
+  -- A `LAKE_CONFIG` that names the default configuration counts as unset, whatever else is set: that file is read only
+  -- through its check, never by path
+  let lakeConfig := lakeConfig.filter (· != config.toString)
   let remoteCache? := remoteCache.map (·.trimAscii.copy) |>.filter (!·.isEmpty)
   let tokenCmd? := tokenCmd.filter (!·.trimAscii.isEmpty)
   let today : RemoteCacheSettings := {
     remoteCache?, cacheTokenCmd? := tokenCmd?
     lakeConfig? := (lakeConfig.map FilePath.mk) <|> userHome?.map (· / ".lake" / "config.toml") }
-  let config := dir / "lake-usage.toml"
-  let token := dir / "storage-token.sh"
-  unless remoteCache?.isNone && (lakeConfig.isNone || lakeConfig == some config.toString) do
-    return today
+  unless remoteCache?.isNone && lakeConfig.isNone do return today
   let present (p : FilePath) : BaseIO Bool := do return (← p.symlinkMetadata.toBaseIO) matches .ok _
-  -- the default configuration is read only through its check: a `LAKE_CONFIG` naming it does not read it by path
-  let unchecked : RemoteCacheSettings :=
-    if lakeConfig == some config.toString then {today with lakeConfig? := none} else today
-  unless (← present config) || (← present token) do return unchecked
-  let off (why : String) : RemoteCacheSettings := {unchecked with untrusted? := some why}
+  unless (← present config) || (← present token) do return today
+  let off (why : String) : RemoteCacheSettings := {today with untrusted? := some why}
   let bytes ← match ← readTrustedFile config roots with
     | .ok bytes => pure bytes
     | .error why => return off why
@@ -417,6 +423,7 @@ public def compute
     cacheRevisionEndpoint? := (← IO.getEnv "LAKE_CACHE_REVISION_ENDPOINT").map normalizeUrl
     cacheService? := (← IO.getEnv "LAKE_CACHE_SERVICE").map (.ofString ·.trimAscii.copy)
     cacheTokenCmd? := settings.cacheTokenCmd?
+    cacheTokenDefault := settings.tokenScript?.isSome
     remoteCache? := settings.remoteCache?
     remoteExec? := ← computeRemoteExec
     remoteCacheQueue := ((← IO.getEnv "LAKE_REMOTE_CACHE_QUEUE").bind envToBool?).getD false

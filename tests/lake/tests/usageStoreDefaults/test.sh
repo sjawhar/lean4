@@ -172,10 +172,10 @@ got=$(grep -v '^child-err: ' "$work/nested.out")
 if [ "$got" = "$want" ] && ! grep -q 'usage-store defaults are off' "$work/nested.out"; then ok "nested: $got"
 else fail "nested: '$(cat "$work/nested.out")', not '$want'"; fi
 # The same, with the default configuration made writable by its group after the parent's check: the child builds
-# without the store, its one line names that path, and it does not read the file at all, not even as the file
-# `LAKE_CONFIG` names (the file's `lake-usage` service would show among its services)
+# without the store, its one line names that path, and it does not read the file at all: the `LAKE_CONFIG` that names
+# it counts as unset (the user's configuration instead; the file's `lake-usage` service would show among its services)
 settings nested-gw "$me" "nested gw" --
-want="remoteCache=- lakeConfig=- services=reservoir"
+want="remoteCache=- lakeConfig=$home_config services=reservoir"
 got=$(grep -v '^child-err: ' "$work/nested-gw.out")
 if [ "$got" = "$want" ]; then ok "nested-gw: $got"; else fail "nested-gw: '$got', not '$want'"; fi
 n=$(grep -c "^child-err: warning: Lake's usage-store defaults are off: $config: writable by its group or others" \
@@ -183,7 +183,21 @@ n=$(grep -c "^child-err: warning: Lake's usage-store defaults are off: $config: 
 if [ "$n" = 1 ] && [ "$(grep -c 'usage-store defaults are off' "$work/nested-gw.out")" = 1 ]; then
   ok "nested-gw: one line names $config"
 else fail "nested-gw: the child's lines: $(grep '^child-err: ' "$work/nested-gw.out")"; fi
+# A caller's LAKE_REMOTE_CACHE with a LAKE_CONFIG naming the default configuration, made writable by its group: that
+# file is not read by path either (no check runs, so no line; the user's configuration instead, no `lake-usage`)
+chmod 0664 "$config"
+settings remote-and-default "$me" child -- LAKE_REMOTE_CACHE=mine LAKE_CONFIG="$config"
+expect remote-and-default "remoteCache=mine lakeConfig=$home_config services=reservoir"
 put_config
+
+# The defaults' token goes to the default service's origin only: `--store URL` at another host gets no token, unless
+# the caller chose the token command
+settings url-ours "$me" "url-token https://storage.example/other/usage/v1" --
+expect url-ours "urlToken=yes"
+settings url-theirs "$me" "url-token https://elsewhere.example/usage/v1" --
+expect url-theirs "urlToken=no"
+settings url-caller "$me" "url-token https://elsewhere.example/usage/v1" -- "LAKE_CACHE_TOKEN_CMD=echo mine"
+expect url-caller "urlToken=yes"
 
 # The token script: run as `/bin/bash --noprofile --norc`, not a `bash` or `sh` of the caller's PATH, and a script that
 # sets its own PATH runs no `curl` of the caller's PATH

@@ -7,9 +7,10 @@ A compile as Buck's gate and post-merge job describe one to `lake cache usage-re
 workspace, written into the directory `DIR` (the first argument), which is the action's input root: module `M`, a plain
 prelude file importing `A`, whose `.olean` and record are in `DIR`; `DIR/COMPILE.json`; and `DIR/out`, the compile's
 parts and records: `olean`, `ilean`, `c`, `log` (the stream `lean --json` prints), `qtrace` (no question), `qcontrib`,
-and `reads.json`, the record `lean --reads` writes, with its `cwd` at `DIR`, which opened `data.txt`.
-`DIR/handed-without.json` does not hand the action that file (so the record does not determine its compile), and
-`DIR/handed-with.json` does.
+and `reads.json`, the record `lean --reads` writes, with its `cwd` at `DIR`, which read the 4 bytes of `data.txt`
+(their FNV digest, as the recorder writes it). `DIR/handed-without.json` does not hand the action that file (so the
+record does not determine its compile), and `DIR/handed-with.json` does. `DIR/out/reads-path.json` is the same record
+with a read of `PATH`, which was unset. `DIR/withpath` holds the same world whose COMPILE.json sets `PATH`.
 -/
 
 open Lean Lean.ModuleUsage Lake Lake.Usage System
@@ -22,8 +23,12 @@ def bytesOfHex (s : String) : ByteArray := Id.run do
     out := out.push (digit cs[2 * i]! * 16 + digit cs[2 * i + 1]!)
   return out
 
-def main (args : List String) : IO UInt32 := do
-  let dir : FilePath := args[0]!
+/-- The digest a read record's `read` gives the bytes of `s`, all of them read: FNV-1a 64 as 16 hex digits. -/
+def fnv (s : String) : String :=
+  String.ofList ((Nat.toDigits 16 (Lean.ReadRecord.digest s.toUTF8 s.utf8ByteSize.toUSize).toNat).leftpad 16 '0')
+
+/-- Writes the world into `dir` (module doc), with `env` the environment COMPILE.json gives; its compile identity. -/
+def world (dir : FilePath) (env : Array (String × String)) : IO String := do
   let out := dir / "out"
   IO.FS.createDirAll out
   let olean := "A olean".toUTF8
@@ -40,7 +45,7 @@ def main (args : List String) : IO UInt32 := do
     source := {sha256 := sha256Bytes source.toUTF8, size := source.utf8ByteSize}
     isModule := false, isPrelude := true, precompile := false, imports := #[{module := `A}]
     setup := {name := `M, importArts := arts}
-    leanPath := #[], leanFlags := #[], env := #[], plugins := #[], dynlibs := #[]
+    leanPath := #[], leanFlags := #[], env, plugins := #[], dynlibs := #[]
     compilerDigest := sha256Bytes "compiler".toUTF8, coreContribDigest := sha256Bytes "core".toUTF8
     toolchainGithash := "g", toolchainDigest := "", release := ""
     toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
@@ -59,17 +64,24 @@ def main (args : List String) : IO UInt32 := do
     \"pos\":{\"column\":0,\"line\":2},\"severity\":\"information\"}\n"
   let opened (rel : String) (bytes : String) : Json :=
     Lean.toJson #[(dir / rel).toString, "open", "c", s!"file:{bytes.utf8ByteSize}:0.000000000:0.000000000", "1",
-      toString bytes.length, "0", s!"{bytes.utf8ByteSize}:0123456789abcdef"]
+      toString bytes.length, "0", s!"{bytes.utf8ByteSize}:{fnv bytes}"]
+  let pathRead : Json := Lean.toJson #["PATH", "getenv", "c", "unset", "0", "0", "0", ""]
   let sysroot := (dir / "toolchain").toString
-  IO.FS.writeFile (out / "reads.json") (Json.mkObj [
+  let record (reads : Array Json) : String := (Json.mkObj [
     ("version", Lean.toJson Lean.ReadRecord.version), ("cwd", Lean.toJson dir.toString),
     ("sysroot", Lean.toJson sysroot), ("libDir", Lean.toJson s!"{sysroot}/lib/lean"),
-    ("filtered", Lean.toJson (#[] : Array String)),
-    ("reads", .arr #[opened "data.txt" "data"])]).compress
+    ("filtered", Lean.toJson (#[] : Array String)), ("reads", .arr reads)]).compress
+  IO.FS.writeFile (out / "reads.json") (record #[opened "data.txt" "data"])
+  IO.FS.writeFile (out / "reads-path.json") (record #[opened "data.txt" "data", pathRead])
   let handed (names : Array String) : String := (Json.mkObj [("v", Lean.toJson 1), ("handed", Lean.toJson names),
     ("imports", Lean.toJson #["A.olean", "A.qcontrib"]), ("sources", Lean.toJson #["M.lean"]),
     ("outputs", Lean.toJson (#[] : Array String)), ("sysroot", Lean.toJson sysroot)]).compress
   IO.FS.writeFile (dir / "handed-without.json") (handed #["M.lean", "A.olean", "A.qcontrib"])
   IO.FS.writeFile (dir / "handed-with.json") (handed #["M.lean", "A.olean", "A.qcontrib", "data.txt"])
-  IO.println s!"identity {(compileIdentity spec).hex}"
+  return (compileIdentity spec).hex
+
+def main (args : List String) : IO UInt32 := do
+  let dir : FilePath := args[0]!
+  IO.println s!"identity {← world dir #[]}"
+  IO.println s!"identity-withpath {← world (dir / "withpath") #[("PATH", "/usr/bin:/bin")]}"
   return 0

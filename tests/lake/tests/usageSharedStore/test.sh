@@ -272,7 +272,8 @@ else fail "w7: C's messages: W1 '$(c_msgs w1)', W7 '$(c_msgs w7)'"; fi
 
 # A Buck compile, outside any workspace (`BuckWorld.lean`): its read record is classified against what
 # `handed.json` says the action was handed, so a compile that read a file it was not handed gets no entry, and one that
-# was handed it does; `usage-entries --compile` lists the entry, and `lake decide --store URL` keeps it.
+# was handed it does, with the check of the bytes it read of that file; `usage-entries --compile` lists the entry,
+# `lake decide --store URL` keeps it, and compiles once the file's bytes change.
 bw=$work/buck
 mkdir -p "$bw"
 lean --run BuckWorld.lean "$bw" > "$work/buck.world" || fail "BuckWorld.lean: $(cat "$work/buck.world")"
@@ -291,10 +292,13 @@ cp "$bw/handed-with.json" "$bw/out/handed.json"
 m_entry=$(buck_cache buck2 usage-record --compile COMPILE.json --outputs out --writer buck --commit c1 --store "$url" \
   2> "$work/buck2.err") || fail "the Buck compile: $(cat "$work/buck2.err")"
 if python3 -c 'import json, sys; e = json.load(open(sys.argv[1]))
-sys.exit(0 if e["writer"] == "buck" and e["commit"] == "c1" and e["reads"] is None else 1)' "$shared/cas/$m_entry" &&
+ok = e["writer"] == "buck" and e["commit"] == "c1" and e["reads"] is not None
+checks = json.load(open(sys.argv[2] + "/" + e["reads"]))["checks"] if ok else []
+sys.exit(0 if ok and any(c[0] == "ws:data.txt" and c[2].startswith("bytes:4:") for c in checks) else 1)' \
+    "$shared/cas/$m_entry" "$shared/cas" &&
     [ "$(python3 sstool.py index "$shared/idx/$m_identity")" = "$m_entry" ]; then
-  ok "a Buck compile handed the file it read gets an entry, indexed"
-else fail "the Buck compile's entry '$m_entry'"; fi
+  ok "a Buck compile handed the file it read gets an entry, indexed, with the check of the bytes it read of the file"
+else fail "the Buck compile's entry '$m_entry': $(cat "$shared/cas/$m_entry" 2> /dev/null)"; fi
 who=("${as_reader[@]}")
 listed=$(buck_cache buck3 usage-entries --compile COMPILE.json --store "$url") || listed="failed: $listed"
 [ "$listed" = "$m_entry" ] && ok "usage-entries --compile lists the shared entry" ||
@@ -304,6 +308,34 @@ listed=$(buck_cache buck3 usage-entries --compile COMPILE.json --store "$url") |
 if [ "$(usage_decision "$work/buck.dec" M verdict)" = keep ] && [ "$(usage_decision "$work/buck.dec" M entry)" = "$m_entry" ]
 then ok "lake decide --store URL keeps the shared entry"
 else fail "lake decide --store URL: $(cat "$work/buck.dec")"; fi
+# The handed file's bytes change: the entry's check fails, and the decision compiles
+printf 'DATA' > "$bw/data.txt"
+(cd "$bw" && "${who[@]}" LAKE_CACHE_DIR="$work/buck4b.cache" "$LAKE" decide --compile COMPILE.json --store "$url" \
+  --out "$work/buck4b.dec") > "$work/buck4b.out" 2>&1 || fail "lake decide --store URL: $(cat "$work/buck4b.out")"
+if [ "$(usage_decision "$work/buck4b.dec" M verdict)" = compile ]; then
+  ok "lake decide --store URL compiles once the handed file's bytes change"
+else fail "lake decide after data.txt changed: $(cat "$work/buck4b.dec")"; fi
+printf 'data' > "$bw/data.txt"
+# A read of `PATH`, unset, by a Buck compile whose COMPILE.json does not set `PATH` (the action's `PATH` is the
+# worker's own): no entry. Control: the same read where COMPILE.json sets `PATH` (`withpath`) gets an entry.
+path_record() {
+  local w=$1 name=$2
+  cp "$w/out/reads.json" "$w/out/reads.saved"
+  cp "$w/out/reads-path.json" "$w/out/reads.json"
+  cp "$w/handed-with.json" "$w/out/handed.json"
+  rc=0
+  (cd "$w" && env LAKE_CACHE_DIR="$work/$name.cache" "$LAKE" cache usage-record --compile COMPILE.json --outputs out \
+    --writer buck --store "$work/$name-store/usage/v1") > "$work/$name.out" 2>&1 || rc=$?
+  mv "$w/out/reads.saved" "$w/out/reads.json"
+}
+path_record "$bw" buck-path
+if [ $rc = 1 ] && grep -q "does not determine getenv of PATH" "$work/buck-path.out"; then
+  ok "a Buck compile that read PATH, which its COMPILE.json does not set, gets no entry"
+else fail "the Buck compile that read PATH: exit $rc: $(cat "$work/buck-path.out")"; fi
+path_record "$bw/withpath" buck-withpath
+if [ $rc = 0 ] && grep -qE '^[0-9a-f]{64}$' "$work/buck-withpath.out"; then
+  ok "control: where COMPILE.json sets PATH, the same read gets an entry"
+else fail "the Buck compile that read PATH, set: exit $rc: $(cat "$work/buck-withpath.out")"; fi
 
 # Given `--store`, `lake decide` and `usage-record` load no workspace: a Buck action runs in a project root whose
 # configuration is not the compile's. In a directory with a broken `lakefile.toml`, both work with `--store DIR`.

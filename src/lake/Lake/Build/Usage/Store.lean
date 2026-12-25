@@ -138,10 +138,11 @@ public def isStoreUrl (arg : String) : Bool :=
   arg.startsWith "https://" || arg.startsWith "http://"
 
 /--
-The shared store whose root is `url`, ending with `/usage/v1` (`storeLayout`) as a local store's directory does; its
-requests carry the token of `LAKE_CACHE_TOKEN_CMD`, to that URL's host only.
+The shared store whose root is `url`, ending with `/usage/v1` (`storeLayout`) as a local store's directory does; with
+`cacheToken`, its requests carry the token of `LAKE_CACHE_TOKEN_CMD` (or of the usage-store defaults' script), to that
+URL's host only.
 -/
-public def SharedStore.ofUrl (url : String) : Except String SharedStore := do
+public def SharedStore.ofUrl (url : String) (cacheToken := true) : Except String SharedStore := do
   let url := if url.endsWith "/" then (url.dropEnd 1).copy else url
   let suffix := "/" ++ storeLayout
   unless url.endsWith suffix do
@@ -149,7 +150,8 @@ public def SharedStore.ofUrl (url : String) : Except String SharedStore := do
   let endpoint := (url.dropEnd suffix.length).copy
   if (urlOrigin? endpoint).isNone then
     throw s!"{url}: a shared store's URL is an HTTP or HTTPS URL"
-  return {service := ((CacheService.downloadArtsService endpoint).withUsageEndpoint endpoint).withCacheToken}
+  let service := (CacheService.downloadArtsService endpoint).withUsageEndpoint endpoint
+  return {service := if cacheToken then service.withCacheToken else service}
 
 /--
 The shared store of a build or a command: `url?` (`--store URL`) when given; else none under `offline`
@@ -408,13 +410,28 @@ public def Store.local (cache : Cache) (workspace : FilePath) (shared? : Option 
 What a command (`lake decide`, `lake cache usage-*`) selects its store with (`StoreSelection.withStore`): Lake's
 environment; Lake's configuration (`cfg?`) and the local store of the workspace in the current directory
 (`localRoot?`), which a command given `--store` does not read, since a Buck action runs in a project root whose
-configuration is not its own; and `--offline`.
+configuration is not its own (but `cfg?` is Lake's own configuration when the token is the usage-store defaults', for
+`urlSendsToken`); and `--offline`.
 -/
 public structure StoreSelection where
   env : Lake.Env
   cfg? : Option LoadedLakeConfig
   localRoot? : Option FilePath
   offline : Bool
+
+/--
+Whether a store that `--store URL` names gets the token: always when a caller chose the token command
+(`LAKE_CACHE_TOKEN_CMD`), and when the token is the usage-store defaults' script (`Env.cacheTokenDefault`), which no
+caller chose, only when `url` has the origin of the default service's `usageEndpoint`, so that the defaults' token
+never goes to another host.
+-/
+public def StoreSelection.urlSendsToken (sel : StoreSelection) (url : String) : Bool :=
+  if !sel.env.cacheTokenDefault then true
+  else
+    let endpoint? := sel.cfg? >>= (·.cacheServices.find? (.mkSimple Lake.defaultRemoteCache)) >>= (·.usageEndpoint?)
+    match endpoint? >>= urlOrigin?, urlOrigin? url with
+    | some ours, some theirs => ours == theirs
+    | _, _ => false
 
 /--
 Runs `f` with the store a command's `--store` names (`arg?`), whose workspace is the current directory: a local store's
@@ -428,7 +445,7 @@ public def StoreSelection.withStore (sel : StoreSelection) (arg? : Option String
   if let some dir := arg?.filter (!isStoreUrl ·) then
     return ← f (← Store.ofDir dir workspace)
   let shared? ← match arg?, sel.cfg? with
-    | some url, _ => some <$> IO.ofExcept (SharedStore.ofUrl url)
+    | some url, _ => some <$> IO.ofExcept (SharedStore.ofUrl url (cacheToken := sel.urlSendsToken url))
     | none, some cfg => IO.ofExcept (sharedStore? sel.env cfg none sel.offline)
     | none, none => pure none
   if let some root := sel.localRoot? <|> sel.env.lakeCache?.map (·.dir / "usage" / "v1") then

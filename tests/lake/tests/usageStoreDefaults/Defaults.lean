@@ -2,6 +2,7 @@ import Lake.Config.Env
 import Lake.Config.InstallPath
 import Lake.Load.Toml
 import Lake.Util.CacheToken
+import Lake.Build.Usage.Store
 
 /-!
 `lean --plugin=<libLake_shared> --run Defaults.lean DIR OWNER TOP [MODE]`: what `Lake.Env.compute` makes of this
@@ -17,7 +18,10 @@ called. It computes the environment twice, as Lake may, and prints one line on s
 - `child`: then loads the Lake configuration: `remoteCache=<v> lakeConfig=<v> services=<names, sorted>`;
 - `nested [gw]`: then (with `gw`, after making `DIR/lake-usage.toml` writable by its group) runs itself in `child` mode
   as a Lake process starts another, with the environment `Env.baseVars` gives it, and prints the child's standard
-  output and then each line of its standard error, prefixed `child-err: `.
+  output and then each line of its standard error, prefixed `child-err: `;
+- `url-token URL`: whether a store that `--store URL` names gets the token, as `lake decide` and `lake cache usage-*`
+  select it (`Lake.Usage.StoreSelection.urlSendsToken`, with Lake's own configuration when the token is the defaults'):
+  `urlToken=<yes|no>`.
 -/
 
 open Lake System
@@ -85,6 +89,10 @@ def main (args : List String) : IO UInt32 := do
     IO.print out.stdout
     for line in out.stderr.splitOn "\n" do
       unless line.isEmpty do IO.println s!"child-err: {line}"
+  | ["url-token", url] =>
+    let cfg? ← if env.cacheTokenDefault then (loadLakeConfig env).toBaseIO else pure none
+    let sel : Lake.Usage.StoreSelection := {env, cfg?, localRoot? := none, offline := false}
+    IO.println s!"urlToken={if sel.urlSendsToken url then "yes" else "no"}"
   | _ =>
     IO.eprintln s!"bad MODE {rest}"
     return 2

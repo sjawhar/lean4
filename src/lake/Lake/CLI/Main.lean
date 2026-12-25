@@ -592,13 +592,16 @@ def localStoreRoot? (opts : LakeOptions) : CliStateM (Option System.FilePath) :=
 
 /--
 What `lake decide` and `lake cache usage-*` select their store with (`Lake.Usage.StoreSelection`). Given `--store`, it
-reads no configuration and loads no workspace, since a Buck action runs in a project root whose configuration is not its
-own; unless the command reads the workspace's local store itself (`localStore`: `usage-record --entry`).
+loads no workspace, since a Buck action runs in a project root whose configuration is not its own (unless the command
+reads the workspace's local store itself: `localStore`, `usage-record --entry`); it reads Lake's own configuration then
+only when the token is the usage-store defaults', which is the checked file of those defaults, to know which host may
+get that token (`StoreSelection.urlSendsToken`).
 -/
 def usageStoreSelection (opts : LakeOptions) (localStore := false) : CliStateM Lake.Usage.StoreSelection := do
   let env ← opts.computeEnv
   if opts.usage.store?.isSome && !localStore then
-    return {env, cfg? := none, localRoot? := none, offline := opts.offline}
+    let cfg? ← if env.cacheTokenDefault then some <$> loadLakeConfig env else pure none
+    return {env, cfg?, localRoot? := none, offline := opts.offline}
   return {env, cfg? := some (← loadLakeConfig env), localRoot? := ← localStoreRoot? opts, offline := opts.offline}
 
 /-! ## Commands -/
