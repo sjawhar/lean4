@@ -2574,8 +2574,8 @@ readers, which `import all` this file, may call it: `TagAttribute.hasTag`, `Para
 `getReducibilityStatusCore`, `getStructureInfo?`, `isDeclMeta`, `declMetaEntriesRaw`, `IR.findInterpDecl` and
 `IR.findInterpDeclBoxed`, `Compiler.LCNF.findExtEntryByName?`, `Compiler.LCNF.Specialize.specCacheEntries`,
 `Environment.getModulePackageByIdxRaw?`, the init-attribute runner (`runInitAttrForMod`,
-`getRegularInitAttrModIdxsRaw`), the usage writers (`ModuleUsage.importedOwnProvides`, `.tableRecord?`,
-`.TableEntries.ofModule`), and `leanir`'s import of IR entries (`LeanIR.lean`).
+`getRegularInitAttrModIdxsRaw`), the usage writers (`ModuleUsage.importedOwnProvides`, `.importedExportedProvides?`,
+`.tableRecord?`, `.TableEntries.ofModule`), and `leanir`'s import of IR entries (`LeanIR.lean`).
 -/
 private def getModuleEntriesRaw {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) (level := OLeanLevel.exported) : Array α :=
@@ -2619,13 +2619,13 @@ def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtens
   ext.getModuleEntriesRaw env m level
 
 /-- The interpreter's entries of `ext` that imported module `m` exports (`getModuleIREntriesRaw`), recording a read of
-`m`'s array as `getModuleEntries` does. -/
+`m`'s IR array (`noteUsageModuleIR`). -/
 @[noinline]
 def getModuleIREntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) : Array α :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else
   -- usage selector: ir
-  let env := if usageReadsEnabled () then noteUsageModule ext.name m.module env else env
+  let env := if usageReadsEnabled () then noteUsageModuleIR ext.name m.module env else env
   ext.getModuleIREntriesRaw env m
 
 /--
@@ -3215,12 +3215,15 @@ where
         -- Run `[init]` attributes now. We do this after `setState` so `runInitAttrs` can access
         -- `getModule(IR)Entries` but we should also do it before attempting to run user-defined
         -- extensions further down in `pExtDescrs` so they can access initialized declarations.
-        -- `runInitAttrs` picks the initializers to run from every imported module's entries of this extension, read
-        -- unrecorded, and what they do reaches every importer: so the module records a read of all those entries, as
-        -- of this extension's whole state (imported-read recording is on, `Elab.processHeaderCore`).
+        -- `runInitAttrs` picks the initializers to run from every imported module's entries of this extension, its
+        -- loaded and its IR arrays, read unrecorded, and what they do reaches every importer: so the module records a
+        -- read of all those entries, as of this extension's whole state through each kind of array
+        -- (imported-read recording is on, `Elab.processHeaderCore`).
         let initEnv := if usageReadsEnabled () then
-          -- usage selector: loaded, ir
-          noteUsageState extDescr.toEnvExtension.idx extDescr.name usageStateWrapper env else env
+          -- usage selector: loaded
+          noteUsageState extDescr.toEnvExtension.idx extDescr.name usageStateWrapper
+            -- usage selector: ir
+            (noteUsageStateIR extDescr.name env) else env
         runInitAttrs initEnv opts
       env ← ensureExtensionsArraySize env
       if (← persistentEnvExtensionsRef.get).size > prevSize || (← getNumBuiltinAttributes) > prevAttrSize then
