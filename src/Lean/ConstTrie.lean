@@ -1046,9 +1046,10 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Meta.Tactic.Grind.Extension, `Lean.Meta.Grind.toolchainMark),
   (`Lean.Meta.Tactic.Simp.SimpTheorems, `Lean.Meta.mintMark),
   (`Lean.Meta.Tactic.Simp.SimpTheorems, `Lean.Meta.toolchainMark),
-  -- `namespacesExt`'s import callback (`builtin_initialize`, whose name the hygiene of Namespace.lean gives), which
-  -- reads each import's `isExported` from the header's module list
-  (`Lean.Namespace, ((((`Lean.initFn.str "_@" ++ `Lean.Namespace).num 3840494455).str "_hygCtx").str "_hyg").num 2),
+  -- `namespacesExt`'s import callback, the initializer `builtin_initialize` makes (its name is hygienic, so it is built
+  -- component by component), which reads each import's `isExported` from the header's module list
+  (`Lean.Namespace, Name.num (Name.str (Name.str (Name.num (Name.str (Name.str (Name.str `Lean.initFn "_@") "Lean")
+    "Namespace") 3840494455) "_hygCtx") "_hyg") 2),
   (`Lean.ParserCompiler.Attribute, `Lean.ParserCompiler.mintMark),
   (`Lean.ParserCompiler.Attribute, `Lean.ParserCompiler.toolchainMark),
   (`Lean.ScopedEnvExtension, `Lean.ScopedEnvExtension.getStateRaw),
