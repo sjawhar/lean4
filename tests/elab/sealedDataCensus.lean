@@ -1399,7 +1399,7 @@ run_cmd do
   -- every type that hides a field from user code (a private field, or a private constructor with fields on a type that
   -- is no structure) is sealed by its form (`holdsRawStates`), so that its eliminators, no-confusion principles and
   -- matchers, which stay callable and read every field, are sealed reads; or it is explained (`privateDataAllowed`)
-  let hiding := env.constants.fold (init := #[]) fun acc n ci => Id.run do
+  let hiders := env.constants.fold (init := #[]) fun acc n ci => Id.run do
     let .inductInfo iv := ci | return acc
     let hides := if isStructure env n then
         (getStructureFields env n).any fun f => (getProjFnForField? env n f).any isPrivateName
@@ -1410,11 +1410,11 @@ run_cmd do
   let allowedTypes := privateDataAllowed.map (·.1)
   let fmt (ns : Array Name) : List String :=
     (ns.map fun n => toString ((privateToUserName? n).getD n)).qsort (· < ·) |>.toList
-  let sealedTypes := hiding.filter (Lean.ModuleUsage.holdsRawStates env)
-  let undecided := hiding.filter fun n => !Lean.ModuleUsage.holdsRawStates env n && !allowedTypes.contains n
-  IO.println s!"types hiding a field (a private field, or a private constructor with fields): {hiding.size}; sealed by \
-    their form: {fmt sealedTypes}; explained: {(hiding.filter (allowedTypes.contains ·)).size}; neither: \
-    {fmt undecided}; explained but hiding none: {fmt (allowedTypes.filter (!hiding.contains ·)).toArray}"
+  let sealedTypes := hiders.filter (Lean.ModuleUsage.holdsRawStates env)
+  let undecided := hiders.filter fun n => !Lean.ModuleUsage.holdsRawStates env n && !allowedTypes.contains n
+  IO.println s!"types hiding a field (a private field, or a private constructor with fields): {hiders.size}; sealed by \
+    their form: {fmt sealedTypes}; explained: {(hiders.filter (allowedTypes.contains ·)).size}; neither: \
+    {fmt undecided}; explained but hiding none: {fmt (allowedTypes.filter (!hiders.contains ·)).toArray}"
   -- every public declaration whose result type names `ModuleIdx`, or a type that holds it (a type alias whose value
   -- names it, a structure or inductive whose constructor takes it, transitively; matched as constants, before any
   -- unfolding: it is `Nat`), is reviewed (`natPositionReturns`): each records the question that decides the number

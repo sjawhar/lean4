@@ -1185,15 +1185,17 @@ def sealedHeaderFields : List Name := [`modulesRaw, `moduleNamesRaw, `moduleName
 /-- Whether the inductive `s` holds raw extension states: a field of its single constructor does (`holdsStates`; with
 `field? := some i`, field `i` does). The toolchain's are `Kernel.Environment`, `Environment`, `AsyncConst` and
 `Environment.ConstPromiseVal` (the census prints them), `EnvironmentHeader`, whose raw fields are `sealedHeaderFields`,
-and `ModuleHandle`, whose position (field 0) gives an import's place in the order with no record (`ModuleHandle.toNat`
-records `moduleIdx`), so that a compile that takes a handle apart reads past the seal. -/
+`ModuleHandle`, whose position (field 0) gives an import's place in the order with no record (`ModuleHandle.toNat`
+records `moduleIdx`), and `IndirectModUseIdxs`, whose positions (field 0) are the places of the modules that gave a
+declaration an indirect use (`allIndirectModUseIdxs` hands them out as handles), so that a compile that takes either
+apart reads past the seal. -/
 def holdsRawStates (env : Environment) (s : Name) (field? : Option Nat := none) : Bool := Id.run do
   let some (.inductInfo i) := env.find? s | return false
   let [c] := i.ctors | return false
   let some ci := env.find? c | return false
   if s == ``EnvironmentHeader then
     return field?.all fun k => (getStructureFields env s)[k]?.any sealedHeaderFields.contains
-  if s == ``ModuleHandle then
+  if s == ``ModuleHandle || s == `Lean.IndirectModUseIdxs then
     return field?.all (· == 0)
   return rawStateField env i.numParams field? ci.type 0
 
