@@ -42,7 +42,7 @@ public structure Answer where
   textThunk : Thunk String
   /-- The module that gives this answer, if one does. -/
   provider? : Option Name := none
-  /-- For a `const` or `resolve` question, why its name's declarers are ambiguous (`Answerer.ambiguousDeclarer?`):
+  /-- For a `const` or `resolve` question, why its name's declarers are ambiguous (`ambiguousIn`):
   a decision whose trace asks such a question compiles, whatever the digests say. -/
   ambiguous? : Option String := none
 
@@ -246,32 +246,64 @@ def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Dige
   return (← a.holdersKinds q).map fun (m, _, d) => (m, d)
 
 /--
-The ambiguous-declarer rule (r27.2, until the compiler's own answer names both declarers): for a `const` or `resolve`
-question, why its name's declarers in this closure are ambiguous, through the view its selector chooses: one module
-lists the name with the kernel bit and another lists it only as compiled code (an IR-only declaration, or a name the
-compiler made, such as `foo._redArg`). Such a question's answer is `Answer.first`'s, the first declarer of either kind,
-while the kernel reads the first declarer with the kernel bit, so a change to the kernel declaration can leave the
-answer as it was (`usageCutoffCompiled` `kern_body` and `collide_after`). `none` for any other question, and for a name
-that only compiled-only rows, or only kernel rows, declare. The declarers are each module's `resolve` item of the name,
-which every row the view lists has, with the kinds byte the index keeps beside it.
+The ambiguous-declarer rule (r27.2, until the compiler's own answer names both declarers) over the holders `held` of
+name `n`'s `resolve` key through a question's selector, each with its kinds byte (`ItemReads.declarers?`): why the
+name's declarers in this closure are ambiguous, one module listing it with the kernel bit and another only as compiled
+code (an IR-only declaration, or a name the compiler made, such as `foo._redArg`). Such a question's answer is
+`Answer.first`'s, the first declarer of either kind, while the kernel reads the first declarer with the kernel bit, so a
+change to the kernel declaration can leave the answer as it was (`usageCutoffCompiled` `kern_body` and
+`collide_after`). `none` for a name that only compiled-only rows, or only kernel rows, declare.
 -/
-def Answerer.ambiguousDeclarer? (a : Answerer) (q : Question) : BaseIO (Option String) := do
-  unless q.kind == .const || q.kind == .resolve do return none
-  let some n := q.names[0]? | return none
-  let held ← a.holdersKinds {kind := .resolve, names := #[n], selector := q.selector}
-  let some (kernel, _, _) := held.find? fun (_, k, _) => k &&& 1 != 0 | return none
-  let some (compiled, _, _) := held.find? fun (_, k, _) => k &&& 1 == 0 && k &&& 2 != 0 | return none
-  return some s!"{n}: {kernel} declares it for the kernel, {compiled} only as compiled code"
+def ambiguousIn (n : Name) (held : Array (Name × UInt8 × Digest)) : Option String := do
+  let (kernel, _, _) ← held.find? fun (_, k, _) => k &&& 1 != 0
+  let (compiled, _, _) ← held.find? fun (_, k, _) => k &&& 1 == 0 && k &&& 2 != 0
+  return s!"{n}: {kernel} declares it for the kernel, {compiled} only as compiled code"
 
-/-- The holders `held` of an `entry` question `q` that its reader read (C1 row 4): with field `providers` all of them;
-with field `none` only the key's declaring module, the module the key's `resolve` answer names (the one
-`getModuleHandleFor?` gives the compile), so that another module's entries under the key never count. -/
-def Answerer.readHolders (a : Answerer) (q : Question) (held : Array (Name × Digest)) :
-    BaseIO (Array (Name × Digest)) := do
-  if q.kind != .entry || q.field == .providers then return held
-  let some (declarer, _) := (← a.holders {kind := .resolve, names := #[q.names[1]!], selector := .provider})[0]?
-    | return #[]
-  return held.filter (·.1 == declarer)
+/-- The keys an item question's answer reads (`reads`): its own, and for some kinds a `resolve` key that another part
+of the answer reads. -/
+public structure ItemReads where
+  /-- The question's own key: the holders `Question.combine` folds. -/
+  item : Question
+  /-- An `entry` question of field `none` (C1 row 4): the `resolve` key of its key's name through `provider`, whose first
+  holder is the declaring module, the one `getModuleHandleFor?` gives the compile, whose entries alone count. -/
+  declarer? : Option Question := none
+  /-- A `const` or `resolve` question: its name's `resolve` key through its own selector, whose holders' kinds the
+  ambiguous-declarer rule reads (`ambiguousIn`). -/
+  declarers? : Option Question := none
+
+/--
+What the answer to a question reads of a closure besides its entries (`Closure.entries`), its `outside` digest and the
+build's githash, which any answer may read: nothing more (`closure`), the holders of a few keys (`items`), or every
+record (`everything`). The full answerer reads holders only through it (`Answerer.compute`), and the delta takes a
+question as unchanged when no key it reads changed, so one table serves both and a kind cannot be forgotten in one of
+them.
+-/
+public inductive Reads where
+  | closure
+  | items (r : ItemReads)
+  | everything
+
+/-- The keys that `r` reads, each a question whose holders it reads (`Answerer.holders`); none for `closure` and
+`everything`. -/
+public def Reads.keys : Reads → Array Question
+  | .items r => #[r.item] ++ r.declarer?.toArray ++ r.declarers?.toArray
+  | _ => #[]
+
+/-- What the answer to `q` reads (`Reads`): `closureLoads` every record (it compares every duplicated kernel name's
+declarers); `toolchainInfo` and the kinds `Question.closureAnswer` answers from the closure's entries nothing more, nor
+does an item question with no selector, which is never answered; every other kind its items (`ItemReads`). -/
+public def reads (q : Question) : Reads :=
+  match q.kind with
+  | .closureLoads => .everything
+  | .toolchainInfo => .closure
+  | k =>
+    if k.ofClosure || q.selector == .closure then .closure
+    else .items {
+      item := q
+      declarer? := if k == .entry && q.field != .providers then
+        some {kind := .resolve, names := #[q.names[1]!], selector := .provider} else none
+      declarers? := if k == .const || k == .resolve then
+        q.names[0]?.map fun n => {kind := .resolve, names := #[n], selector := q.selector} else none }
 
 /-- The closure as `Question.closureAnswer` reads it: each module's `EffectiveImport`, in import order. -/
 public def Closure.entries (c : Closure) : Array ClosureEntry := c.modules.map (·.entry)
@@ -313,23 +345,30 @@ def answerText (c : Closure) (githash : String) (q : Question) (d : Digest) (pro
   | _, some m => return s!"{d.hex} ({m})"
   | _, none => return d.hex
 
+/-- The answer to `q` in this closure: every holder it folds comes through `reads q` and nowhere else. -/
 def Answerer.compute (a : Answerer) (q : Question) : BaseIO Answer := do
-  let (digest, provider?) ← match q.kind with
-    | .closureLoads => pure (← a.closureLoads, none)
-    | .toolchainInfo => pure (Lean.ModuleUsage.Answer.toolchainInfo a.githash, none)
-    | kind =>
-      if kind.ofClosure then
-        pure ((Question.closureAnswer q a.closure.entries).getD Digest.absent, none)
-      else if q.selector == .closure then
-        return Answer.unanswered "an item question with no selector"
-      else
-        let held ← a.readHolders q (← a.holders q)
-        pure (Question.combine q held, held[0]?.map (·.1))
+  let (digest, provider?, ambiguous?) ← match q.kind, reads q with
+    | .closureLoads, _ => pure (← a.closureLoads, none, none)
+    | .toolchainInfo, _ => pure (Lean.ModuleUsage.Answer.toolchainInfo a.githash, none, none)
+    | _, .items r =>
+      let held ← a.holders r.item
+      -- an `entry` question of field `none`: only the declaring module's entries count
+      let held ← match r.declarer? with
+        | some d => pure <| match (← a.holders d)[0]? with
+          | some (declarer, _) => held.filter (·.1 == declarer)
+          | none => #[]
+        | none => pure held
+      let ambiguous? ← match r.declarers? with
+        | some d => pure (ambiguousIn q.names[0]! (← a.holdersKinds d))
+        | none => pure none
+      pure (Question.combine q held, held[0]?.map (·.1), ambiguous?)
+    | kind, _ =>
+      if kind.ofClosure then pure ((Question.closureAnswer q a.closure.entries).getD Digest.absent, none, none)
+      else return Answer.unanswered "an item question with no selector"
   -- what people read is the answer itself, made only when printed; what is compared is the answer with the closure's
   -- `outside` digest mixed in
   let closure := a.closure
   let githash := a.githash
-  let ambiguous? ← a.ambiguousDeclarer? q
   return {
     digest := Lean.ModuleUsage.Answer.mixOutside digest a.outside?
     provider? := provider?
@@ -350,7 +389,7 @@ public def firstChanged (t : Trace) (answer : Question → Answer) : Option (Que
     let new := answer q
     if new.holds d then none else some (q, Answer.ofRecorded q d, new)
 
-/-- The first question of `t`'s table whose name's declarers are ambiguous (`Answerer.ambiguousDeclarer?`), with why. -/
+/-- The first question of `t`'s table whose name's declarers are ambiguous (`ambiguousIn`), with why. -/
 public def firstAmbiguous (t : Trace) (answer : Question → Answer) : Option (Question × String) :=
   t.questions.findSome? fun (q, _) => (answer q).ambiguous?.map (q, ·)
 

@@ -746,7 +746,7 @@ The decision code is in `src/lake/Lake/Build/Usage/`, namespace `Lake.Usage`:
 - `Answerer.ofClosure` and `Answerer.answer`: the answer to a question from the closure's contribs and the toolchain's,
   memoized per decision.
 - `firstChanged`: a trace's first question whose answer differs, with the old and new answers. `firstAmbiguous`: a
-  trace's first `const` or `resolve` question whose name's declarers are ambiguous (`Answerer.ambiguousDeclarer?`).
+  trace's first `const` or `resolve` question whose name's declarers are ambiguous (`ambiguousIn`).
 - `decidePure`: the verdict over the candidate entries, given the answers and the `io` checks.
 - `decide`: the steps below, returning the verdict and the decision record.
 
