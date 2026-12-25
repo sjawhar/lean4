@@ -1373,22 +1373,29 @@ ke_irimp_s0() {
 ke_irimp_s1() { ke_mod_files 'run_cmd addEci `k 2' 'import T.Add2' 'meta import T.Mid'; }
 ke_irimp_check() { uf_expect T.Imp keep; }
 
-# A toolchain-only primitive run by name (`Lean.toolchainOnlyPrimitives`): `B` runs the private unobserved read of the
-# working directory through `evalConst`; the run is sealed (`toolchainOnly.…` in B's `sealedReads`), so B is never kept,
-# not even across a join of an unrelated module. Twin: `B` runs a private toolchain function that reads nothing
-# (`include_str`'s path display) the same way and is kept, so the not-keep is the seal's.
+# A toolchain-only primitive run by name (`Lean.toolchainOnlyPrimitives`): `B` runs the private native that sets the
+# command its reads are charged to (`usageSetCommandNative`) through `evalConst`, with the command it already has; the
+# run is sealed (`toolchainOnly.…` in B's `sealedReads`), so B is uncacheable, not even kept across a join of an
+# unrelated module (no output shows the join: the seal refuses the keep whatever B reads). Twin: `B` runs a private
+# toolchain function that reads nothing (`include_str`'s path display) the same way and is kept, so the not-keep is the
+# seal's.
 tc_eval_b() {
   printf '%s\n' 'import Lean' 'def b0 : Nat := x0' '#eval show Lean.CoreM Unit from do' \
-    "  let n := Lean.Name.mkNum \`_private.Lean.Elab.BuiltinTerm 0 ++ \`Lean.Elab.Term.$1" \
-    "  let f ← unsafe Lean.evalConst ($2) n (checkMeta := false)" "  $3" '  Lean.logInfo m!"ran"'
+    "  let n := Lean.Name.mkNum \`_private.$1 0 ++ \`$2" \
+    "  let f ← unsafe Lean.evalConst ($3) n (checkMeta := false)" "  $4" '  Lean.logInfo m!"ran"'
 }
-tc_evalcwd_s0() { jr_files "$(tc_eval_b currentDirUnobserved 'IO System.FilePath' 'let _ ← (f : IO System.FilePath)')"; }
-tc_evalcwd_s1() { jr_join 'namespace JNew' 'def jUnrelated : Nat := 7' 'end JNew'; }
-tc_evalcwd_check() { uf_expect T.B notkeep; }
-tc_evalcwd_obs=T.B
-tc_evalcwd_twin_s0() { jr_files "$(tc_eval_b shownIncluded 'System.FilePath → String' 'let _ := f "a/../b"')"; }
-tc_evalcwd_twin_s1() { tc_evalcwd_s1; }
-tc_evalcwd_twin_check() { uf_expect T.B keep; }
+tc_evalprim_s0() {
+  jr_files "$(tc_eval_b Lean.Util.UsedByChecks Lean.usageSetCommandNative 'UInt64 → BaseIO Unit' \
+    'f (← Lean.usageCommand)')"
+}
+tc_evalprim_s1() { jr_join 'namespace JNew' 'def jUnrelated : Nat := 7' 'end JNew'; }
+tc_evalprim_check() { uf_expect T.B compile uncacheable:sealed; }
+tc_evalprim_twin_s0() {
+  jr_files "$(tc_eval_b Lean.Elab.BuiltinTerm Lean.Elab.Term.normalizeIncluded 'System.FilePath → String × Bool' \
+    'let _ := f "a/../b"')"
+}
+tc_evalprim_twin_s1() { tc_evalprim_s1; }
+tc_evalprim_twin_check() { uf_expect T.B keep; }
 
 all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
   jr_depart_keep jr_depart_keep_off jr_depart_used jr_reorder jr_reorder_macro jr_csimp jr_tc_new jr_tc_same jr_scoped
@@ -1409,4 +1416,4 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
   hd_constnames hd_constnames_twin ke_join ke_join_twin ke_throw ke_key ke_allimp ke_irimp ke_getstate
-  tc_evalcwd tc_evalcwd_twin"
+  tc_evalprim tc_evalprim_twin"
