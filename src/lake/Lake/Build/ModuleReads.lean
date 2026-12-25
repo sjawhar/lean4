@@ -747,7 +747,7 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
     if dev == "" && inScratchDir then continue
     -- A check names the file as the compile spelled it (`spelledPath`), so that the decision that makes it again reaches
     -- what the compile reached; the observation is matched by its lexical name and, locally, by its identity
-    let cp? := if inp.identity && spelling.startsWith "/" then some (spelledPath spelling) else none
+    let cp? : Option String := none
     -- A place the loader's search for a library a load pulled in looked at, or the file the loader opened a new object
     -- at: keyed locally with a check of what it saw there, where the path names it; on the build service the paths are
     -- the service's, and only a handed name where the loader found a file is keyed, as its `dlopen` is: the input root
