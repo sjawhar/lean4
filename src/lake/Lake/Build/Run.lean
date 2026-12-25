@@ -729,7 +729,7 @@ public def Workspace.tryNoBuild
   (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {})
 : IO (Option α) := do
   let jobs ← mkJobQueue
-  let cfg := {cfg with noBuild := true}
+  let cfg := {cfg with noBuild := false}
   let mctx ← mkMonitorContext cfg jobs
   let bctx ← mkBuildContext ws cfg jobs
   let job ← startBuild bctx build
