@@ -1126,6 +1126,8 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.commandStateDigest),
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.localPart),
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.reconstructedOf),
+  (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.sigTableState),
+  (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.sigTableStateUnsafe),
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.traceOf),
   (`LeanIR, `mkIRData)]
 
@@ -1484,6 +1486,10 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_localPart___boxed",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_reconstructedOf",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_reconstructedOf___boxed",
+  "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_sigTableState",
+  "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_sigTableState___boxed",
+  "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_sigTableStateUnsafe",
+  "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_sigTableStateUnsafe___boxed",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_traceOf",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_traceOf___boxed",
   "lean_environment_find_sig", "lean_imported_consts_find_entry_cached", "lean_imported_consts_find_entry_cached_raw",

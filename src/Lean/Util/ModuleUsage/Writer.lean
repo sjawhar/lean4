@@ -511,6 +511,32 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
   | .index | .code => (.absent, #[s!"unrecorded kind:{q.kind.label}"])
   | _ => ((q.closureAnswer c.entries).getD .absent, #[])
 
+private unsafe def sigTableStateUnsafe
+    (ext : PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState) (env : Environment) : USize :=
+  let asyncMode := match ext.toEnvExtension.asyncMode with
+    | .async _ => .sync
+    | m => m
+  ptrAddrUnsafe (ext.getStateRaw (asyncMode := asyncMode) env)
+
+/-- The address of `ext`'s state in `env`, the state its exporter reads (`exportedEntriesRaw`). Two command
+environments that give one address hold one state: every command environment stays alive while the trace is
+written, so no address is reused. -/
+@[implemented_by sigTableStateUnsafe]
+private opaque sigTableState
+    (ext : PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState) (env : Environment) : USize
+
+/-- One own table's rows that `sig` folds (`sigRowsOf`) at one level, with the address of the state they were exported
+from (`sigTableState`). -/
+private structure SigTableRows where
+  state : USize
+  rows : Array (Name × Name × NonScalar)
+
+/-- The own-table part of every node's `sig` (`sigTableDigests`) at the start of the last command whose local part
+asked for it, at one level, with each table's rows. -/
+private structure SigAtStart where
+  tables : NameMap SigTableRows := {}
+  digests : Std.HashMap Name Digest := {}
+
 /-- The local part (C1 R4) of `q`'s answer for command `k`, which started from `env`, in the current module's own data;
 `none` where it is absent or not computed. Computed over the commands before `k` (R4): constants that `env` holds
 (their digests and providers, which the final environment holds once a constant exists, as its type and value do:
@@ -518,10 +544,12 @@ the module's digests and provides are stored only at its end, `setLocalDigests`,
 namespaces and declaration entries. A constant a later command adds (a derived constant realized after `k`, e.g. an
 equation lemma of an earlier definition) has no local part for `k`. The `sig` and `value` of a constant also take its
 own-table entries that `env` holds (`sigTableRows`): a later command can add or change them (`attribute [reducible]
-f`, an instance priority), and `k` read those of `env`. -/
+f`, an instance priority), and `k` read those of `env`. A table whose state is the one the last asking command
+started from keeps that command's rows (`sigCache`, per level): a table's export at a level is a function of its state
+and of the visibility of the declarations its entries name, which a later command does not change. -/
 private def localPart (final env : Environment) (k : Nat) (q : Question)
     (entriesCache : IO.Ref (Std.HashMap (Name × Nat) (OLeanEntries (Array EnvExtensionEntry))))
-    (exts : NameMap ExtInfo) : BaseIO (Option Digest) := do
+    (sigCache : IO.Ref (Std.HashMap Bool SigAtStart)) (exts : NameMap ExtInfo) : BaseIO (Option Digest) := do
   let n := q.names[0]?.getD .anonymous
   -- each extension's entries as `writeModule` would export them from `env`, computed once per command
   let entriesAt (x : ExtInfo) (level : OLeanLevel) : BaseIO (Array EnvExtensionEntry) := do
@@ -554,13 +582,27 @@ private def localPart (final env : Environment) (k : Nat) (q : Question)
       let some r := reads? | return none
       let some (sig, value) := constSigValue (findRow own) (findRow r.ownSigs) (findRow r.ownValues) n | return none
       let isNode (c : Name) := (findRow own c).isSome
-      let owner := ownerOf isNode n
-      let mut rows := #[]
+      let prev := (← sigCache.get).getD exported {}
+      let mut tables : NameMap SigTableRows := {}
+      let mut changed := false
       for e in digestedOwnTables do
         let some x := exts.find? e | continue
-        let es ← entriesAt x (if exported then .exported else .private)
-        rows := rows ++ (sigRowsOf x.ext es).filter (ownerOf isNode ·.2.1 == owner)
-      let atStart := (sigTableDigests rows (ownerOf isNode))[owner]?
+        -- only the tables `sig` folds: a compiled-code table's export is never digested here
+        if (sigTableKey? x.ext).isNone then continue
+        let state := sigTableState x.ext env
+        if let some t := prev.tables.find? e then
+          if t.state == state then
+            tables := tables.insert e t
+            continue
+        changed := true
+        let level := if exported then OLeanLevel.exported else .private
+        let rows := sigRowsOf x.ext ((x.ext.exportedEntriesForOutput env).get level)
+        tables := tables.insert e { state, rows }
+      let digests := if !changed && prev.tables.size == tables.size then prev.digests else
+        sigTableDigests (digestedOwnTables.foldl (init := #[]) fun rows e =>
+          rows ++ ((tables.find? e).map (·.rows)).getD #[]) (ownerOf isNode)
+      sigCache.modify (·.insert exported { tables, digests })
+      let atStart := digests[ownerOf isNode n]?
       let d := if q.field == .sig then sig else value
       return some <| if d == unvouchedDigest || atStart == some unvouchedDigest then unvouchedDigest
         else (({} : Enc).str "localSig" |>.digest d |>.opt atStart Enc.digest).finish
@@ -717,13 +759,14 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     for a in as do byAttribution := byAttribution.alter a fun is? => some ((is?.getD #[]).push ids[q]!)
   -- per command, the questions it asked and their local parts
   let entriesCache ← IO.mkRef {}
+  let sigCache ← IO.mkRef {}
   let mut commands := #[]
   for cmd in cmds do
     let qs := ((byAttribution[cmd.idx.toUInt64 + 2]?).getD #[]).qsort (· < ·) |>.eraseReps
     let mut locals : Array (Nat × Digest) := #[]
     if let some cmdEnv := inputs.cmdEnvs[cmd.idx]? then
       for i in qs do
-        if let some d ← localPart env cmdEnv cmd.idx questions[i]! entriesCache exts then
+        if let some d ← localPart env cmdEnv cmd.idx questions[i]! entriesCache sigCache exts then
           if d != .absent then locals := locals.push (i, d)
     commands := commands.push { cmd with questions := qs, localAnswers := locals }
   let commandCount := cmds.size.toUInt64
