@@ -430,6 +430,32 @@ structure Node where
   refs : Array Name
   deriving Inhabited
 
+/-- PROBE (never merge): the node names `LEAN_USAGE_NODE_TRACE` lists (comma-separated), or none. -/
+private def nodeTraceNames : List String :=
+  ((unsafe (unsafeBaseIO (IO.getEnv "LEAN_USAGE_NODE_TRACE")) : Option String).map (·.splitOn ",")).getD []
+
+private def hexBytes (b : ByteArray) : String :=
+  b.foldl (fun s x => let h := Nat.toDigits 16 x.toNat; s ++ (if h.length == 1 then "0" else "") ++ String.ofList h) ""
+
+/-- PROBE (never merge): each input of `compiledEnc` for `x`, digested alone. -/
+private def traceCompiled (env : Environment) (lc : LocalCompiled) (x : Name) : String := Id.run do
+  let one (label : String) (c : CEnc) : String :=
+    let c := c.flushTys
+    s!"NODEDUMP {x} {label} {c.e.finish.hex} len={c.e.buf.size} ms={c.ms.toList} hex={hexBytes c.e.buf}\n"
+  let z : CEnc := { e := {} }
+  let spec := (PersistentEnvExtension.getStateRaw Compiler.LCNF.specExtension env).2.specInfo.find? x
+  let summ := (PersistentEnvExtension.getStateRaw Compiler.LCNF.UnreachableBranches.functionSummariesExt env).2.find? x
+  return one "attrs" (attrsEnc env lc x z)
+    ++ one "base" (z.opt ((Compiler.LCNF.baseExt.getStateRaw env).find? x) LCNFEnc.decl)
+    ++ one "mono" (z.opt ((Compiler.LCNF.monoExt.getStateRaw env).find? x) LCNFEnc.decl)
+    ++ one "impureSig" (z.opt ((Compiler.LCNF.impureSigExt.getStateRaw env).find? x) LCNFEnc.signature)
+    ++ one "ir" ((lc.ir.getD x #[]).foldl IREnc.decl z)
+    ++ one "spec" (z.opt spec specEntryEnc)
+    ++ one "summary" (z.opt summ summaryEnc)
+    ++ one "impureType" (z.opt (Compiler.LCNF.findImpureType? env x) CEnc.ty)
+    ++ one "monoType" (z.opt (Compiler.LCNF.monoTypeExt.find? env x) CEnc.ty)
+    ++ s!"NODEDUMP {x} meta {isDeclMeta env x}\n"
+
 /-- The current module's nodes, from its kernel constants (`consts`) and the axioms `storeExportedAxioms` stored for
 them. Private: the nodes' references map caller-given names to the owners in their modules' digests. -/
 private def ownNodes (env : Environment) (consts : Array (Name × ConstantInfo × Array Name)) : Array Node := Id.run do
@@ -467,7 +493,13 @@ private def ownNodes (env : Environment) (consts : Array (Name × ConstantInfo �
     let rs : NameSet := mentions.foldl (init := {}) fun rs m =>
       let os := if (env.getModuleIdxFor? m).isSome then s.usedNodes env m else #[localOwner m]
       os.foldl (fun rs o => if o == n then rs else rs.insert o) rs
-    { name := n, localDigest := c.e.finish, refs := rs.toArray.qsort Name.quickLt }
+    let node : Node := { name := n, localDigest := c.e.finish, refs := rs.toArray.qsort Name.quickLt }
+    if nodeTraceNames.contains n.toString then
+      let parts := ([n] ++ fs.toList).foldl (fun acc x => acc ++ traceCompiled env lc x) ""
+      let ms := mentions.toList.map fun m =>
+        s!"{m}->{if (env.getModuleIdxFor? m).isSome then s!"imported {(s.usedNodes env m).toList}" else s!"local {localOwner m}"}"
+      dbgTrace s!"NODEDUMP {n} kernel {k?.map (fun (ci, _) => (localHash ci).hex)} folded {fs.toList}\n{parts}NODEDUMP {n} mentions {ms}\nNODEDUMP {n} refs {node.refs.toList} local {node.localDigest.hex}" fun _ => node
+    else node
 
 /-- Digests of the current module's nodes: SCCs in dependency order; each SCC's digest hashes its members'
 names and local digests with the name and digest of every node outside it that they refer to, a node of another
