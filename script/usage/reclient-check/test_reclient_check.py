@@ -154,14 +154,14 @@ class FakeReclientTest(unittest.TestCase):
         cls.out, cls.proc = cls.drive('faithful', '', ','.join(rc.CHECKS))
 
     @classmethod
-    def drive(cls, name, fault, checks):
+    def drive(cls, name, fault, checks, extra=()):
         out = cls.tmp / ('out-' + name)
         env = dict(os.environ, FAKE_RECLIENT_STORE=str(cls.tmp / ('store-' + name)), FAKE_FAULT=fault)
         proc = subprocess.run(
             [sys.executable, str(HERE / 'reclient_check.py'), '--tools', str(cls.tools), '--endpoint',
              'grpc://127.0.0.1:1', '--instance', 'lean', '--platform', 'OSFamily=Linux,os=linux,toolchain=sha256:00',
              '--sysroot', str(cls.sysroot), '--procdump', str(cls.procdump), '--out', str(out), '--label', name,
-             '--checks', checks, '--ac-read', 'show_action', '--base-runtime', 'b' * 64],
+             '--checks', checks, '--ac-read', 'show_action', '--base-runtime', 'b' * 64] + list(extra),
             env=env, capture_output=True, text=True, timeout=600)
         return out, proc
 
@@ -172,6 +172,17 @@ class FakeReclientTest(unittest.TestCase):
 
     def verdict(self, check, out=None):
         return json.loads(((out or self.out) / 'checks' / check / 'verdict.json').read_text())
+
+    def test_lake_launch_as_the_launcher(self):
+        launcher = self.tmp / 'lake-launch'
+        subprocess.run(['gcc', '-static', '-O2', '-o', str(launcher),
+                        str(HERE.parent.parent.parent / 'src' / 'lake' / 'launcher' / 'lake-launch.c')], check=True)
+        out, proc = self.drive('lake-launch', '', 'identity,item8,argv,env,failed,runtime', ['--launcher', str(launcher)])
+        for check in ('item8', 'argv', 'env', 'failed', 'runtime'):
+            v = self.verdict(check, out)
+            self.assertEqual(v['verdict'], 'PASS', (check, v['reasons'], proc.stderr[-2000:]))
+        argv = json.loads((out / 'checks' / 'item8' / 'launcher-env0' / 'record.json').read_text())['argv']
+        self.assertEqual(argv[0], 'tools/lake-launch')
 
     def test_each_check_fails_on_its_fault(self):
         for fault, checks, check in (('add-env', 'item8,env', 'env'), ('alter-argv', 'identity,argv', 'argv'),

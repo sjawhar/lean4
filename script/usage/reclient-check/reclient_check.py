@@ -360,7 +360,10 @@ class Runner:
         argv = [sub(a) for a in spec.argv]
         env = [[n, sub(v)] for n, v in spec.env]
         physical = []
-        for rel, source, executable in [('procdump', self.procdump, True)] + spec.files:
+        staged = [('procdump', self.procdump, True)] + spec.files
+        if self.args.launcher:
+            staged.append(('tools/lake-launch', Path(self.args.launcher).resolve(), True))
+        for rel, source, executable in staged:
             dest = cwd / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             if isinstance(source, Path):
@@ -445,6 +448,27 @@ def nonce():
     return uuid.uuid4().hex
 
 
+def launch(r, assigns, program, messages=None):
+    """The launcher argv around `program`: `env -i NAME=VALUE … PROGRAM`, or with --launcher Lake's
+    `tools/lake-launch NAME=VALUE … [--messages M D] -- PROGRAM`."""
+    if not r.args.launcher:
+        return ['/usr/bin/env', '-i'] + list(assigns) + list(program)
+    return ['tools/lake-launch'] + list(assigns) + (['--messages'] + list(messages) if messages else []) + ['--'] + \
+        list(program)
+
+
+def assigns_of(argv):
+    """The NAME=VALUE pairs a launcher argv sets, in order."""
+    start = 2 if argv[:2] == ['/usr/bin/env', '-i'] else 1
+    pairs = []
+    for a in argv[start:]:
+        name, sep, value = a.partition('=')
+        if a == '--' or a == '--messages' or not sep or not name or '/' in name:
+            break
+        pairs.append([name, value])
+    return pairs
+
+
 def ran_remotely(record):
     log = record['log']
     return bool(log and log['status'] == 'SUCCESS' and not log['executed_locally'] and record['action'] and
@@ -482,8 +506,8 @@ def check_identity(r, base):
     n = nonce()
     files = ['./procdump', n] + ['--procdump-hash=%s' % p for p in paths]
     hashes = r.run(Spec('identity-hashes', files, accept_cache=False), d / 'hashes')
-    launcher = ['/usr/bin/env', '-i', 'LD_LIBRARY_PATH=%s/lib/lean' % sysroot]
-    probe = r.run(Spec('identity-runtime', launcher + [sysroot + '/bin/lean', '--runtime-digest'],
+    probe = r.run(Spec('identity-runtime', launch(r, ['LD_LIBRARY_PATH=%s/lib/lean' % sysroot],
+                                                  [sysroot + '/bin/lean', '--runtime-digest']),
                        files=[('nonce.txt', n.encode(), False)], accept_cache=False, update_cache=False),
                   d / 'runtime')
     result = {'check': 'identity', 'paths': {}, 'runtime': None}
@@ -509,13 +533,13 @@ def check_item8(r, base, host_configs):
                            requested),
         'env0-empty': (Spec('item8-env0-empty', ['/usr/bin/env', '-0'], accept_cache=False), []),
         'procdump-empty': (Spec('item8-procdump-empty', ['./procdump', n], accept_cache=False), []),
-        'launcher-env0': (Spec('item8-launcher-env0', ['/usr/bin/env', '-i'] + assigns + ['/usr/bin/env', '-0'],
+        'launcher-env0': (Spec('item8-launcher-env0', launch(r, assigns, ['/usr/bin/env', '-0']),
                                accept_cache=False), requested),
-        'launcher-procdump': (Spec('item8-launcher-procdump', ['/usr/bin/env', '-i'] + assigns + ['./procdump', n],
+        'launcher-procdump': (Spec('item8-launcher-procdump', launch(r, assigns, ['./procdump', n]),
                                    accept_cache=False), requested),
-        'control-planted': (Spec('item8-control-planted', ['/usr/bin/env', '-i'] + assigns +
-                                 ['S4RC_PLANTED=as-a-worker-would', '/usr/bin/env', '-0'], accept_cache=False),
-                            requested),
+        'control-planted': (Spec('item8-control-planted',
+                                 launch(r, assigns + ['S4RC_PLANTED=as-a-worker-would'], ['/usr/bin/env', '-0']),
+                                 accept_cache=False), requested),
     }
     result = {'check': 'item8', 'requested': requested, 'compare': {}, 'runs': {}}
     unknown, reasons = [], []
@@ -596,7 +620,7 @@ def check_argv(r, base, runtime):
          '', '-o', 'lib/x.olean', '--', '=lead', '%s%n', '--procdump-out=out/argv.txt', n]
     a2 = list(a)
     a2[1] = '--require-runtime=%s' % other
-    launcher = ['/usr/bin/env', '-i', 'LEAN_PATH=lib/lean'] + a
+    launcher = launch(r, ['LEAN_PATH=lib/lean'], a)
     outs = ['out/argv.txt']
     rec = {
         'first': r.run(Spec('argv-first', a, outputs=outs), d / 'first'),
@@ -649,8 +673,8 @@ def check_env(r, base, worker_added):
     specs = {
         'allowlist': Spec('env-allowlist', ['./procdump', n], env=requested, process_env=unlisted),
         'under-root': Spec('env-under-root', ['./procdump', n, 'under-root'], env=requested + under_root),
-        'launcher': Spec('env-launcher', ['/usr/bin/env', '-i'] + ['%s=%s' % (k, v) for k, v in requested + under_root] +
-                         ['./procdump', n], process_env=unlisted),
+        'launcher': Spec('env-launcher', launch(r, ['%s=%s' % (k, v) for k, v in requested + under_root],
+                                                ['./procdump', n]), process_env=unlisted),
         'control-planted': Spec('env-control-planted', ['./procdump', n, 'planted'], env=requested,
                                 process_env=planted, allowlist=[p[0] for p in requested + planted]),
     }
@@ -666,8 +690,7 @@ def check_env(r, base, worker_added):
         if seen is None:
             unknown.append('%s: procdump could not read /proc/self/environ' % k)
             continue
-        req = x['env'] if k != 'launcher' else \
-            [[a.partition('=')[0], a.partition('=')[2]] for a in x['argv'][2:-2]]
+        req = x['env'] if k != 'launcher' else assigns_of(x['argv'])
         c_cmd = compare_env(x['command']['environment'], [] if k == 'launcher' else req)
         c_proc = compare_env(env_pairs(seen), req)
         # Variables the worker adds to every action are item 8's subject; here only the client's part counts.
@@ -693,7 +716,7 @@ def check_failed(r, base, runtime):
     succeeds leaves one. The probe's `--remote_update_cache=false` sets do_not_cache and leaves none."""
     d = base / 'failed'
     sysroot = r.args.sysroot
-    launcher = ['/usr/bin/env', '-i', 'LD_LIBRARY_PATH=%s/lib/lean' % sysroot]
+    env_ = ['LD_LIBRARY_PATH=%s/lib/lean' % sysroot]
     lean = sysroot + '/bin/lean'
     n = nonce()
     good = ('Good.lean', ('def s4rcNonce : String := "%s"\n' % n).encode(), False)
@@ -709,25 +732,25 @@ def check_failed(r, base, runtime):
         ('p-exit78-repeat', Spec('failed-p-exit78-repeat', pd('--procdump-exit=78'), outputs=['out/r.txt']),
          'rerun', 78),
     ]
+    msgs = ['out/M.messages', 'out/M.digests.json']
+    compile_ = lambda required, src, olean: launch(r, env_, [lean, '--require-runtime=%s' % required, src, '-o', olean],
+                                                   messages=msgs)
+    outs = lambda olean: [olean] + (msgs if r.args.launcher else [])
     if runtime:
         specs += [
-            ('lean-ok', Spec('failed-lean-ok', launcher + [lean, '--require-runtime=%s' % runtime, './Good.lean',
-                                                           '-o', 'out/Good.olean'],
-                             files=[good], outputs=['out/Good.olean']), 'present', 0),
-            ('lean-error', Spec('failed-lean-error', launcher + [lean, '--require-runtime=%s' % runtime, './Bad.lean',
-                                                                 '-o', 'out/Bad.olean'],
-                                files=[bad], outputs=['out/Bad.olean']), 'absent', 1),
-            ('lean-refused', Spec('failed-lean-refused', launcher + [lean, '--require-runtime=%s' % wrong,
-                                                                     './Good.lean', '-o', 'out/Good.olean'],
-                                  files=[good], outputs=['out/Good.olean']), 'absent', 78),
+            ('lean-ok', Spec('failed-lean-ok', compile_(runtime, './Good.lean', 'out/Good.olean'), files=[good],
+                             outputs=outs('out/Good.olean')), 'present', 0),
+            ('lean-error', Spec('failed-lean-error', compile_(runtime, './Bad.lean', 'out/Bad.olean'), files=[bad],
+                                outputs=outs('out/Bad.olean')), 'absent', 1),
+            ('lean-refused', Spec('failed-lean-refused', compile_(wrong, './Good.lean', 'out/Good.olean'),
+                                  files=[good], outputs=outs('out/Good.olean')), 'absent', 78),
         ]
+    probe = launch(r, env_, [lean, '--runtime-digest'])
     specs += [
-        ('probe-dnc', Spec('failed-probe-dnc', launcher + [lean, '--runtime-digest'],
-                           files=[('nonce.txt', (n + '-dnc').encode(), False)], accept_cache=False,
-                           update_cache=False), 'absent', 0),
-        ('probe-cached', Spec('failed-probe-cached', launcher + [lean, '--runtime-digest'],
-                              files=[('nonce.txt', (n + '-cached').encode(), False)], accept_cache=False),
-         'present', 0),
+        ('probe-dnc', Spec('failed-probe-dnc', probe, files=[('nonce.txt', (n + '-dnc').encode(), False)],
+                           accept_cache=False, update_cache=False), 'absent', 0),
+        ('probe-cached', Spec('failed-probe-cached', probe, files=[('nonce.txt', (n + '-cached').encode(), False)],
+                              accept_cache=False), 'present', 0),
     ]
     result = {'check': 'failed', 'runs': {}}
     unknown, reasons, recs = [], [], {}
@@ -889,7 +912,7 @@ def check_runtime(r, base, runtime, base_runtime):
     again; the compile that requires the worker's measured runtime succeeds and is stored."""
     d = base / 'runtime'
     sysroot = r.args.sysroot
-    launcher = ['/usr/bin/env', '-i', 'LD_LIBRARY_PATH=%s/lib/lean' % sysroot]
+    env_ = ['LD_LIBRARY_PATH=%s/lib/lean' % sysroot]
     lean = sysroot + '/bin/lean'
     n = nonce()
     good = ('Good.lean', ('def s4rcNonce : String := "%s"\n' % n).encode(), False)
@@ -900,13 +923,15 @@ def check_runtime(r, base, runtime, base_runtime):
         return finish(d, result, True, unknown, reasons, {'verdict': 'UNKNOWN'})
     if runtime == base_runtime:
         unknown.append('the worker measures the base runtime, so the runtime change is not in effect')
-    compile_ = lambda required: launcher + [lean, '--require-runtime=%s' % required, './Good.lean', '-o',
-                                            'out/Good.olean']
+    msgs = ['out/M.messages', 'out/M.digests.json']
+    compile_ = lambda required: launch(r, env_, [lean, '--require-runtime=%s' % required, './Good.lean', '-o',
+                                                 'out/Good.olean'], messages=msgs)
+    outs = ['out/Good.olean'] + (msgs if r.args.launcher else [])
     specs = [('stale', compile_(base_runtime), 'absent', 78), ('stale-repeat', compile_(base_runtime), 'rerun', 78),
              ('fresh', compile_(runtime), 'present', 0)]
     recs = {}
     for k, argv, expect, code in specs:
-        x = r.run(Spec('runtime-' + k, argv, files=[good], outputs=['out/Good.olean']), d / k)
+        x = r.run(Spec('runtime-' + k, argv, files=[good], outputs=outs), d / k)
         recs[k] = x
         log = x['log'] or {}
         result['runs'][k] = {'expect': expect, 'exitWanted': code, 'exit': log.get('exit_code'),
@@ -957,6 +982,8 @@ def main(argv=None):
     p.add_argument('--host-config', action='append', default=[], help='worker config file to record (repeatable)')
     p.add_argument('--expect-injected', help='NAME=VALUE the worker is configured to inject (a control run)')
     p.add_argument('--label', default='', help='free text recorded with the run, e.g. the worker config used')
+    p.add_argument('--launcher', help="Lake's lake-launch binary: staged at tools/lake-launch and used in place of "
+                                      "`env -i` in every launcher row")
     p.add_argument('--ac-read', choices=('auto', 'show_action'), default='auto',
                    help='auto: GetActionResult directly on a grpc:// endpoint; show_action: always through remotetool')
     p.add_argument('--base-runtime', help="the runtime digest of the unchanged worker (the runtime check's required "
@@ -984,6 +1011,7 @@ def main(argv=None):
            'tools': {name: sha256_file(Path(args.tools) / name)
                      for name in ('bootstrap', 'reproxy', 'rewrapper', 'remotetool') if (Path(args.tools) / name).exists()},
            'procdump': sha256_file(args.procdump),
+           'launcher': sha256_file(args.launcher) if args.launcher else None,
            'hostConfig': {c.name: sha256_file(c) for c in configs}}
     (out / 'run.json').write_text(json.dumps(run, indent=1, sort_keys=True) + '\n')
     session = Session(args, out, args.endpoint, 'main')

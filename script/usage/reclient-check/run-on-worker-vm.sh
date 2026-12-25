@@ -4,7 +4,8 @@
 # Settings (environment): RC_TOOLS (pinned reclient tool directory), RC_ENDPOINT, RC_INSTANCE, RC_PLATFORM
 # (exactly the worker's platform properties, as Lake sends them), RC_SYSROOT, RC_CHECKS (comma list, default all),
 # RC_EXPECT_INJECTED (NAME=VALUE the worker is configured to add, for the injected-variable control),
-# RC_BASE_RUNTIME (the unchanged worker's runtime digest, for the runtime check), RC_LABEL (free text naming the
+# RC_BASE_RUNTIME (the unchanged worker's runtime digest, for the runtime check), RC_LAUNCHER (a lake-launch binary
+# used in place of `env -i`), RC_LABEL (free text naming the
 # worker configuration), RC_HOST_CONFIG (colon list of config files to record).
 set -euo pipefail
 umask 022
@@ -26,6 +27,7 @@ for c in "${config_list[@]}"; do args+=(--host-config "$c"); done
 [[ -n ${RC_CHECKS:-} ]] && args+=(--checks "$RC_CHECKS")
 [[ -n ${RC_EXPECT_INJECTED:-} ]] && args+=(--expect-injected "$RC_EXPECT_INJECTED")
 [[ -n ${RC_BASE_RUNTIME:-} ]] && args+=(--base-runtime "$RC_BASE_RUNTIME")
+[[ -n ${RC_LAUNCHER:-} ]] && args+=(--launcher "$RC_LAUNCHER")
 rc=0
 python3 -I -B "$here/reclient_check.py" "${args[@]}" > "$out/driver.log" 2>&1 || rc=$?
 mkdir -p "$out/evidence"
