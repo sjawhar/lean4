@@ -2620,10 +2620,10 @@ def Module.checkHeldEntryNotRetired (mod : Module) (name? : Option Sha256) : Job
   if ← heldEntryRetired (some name) then
     error s!"{mod.name}: kept usage entry {name.hex} is retired"
 
-def heldKeepUsable (name? : Option Sha256) (generation? : Option Nat) (remote? : Option RemoteExec.Record) :
+def heldKeepUsable (name? : Option Sha256) (keep? : Option UsageKeep) (remote? : Option RemoteExec.Record) :
     JobM Bool := do
   -- Older remote keeps did not record which shared entry supplied their outputs.
-  if name?.isNone && generation?.isSome && remote?.isSome then return false
+  if name?.isNone && keep?.isSome && remote?.isSome then return false
   return !(← heldEntryRetired name?)
 
 def Module.heldKeepReplay (mod : Module) (record : RemoteExec.Record) (name : Sha256) : BlobReplay := {
@@ -3838,8 +3838,7 @@ def Module.keepFromStore (mod : Module) (presetup : ModulePreSetup) (depTrace : 
       let some text := String.fromUTF8? bytes | throw <| IO.userError s!"log blob {h} is not UTF-8"
       if entry.writer == "buck" then
         -- A Buck entry's log is the stream `lean --json` printed: logged as a compile here logs that stream
-        let (_, log) ← (logLeanOutput {exitCode := 0, stdout := text, stderr := ""}
-          (mod.sourceName presetup.srcFile)).run? {}
+        let (_, log) ← (logLeanOutput text "" 0 (mod.sourceName presetup.srcFile)).run? {}
         return (log.filter (·.level ≥ .info), reads)
       return (← IO.ofExcept (Json.parse text >>= fromJson? (α := Lake.Log)), reads)
     match ← restore.toBaseIO with
