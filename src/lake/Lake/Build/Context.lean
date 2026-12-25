@@ -208,7 +208,7 @@ with a mapping that matches no file at its path (a deleted file or a `memfd`, sr
 `open_matched` and `lean_runtime_digest_startup`) and exits with an error.
 -/
 public def measureRuntime (lean : FilePath) (env : Array (String × String)) : BaseIO (Option String) := do
-  let out? ← (outputProc {
+  let out? ← (IO.Process.output {
     cmd := lean.toString, args := #["--runtime-digest"], env := env.map (fun (n, v) => (n, some v))
     inheritEnv := false}).toBaseIO
   let .ok out := out? | return none
