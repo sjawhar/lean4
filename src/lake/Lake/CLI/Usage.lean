@@ -558,7 +558,7 @@ def Evidence.fromJson? (j : Json) : Except String Evidence := do
     let o ← j.getObj?
     o.foldlM (init := #[]) fun acc k v => do return acc.push (k, ← match v with
       | .null => pure none
-      | v => some <$> fromJson? v)
+      | v => some <$> Sha256.fromJson? v)
   let mods ← (← j.getObjVal? "modules").getObj?
   let modules ← mods.foldlM (init := #[]) fun acc k v => do
     let n := k.toName
