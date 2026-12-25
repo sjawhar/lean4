@@ -339,11 +339,41 @@ def IdentityMemo.task [BEq κ] [Hashable κ]
 
 builtin_initialize programMemo : IdentityMemo String ← IO.mkRef {}
 
-/-- The hash of the bytes of the program file `file`, read once per Lake process and real path (a symbolic link and
-its target, e.g., `/usr/bin/clang` and the `clang-21` it names, are read once). -/
+builtin_initialize libraryMemo : IdentityMemo String ← IO.mkRef {}
+
+/-- The shared libraries the program `file` loads, as the dynamic loader resolves them with a native action's
+environment (`nativeSpawnArgs`): the loader's own listing (`LD_TRACE_LOADED_OBJECTS=1`, which runs no `main`), each
+as the path it resolves to, or the listing line itself for one it cannot find. None for a program that is no dynamic
+executable. -/
+def loadedLibraries (file : FilePath) : BaseIO (Array String) := do
+  let spawnArgs ← nativeSpawnArgs {cmd := file.toString, args := #[], stdin := .null}
+    #[("LD_TRACE_LOADED_OBJECTS", some "1")]
+  let .ok out ← (withBuildSlot (outputProc spawnArgs)).toBaseIO | return #[]
+  if out.exitCode != 0 then return #[]
+  let mut libs := #[]
+  for line in out.stdout.splitOn "\n" do
+    let l := line.trimAscii.copy
+    if l.isEmpty then continue
+    match l.splitOn " => " with
+    | [_, rest] => libs := libs.push ((rest.splitOn " (").headD rest)
+    | _ => if l.startsWith "/" then libs := libs.push ((l.splitOn " (").headD l)
+  return libs
+
+/-- The hash of the bytes of the program file `file` and of every shared library it loads (`loadedLibraries`), read
+once per Lake process and real path (a symbolic link and its target, e.g., `/usr/bin/clang` and the `clang-21` it
+names, are read once). A library that the loader does not find counts by its listing line. -/
 def programHash (file : FilePath) : ExceptT String BaseIO Hash := do
   let real := (← (IO.FS.realPath file).toBaseIO).toOption.getD file
-  ExceptT.mk <| IO.wait (← programMemo.task real.toString (hashExecutable real))
+  ExceptT.mk <| IO.wait (← programMemo.task real.toString do
+    let mut hash ← hashExecutable real
+    for lib in ← loadedLibraries real do
+      let path : FilePath := lib
+      if path.isAbsolute then
+        let libReal := (← (IO.FS.realPath path).toBaseIO).toOption.getD path
+        hash := hash.mix (← ExceptT.mk <| IO.wait (← libraryMemo.task libReal.toString (hashExecutable libReal)))
+      else
+        hash := hash.mix (.ofString lib)
+    return hash)
 
 /--
 The plugins that a command `argv` of a driver's `-###` output loads: the files that `-plugin` (the

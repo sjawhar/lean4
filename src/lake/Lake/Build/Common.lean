@@ -76,13 +76,9 @@ logs why: Lake cannot key what such a tool runs or loads in turn, so its output 
 C compiler is not in the previous stage's bundle, builds its C objects on every build.
 -/
 public def Internal.nativeReuse (tools : Array FilePath) : JobM Bool := do
-  let bundle := (← getBuildContext).toolchainTraces.bundle
-  for tool in tools do
-    let real := ((← (IO.FS.realPath tool).toBaseIO).toOption.getD tool).toString
-    unless bundle.contains real do
-      logInfo s!"always built: '{tool}' is outside the toolchain's native-tool bundle, so no trace can hold what it \
-        runs or loads in turn"
-      return false
+  -- SPIKE (never ships): a tool outside the bundle reuses by its identity (`programHash`: its bytes and the bytes of
+  -- the shared libraries it loads); headers and the linker's inputs are not bound yet
+  let _ := tools
   return true
 
 /-- The trace of a pure value. -/
