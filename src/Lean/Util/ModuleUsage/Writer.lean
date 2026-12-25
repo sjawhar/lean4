@@ -584,7 +584,7 @@ private def traceFlags (snap : ReadSnapshot) (inputs : TraceInputs) (io : Array 
   let flags := io.foldl (fun fs d => fs.push (.io, d)) flags
   let flags := if inputs.runtimeDigest?.isNone then flags.push (.runtime, "no runtime digest") else flags
   let flags := if inputs.runtimeSweepOk then flags else flags.push (.runtime, "mapping changed during the compile")
-  (flags.qsort fun a b => a.1.tag < b.1.tag || (a.1.tag == b.1.tag && a.2 < b.2)).eraseReps
+  sortDedup flags fun a b => a.1.tag < b.1.tag || (a.1.tag == b.1.tag && a.2 < b.2)
 
 /-- The trace of a compile of `env` whose recorded reads are `snap` (`ReadSnapshot.take`, taken after every other
 output), with its command table `cmds` (`CommandInfo.questions` and `localAnswers` filled here): every recorded read
@@ -657,8 +657,8 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   let isModule := env.header.modulesRaw.mapIdx fun i _ => moduleData[i]?.any (·.isModule)
   -- the toolchain modules' loaded views, each read once and only when a question reaches it
   let extOf (e : Name) := (exts.find? e).map (·.ext)
-  let scopeExts := (questions.filterMap fun q => if q.kind == .scope then q.names[0]? else none).qsort Name.quickLt
-    |>.eraseReps
+  let scopeExts := sortDedup (questions.filterMap fun q => if q.kind == .scope then q.names[0]? else none)
+    Name.quickLt
   let own : Array (Option (Thunk OwnLoaded)) := env.header.moduleNamesRaw.mapIdx fun i m =>
     if !inputs.toolchainModules.contains m then none else
       some <| Thunk.mk fun _ =>
@@ -667,8 +667,8 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
         { data, insts := Thunk.mk fun _ => data.instRows
           scopes := Thunk.mk fun _ => scopeExts.foldl (fun acc x => acc.insert x (data.scopeRows x)) {} }
   let c : Closure := { env, s, exts, inServer := inputs.serverImports, entries, isModule, own }
-  let entryExts := (questions.filterMap fun q => if q.kind == .entry then q.names[0]? else none).qsort Name.quickLt
-    |>.eraseReps
+  let entryExts := sortDedup (questions.filterMap fun q => if q.kind == .entry then q.names[0]? else none)
+    Name.quickLt
   let c := { c with
     entryGroups := (Array.range entries.size).map fun i => Thunk.mk fun _ => c.groupEntries entryExts i }
   let specs : Array (Nat × Array (Digest × Name)) :=
@@ -704,7 +704,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   let ownEntries ← IO.mkRef {}
   let mut commands := #[]
   for cmd in cmds do
-    let qs := ((byAttribution[cmd.idx.toUInt64 + 2]?).getD #[]).qsort (· < ·) |>.eraseReps
+    let qs := sortDedup ((byAttribution[cmd.idx.toUInt64 + 2]?).getD #[]) (· < ·)
     let mut locals : Array (Nat × Digest) := #[]
     if let some cmdEnv := inputs.cmdEnvs[cmd.idx]? then
       for i in qs do
@@ -717,7 +717,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     if as.any fun a => a == 0 || (a ≥ 2 && a - 2 ≥ commandCount) then some ids[q]! else none
   return {
     module := env.mainModule, identity := inputs.identity, githash := inputs.githash
-    runtimeDigest := inputs.runtimeDigest?, flags := traceFlags snap inputs (io.qsort (· < ·)).eraseReps
+    runtimeDigest := inputs.runtimeDigest?, flags := traceFlags snap inputs io
     sealedReaders := inputs.sealedReaders, questions := table, commands, unattributed }
 
 /-- Writes `traceOf env snap cmds inputs` to `path` (`Trace.encode`). Its only output is the file. -/
