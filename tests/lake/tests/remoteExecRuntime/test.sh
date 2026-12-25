@@ -168,7 +168,8 @@ if want mixedbound; then (
   # A seed on w1 alone, so that T.A has a saved trace and a store entry before the mixed build
   remote_build mb-seed "$tree" T.C
   test_exp -e "$tree/$OUT/A.trace"
-  printf '\ndef aEdit : Nat := 0\n' >> "$tree/T/A.lean"
+  # A value B reads changes, so that B compiles again after A's unpinned compile and records how it binds A
+  write_a "$tree" 2
   make_worker "$FAKE_WORKERS/w2" changed
   # Each probe on w1 and T.A's three pinned compiles on w2 (another runtime: 78 each), then T.A's unpinned compile on
   # w1, a worker that matches the last pin (so a mutant that records it is caught by the records alone), and B and C
