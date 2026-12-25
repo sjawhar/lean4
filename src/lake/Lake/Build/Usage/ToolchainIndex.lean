@@ -327,6 +327,10 @@ public def ToolchainIndex.ofMemo (memo : Memo) (key recordDir : String) : BaseIO
       let cs := cs.filter (shas.contains ·.contrib)
       if cs.isEmpty then index else index.insert q cs
   let (declarers, duplicated) := declarersOf index
+  -- mutant (never merged): the saved index changes one declarer count
+  let declarers := match declarers.toList.head? with
+    | some (n, k) => declarers.insert n (k + 1)
+    | none => declarers
   return {key, index, indexed, declarers, duplicated, contribs, files}
 
 /-- Makes `marker` exclusively, or removes it and makes it again when it is older than five minutes; `false` while
