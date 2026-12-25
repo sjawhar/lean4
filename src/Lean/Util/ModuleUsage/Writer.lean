@@ -908,11 +908,12 @@ private partial def syntaxEnc (e : Enc) : Syntax → Enc
   | .ident _ raw v pre => (e.u8 3 |>.str raw.toString |>.name v).varray pre.toArray preresolvedEnc
 
 /-- The digest of the command state fields a command replays (C2): its scopes with their options, the used quotation
-contexts, the next macro scope, the recursion depth limit, the name generators and the stateful linters' states, each
+contexts (by the running digest of their insertions, `UsedQuotCtxts.digest`, which costs the same however many the file
+has used), the next macro scope, the recursion depth limit, the name generators and the stateful linters' states, each
 by object digest; the unvouched marker when one of them holds a reference. -/
 private def commandStateDigest (s : Elab.Command.State) : Digest :=
   let linters := s.prevLinterStates.map (·.get)
-  valueDigest (s.scopes, s.usedQuotCtxts.toArray, s.nextMacroScope, s.maxRecDepth, s.ngen, s.auxDeclNGen, linters)
+  valueDigest (s.scopes, s.usedQuotCtxts.digest, s.nextMacroScope, s.maxRecDepth, s.ngen, s.auxDeclNGen, linters)
 
 /-- The command table row of a recorded command (`Language.Lean.UsageCommandRecord`), its questions to be filled by
 `traceOf`. `positionRead` and `nonPersistentWrite` are set, as no recorder tells them apart yet. -/
