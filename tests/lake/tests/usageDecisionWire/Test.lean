@@ -9,12 +9,15 @@ DECISION.json's one wire form (task 1.18, C5). Each record a producer writes goe
   producer (`recordOf`) writes it, and a keep: the parser gives the same rule and record kind, and the line prints back
   byte for byte. `rule` never holds a flag; `uncacheable`'s is in `flag`;
 - the self-check's record (`SelfCheck.record?`): a `selfCheck` record with no verdict and rule `selfCheckMiss`, a
-  diagnostic that never meets the production bar (`DecisionRecord.meetsProductionBar`), while each decision does.
+  diagnostic that never meets the production bar (`DecisionRecord.meetsProductionBar`), while each decision does;
+- a keep's `compile`, the SHA-256 of the canonical COMPILE.json it was decided on (`compileSpecDigest`), which the
+  parser reads back; a compile's record has none.
 
 The parser refuses `uncacheable:<flag>` in `rule`, `uncacheable` without a flag, a flag beside another rule, a rule
 outside C5's set, `selfCheckMiss` in a decision, a `selfCheck` record with a verdict or another rule, a keep with a
-rule, a compile without one, and an unknown record kind. `Rule.all` covers every constructor of `Rule` (the count
-comes from the environment, so a new rule fails here until the parser knows it).
+rule, a compile without one, an unknown record kind, a record without the key `compile`, and a `compile` that is not a
+SHA-256. `Rule.all` covers every constructor of `Rule` (the count comes from the environment, so a new rule fails here
+until the parser knows it).
 -/
 
 open Lean Lake Lake.Usage Lean.ModuleUsage
@@ -69,6 +72,17 @@ def main : IO UInt32 := do
   let keep := recordOf spec (some identity) (.keep entry) 2 17 1234 3
   roundTrip failures "a keep" keep
   check failures keep.meetsProductionBar "a keep meets the production bar"
+  -- a keep names the COMPILE.json it was decided on (`compile`), and the parser reads it back; a compile names none
+  check failures (keep.compile.isSome && keep.compile == compileSpecDigest spec)
+    "a keep's record names the SHA-256 of its COMPILE.json (compile)"
+  match parse keep.line with
+  | .ok k => check failures (k.compile == keep.compile) "the parser reads a keep's compile"
+  | .error e => check failures false s!"a keep's line parses ({e})"
+  check failures (recordOf spec (some identity) (.compile {rule := .question}) 0 0 0 0).compile.isNone
+    "a compile's record names no COMPILE.json"
+  if let some c := keep.compile then
+    refused failures "a record without the key compile" (edit keep.line s!"\"compile\":\"{c.hex}\"," "")
+    refused failures "a compile that is not a SHA-256" (edit keep.line c.hex "not-a-digest")
   for r in Rule.all.filter (·.isDecision) do
     let d := recordOf spec (some identity) (.compile {rule := r, detail := "why"}) 2 17 1234 3
     roundTrip failures s!"a compile with rule {r.label}" d
