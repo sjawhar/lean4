@@ -296,16 +296,19 @@ private def EnvironmentHeader.moduleIdxRaw? (self : EnvironmentHeader) (mod : Na
 Direct and transitive imports, each at the position of its `ModuleIdx`, with their effective import modifiers. A read
 records the closure's module list (`noteModuleList`).
 -/
+@[noinline]
 def EnvironmentHeader.modules (self : EnvironmentHeader) : Array EffectiveImport :=
   -- usage selector: closure
   noteModuleList self.modulesRaw
 
 /-- The names of `modules`, at the same positions. A read records the closure's module list (`noteModuleList`). -/
+@[noinline]
 def EnvironmentHeader.moduleNames (self : EnvironmentHeader) : Array Name :=
   -- usage selector: closure
   noteModuleList self.moduleNamesRaw
 
 /-- The handles of `modules`, at the same positions. A read records the closure's module list (`noteModuleList`). -/
+@[noinline]
 def EnvironmentHeader.moduleIdxs (self : EnvironmentHeader) : Array ModuleIdx :=
   -- usage selector: closure
   noteModuleList self.moduleIdxsRaw
@@ -315,12 +318,14 @@ The modules of `modules` for which `importAll` is `true`, in their order; in a n
 records the `modules` question's `importAll` field (`noteImportAllModules`): its answer is this list, so a module joining
 or leaving without `importAll` does not change it.
 -/
+@[noinline]
 def EnvironmentHeader.importAllModules (self : EnvironmentHeader) : Array EffectiveImport :=
   -- usage selector: closure
   noteImportAllModules self.importAllModulesRaw
 
 /-- The effective import of module `idx`. A read records a `module` question for it (`noteModuleMember`), whose answer
 is the module's whole effective import in the closure. -/
+@[noinline]
 def EnvironmentHeader.importOf (self : EnvironmentHeader) (idx : ModuleIdx) : EffectiveImport :=
   -- usage selector: closure
   noteModuleMember idx.module self.modulesRaw[idx.idx]!
@@ -328,6 +333,7 @@ def EnvironmentHeader.importOf (self : EnvironmentHeader) (idx : ModuleIdx) : Ef
 /-- Whether some module whose name has the prefix `pfx` (`Name.isPrefixOf`) has IR for the runtime phase
 (`irPhases != .comptime`). Records the `anyRuntimeIR` question about the modules under `pfx`
 (`noteModulesUnderAnyRuntimeIR`), so that modules under other prefixes joining or leaving change nothing. -/
+@[noinline]
 def EnvironmentHeader.anyRuntimeIRUnder (self : EnvironmentHeader) (pfx : Name) : Bool :=
   -- usage selector: closure
   noteModulesUnderAnyRuntimeIR pfx <|
@@ -1713,6 +1719,7 @@ def dropImportedLookupCaches (env : Environment) : BaseIO Unit := do
 
 /-- The handle of the imported module `moduleName`, if the closure has it. Records a `module` question for it
 (`noteModuleMember`), whose answer is the module's whole effective import in the closure, or its absence. -/
+@[noinline]
 def getModuleIdx? (env : Environment) (moduleName : Name) : Option ModuleIdx :=
   -- usage selector: closure
   noteModuleMember moduleName (env.header.moduleIdxRaw? moduleName)

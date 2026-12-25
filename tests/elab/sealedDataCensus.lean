@@ -254,6 +254,16 @@ a defect to fix, not an entry here.
 def allowed : List (Name × String) := [
   -- recording readers
   (`Lean.EnvironmentHeader.moduleData, "records noteUsageHeaders and noteFoundAll, Environment.lean:235-236"),
+  (`Lean.EnvironmentHeader.modules, "records noteModuleList, Environment.lean:299-302"),
+  (`Lean.EnvironmentHeader.moduleNames, "records noteModuleList, Environment.lean:305-308"),
+  (`Lean.EnvironmentHeader.moduleIdxs, "records noteModuleList, Environment.lean:311-314"),
+  (`Lean.EnvironmentHeader.importAllModules, "records noteImportAllModules, Environment.lean:321-324"),
+  (`Lean.EnvironmentHeader.importOf, "records noteModuleMember of the module it reads, Environment.lean:328-331"),
+  (`Lean.EnvironmentHeader.anyRuntimeIRUnder, "records noteModulesUnderAnyRuntimeIR of its prefix, \
+    Environment.lean:336-340"),
+  (`Lean.Environment.getModuleIdx?, "records noteModuleMember of the module it looks up, Environment.lean:1722-1725"),
+  (`Lean.Environment.getModuleIdxFor?, "records noteResolved of the name, whose answer names the providing module, \
+    Environment.lean:493-497"),
   (`Lean.ModuleData.entries, "records noteModuleEntries, Environment.lean:169-170"),
   (`Lean.Environment.allImportedConsts, "records noteFoundAll, Environment.lean:338-339"),
   (`Lean.Environment.const2ModIdx, "records noteAllResolved, Environment.lean:1141-1144"),
