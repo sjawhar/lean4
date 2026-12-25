@@ -256,7 +256,7 @@ json.dump({'phase': name, 'commit': inputs[side], 'targets': inputs['targets'], 
            'modules_with_outputs': len(outputs['modules']) if isinstance(outputs, dict) else outputs,
            'source_manifest': read('manifest.json'), 'pod_memory_peak_bytes': peak, 'overlay': overlay,
            'records': read('records-count.json', f'{d}/records.tar.zst'), 'store': read('store-count.json'),
-           'decisions': read('decisions-count.json'),
+           'decisions': read('decisions-count.json'), 'selfcheck_misses': read('selfcheck-misses.json'),
            'toolchain_unverified_lines': int(open(f'{d}/toolchain-unverified.txt').read().strip() or 0)
            if os.path.exists(f'{d}/toolchain-unverified.txt') else 'UNKNOWN: not built'},
           open(f'{d}/result.json', 'w'), indent=1, sort_keys=True)
@@ -463,6 +463,18 @@ build() {  # NAME DIR SIDE START: build TARGETS in TREE with the Lake cache CACH
   tail -n 200 "$dir/build.log" > "$dir/build-tail.log"
   # a module Lake could not check against the toolchain's manifest writes no store entry: the capture fails on any
   grep -ac 'toolchain-unverified' "$dir/build.log" > "$dir/toolchain-unverified.txt"
+  # every self-check miss ("gets no store entry") is a finding: counted by question kind, each with its module
+  python3 - "$dir/build.log" > "$dir/selfcheck-misses.json" <<'PY'
+import collections, json, re, sys
+rx = re.compile(r"(\S+): its compile recorded .*? for (.*), where its closure's records give")
+rows = []
+for line in open(sys.argv[1], errors='replace'):
+    if 'gets no store entry' in line:
+        m = rx.search(line)
+        rows.append({'module': m.group(1), 'question': m.group(2)} if m else {'line': line.strip()[:300]})
+kinds = collections.Counter(r['question'].split(' ')[0] if 'question' in r else 'other' for r in rows)
+json.dump({'count': len(rows), 'by_question_kind': dict(kinds.most_common()), 'rows': rows[:500]}, sys.stdout)
+PY
   zstd -q -T0 --rm -f "$dir/build.log"
   result "$dir" "$name" "$side" "$code" "$start"
   publish "$name" || failed=1
@@ -521,9 +533,13 @@ summary['status'] = ('failed' if failed or unknown or kept or unverified or summ
     else 'ok')
 summary['failed_phases'], summary['records_unknown'], summary['phases_with_keeps'] = failed, unknown, kept
 summary['phases_toolchain_unverified'] = unverified
+summary['selfcheck_misses'] = {p: r['selfcheck_misses'] if isinstance(r.get('selfcheck_misses'), str)
+                               else {k: r['selfcheck_misses'][k] for k in ('count', 'by_question_kind')}
+                               for p, r in summary['phases'].items() if 'selfcheck_misses' in r}
 json.dump(summary, open(f'{out}/summary.json', 'w'), indent=1, sort_keys=True)
 print('status', summary['status'], 'failed', failed, 'records unknown', unknown, 'phases with keeps', kept,
-      'overlay sites not placed', summary['overlay']['unplaced_sites'], 'toolchain unverified', unverified)
+      'overlay sites not placed', summary['overlay']['unplaced_sites'], 'toolchain unverified', unverified,
+      'self-check misses', {p: v if isinstance(v, str) else v['count'] for p, v in summary['selfcheck_misses'].items()})
 sys.exit(0 if summary['status'] == 'ok' else 1)
 PY
 stamp "done failed=$failed"
