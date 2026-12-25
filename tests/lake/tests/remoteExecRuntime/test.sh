@@ -499,9 +499,16 @@ PY
   match_text "T.A: no worker of the build service ran its promotion under the pinned runtime" "$W/pb.out"
   test_exp ! -e "$tree/$OUT/A.trace"
   test_cmd usage_no_entry_binds "$(usage_store)" "$tree" T.A
+  # The next build reuses nothing of the unpinned promotion: T.A has no trace, so it is kept from the seed's pinned
+  # entry (or compiled), never replayed or stamped from the promotion's outputs
   rm -rf "$FAKE_WORKERS/w2" "$FAKE_WORKERS/.seq"
   remote_build pb-again "$tree" T.B
-  match_pat '(^| )T\.A( |$)' <(module_runs pb-again)
+  test_cmd "$PYTHON" - "$W/pb-again.jsonl" <<'PY'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+a = [r.get('result') for r in rows if r.get('target') == 'T.A']
+assert a and all(x in ('kept', 'executed', 'cached') for x in a), a
+PY
 ); fi
 
 # M2: the service lost a record of T.B's compile right after it ran; the replay that recovers it lands on w2 and exits
