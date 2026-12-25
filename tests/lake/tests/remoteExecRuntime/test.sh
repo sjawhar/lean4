@@ -119,6 +119,8 @@ for p in reqs:
         assert lean[1:] == ['--runtime-digest'] and p['skipCacheLookup'] and p['doNotCache'], p
 PY
 }
+# usage_no_entry_binds STORE TREE MOD: no entry of MOD in STORE binds TREE's outputs of MOD as they are now
+usage_no_entry_binds() { ! entry_binds "$@" >/dev/null 2>&1; }
 # runs_of LABEL TARGET: `worker exit` of each run of TARGET in build LABEL
 runs_of() {
   "$PYTHON" - "$W/$1.requests" "$2" <<'PY'
@@ -160,24 +162,58 @@ if want injected; then (
 if want mixedbound; then (
   export LAKE_CACHE_DIR="$W/mb-cache" FAKE_CAS="$W/mb-cas" FAKE_WORKERS="$W/mb-pool"
   make_worker "$FAKE_WORKERS/w1"
-  make_worker "$FAKE_WORKERS/w2" changed
   R1=$(runtime_of "$FAKE_WORKERS/w1")
   tree="$W/mb"
   make_chain "$tree"
-  # Each probe on w1, T.A's three pinned compiles and its unpinned one on w2, then everything on w1
-  FAKE_WORKER_SEQUENCE=w1,w2,w1,w2,w1,w2,w2,w1 remote_build mb "$tree" T.C
-  test_exp "$(runs_of mb T.A | tr '\n' ' ')" = "w2 78 w2 78 w2 78 w2 0 "
+  # A seed on w1 alone, so that T.A has a saved trace and a store entry before the mixed build
+  remote_build mb-seed "$tree" T.C
+  test_exp -e "$tree/$OUT/A.trace"
+  printf '\ndef aEdit : Nat := 0\n' >> "$tree/T/A.lean"
+  make_worker "$FAKE_WORKERS/w2" changed
+  # Each probe on w1 and T.A's three pinned compiles on w2 (another runtime: 78 each), then T.A's unpinned compile on
+  # w1, a worker that matches the last pin (so a mutant that records it is caught by the records alone), and B and C
+  FAKE_WORKER_SEQUENCE=w1,w2,w1,w2,w1,w2,w1 remote_build mb "$tree" T.C
+  # First: the unpinned compile happened, after the three refusals
+  test_exp "$(runs_of mb T.A | tr '\n' ' ')" = "w2 78 w2 78 w2 78 w1 0 "
   test_exp "$(probes mb)" = 3
   match_text "T.A: no worker of the build service ran its compile under the pinned runtime" "$W/mb.out"
-  # T.A's unpinned compile is recorded nowhere: no store entry, no saved trace, no Lake cache entry of it
-  test_cmd usage_no_entry "$(usage_store)" T.A
+  # It neither read nor filled the action cache, and its request named no runtime
+  "$PYTHON" - "$W/mb.requests" <<'PY'
+import json, sys
+runs = [r['params'] for r in map(json.loads, open(sys.argv[1]))
+        if r.get('method') == 'run' and r['params'].get('target') == 'T.A']
+assert len(runs) == 4, f'UNKNOWN: {len(runs)} requests of T.A'
+last = runs[-1]
+lean = last['argv'][last['argv'].index('--') + 1:]
+assert not any(a.startswith('--require-runtime=') for a in lean), lean[:3]
+f = last['rewrapperFlags']
+assert f['remote_accept_cache'] == 'false' and f['remote_update_cache'] == 'false', f
+PY
+  # Recorded nowhere: its previous saved trace is gone and no new one is written, and no store entry binds it
   test_exp ! -e "$tree/$OUT/A.trace"
-  # The modules after it compiled pinned, under R1, and are recorded
+  test_cmd usage_no_entry_binds "$(usage_store)" "$tree" T.A
+  # The importers compiled pinned, under R1, and are recorded with bindings of T.A's actual (unpinned) result
   for m in B C; do test_exp "$(trace_runtime "$tree/$OUT/$m")" = "$R1"; done
-  test_cmd usage_has_entry "$(usage_store)" T.B
-  # No Lake cache entry of T.A's unpinned compile: an empty tree with the same Lake cache and the pool on R1 alone sends
-  # T.A to the service (an entry would restore it with no request)
-  rm -rf "$tree/.lake/build" "$FAKE_WORKERS/w2"
+  "$PYTHON" - "$(usage_store)" "$tree/$OUT/A.qcontrib" <<'PY'
+import hashlib, json, os, sys
+store, contrib = sys.argv[1:]
+want = hashlib.sha256(open(contrib, 'rb').read()).hexdigest()
+idx = os.path.join(store, 'idx')
+found = False
+for listing in os.listdir(idx):
+    if '.tmp.' in listing: continue
+    for name in json.load(open(os.path.join(idx, listing))):
+        e = json.load(open(os.path.join(store, 'cas', name)))
+        if e['module'] != 'T.B': continue
+        text = json.dumps(e)
+        for v in e.values():
+            if isinstance(v, str) and os.path.isfile(os.path.join(store, 'cas', v)):
+                text += open(os.path.join(store, 'cas', v), errors='ignore').read()
+        found = found or want in text
+assert found, f"no entry of T.B binds T.A's unpinned record {want}"
+PY
+  # A second build compiles T.A again: not up to date, no replay, no restore
+  rm -rf "$FAKE_WORKERS/w2"
   remote_build mb-again "$tree" -v T.C
   run_targets mb-again | grep -qx T.A
 ); fi
