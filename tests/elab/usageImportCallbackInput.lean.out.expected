@@ -1,0 +1,4 @@
+impure toolchain callbacks: true, pure ones: true
+every impure toolchain callback gets the non-empty arrays alone: true
+every pure callback gets one array per module: true
+attributeExtension gets: (some #[1, 2]); docStringExt gets: (some #[0, 1, 0, 2, 0])
