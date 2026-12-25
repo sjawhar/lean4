@@ -33,7 +33,10 @@ build_L1() (
   touch "$LW/L1.built"
 )
 
-# L5d starts with a plain build and tests both service-mode replays.
+# L5d starts with a plain build and tests both service-mode replays. A local compile and a compile through lake-launch
+# are different identities, so the plain build's Lake cache entries do not restore the service build (the restore key
+# binds what the identity binds, the pinned runtime and the launcher among it): it executes. A fresh tree then restores
+# from the service build's own entries.
 row_L5d() (
   enter L5d
   export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -44,7 +47,7 @@ row_L5d() (
   test_exp -n "$(find "$LAKE_CACHE_DIR/artifacts" -name '*.reads.json' -samefile "$lib/Rx/A.reads.json" -print -quit)"
   log_to L5d
   test_run build Rx
-  lines L5d --modules "$MODS" --expect '*:result=local-cache,action=null,outputs=null,code=null'
+  lines L5d --modules "$MODS" --expect '*:result=executed'
   enter L5d-fresh; export LAKE_CACHE_DIR="$LW/L5d.cache"; log_to L5d-fresh
   test_run build Rx
   lines L5d-fresh --modules "$MODS" --expect '*:result=local-cache,action=null,outputs=null,code=null'
