@@ -284,7 +284,6 @@ them: the loaded view's, and a `module` file's exported view, whose provides its
 importer that loads that part. -/
 private def Closure.providesIn? (c : Closure) (i : Nat) (v : View) : Option (Array Name × Array Name) :=
   if v == c.loaded i then some (importedOwnProvides c.env (c.idx i))
-  else if v == .exported && c.loaded i == .private then importedExportedProvides? c.env (c.idx i)
   else none
 
 /-- `resolve` of `n` through selector `s`: each declarer that serves `s` (R6) with its kinds in that view (the `io`
