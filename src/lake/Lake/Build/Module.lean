@@ -2482,14 +2482,36 @@ def remoteLeanEnv (sysroot : String) : JobM (Array (String × String)) := do
   return path ++ leanEnv ++ ((← IO.getEnv "LAKE_TEST_HOLD_AFTER").toArray.map ("LEAN_TEST_HOLD_AFTER", ·)) ++
     (← usageTestEnv) ++ (← leanRuntimeEnv)
 
+/--
+Lake's static launcher for this build's remote Lean actions (`RemoteLauncher`): `LAKE_REMOTE_EXEC_LAUNCHER`, else
+`bin/lake-launch` of this Lake's toolchain, which the route-lake overlay ships beside Lake, with its SHA-256. A
+toolchain without it can send no compile whose result Lake stores, and nothing stands in for it (no interpreter, no
+`env` of the worker's image): the error names why (`Module.fetchRemote` refuses remote reuse with it).
+-/
+def remoteLauncher (s : RemoteSession) : JobM (Except String RemoteLauncher) := do
+  let path := s.cfg.launcher?.getD ((← getLeanSysroot) / "bin" / "lake-launch")
+  unless (← path.pathExists) && !(← path.isDir) do
+    return .error s!"the build service's compiles run through Lake's static launcher, and this toolchain has none at \
+      {path} (the route-lake overlay ships bin/lake-launch; LAKE_REMOTE_EXEC_LAUNCHER names another)"
+  match ← (IO.FS.readBinFile path).toBaseIO with
+  | .ok bytes => return .ok {path, sha256 := sha256Bytes bytes, size := bytes.size}
+  | .error e => return .error s!"Lake's static launcher {path} cannot be read: {e}"
+
 /-- The runtime this build pins for the compiles of `mod` on the service (`pinnedRuntime`), of the worker selector
-its actions name (`RemoteSession.platformJson`), probed in a compile's environment (`remoteLeanEnv`). -/
+its actions name (`RemoteSession.platformJson`), probed through the launcher in a compile's environment
+(`remoteLeanEnv`). -/
 def Module.pinnedRuntime (mod : Module) (s : RemoteSession) : JobM (Except PromotionError RuntimePin) := do
-  Lake.pinnedRuntime s (← remoteLeanEnv s.sysroot.toString) (s.platformJson mod.name.toString)
+  let launcher ← match ← remoteLauncher s with
+    | .ok l => pure l
+    | .error e => return .error (.failed e)
+  Lake.pinnedRuntime s launcher (← remoteLeanEnv s.sysroot.toString) (s.platformJson mod.name.toString)
 
 /-- The pin after `stale` for the compiles of `mod` (`repinRuntime`), probed as `Module.pinnedRuntime` probes. -/
 def Module.repinRuntime (mod : Module) (s : RemoteSession) (stale : Nat) : JobM (Except PromotionError RuntimePin) := do
-  Lake.repinRuntime s (← remoteLeanEnv s.sysroot.toString) (s.platformJson mod.name.toString) stale
+  let launcher ← match ← remoteLauncher s with
+    | .ok l => pure l
+    | .error e => return .error (.failed e)
+  Lake.repinRuntime s launcher (← remoteLeanEnv s.sysroot.toString) (s.platformJson mod.name.toString) stale
 
 /-- The service record of the module's outputs `arts`, its job's result: its trace's, if the trace describes those
 outputs. -/
@@ -3552,10 +3574,11 @@ job that made or kept that module recorded it (`UsageContext.contribs`), a toolc
 manifest lists it (its exact projection). A toolchain module whose entry names no record (a toolchain built without
 them) has none, and the decision keeps nothing over it (`Lake.Usage.contribSource`). Fails when the manifest cannot be
 read or lists no record that an entry names. Its runtime is this machine's (`tc`), or for a compile on the build
-service the runtime the build pinned for its compiles there (`pin?`, `RuntimePin`), which the compile requires.
+service the runtime the build pinned for its compiles there (`pin?`, `RuntimePin`), which the compile requires, with the
+SHA-256 of the launcher that every such compile runs through (`CompileSpec.launcher?`).
 -/
 def Module.compileSpec (mod : Module) (presetup : ModulePreSetup) (setup : ModuleSetup) (tc : UsageToolchain)
-    (digestInputs : Array (FilePath × String × RemoteExec.RecordOutput) := #[]) (pin? : Option Sha256 := none) :
+    (digestInputs : Array (FilePath × String × RemoteExec.RecordOutput) := #[]) (pin? : Option RuntimePin := none) :
     JobM (Except String Lake.Usage.CompileSpec) := do
   let ctx ← getBuildContext
   let memo := ctx.usage.store.memo
@@ -3608,7 +3631,9 @@ def Module.compileSpec (mod : Module) (presetup : ModulePreSetup) (setup : Modul
     plugins, dynlibs
     compilerDigest := tc.compilerDigest, coreContribDigest := tc.coreContribDigest, toolchainGithash := tc.githash
     toolchainDigest := tc.compilerDigest.hex
-    release := Lean.versionStringCore, toolchainRoot := tc.root, runtimeDigest := pin? <|> tc.runtimeDigest
+    release := Lean.versionStringCore, toolchainRoot := tc.root
+    runtimeDigest := (pin?.map (·.runtime)) <|> tc.runtimeDigest
+    launcher? := pin?.map (·.launcher.sha256)
     platform := System.Platform.target, contribDigests
   }
 
@@ -3625,7 +3650,7 @@ service), or why the build can make none: its toolchain has no compiler digest (
 no record of a toolchain module of the setup. A compile with none writes no records.
 -/
 def Module.usageSpec (mod : Module) (presetup : ModulePreSetup) (setup : ModuleSetup)
-    (digestInputs : Array (FilePath × String × RemoteExec.RecordOutput) := #[]) (pin? : Option Sha256 := none) :
+    (digestInputs : Array (FilePath × String × RemoteExec.RecordOutput) := #[]) (pin? : Option RuntimePin := none) :
     JobM (Except String Lake.Usage.CompileSpec) := do
   match ← usageToolchain with
   | .ok tc => mod.compileSpec presetup setup tc digestInputs pin?
@@ -3848,7 +3873,7 @@ one and its record: rule `binding` when the build can make no compile identity (
 and refuses without it. For a module that goes to the build service, `pin?` is the runtime the build pinned for its
 compiles there, so that a keep takes only an entry of that runtime. It writes nothing.
 -/
-def Module.usageDecision (mod : Module) (presetup : ModulePreSetup) (pin? : Option Sha256 := none) :
+def Module.usageDecision (mod : Module) (presetup : ModulePreSetup) (pin? : Option RuntimePin := none) :
     JobM (Option Lake.Usage.CompileSpec × Lake.Usage.Verdict × Lake.Usage.DecisionRecord) := do
   let refuse (spec? : Option Lake.Usage.CompileSpec) (reason : Lake.Usage.Reason) :=
     (spec?, Lake.Usage.Verdict.compile reason, ({
@@ -3871,7 +3896,7 @@ its record goes to `LAKE_USAGE_DECISIONS`, and `lake build -v` prints `Kept <M> 
 `Compiling <M>: <reason>`. A selected entry must also restore its local blobs or verify its held outputs.
 -/
 def Module.decideModule (mod : Module) (presetup : ModulePreSetup) (depTrace : BuildTrace)
-    (pin? : Option Sha256 := none) : JobM DecideOutcome := do
+    (pin? : Option RuntimePin := none) : JobM DecideOutcome := do
   let (spec?, verdict, record) ← mod.usageDecision presetup pin?
   match verdict with
   | .keep name =>
@@ -4711,12 +4736,15 @@ Returns the request and the inputs that it takes by digest, each with its local 
 the input root is absolute or has a `..` component (`checkInputRootNames`), which a module's or a package's name can
 make.
 
-This is the one place that builds a module compile's argv and environment. The assembled command, the diagnostics
-launcher and `lean` with its arguments, starts through the shared launcher (`RemoteExec.launch`) with the one declared
-environment (`remoteLeanEnv`, and `LEAN_PATH`), so the worker's own variables never reach the compile and the request
-passes no variable any other way. With `pin?`, the build's pinned runtime (`RuntimePin`), `lean` gets
-`--require-runtime=R` before every other option, so R is part of the action digest and `lean` refuses another runtime
-before any code of the compile runs; and the COMPILE.json whose identity the records name has that runtime.
+This is the one place that builds a module compile's argv and environment. `lean` with its arguments starts through
+Lake's static launcher (`RemoteExec.launch`), staged as an executable input whose bytes must be the ones the build
+hashed, with the one declared environment (`remoteLeanEnv`, and `LEAN_PATH`) as NAME=VALUE arguments: the worker's own
+variables never reach the compile, and the request passes no variable any other way (its `env` is empty, and reclient
+would rewrite a variable whose value is a path under the exec root). The launcher writes the messages and digests
+sidecars. With `pin?`, the build's pinned runtime (`RuntimePin`), `lean` gets `--require-runtime=R` before every other
+option, so R is part of the action digest and `lean` refuses another runtime before any code of the compile runs. The
+COMPILE.json whose identity the records name has that runtime and the launcher's SHA-256 (`CompileSpec.launcher?`);
+with no launcher Lake sends no compile (`remoteLauncher`).
 -/
 partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (head : RemoteHead)
     (s : RemoteSession) (setup? : Option ModuleSetup)
@@ -4754,8 +4782,13 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   let aliases := if sourceArg == srcRel then #[] else #[(sourceArg, srcRel)]
   let srcRels := #[srcRel] ++ aliases.map (·.1)
   let setupRel := (Lean.modToFilePath "setup" mod.name "json").toString
-  let launcherRel := "tools/lean_messages.py"
-  let launcher := s.cfg.launcher?.getD (s.cfg.reclientDir / "lean_messages.py")
+  -- Lake's static launcher: the pin's, so the compile runs the launcher its identity names, else this build's; with none
+  -- Lake sends no compile, and nothing stands in for it (`remoteLauncher`)
+  let launcher ← match pin? with
+    | some pin => pure pin.launcher
+    | none => match ← remoteLauncher s with
+      | .ok l => pure l
+      | .error e => return .error (.failed s!"{mod.name}: {e}")
   let sidecars := #[remoteLibPath mod "messages", remoteLibPath mod "digests.json"]
   let oleanRel := remoteLibPath mod "olean"
   let ileanRel := remoteLibPath mod "ilean"
@@ -4764,7 +4797,7 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   let hasLLVM := Lean.Internal.hasLLVMBackend ()
   -- As `compileLeanModule` (`Build/Actions.lean`): code generation is postponed only for a module.
   let postpone := presetup.isModule && presetup.postponeCompile
-  let mut argv := #["/usr/bin/python3", launcherRel] ++ sidecars ++ #[s!"{head.sysroot}/bin/lean"]
+  let mut argv := #[s!"{head.sysroot}/bin/lean"]
   -- The pinned runtime, before every other option: in the action digest, and checked before any code runs
   if let some pin := pin? then
     argv := argv.push s!"--require-runtime={pin.runtime.hex}"
@@ -4781,10 +4814,10 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   -- keys such a load by its name (`ModuleReads.classify`)
   argv := argv ++ #["--setup", setupRel, "--json", s!"--reads={serviceReadsName}", "--reads-handed"]
   -- Its question records too, as a local compile's (`Module.buildLean`), bound to the identity of the compile this
-  -- machine would run on the pinned runtime (`Module.usageSpec`): the service's setup differs from it in paths only,
-  -- which the identity leaves out; a compile whose COMPILE.json the build cannot make writes none
+  -- machine would run on the pinned runtime through this launcher (`Module.usageSpec`): the service's setup differs
+  -- from it in paths only, which the identity leaves out; a compile whose COMPILE.json the build cannot make writes none
   let spec? := (← mod.usageSpec presetup {setup with importArts := selectedArts} head.digestInputs
-    (pin?.map (·.runtime))).toOption
+    pin?).toOption.map ({· with launcher? := some launcher.sha256})
   let qRels := #["qtrace", "qcontrib", "qtimes"].map (remoteLibPath mod)
   if let some spec := spec? then
     argv := argv ++ #[s!"--qtrace={qRels[0]!}", s!"--qcontrib={qRels[1]!}", s!"--qtimes={qRels[2]!}",
@@ -4810,16 +4843,16 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     let rel := remoteSrcPath mod p
     if h?.isNone || (FilePath.mk rel).isAbsolute || rel.startsWith ".." || srcRels.contains rel
       then none else some (p, rel)
-  let inputs := #[(presetup.srcFile, srcRel), (launcher, launcherRel)] ++ importPaths ++ needed
+  let inputs := #[(presetup.srcFile, srcRel)] ++ importPaths ++ needed
   let inputDirs := presetup.neededListings.filterMap fun (p, names?) =>
     if names?.isNone then none else pathBelow? mod.pkg.dir.normalize p.normalize
   let digestInputs := importDigests ++ head.digestInputs
   let names := (inputs ++ head.inputFiles).map (·.2) ++ digestInputs.map (·.2.1) ++
-    aliases.map (·.1) ++ inputDirs ++ #[setupRel] ++ outs
+    aliases.map (·.1) ++ inputDirs ++ #[setupRel, RemoteExec.launcherRel] ++ outs
   let plain ← match checkInputRootNames mod.name.toString names with
     | .error e => return .error e
     | .ok plain => pure plain
-  let inputsJson := inputs.map (fun (path, rel) => remoteInputByPath rel path) ++
+  let inputsJson := #[launcher.inputJson] ++ inputs.map (fun (path, rel) => remoteInputByPath rel path) ++
     head.inputFiles.map (fun (path, rel) =>
       Json.mkObj [("rel", rel), ("path", path.toString), ("executable", toJson false)]) ++
     digestInputs.map fun (_, rel, o) =>
@@ -4833,6 +4866,7 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   if let some ref := inputs? then
     let handed : ServiceHanded := {
       names := (inputs ++ head.inputFiles).map (fun (path, rel) => (rel, path)) ++
+        #[(RemoteExec.launcherRel, launcher.path)] ++
         digestInputs.map (fun (path, rel, _) => (rel, path)) ++ #[(setupRel, mod.setupFile)] ++
         aliases.map (fun (rel, _) => (rel, presetup.srcFile)) ++
         mod.remoteOutputFiles.toArray.map (fun (rel, _, path) => (rel, path))
@@ -4852,7 +4886,7 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   -- command: the worker's own variables never reach the compile, and the request passes no variable any other way
   let env := #[("LEAN_PATH", leanPath)] ++ (← remoteLeanEnv head.sysroot)
   let fields : List (String × Json) := [
-    ("argv", (toJson (RemoteExec.launch env argv) : Json)),
+    ("argv", (toJson (RemoteExec.launch env (some (sidecars[0]!, sidecars[1]!)) argv) : Json)),
     ("env", Json.mkObj []),
     ("inputAliases", toJson aliases),
     ("inputDirs", toJson inputDirs),
@@ -5283,7 +5317,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         error s!"{mod.name}: the build pinned no runtime of the build service's workers: {e}"
     -- The decision runs before the request (`Module.decideModule`): a kept module sends none
     unless noBuild do
-      match ← mod.decideModule presetup depTrace (pin?.map (·.runtime)) with
+      match ← mod.decideModule presetup depTrace pin? with
       | .kept arts generation parts =>
         line.outcome.set (.ofRecord "kept" none)
         recordRemoteKept
