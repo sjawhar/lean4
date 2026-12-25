@@ -1469,6 +1469,22 @@ clock_mixed_s0() {
 }
 clock_mixed_s1() { seal_breach_s1; }
 clock_mixed_check() { uf_expect T.B compile sealed-closure; uf_expect_field T.B provider T.K; }
+# `clock_trace`: K's own tactic calls `withTraceNode`, whose clock and heartbeat reads its compiled code may carry
+# (Iris' case): B keeps. `clock_strict`: B's source names `usage.strict`, so the decision takes B as possibly strict
+# (`mayBeStrict`, closed), and the clock-only record of K refuses it: `sealed-closure`.
+clock_trace_s0() {
+  jr_package; jr_a; jr_x ''
+  seal_k $'def T.traced : CommandElabM Unit :=\n  withTraceNode `Elab.command (fun _ => return m!"t") (pure ())\nrun_cmd T.traced'
+  jr_b $'import T.K\ndef b0 : Nat := x0'; jr_c
+}
+clock_trace_s1() { seal_breach_s1; }
+clock_trace_check() { uf_keep_bc; }
+clock_strict_s0() {
+  jr_package; jr_a; jr_x ''; seal_k "$clock_k"
+  jr_b $'import T.K\n-- this importer may set usage.strict: the decision takes it as strict\ndef b0 : Nat := x0'; jr_c
+}
+clock_strict_s1() { seal_breach_s1; }
+clock_strict_check() { uf_expect T.B compile sealed-closure; uf_expect_field T.B provider T.K; }
 
 # A private helper of the header's module list run by name (`evalConst` of `EnvironmentHeader.moduleIdxsRaw`, which
 # records nothing): `seal_evalraw`'s B prints the closure's size, so after an unrelated module joins, a clean B prints
@@ -1973,7 +1989,7 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   dp_deleted dp_deleted_twin sh_swap sh_swap_twin uj_empty uj_csimp
   ib_contrib ib_none ib_edit ib_edit_twin
   seal_read seal_read_twin seal_breach seal_breach_twin seal_breach_named seal_simp seal_simp_mint clock_only
-  clock_unsafe clock_mixed st_trunc st_trunc_twin cg_disable cg_raise
+  clock_unsafe clock_mixed clock_trace clock_strict st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
   ia_attr_join ia_attr_join_twin ek_map_nondecl ek_map_nondecl_twin io_unrelated io_unrelated_twin seal_evalraw
   seal_evalraw_twin seal_casesraw seal_regions hk_to_plain hk_to_plain_twin hk_to_module_plain hk_to_module_module
