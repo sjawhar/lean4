@@ -3454,6 +3454,7 @@ def Module.buildLean
   (spec? : Option Lake.Usage.CompileSpec := none)
 : JobM ModuleOutputArtifacts := do
   let depTrace ← getTrace
+  let lpB ← (Lake.Usage.lpMark : BaseIO _)
   -- The publication lock, held from the publication of the outputs until `buildAction` has written the trace
   let lock ← IO.mkRef (none : Option IO.FS.Handle)
   -- The trace and local hash that the compile saves (`buildAction`'s `finalize`): the build's own, or for a compile
@@ -3572,6 +3573,7 @@ def Module.buildLean
       -- A compile whose observations its key does not all determine (`ModuleReads.ofLeanRecord`), or one that reached
       -- a keyed file other than the one its key holds, or a keyed file whose bytes changed while it ran, gets no key:
       -- a trace no build matches and no cache entry (`cacheOutputs` checks the record)
+      let lpV ← (Lake.Usage.lpMark : BaseIO _)
       let verdict ← ModuleReads.ofLeanRecord leanReads inputs
       -- An import whose status changed since Lake hashed it (a hard link or an unlink, as another tree's restore
       -- makes), on the same device and inode with the same size and time, is hashed again: its key holds if its bytes
@@ -3590,6 +3592,7 @@ def Module.buildLean
       let changed? ← match handedChanged? <|> verdict.changed? <|> importChanged? with
         | some p => pure (some p)
         | none => verdict.check hashBefore
+      (Lake.Usage.lpEmit mod.name "b.reads" lpV : BaseIO _)
       -- A compile that read an import artifact other than the one Lake hashed, or a handed file that changed, has no key
       -- either: its verdict says so, so that nothing publishes its outputs under the key (`cacheCompiledArtifacts`, the
       -- cache step's mapping), and the next build compiles it again
@@ -3613,6 +3616,7 @@ def Module.buildLean
         logVerbose s!"{mod.name}: its compile read '{p}', which is not the file its key holds (it changed while the \
           module compiled, or is not the one Lake hashed), so its outputs get no cache entry and the next build \
           compiles it again"
+      let lpH ← (Lake.Usage.lpMark : BaseIO _)
       reads.save (staged mod.readsFile)
       -- One read of the `.olean` gives the artifact's hash
       let (olean, oleanObj?) ← withFileObj (staged mod.oleanFile) (IO.FS.readBinFile (staged mod.oleanFile))
@@ -3658,13 +3662,16 @@ def Module.buildLean
         let (bytes, obj?) ← withFileObj (staged mod.qtraceFile) (IO.FS.readBinFile (staged mod.qtraceFile))
         outputs := outputs.push (mod.qtraceFile, "qtrace", Hash.ofByteArray bytes, obj?)
         qtraceSha? := some (sha256Bytes bytes)
+      (Lake.Usage.lpEmit mod.name "b.hashOutputs" lpH : BaseIO _)
       if let some spec := spec? then
         if records && keyed then
           let files := (outputs.filter (Lake.Usage.outputParts.contains ·.2.1)).map fun (file, ext, _) =>
             (ext, staged file)
           let qtimes? := if ← (staged mod.qtimesFile).pathExists then some (staged mod.qtimesFile) else none
+          let lpE ← (Lake.Usage.lpMark : BaseIO _)
           mod.recordEntry spec files ((← getLog).takeFrom logPos) (staged mod.qtraceFile) (staged mod.qcontribFile)
             qtimes? verdict.checks
+          (Lake.Usage.lpEmit mod.name "b.recordEntry" lpE : BaseIO _)
       -- Test hook, which only waits: with `LAKE_TEST_HOLD_PUBLISH`, a module whose `<dir>/<module>.hold` exists is held
       -- after its outputs are hashed and before they are published (Lake writes the staged `.olean`'s path to
       -- `<dir>/<module>.staged` and waits for `<dir>/<module>.go`)
@@ -3713,6 +3720,7 @@ def Module.buildLean
       discard <| stageLock.unlock.toBaseIO
   finally
     if let some h ← lock.get then discard <| h.unlock.toBaseIO
+    (Lake.Usage.lpEmit mod.name "b.total" lpB : BaseIO _)
 
 section RemoteExec
 
