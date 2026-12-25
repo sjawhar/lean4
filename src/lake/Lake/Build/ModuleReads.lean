@@ -337,7 +337,9 @@ def ReadObject.read (file : FilePath) (bytes listing : Bool) : BaseIO ReadObject
   match ← file.metadata.toBaseIO with
   | .error _ => return .absent
   | .ok m => match m.type with
-    | .file => return .file (if bytes then (← (IO.FS.readBinFile file).toBaseIO).toOption else none)
+    | .file =>
+      if !bytes then return .file none
+      return .file (← (IO.FS.readBinFile file).toBaseIO).toOption
     | .dir =>
       if !listing then return .dir none
       return .dir ((← file.readDir.toBaseIO).toOption.map fun es =>

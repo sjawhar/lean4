@@ -638,15 +638,16 @@ public def auditCleanCli (sel : StoreSelection) (args : CliArgs) (commit? : Opti
         let clean (n : Name) : IO (Option CompileParts) := do
           let some identity := identities.find? n | return none
           entryCompile? cleanStore n identity
+        -- each fresh compile in a build of its own: one that fails is a result too, which makes every compared part
+        -- with one digest that is no part's (two failures agree, and differ from any compile that made its parts)
+        let failed : Sha256 := sha256Bytes "a fresh compile that failed".toUTF8
         let confirm (n : Name) : IO (Except String (CompileParts × CompileParts)) := do
           let some mod := lm.ws.findModule? n | return .error "it is not a module of this workspace"
-          let both ← lm.ws.runBuild (show FetchM (Job (Array Recompiled)) from do
-            let j1 ← mod.recompileInto (dir / "fresh" / n.toString / "1")
-            let j2 ← mod.recompileInto (dir / "fresh" / n.toString / "2")
-            return Job.collectArray #[j1, j2] "audit") lm.cfg
-          let some r1 := both[0]? | return .error "no fresh compile"
-          let some r2 := both[1]? | return .error "no second fresh compile"
-          return .ok (← freshCompile r1 among, ← freshCompile r2 among)
+          let one (k : String) : IO CompileParts := do
+            match ← (lm.ws.runBuild (mod.recompileInto (dir / "fresh" / n.toString / k)) lm.cfg).toBaseIO with
+            | .ok r => freshCompile r among
+            | .error _ => return {identity := identities.find? n, parts := among.map (·, some failed)}
+          return .ok (← one "1", ← one "2")
         auditKept kept clean (some confirm) among
     | none, none => throw <| IO.userError s!"{cmd}: no workspace here for a clean build, and no --clean-manifest"
   let counts ← printAudit json ms

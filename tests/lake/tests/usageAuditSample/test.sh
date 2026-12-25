@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# `lake usage audit sample` (r27's sampled audit of kept modules, on the workspace's local store). Rows:
-# - unknown: a workspace with no kept module: UNKNOWN, exit 2, in the JSON and the report; never a pass.
+# `lake usage audit sample --decisions FILE` (r27's sampled audit of the keeps of the build whose decision records FILE
+# holds, on the workspace's local store). Rows:
+# - unknown: a build with no kept module: UNKNOWN, exit 2, in the JSON and the report; never a pass. Without
+#   `--decisions`, UNKNOWN too (required).
 # - pass: three kept modules, each compiled again from copies of its inputs: same, exit 0; the audit writes nothing of
 #   the workspace's (every file under .lake/build unchanged).
 # - decisions: `--decisions FILE` samples only the modules that build's decision records list as kept, takes each
-#   keep's record from FILE (the keep.json beside the trace is not read), and by default samples max(32, 2%) of them
-#   (all three here) with the SHA-256 of FILE as the seed.
+#   keep's record from FILE, and by default samples max(32, 2%) of them (all three here) with the SHA-256 of FILE as
+#   the seed.
 # - stale (the sample is bound to the build it audits: a keep's record names the SHA-256 of its COMPILE.json): an edit
 #   between the build and the sample to a kept module's source (stale-src), and one to an import (stale-import), and an
 #   edit of a source while the audit stages its inputs (stale-stage, held with `LAKE_TEST_HOLD_STAGE`): each edited
@@ -24,7 +26,13 @@
 # - nondeterministic: a kept module whose compile writes its time into its .olean: its confirming compiles differ from
 #   each other: nondeterministic, exit 6, the cutoff stays on.
 # - no-block: a `lake build` started while the audit compiles is not delayed (no wait on the build lock; measured
-#   against the same build without the audit), and the audit stops: interrupted, exit 3, never a pass.
+#   against the same build without the audit), and the audit stops: interrupted, exit 3, never a pass. gather-hold: a
+#   build holding the lock before a module's gather stops the audit there.
+# - runtime: a kept entry compiled under another runtime than the local one: not comparable, UNKNOWN.
+# - failed: a kept entry whose file checks are gone, so every fresh compile fails: the failures are results that
+#   confirm a wrong keep (disabled, exit 1).
+# - library: a kept module that loads a workspace library (of a `precompileModules` library): the library replaced
+#   while the inputs are staged: stale.
 # Each row has a mutant that fails it (`EXPECT=fail` runs).
 source ../common.sh
 here=$(pwd)
@@ -105,14 +113,19 @@ u=$work/u
 tree "$u"
 export LAKE_CACHE_DIR=$work/u.cache
 build u1 "$u" || fail "u1: the build failed"
-audit unknown "$u" --n 3 --seed 1 --json --report "$work/unknown.report"
+audit unknown "$u" --decisions "$work/u1.dec" --n 3 --seed 1 --json --report "$work/unknown.report"
 if [ $rc = 2 ] && [ "$(jfield "$work/unknown.out" verdict)" = UNKNOWN ] && [ "$(jfield "$work/unknown.out" kept)" = 0 ] &&
     [ "$(jfield "$work/unknown.report" verdict)" = UNKNOWN ]
-then ok "unknown: a workspace with no kept module: UNKNOWN, exit 2, in the JSON and the report"
+then ok "unknown: a build with no kept module: UNKNOWN, exit 2, in the JSON and the report"
 else fail "unknown: exit $rc: $(cat "$work/unknown.out")"; fi
-audit unknown-text "$u" --n 3 --seed 1
+audit unknown-text "$u" --decisions "$work/u1.dec" --n 3 --seed 1
 [ $rc = 2 ] && grep -q '^usage audit: UNKNOWN: no kept module to sample' "$work/unknown-text.out" &&
   ok "unknown: the text says UNKNOWN" || fail "unknown (text): exit $rc: $(cat "$work/unknown-text.out")"
+audit required "$u" --n 3 --seed 1 --json
+[ $rc = 2 ] && [ "$(jfield "$work/required.out" verdict)" = UNKNOWN ] &&
+  grep -q '"detail":"--decisions FILE is required' "$work/required.out" &&
+  ok "required: without --decisions: UNKNOWN, exit 2, with its detail" ||
+  fail "required: exit $rc: $(cat "$work/required.out")"
 
 ## pass: B, C, D kept and audited
 p=$work/p
@@ -122,12 +135,8 @@ build p1 "$p" || fail "p1: the build failed"
 edit_a "$p"
 build p2 "$p" || fail "p2: the build failed"
 for m in B C D; do usage_kept "$work/p2.dec" $m || fail "p2: $m not kept (premise)"; done
-for m in B C D; do
-  [ "$(jfield "$p/.lake/build/lib/lean/$m.keep.json" verdict)" = keep ] && ok "p2: $m's keep record is beside its trace" ||
-    fail "p2: no keep record of $m: $(cat "$p/.lake/build/lib/lean/$m.keep.json" 2> /dev/null)"
-done
 before=$(build_files "$p")
-audit pass "$p" --n 10 --seed 1
+audit pass "$p" --decisions "$work/p2.dec" --n 10 --seed 1
 if [ $rc = 0 ] && grep -q '^audit: B: same' "$work/pass.out" && grep -q '^audit: C: same' "$work/pass.out" &&
     grep -q '^audit: D: same' "$work/pass.out" &&
     grep -qx 'usage audit: 3 kept modules recompiled, 0 differ, 0 stale' "$work/pass.out"
@@ -139,7 +148,6 @@ else fail "pass: exit $rc: $(cat "$work/pass.out")"; fi
   fail "pass: the audit left $(ls -A "$p/.lake/audit/")"
 
 ## decisions: only the build's keeps, their records from the decisions file, the default count and seed
-for m in B C D; do mv "$p/.lake/build/lib/lean/$m.keep.json" "$work/$m.keep.json.saved"; done
 audit decisions "$p" --decisions "$work/p2.dec" --json
 seed=$(python3 -c 'import hashlib,sys; print(int(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()[:15], 16))' "$work/p2.dec")
 if [ $rc = 0 ] && [ "$(jfield "$work/decisions.out" kept)" = 3 ] && [ "$(jfield "$work/decisions.out" sampled)" = 3 ] &&
@@ -157,7 +165,42 @@ if [ $rc = 0 ] && grep -q '^audit: B: same' "$work/decisions-b.out" && ! grep -q
     grep -qx 'usage audit: 1 kept modules recompiled, 0 differ, 0 stale' "$work/decisions-b.out"
 then ok "decisions: records that keep only B: only B is audited"
 else fail "decisions (B only): exit $rc: $(cat "$work/decisions-b.out")"; fi
-for m in B C D; do mv "$work/$m.keep.json.saved" "$p/.lake/build/lib/lean/$m.keep.json"; done
+
+# replant DEC MODULE OUT reads-none | replant DEC MODULE OUT trace FILE: OUT is MODULE's keep record of the decision
+# records DEC, pointing at a new entry of the store: its kept entry with `reads` null, or with its trace blob FILE
+replant() {
+  python3 - "$LAKE_CACHE_DIR/usage/v1" "$@" <<'EOF'
+import hashlib, json, sys
+store, dec, mod, out, how = sys.argv[1:6]
+recs = [json.loads(l) for l in open(dec, encoding="utf-8") if l.strip()]
+r = [x for x in recs if x.get("module") == mod and x.get("verdict") == "keep"][-1]
+e = json.load(open(f"{store}/cas/{r['entry']}", encoding="utf-8"))
+if how == "reads-none":
+    e["reads"] = None
+else:
+    data = open(sys.argv[6], "rb").read()
+    h = hashlib.sha256(data).hexdigest()
+    open(f"{store}/cas/{h}", "wb").write(data)
+    e["trace"] = h
+text = json.dumps(e, sort_keys=True, separators=(",", ":"))
+name = hashlib.sha256(text.encode()).hexdigest()
+open(f"{store}/cas/{name}", "w", encoding="utf-8").write(text)
+open(out, "w", encoding="utf-8").write(json.dumps(dict(r, entry=name), sort_keys=True, separators=(",", ":")) + "\n")
+EOF
+}
+
+## runtime: a kept entry compiled under another runtime than the local one is not comparable, so a sample of it alone
+## is UNKNOWN, never a pass
+b_trace=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["trace"])' \
+  "$LAKE_CACHE_DIR/usage/v1/cas/$(usage_decision "$work/p2.dec" B entry)")
+if lean --run "$here/retrace.lean" "$LAKE_CACHE_DIR/usage/v1/cas/$b_trace" "$work/B.trace.other" > "$work/retrace.out" 2>&1 &&
+    replant "$work/p2.dec" B "$work/p2-rt.dec" trace "$work/B.trace.other"; then
+  audit runtime "$p" --decisions "$work/p2-rt.dec" --report "$work/runtime.report"
+  if [ $rc = 2 ] && grep -q '^audit: B: not comparable: the local runtime' "$work/runtime.out" &&
+      [ "$(jfield "$work/runtime.report" notComparable)" = 1 ] && [ "$(jfield "$work/runtime.report" verdict)" = UNKNOWN ]
+  then ok "runtime: B's kept entry ran under another runtime: not comparable, UNKNOWN, exit 2"
+  else fail "runtime: exit $rc: $(cat "$work/runtime.out")"; fi
+else fail "runtime: UNKNOWN: the entry under another runtime could not be planted: $(cat "$work/retrace.out")"; fi
 
 ## stale: the sample is bound to the build it audits; an input changed since is stale, and nothing is disabled
 ctl_now() {
@@ -282,6 +325,43 @@ then ok "observed-frozen: the data file changed after staging: R's compile read 
 else fail "observed-frozen: exit $arc: $(cat "$work/observed-frozen.out"); ctl/cutoff $(ctl_now), was $r0"; fi
 printf one > "$r/data/r.txt"
 
+## failed: R's kept entry with its file checks gone: the staged tree then lacks data/r.txt, so every fresh compile
+## fails. A failed compile is a result: the two confirming ones agree (both fail) and differ from the entry, which
+## confirms a wrong keep and disables the cutoff
+replant "$work/r2.dec" R "$work/r2-noreads.dec" reads-none
+audit failed "$r" --decisions "$work/r2-noreads.dec" --report "$work/failed.report"
+if [ $rc = 1 ] && grep -q '^audit: R: confirmed: exit' "$work/failed.out" &&
+    [ "$(jfield "$work/failed.report" verdict)" = confirmed ] && [ "$(ctl_now)" = "False $((${r0#* } + 1))" ]
+then ok "failed: R's fresh compiles fail on an entry without its file checks: confirmed, disabled, exit 1"
+else fail "failed: exit $rc: $(cat "$work/failed.out"); ctl/cutoff $(ctl_now), was $r0"; fi
+
+## library: a kept module whose compile loads a workspace library (Q imports P, a `precompileModules` library, and
+## runs its code): the library is staged as checked against COMPILE.json, and replaced at the stage hold, before it
+## is copied, the module is stale, never confirmed
+l=$work/l
+mkdir -p "$l"
+printf 'name = "sample"\ndefaultTargets = ["Q"]\n\n[[lean_lib]]\nname = "A"\n\n[[lean_lib]]\nname = "P"\nprecompileModules = true\n\n[[lean_lib]]\nname = "Q"\n' \
+  > "$l/lakefile.toml"
+printf 'prelude\ninductive TA where\n  | a\n  | b\n' > "$l/A.lean"
+printf 'def pval : Nat := 7\n' > "$l/P.lean"
+printf 'import P\nimport A\n#eval pval\ndef q : Nat := 1\n' > "$l/Q.lean"
+export LAKE_CACHE_DIR=$work/l.cache
+build l1 "$l" || fail "l1: the build failed (work/l1.out)"
+edit_a "$l"
+build l2 "$l" || fail "l2: the build failed (work/l2.out)"
+if usage_kept "$work/l2.dec" Q; then
+  so=$(find "$l/.lake/build" -name '*P*.so' | head -n 1)
+  l0=$(ctl_now)
+  held_audit library "$l" Q stage 'printf x >> "$so"' --decisions "$work/l2.dec"
+  if [ $held = 0 ]; then fail "library: UNKNOWN: the audit never reached Q's staging: $(cat "$work/library.out")"
+  elif [ -n "$so" ] && [ $arc = 2 ] && grep -q '^audit: Q: stale: .*is not the file its keep was decided on' "$work/library.out" &&
+      [ "$(ctl_now)" = "$l0" ]
+  then ok "library: P's library ($so) replaced while Q's inputs were staged: Q stale, never confirmed"
+  else fail "library: exit $arc (library '$so'): $(cat "$work/library.out"); ctl/cutoff $(ctl_now), was $l0"; fi
+else
+  fail "library: UNKNOWN: Q was not kept, so the row shows nothing: $(grep '"module":"Q"' "$work/l2.dec")"
+fi
+
 ## confirmed: a planted wrong keep
 c=$work/c
 tree "$c"
@@ -378,7 +458,7 @@ edit_a "$n"
 build n2 "$n" || fail "n2: the build failed"
 if usage_kept "$work/n2.dec" X; then
   g0=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["generation"])' "$LAKE_CACHE_DIR/usage/v1/ctl/cutoff")
-  audit nondet "$n" --n 10 --seed 1 --json
+  audit nondet "$n" --decisions "$work/n2.dec" --n 10 --seed 1 --json
   if [ $rc = 6 ] && [ "$(modline "$work/nondet.out" X verdict)" = nondeterministic ] &&
       [ "$(jfield "$work/nondet.out" verdict)" = nondeterministic ] &&
       [ "$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["enabled"], c["generation"])' "$LAKE_CACHE_DIR/usage/v1/ctl/cutoff")" = "True $g0" ]
@@ -404,7 +484,7 @@ build s2 "$s" || fail "s2: the build failed"
 usage_kept "$work/s2.dec" S || fail "s2: S not kept (premise)"
 # The same build without the audit: a build of the up-to-date workspace
 t0=$(date +%s%N); build s3 "$s" || fail "s3: the build failed"; base=$(( ($(date +%s%N) - t0) / 1000000 ))
-(cd "$s" && "$LAKE" usage audit sample --n 10 --seed 1 --json) > "$work/noblock.out" 2>&1 &
+(cd "$s" && "$LAKE" usage audit sample --decisions "$work/s2.dec" --n 10 --seed 1 --json) > "$work/noblock.out" 2>&1 &
 apid=$!
 for _ in $(seq 1 300); do compgen -G "$s/.lake/audit/sample*/S/1" > /dev/null && break; sleep 0.1; done
 if compgen -G "$s/.lake/audit/sample*/S/1" > /dev/null; then
@@ -419,6 +499,32 @@ if compgen -G "$s/.lake/audit/sample*/S/1" > /dev/null; then
 else
   kill $apid 2> /dev/null || true
   fail "no-block: UNKNOWN: the audit never started S's compile: $(cat "$work/noblock.out")"
+fi
+
+# gather-hold: the audit asks whether a build runs before it gathers each module's compile, too: held there while a
+# build holds the workspace's lock (`flock` on .lake/build.lock, as `lake build` takes it), then let go, it stops before
+# that gather: interrupted, exit 3, with no module compiled
+rm -rf "$work/hold" && mkdir -p "$work/hold"
+for m in B C D S; do : > "$work/hold/$m.gather.hold"; done
+(cd "$s" && LAKE_TEST_HOLD_STAGE="$work/hold" "$LAKE" usage audit sample --decisions "$work/s2.dec" --json) \
+  > "$work/gather.out" 2>&1 &
+apid=$!
+for _ in $(seq 1 600); do compgen -G "$work/hold/*.gather" > /dev/null && break; sleep 0.1; done
+if compgen -G "$work/hold/*.gather" > /dev/null; then
+  flock "$s/.lake/build.lock" sleep 6 &
+  lpid=$!
+  sleep 1
+  rm -f "$work/hold/"*.gather.hold
+  wait $apid && arc=0 || arc=$?
+  wait $lpid || true
+  if [ $arc = 3 ] && [ "$(jfield "$work/gather.out" verdict)" = interrupted ] &&
+      [ "$(jfield "$work/gather.out" recompiled)" = 0 ] && [ "$(jfield "$work/gather.out" sampled)" = 1 ]
+  then ok "gather-hold: a build that started before a gather stopped the audit there: interrupted, exit 3"
+  else fail "gather-hold: exit $arc: $(cat "$work/gather.out")"; fi
+else
+  rm -f "$work/hold/"*.gather.hold
+  wait $apid || true
+  fail "gather-hold: UNKNOWN: the audit never reached a gather: $(cat "$work/gather.out")"
 fi
 
 if [ $fails -gt 0 ]; then
