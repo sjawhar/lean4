@@ -6,6 +6,7 @@ source ../common.sh
 PYTHON="${PYTHON:-python3}"
 TEST_DIR="$(norm_path "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)")"
 WORK="$TEST_DIR/work"; mkdir -p "$WORK"
+source "$TEST_DIR/fixture.sh"
 
 # Check the log assertions before using them below.
 test_cmd "$PYTHON" "$TEST_DIR/lines_check.py" --self-test
