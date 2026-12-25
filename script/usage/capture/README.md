@@ -55,6 +55,7 @@ of each build is compiled in it. It then writes, under
 | `truth.tsv` | one line per module of either build (below); none for a capture of one side (`--phases head`), nor when the overlay stopped the base or the head |
 | `summary.json` | the inputs, machine, toolchain, each build's result, the truth's figures (`none` for a capture of one side, `UNKNOWN` when the base or the head was not built) and the overlay's (`overlay`: identity, commits, each build's result and the sites not placed, summed over the builds); `status` is `ok` only when every build passed, every records archive holds records, no build kept a module and the overlay placed every site |
 | `log.txt`, `timeline.txt` | the Job's own log |
+| `edit/` | with `--edit FILE`: the edit build's objects, as a build's above, and `edit.json` (the file, its SHA-256 before and after) |
 
 Each build's objects go up as the build ends. While a build runs, the pod's log shows Lake's last `[done/total]` every
 2 min, with each lean process that has run for over 5 min (its elapsed seconds and source file): a build whose count
@@ -64,6 +65,16 @@ MODULE` (the corpus `CORPUS.rDIGEST`) turns Lean's profiler on in that module's 
 `profiler.threshold 1000` after its imports): where a slow module's time goes. The toolchain itself is never changed,
 since S1's Lake checks its `lean` against the toolchain manifest. Its outputs are not a run's truth: the profiled
 module's source and messages differ.
+
+## An edit build
+
+`submit.sh --edit FILE` (the corpus `CORPUS.eDIGEST`, base phase needed) measures a build after an edit, such as an
+edit of a widely imported file. After the base build, its tree and Lake cache stay, a comment line goes at the end of
+FILE, and the same targets build again: the edit build, uploaded under `edit/` with the same figures as a build (wall
+time in `timeline.txt`, `cpu-usec.txt`, `proc-times.tsv`, `module-times.tsv`, decisions). A comment changes no answer a
+dependent reads, so a toolchain with the usage cutoff decides every dependent and can keep them all, while Lake without
+it compiles every dependent again. The edit build's keeps are its measure, so they do not fail the capture; a failed
+base build skips it.
 
 ## The compatibility overlay
 

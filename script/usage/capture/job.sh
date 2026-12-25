@@ -73,6 +73,9 @@ done
 "$TC/bin/lean" --githash > "$OUT/lean-githash.txt" && "$TC/bin/lake" --version > "$OUT/lake-version.txt" || exit 2
 stamp "toolchain $(cat "$OUT/lean-githash.txt") at $TC"
 
+# --edit FILE: after the base build, the edit build (README.md, "An edit build") adds a comment line to FILE
+EDIT_FILE=$(input edit | python3 -c 'import sys; m = sys.stdin.read().strip(); print("" if m in ("", "None", "null") else m)')
+
 # The toolchain stays as it is: S1's Lake verifies its lean against the toolchain manifest, and a changed bin/lean makes
 # every module "toolchain-unverified", with no store entry. --profile MODULE turns Lean's profiler on in the module's
 # own source instead (`profile_source`), and each build's proc-times.tsv comes from watching /proc (`SAMPLER`).
@@ -341,7 +344,6 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
     done
     stamp "$name: $npatches patch(es) applied"
   fi
-  stamp "$name: build of ${TARGETS[*]} (LEAN_CC=${LEAN_CC:-none}, ${BUILD_ENV[*]})"
   if [ -n "$PROFILE_SRC" ]; then
     if [ -f "$TREE/$PROFILE_SRC" ]; then
       stamp "$name: profile: Lean's profiler on in $PROFILE_SRC, $(profile_source "$TREE/$PROFILE_SRC")"
@@ -349,11 +351,41 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
       stamp "$name: profile: no file $PROFILE_SRC in the tree, nothing profiled"
     fi
   fi
+  build "$name" "$dir" "$side" "$start"
+  code=$?
+  # --edit FILE: after the base build, the same tree and Lake cache build again with one line added to FILE
+  if [ "$name" = base ] && [ -n "$EDIT_FILE" ]; then
+    if [ "$code" -ne 0 ]; then
+      stamp "edit: not run, the base build failed"
+    else
+      edit_tree "$OUT/edit" && build edit "$OUT/edit" "$side" "$(date -u +%FT%TZ)" || failed=1
+    fi
+  fi
+  rm -rf "$TREE" "$CACHE"
+  return "$code"
+}
+
+edit_tree() {  # DIR: add a comment line at the end of EDIT_FILE in TREE, and record the file before and after
+  local dir=$1 f=$TREE/$EDIT_FILE before
+  mkdir -p "$dir"
+  [ -f "$f" ] || { stamp "edit: no file $EDIT_FILE in the tree"; return 2; }
+  before=$(sha256sum < "$f" | cut -c1-64)
+  printf '\n-- LINUX-2693 capture: an edit of a widely imported file (a comment line)\n' >> "$f"
+  printf '{"file": "%s", "sha256_before": "%s", "sha256_after": "%s", "added": "a comment line at the end"}\n' \
+    "$EDIT_FILE" "$before" "$(sha256sum < "$f" | cut -c1-64)" > "$dir/edit.json"
+  cp "$OUT/base/overlay-rewrite.json" "$OUT/base/batteries-pin.txt" "$dir/" 2> /dev/null
+  stamp "edit: a comment line added at the end of $EDIT_FILE"
+}
+
+build() {  # NAME DIR SIDE START: build TARGETS in TREE with the Lake cache CACHE, then upload what it wrote; returns
+  # the build's exit code
+  local name=$1 dir=$2 side=$3 start=$4 code pid tick=0
+  stamp "$name: build of ${TARGETS[*]} (LEAN_CC=${LEAN_CC:-none}, ${BUILD_ENV[*]})"
   CPU0=$(cpu_usec)
   python3 -c "$SAMPLER" "$dir/proc-times.tsv" &
   SAMPLER_PID=$!
   (cd "$TREE" && DECISIONS=$dir/decisions.jsonl benv bash tools/lb.sh "${TARGETS[@]}" -v) > "$dir/build.log" 2>&1 &
-  local pid=$! tick=0
+  pid=$!
   trap 'partial "$name" "$dir"' TERM
   # the pod's log shows the build's progress (Lake's last [done/total]) every 2 min, and each lean process running for
   # more than 5 min: the build log itself goes up at the end, or its tail when the pod is terminated
@@ -391,7 +423,6 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
   result "$dir" "$name" "$side" "$code" "$start"
   publish "$name" || failed=1
   stamp "$name: published"
-  rm -rf "$TREE" "$CACHE"
   return "$code"
 }
 
@@ -419,7 +450,7 @@ inputs = json.load(open('/scratch/inputs.json'))
 summary = {'inputs': inputs, 'machine': json.load(open(f'{out}/machine.json')),
            'lean_githash': open(f'{out}/lean-githash.txt').read().strip(),
            'lake_version': open(f'{out}/lake-version.txt').read().strip(), 'phases': {}}
-for p in ('base', 'head', 'head-aa'):
+for p in ('base', 'head', 'head-aa', 'edit'):
     if os.path.exists(f'{out}/{p}/result.json'):
         summary['phases'][p] = json.load(open(f'{out}/{p}/result.json'))
 summary['truth'] = (json.load(open(f'{out}/truth-summary.json')) if os.path.exists(f'{out}/truth-summary.json')
@@ -427,8 +458,10 @@ summary['truth'] = (json.load(open(f'{out}/truth-summary.json')) if os.path.exis
                     else 'UNKNOWN: no truth, the base or the head was not built')
 unknown = [p for p, r in summary['phases'].items() if isinstance(r['records'], str)]
 failed = [p for p, r in summary['phases'].items() if r['status'] != 'ok']
-# every module of a capture's build must be a fresh compile: a keep makes its outputs no truth
-kept = [p for p, r in summary['phases'].items() if isinstance(r['decisions'], dict) and r['decisions']['keep']]
+# every module of a capture's build must be a fresh compile: a keep makes its outputs no truth. The edit build is a
+# measure of Lake's decisions, not a truth, so its keeps are what it measures
+kept = [p for p, r in summary['phases'].items() if p != 'edit' and isinstance(r['decisions'], dict)
+        and r['decisions']['keep']]
 # a build in which Lake could not check its lean against the toolchain's manifest wrote no store entry
 unverified = [p for p, r in summary['phases'].items() if isinstance(r.get('toolchain_unverified_lines'), int)
               and r['toolchain_unverified_lines'] > 0]
@@ -437,7 +470,8 @@ summary['overlay'] = {'identity': inputs['overlay']['identity'], 'commits': inpu
                       'phases': {p: r['overlay'] for p, r in summary['phases'].items()},
                       'unplaced_sites': sum(len(r['overlay']['unplaced']) for r in summary['phases'].values())}
 summary['status'] = 'failed' if failed or unknown or kept or unverified or summary['overlay']['unplaced_sites'] or set(
-    summary['phases']) != set(inputs['phases'] + (['head-aa'] if inputs['aa'] else [])) else 'ok'
+    summary['phases']) != set(inputs['phases'] + (['head-aa'] if inputs['aa'] else [])
+                              + (['edit'] if inputs.get('edit') else [])) else 'ok'
 summary['failed_phases'], summary['records_unknown'], summary['phases_with_keeps'] = failed, unknown, kept
 summary['phases_toolchain_unverified'] = unverified
 json.dump(summary, open(f'{out}/summary.json', 'w'), indent=1, sort_keys=True)
