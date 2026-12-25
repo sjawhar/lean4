@@ -578,6 +578,26 @@ def main : IO UInt32 := do
   entryFields failures
   views failures
   keyedEntries failures
+  -- `reads`, which the full answerer and the delta share, classes every kind with every field it may ask:
+  -- `closureLoads` reads every record; `toolchainInfo` and the kinds answered from the closure's entries nothing more;
+  -- an item kind its own key, an `entry` of field `none` also its name's `resolve` key through `provider`, a `const` or
+  -- `resolve` also its name's `resolve` key through its own selector (the ambiguous-declarer rule)
+  for k in QKind.all do
+    for f in k.fields do
+      let q : Question := {kind := k, names := #[`X, `Y], selector := .loaded, field := f}
+      let ok := match k, reads q with
+        | .closureLoads, .everything => true
+        | _, .closure => k.ofClosure
+        | _, .items r =>
+          !k.ofClosure && r.item == q &&
+          r.declarer?.isSome == (k == .entry && f != .providers) &&
+          (r.declarer?.all fun d => d == {kind := .resolve, names := #[`Y], selector := .provider}) &&
+          r.declarers?.isSome == (k == .const || k == .resolve) &&
+          (r.declarers?.all fun d => d == {kind := .resolve, names := #[`X], selector := .loaded})
+        | _, _ => false
+      check failures ok s!"reads: {k.label} {f.label} reads what its answer folds"
+  check failures (match reads {kind := .const, names := #[`X], selector := .closure} with | .closure => true | _ => false)
+    "reads: an item question with no selector reads nothing (it is never answered)"
   let fs ← failures.get
   if fs.isEmpty then
     IO.println "usageAnswer: all checks passed"

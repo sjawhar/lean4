@@ -488,7 +488,7 @@ public inductive Rule where
   | uncacheable (flag : ModuleUsage.TraceFlag)
   | question
   /-- A question of the entry's trace names a constant whose declarers are ambiguous in the closure
-  (`Answerer.ambiguousDeclarer?`): one lists it with the kernel bit, another only as compiled code. -/
+  (`ambiguousIn`): one lists it with the kernel bit, another only as compiled code. -/
   | ambiguousDeclarer
   | io
   | toolchainUnverified

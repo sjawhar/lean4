@@ -73,7 +73,7 @@ public structure FileDigest where
 /-- One contributor of an item under a question: the module, the SHA-256 of the record that holds the item, the view
 it was read through (`Contrib.items` at a view and an `isExported`, or `Contrib.initsItem?`, as the answerer names it),
 the item's digest, and for a `const` or `resolve` item the kinds byte its record's row lists the name under in that
-view (`kernelKind` 1, `extraKind` 2), which the ambiguous-declarer rule reads (`Answerer.ambiguousDeclarer?`); 0 for
+view (`kernelKind` 1, `extraKind` 2), which the ambiguous-declarer rule reads (`ambiguousIn`); 0 for
 any other item. -/
 public structure Contributor where
   module : Name
