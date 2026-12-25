@@ -126,6 +126,7 @@ writer: compiler tables: tables coarsePending(tables, S5g)
 writer: initializers: inits coarsePending(inits, S5i)
 writer: duplicate kernel declarations: closureLoads exact
 writer: githash read before the hook: toolchainInfo exact
+writer: IR array of an import with no data: modEntries coarsePending(code, S5i)
 finer kinds: index S5a, private S5f, privateIn S5f, const sig S5h, const value S5h, extra decl S5k, code S5i, inits S5i, tables S5g
 registered slices: []
 slice registry issues: 0

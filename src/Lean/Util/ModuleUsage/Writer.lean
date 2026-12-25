@@ -290,11 +290,16 @@ def closureLoads : WriterSite := { name := "duplicate kernel declarations", kind
 /-- The githash, read before the recorder's hook was installed. -/
 def githashUnhooked : WriterSite := { name := "githash read before the hook", kind := .toolchainInfo, cls := .exact }
 
+/-- The IR array of an import with no data, which stands in for the `const` and `resolve` questions it gives no item
+(`Closure.irArrayQuestions`); S5i asks of the code the compile ran. -/
+def irArray : WriterSite :=
+  { name := "IR array of an import with no data", kind := .modEntries, cls := .coarsePending .code .none `S5i }
+
 end WriterSite
 
 /-- Every site of the writer's own questions, for the census. -/
 def writerSites : Array WriterSite := #[.termMention, .rootName, .derivedResolve, .derivedConst, .extraUse,
-  .compilerCode, .importedHint, .specLookup, .tables, .inits, .closureLoads, .githashUnhooked]
+  .compilerCode, .importedHint, .specLookup, .tables, .inits, .closureLoads, .githashUnhooked, .irArray]
 
 /-- A toolchain module's loaded view (`OwnData`) with the rows the writer reads per question, each computed once:
 its instances by class and its scoped rows of the extensions `scope` questions name. -/
@@ -428,14 +433,15 @@ selector reads through the `ir` view (an import with no data, loaded for its IR 
 `resolveAnswer` give it no item), the `modEntries` question of that module's IR declarations (`IR.declMapExt`) through
 `ir`, the array the interpreter read, with the attributions `byQuestion` gives the question that needs it. -/
 private def Closure.irArrayQuestions (c : Closure) (questions : Array Question)
-    (byQuestion : Std.HashMap Question (Array Attribution)) : Array (Question × Array Attribution) := Id.run do
+    (byQuestion : Std.HashMap Question (Array Attribution × Array PrecisionClass)) :
+    Array (Question × Array Attribution) := Id.run do
   let mut out := #[]
   for q in questions do
     unless q.kind == .const || q.kind == .resolve do continue
     for i in c.declarers q.names[0]! do
       if c.own[i]!.isNone && c.view? q.selector i == some .ir then
         out := out.push ({ kind := .modEntries, names := #[IR.declMapExt.name, c.name i], selector := .ir },
-          byQuestion.getD q #[])
+          (byQuestion.getD q (#[], #[])).1)
   return out
 
 /-- Module `i`'s module-entry digest of extension `extName` in view `v`: the stored row of a data view, the digest of
@@ -752,8 +758,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     byQuestion := byQuestion.alter q fun e? =>
       let (as, cs) := e?.getD (#[], #[])
       some (as.push a, if cs.contains c then cs else cs.push c)
-  let rows := byQuestion.toArray.qsort (Question.cmp ·.1 ·.1 == .lt)
-  let questions := rows.map (·.1)
+  let questions := (byQuestion.toArray.qsort (Question.cmp ·.1 ·.1 == .lt)).map (·.1)
   let moduleData := env.header.moduleDataSealed.get
   let entries : Array ClosureEntry := env.header.modulesRaw.map fun m => {
     module := m.module, importAll := m.importAll, isExported := m.isExported, isMeta := m.isMeta
@@ -771,10 +776,13 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
         { data, insts := Thunk.mk fun _ => data.instRows
           scopes := Thunk.mk fun _ => scopeExts.foldl (fun acc x => acc.insert x (data.scopeRows x)) {} }
   let c : Closure := { env, s, exts, inServer := inputs.serverImports, entries, isModule, own }
-  -- an import with no data gives `const` and `resolve` no item: its IR array stands in (coarsePending(code, S5i))
+  -- an import with no data gives `const` and `resolve` no item: its IR array stands in
   for (m, as) in c.irArrayQuestions questions byQuestion do
-    byQuestion := byQuestion.alter m fun as? => some ((as?.getD #[]) ++ as)
-  let questions := byQuestion.toArray.map (·.1) |>.qsort (Question.cmp · · == .lt)
+    byQuestion := byQuestion.alter m fun e? =>
+      let (as', cs) := e?.getD (#[], #[])
+      some (as' ++ as, if cs.contains WriterSite.irArray.cls then cs else cs.push WriterSite.irArray.cls)
+  let rows := byQuestion.toArray.qsort (Question.cmp ·.1 ·.1 == .lt)
+  let questions := rows.map (·.1)
   let specs : Array (Nat × Array (Digest × Name)) :=
     if questions.any (·.kind == .spec) then
       (Array.range c.entries.size).filterMap fun i =>

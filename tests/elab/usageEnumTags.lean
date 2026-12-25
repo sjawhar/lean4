@@ -3,9 +3,10 @@ import Lean.Util.ModuleUsage.Contrib
 LINUX-2693). For each tagged enum (`QKind`, `Field`, `Selector`, `View`, `NsVisibility`, `Section`, `TraceFlag`), each
 of the 256 byte values decodes exactly when it is the tag of a constructor this file lists, and then to that
 constructor, and each listed constructor's tag decodes back to it: a constructor added to an enum and not here fails
-this file. For each tag or flag byte of the two records (those enums, a name component's tag, an option's tag, an
-`inits` row's `meta` byte, and the flag bytes: a command's, the contribution record's with its provenance bit, an
-import's, a constant's kinds), the record with that byte set to each of the 256 values is refused with the message that
+this file. For each tag or flag byte of the two records (those enums, a name component's tag, an option's tag, the
+`searchFree` byte, a question's precision class tag and a pending class's kind and field, an `inits` row's `meta` byte,
+and the flag bytes: a command's, the contribution record's with its provenance bit, an import's, a constant's kinds),
+the record with that byte set to each of the 256 values is refused with the message that
 names the byte when the value is one the format does not define, and never with that message when it is one the format
 defines; the defined values that leave the record valid decode and encode back byte for byte. A byte's position is
 where two records that differ only in that field differ. -/
@@ -18,7 +19,8 @@ def b32 (k : UInt8) : ByteArray := ⟨Array.replicate 32 k⟩
 def allQKinds : Array ModuleUsage.QKind := #[.const, .resolve, .ns, .entry, .scope, .modEntries, .header, .index, .inst,
   .code, .spec, .whole, .allConsts, .allResolved, .tables, .inits, .extra, .closureLoads, .module, .modules, .moduleIdx,
   .moduleOrder, .toolchainInfo, .modulesUnder]
-def allFields : Array ModuleUsage.Field := #[.none, .semantic, .exact, .value, .sig, .anyRuntimeIR, .list, .importAll]
+def allFields : Array ModuleUsage.Field := #[.none, .semantic, .exact, .value, .sig, .anyRuntimeIR, .list, .importAll,
+  .decl]
 def allSelectors : Array ModuleUsage.Selector := #[.closure, .publicConst, .privateConst, .provider, .loaded, .ir]
 def allViews : Array ModuleUsage.View := #[.plain, .exported, .private, .ir]
 def allVisibilities : Array ModuleUsage.NsVisibility := #[.private, .public]
@@ -98,10 +100,10 @@ def sweep {α : Type} (what : String) (b : ByteArray) (pos : Nat) (defined : UIn
 
 def q1 : Question := { kind := .const, names := #[`A], selector := .privateConst, field := .semantic }
 
-/-- A trace with one flag, one question and one command. -/
+/-- A trace with one flag, one question (asked by one `exact` site) and one command. -/
 def trace1 : Trace := {
   module := `M, identity := b32 1, githash := "g", runtimeDigest := none, flags := #[(.io, "x")],
-  questions := #[(q1, dg 1)],
+  questions := #[(q1, dg 1)], classes := #[#[.exact]],
   commands := #[{
     idx := 0, syntaxDigest := dg 2, startState := dg 3, endState := dg 4, startPos := 0, stopPos := 1,
     questions := #[0] }] }
@@ -118,6 +120,8 @@ def withQuestion (q : Question) : ByteArray := ({ trace1 with questions := #[(q,
     (fun v => v == 1 || v == 2) fun v => s!"unknown name component tag {v}"
   traceSweep "option tag (runtime digest)" (firstDiff b ({ trace1 with runtimeDigest := some (b32 2) } : Trace).encode)
     (· ≤ 1) fun v => s!"unknown option tag {v}"
+  traceSweep "searchFree" (firstDiff b ({ trace1 with searchFree := true } : Trace).encode)
+    (· ≤ 1) fun v => s!"searchFree is the byte {v}, not a Boolean"
   traceSweep "trace flag" (firstDiff b ({ trace1 with flags := #[(.runtime, "x")] } : Trace).encode)
     (tagIn allTraceFlags ModuleUsage.TraceFlag.tag) fun v => s!"unknown trace flag {v}"
   traceSweep "question kind" (lastDiff b (withQuestion { q1 with kind := .resolve }))
@@ -126,6 +130,18 @@ def withQuestion (q : Question) : ByteArray := ({ trace1 with questions := #[(q,
     (tagIn allSelectors ModuleUsage.Selector.tag) fun v => s!"question 0 of 1: unknown selector {v}"
   traceSweep "field" (lastDiff b (withQuestion { q1 with field := .exact }))
     (tagIn allFields ModuleUsage.Field.tag) fun v => s!"question 0 of 1: unknown field {v}"
+  traceSweep "precision class tag" (lastDiff b ({ trace1 with classes := #[#[.wholeRead]] } : Trace).encode)
+    (· ≤ 2) fun v => s!"question 0: unknown precision class {v}"
+  let pending : Trace := { trace1 with classes := #[#[.coarsePending .const .sig `S]] }
+  let pb := pending.encode
+  sweep ".qtrace pending class kind" pb
+    (lastDiff pb ({ pending with classes := #[#[.coarsePending .index .sig `S]] } : Trace).encode)
+    (tagIn allQKinds ModuleUsage.QKind.tag) (fun v => s!"question 0: a pending precision class names unknown kind {v}")
+    Trace.decode? Trace.encode
+  sweep ".qtrace pending class field" pb
+    (lastDiff pb ({ pending with classes := #[#[.coarsePending .const .value `S]] } : Trace).encode)
+    (tagIn allFields ModuleUsage.Field.tag) (fun v => s!"question 0: a pending precision class names unknown field {v}")
+    Trace.decode? Trace.encode
   let positionRead : Trace := { trace1 with commands := trace1.commands.map fun c => { c with positionRead := true } }
   traceSweep "command flag bits" (firstDiff b positionRead.encode) (bitsIn 3)
     fun v => s!"command 0 has unknown flag bits {v}"
