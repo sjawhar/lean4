@@ -19,10 +19,11 @@ the same input (an input hash of a package), only one of them builds it. A job t
 a module's build before it would compile or unpack the module's outputs (`fetchLocal` in
 `Lake.Build.Module`), and a promotion of a module or a native artifact to the build service
 before it runs the input's action there (`promotionRun` in `Lake.Build.RemoteExec`). Under the
-lock the job looks in the local cache again. The job holds the lock until the outputs are in the
-cache or the build failed, and may release it earlier while it waits for something else. A job
-that waited on the lock thus restores the outputs the other process cached, if any. No job waits
-on one input lock while it holds another, so two processes never wait on each other: a promotion
+lock the job looks in the local cache again. The job holds the lock until its outputs are built or the build failed,
+and may release it earlier while it waits for something else. A build publishes its cache mappings only at a
+checkpoint (PC14 r11), so a job that releases a lock another process waits on runs the build's checkpoint first
+(`InputLock.releasePublishing`): a job that waited on the lock thus restores the outputs the other process cached. No
+job waits on one input lock while it holds another, so two processes never wait on each other: a promotion
 takes the lock only once its request is made (which promotes the request's inputs first), and
 releases it while it makes a lost input again. A native artifact's own job (`buildNativeArtifact`)
 takes no lock.
@@ -55,28 +56,51 @@ namespace Lake
 public def isBuildLockDisabled : BaseIO Bool := do
   return (← IO.getEnv "LAKE_NO_BUILD_LOCK").bind envToBool? |>.getD false
 
-/-- A held input lock (see `acquireInputLock?`). -/
+/-- A held input lock (see `acquireInputLock?`): its file, and the file's size when the lock was taken. -/
 public structure InputLock where
   handle : IO.FS.Handle
+  file : FilePath
+  sizeAtLock : UInt64
 
 /-- Releases the input lock. Never deletes its file. -/
 public def InputLock.release (lock : InputLock) : BaseIO Unit :=
   discard <| lock.handle.unlock.toBaseIO
+
+/-- Whether another Lake process waits on the lock: a waiter appends one byte to the lock file before it blocks
+(`lockInputFile`), so the file grew since this process took it. -/
+public def InputLock.waited (lock : InputLock) : BaseIO Bool := do
+  match ← lock.file.metadata.toBaseIO with
+  | .ok m => return m.byteSize > lock.sizeAtLock
+  | .error _ => return false
+
+/--
+Releases the input lock after the outputs built under it are in the cache (PC14 r11). A build publishes its cache
+mappings only at a checkpoint whose check of the toolchain passed (`UsageContext.checkpointNow`); when another Lake
+process waits on this lock (`InputLock.waited`), the build runs that checkpoint first, so that the waiter finds the
+outputs when it looks in the cache again instead of building the input too. A waiter that comes after the look only
+builds the input again: the lock saves work and decides nothing.
+-/
+public def InputLock.releasePublishing (lock : InputLock) : JobM Unit := do
+  if ← lock.waited then
+    (← (← getBuildContext).usage.checkpointNow.get)
+  lock.release
 
 builtin_initialize inputLockWarned : IO.Ref Bool ← IO.mkRef false
 
 /-- The process's standard error. Within a job, `IO.getStderr` is the job's log (`withLoggedIO`). -/
 builtin_initialize processStderr : IO.FS.Stream ← IO.getStderr
 
-/-- Opens and locks `file`, returning the handle and the milliseconds spent waiting, if any. -/
-def lockInputFile (file : FilePath) : IO (IO.FS.Handle × Option Nat) := do
+/-- Opens and locks `file`, returning the handle, the milliseconds spent waiting, if any, and the file's size once
+locked. A process that has to wait first appends one byte, which tells the holder that it waits (`InputLock.waited`). -/
+def lockInputFile (file : FilePath) : IO (IO.FS.Handle × Option Nat × UInt64) := do
   createParentDirs file
   let h ← IO.FS.Handle.mk file .append
   if (← h.tryLock) then
-    return (h, none)
+    return (h, none, (← file.metadata).byteSize)
+  discard <| (h.putStr "w" *> h.flush).toBaseIO
   let start ← IO.monoMsNow
   IO.ofExcept <| ← IO.wait <| ← IO.asTask (prio := .dedicated) h.lock
-  return (h, some ((← IO.monoMsNow) - start))
+  return (h, some ((← IO.monoMsNow) - start), (← file.metadata).byteSize)
 
 /--
 Takes the input lock of the input `inputHash` of `scope`, waiting while another process holds it.
@@ -95,8 +119,8 @@ public def acquireInputLock? (scope : String) (inputHash : Hash) : JobM (Option 
     unless (← inputLockWarned.swap true) do
       discard <| (processStderr.putStrLn s!"warning: {msg}" *> processStderr.flush).toBaseIO
     return none
-  | .ok (handle, waited?) =>
-    let lock : InputLock := {handle}
+  | .ok (handle, waited?, sizeAtLock) =>
+    let lock : InputLock := {handle, file, sizeAtLock}
     if let some ms := waited? then
       logVerbose s!"waited {ms / 1000}.{ms % 1000 / 100} s for another Lake process \
         to build this input ({file})"
