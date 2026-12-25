@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.AddDecl
 public import Lean.Elab.InfoTree.Main
+import Lean.Util.ModuleUsage.StrictBase
 import Init.Data.Range.Polymorphic.Stream
 import Lean.Compiler.NameMangling
 import all Lean.Compiler.ModPkgExt  -- for `getModulePackageByIdxRaw?`
@@ -64,10 +65,15 @@ unsafe def registerInitAttrUnsafe (attrName : Name) (runAfterImport : Bool) (ref
         match getIOTypeArg initDecl.type with
         | none => throwError "initialization function `{initFnName}` must have type of the form `IO <type>`"
         | some initTypeArg =>
-          if decl.type == initTypeArg then pure initFnName
+          if decl.type == initTypeArg then
+            ModuleUsage.Strict.noteInit declName decl.type initFnName
+            pure initFnName
           else throwError "initialization function `{initFnName}` type mismatch"
       | none =>
-        if isIOUnit decl.type then pure Name.anonymous
+        if isIOUnit decl.type then
+          -- an `initialize do …` with no value: the declaration is the action
+          ModuleUsage.Strict.noteInit declName decl.type declName
+          pure Name.anonymous
         else throwError "initialization function must have type `IO Unit`"
     -- Save `meta initialize` in .olean; `initialize`s of any kind will be stored in .ir by
     -- `exportIREntries` analogously to `Lean.IR.declMapExt` so we can run them when meta-imported,
@@ -202,7 +208,7 @@ private unsafe def runInitAttrs (env : Environment) (opts : Options) : IO Unit :
     throw <| IO.userError "`enableInitializersExecution` must be run before calling `importModules (loadExts := true)`"
   -- the `inits` question of every compile covers what this runs, so its walk of the modules records nothing
   for mod in env.header.modulesRaw, modIdx in env.header.moduleIdxsRaw do
-    runInitAttrForMod env opts mod modIdx
+    withInitializingModule mod.module (runInitAttrForMod env opts mod modIdx)
 
 /--
 Like `runInitAttrs`, but walks only the given module indices. Used by `--incr-load`: the indices
@@ -218,7 +224,8 @@ unsafe def runInitAttrsForModules
     throw <| IO.userError "`enableInitializersExecution` must be run before reusing a `--incr-load` snapshot"
   for modIdx in modIdxs do
     if h : modIdx < env.header.modulesRaw.size then
-      runInitAttrForMod env opts env.header.modulesRaw[modIdx] (env.header.moduleIdxAt! modIdx)
+      let mod := env.header.modulesRaw[modIdx]
+      withInitializingModule mod.module (runInitAttrForMod env opts mod (env.header.moduleIdxAt! modIdx))
 
 /--
 `getRegularInitAttrModIdxs` without its record of a read of each module's entries (`noteUsageModule`), for the
