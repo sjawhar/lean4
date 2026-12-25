@@ -145,11 +145,13 @@ fi
 
 echo "# ROW runtimekey"
 # The module's key binds the runtime its compile identity uses (plan task 4.21): a build on runtime R1 (a copy of the
-# system `libm.so.6` first on the compile's `LD_LIBRARY_PATH`), then on R2 (one unloaded byte of that copy changed in
-# place; the same environment, so only the runtime differs), neither replays R1's saved trace (rk1, the build directory
-# kept, no artifact cache) nor restores R1's Lake cache entry (rk2, the build directory removed): T.K compiles both
-# times. With R1 back (rk3), its entry restores or keeps: T.K does not compile. The mutant whose key holds the runtime
-# only for a module whose code generation is postponed (the key before task 4.21) replays at rk1.
+# system `libm.so.6` first on the compile's `LD_LIBRARY_PATH`) publishes T.K's Lake cache entry and store entry; on R2
+# (one unloaded byte of that copy changed in place; the same environment, so only the runtime differs), a build from an
+# empty build directory restores neither (rk1, artifact cache on): T.K compiles. That build left R2's trace; with R1
+# back and the build directory kept (rk2, no artifact cache), T.K does not replay R2's trace: it compiles or is kept
+# from R1's entry, never a plain replay. With R1 and an empty build directory (rk3), R1's entry restores or keeps: T.K
+# does not compile. The mutant whose key holds the runtime only for a module whose code generation is postponed (the
+# key before task 4.21) restores R1's entry at rk1.
 if [ -z "$LIBM" ] || [ ! -f "$LIBM" ]; then fail "runtimekey: UNKNOWN: lean loads no libm.so.6"
 else
   RK=$WORK/rklib; mkdir -p "$RK"; cp "$LIBM" "$RK/libm.so.6"
@@ -165,14 +167,17 @@ else
     printf '[' | dd of="$RK/libm.so.6" bs=1 seek="$off" conv=notrunc status=none
     touch -d "$mt" "$RK/libm.so.6"
     cmp -s "$LIBM" "$RK/libm.so.6" && fail "runtimekey: UNKNOWN: R2 has R1's bytes"
-    build "$LEAN_ROOT" "$WORK/rk" "$WORK/rk-cache" rk1 "${RKENV[@]}" ||
-      fail "runtimekey: the build on R2 failed: $(tail -n 20 "$WORK/rk1.log")"
-    grep -q 'Built T\.K' "$WORK/rk1.log" || fail "runtimekey: on R2, T.K replayed the trace of R1 ($(grep 'T\.K' "$WORK/rk1.log" | head -n 3 | tr '\n' ' '))"
     rm -rf "$WORK/rk/.lake/build"
-    build "$LEAN_ROOT" "$WORK/rk" "$WORK/rk-cache" rk2 "${RKENV[@]}" LAKE_ARTIFACT_CACHE=true ||
-      fail "runtimekey: the build on R2 from an empty build directory failed: $(tail -n 20 "$WORK/rk2.log")"
-    grep -q 'Built T\.K' "$WORK/rk2.log" || fail "runtimekey: on R2, T.K restored the cache entry of R1 ($(grep 'T\.K' "$WORK/rk2.log" | head -n 3 | tr '\n' ' '))"
+    build "$LEAN_ROOT" "$WORK/rk" "$WORK/rk-cache" rk1 "${RKENV[@]}" LAKE_ARTIFACT_CACHE=true ||
+      fail "runtimekey: the build on R2 from an empty build directory failed: $(tail -n 20 "$WORK/rk1.log")"
+    grep -q 'Built T\.K' "$WORK/rk1.log" ||
+      fail "runtimekey: on R2, T.K reused R1's results ($(grep 'T\.K' "$WORK/rk1.log" | head -n 3 | tr '\n' ' '))"
     cp "$LIBM" "$RK/libm.so.6.new" && mv "$RK/libm.so.6.new" "$RK/libm.so.6"
+    build "$LEAN_ROOT" "$WORK/rk" "$WORK/rk-cache" rk2 "${RKENV[@]}" ||
+      fail "runtimekey: the build on R1 with R2's trace failed: $(tail -n 20 "$WORK/rk2.log")"
+    if grep -q 'Replayed T\.K' "$WORK/rk2.log" && ! grep -q 'Kept T\.K' "$WORK/rk2.log"; then
+      fail "runtimekey: on R1, T.K replayed the trace of R2"
+    fi
     rm -rf "$WORK/rk/.lake/build"
     build "$LEAN_ROOT" "$WORK/rk" "$WORK/rk-cache" rk3 "${RKENV[@]}" LAKE_ARTIFACT_CACHE=true ||
       fail "runtimekey: the build on R1 again failed: $(tail -n 20 "$WORK/rk3.log")"
