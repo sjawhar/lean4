@@ -16,7 +16,7 @@ import all Lean.Environment  -- for the header's sealed `regions` on snapshot sa
 import Lean.Linter.PersistentLintLog
 import Lean.Util.ProfilerServer
 import Lean.Util.CollectAxioms
-import all Lean.Util.ModuleUsage  -- for the usage writer's private steps (`ownNodes`, `localDigestsOf`)
+import all Lean.Util.ModuleUsage  -- for the usage writer's private steps (`ownNodes`, `localDigestsOf`, `sig` tables)
 import all Lean.Util.ModuleUsage.Writer  -- for `commandInfosOf`, private: it is the command table's only builder
 import all Lean.Util.ModuleUsage.ContribWriter  -- for `Contrib.ofEnvironment`, private: it reads the module's raw state
 import Lean.Util.UsedByChecks
@@ -566,19 +566,20 @@ def runFrontend
       let digests := records
       -- the digests cover the exported axioms, so both take the stored ones
       let stored := if digests then storeExportedAxioms env else env
-      let usage? := if digests then
-          let nodes := ModuleUsage.ownNodes stored (ModuleUsage.ownConsts stored)
-          let own := ModuleUsage.localDigestsOf stored nodes
+      let usage? ← if digests then do
+          let sigRows := ModuleUsage.sigTableRows (← ModuleUsage.collectSigTables stored) .private
+          let nodes := ModuleUsage.ownNodes stored sigRows (ModuleUsage.ownConsts stored)
+          let ds := ModuleUsage.localDigestsOf stored nodes
           let provides := ModuleUsage.ownProvides stored
           let indirect := ModuleUsage.ownIndirect stored
-          some (nodes, own, provides, indirect)
-        else none
+          pure (some (nodes, ds, provides, indirect))
+        else pure none
       let (written, contrib?) ← profileitIO ".olean serialization" finalOpts do
         let commandLints := collectCommandLints snaps none #[]
         let linted ← Linter.recordLints inputCtx.fileMap stored commandLints
         let written ← match usage? with
-          | some (_, own, provides, indirect) =>
-            ModuleUsage.setLocalDigests linted own provides indirect
+          | some (_, ds, provides, indirect) =>
+            ModuleUsage.setLocalDigests linted ds provides indirect
           | none => pure linted
         -- the contribution record's rows, whose `moduleDigest` the `.olean` carries
         let contrib? := if records then
@@ -636,8 +637,10 @@ def runFrontend
         | some t => ModuleUsage.usedFromInfoTrees #[t] {}
         | none => pure {}
       let recordNames := ((ModuleUsage.tableExt.getStateRaw env).map (·.1.digests.map (·.1))).getD #[]
-      let outputNames := nodes.foldl (fun acc n => acc ++ n.refs) recordNames
+      let outputNames := nodes.foldl (fun acc n => acc ++ n.codeRefs) recordNames
+      let outputTermNames := nodes.foldl (fun acc n => acc ++ n.termRefs) #[]
       let usedAll := cmdUsed.foldl (fun acc u => u.foldl (·.insert ·) acc) snapshot.interpreted
+      let usedAll := snapshot.declConsts.foldl (·.insert ·) usedAll
       let usedAll := recordNames.foldl (·.insert ·) usedAll
       let sealedReaders := (ModuleUsage.sealedReadsOf env nodes usedAll (drop := ← ModuleUsage.sealedDropTest) ++
         (← usageRefusedNames).map (`refusedDescriptor ++ ·)).qsort Name.quickLt |>.eraseReps
@@ -653,7 +656,7 @@ def runFrontend
           identity, githash := Lean.githash, runtimeDigest? := ← ModuleUsage.runtimeDigest?, runtimeSweepOk
           incrLoaded := incrLoadFileName?.isSome
           serverImports := Elab.inServer.get headerOpts, recorderHeapFailure := heapFailure, sealedReaders
-          cmdUsed, cmdEnvs := cmdRecords.map (·.startState.env), outputNames
+          cmdUsed, cmdEnvs := cmdRecords.map (·.startState.env), outputNames, outputTermNames
           toolchainModules := ← toolchainModulesOf env setup?
           toolchainLibDir? := some (← getLibDir (← getBuildDir))
           searchFree, searchLoads } path

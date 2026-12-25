@@ -588,6 +588,14 @@ def find? (env : Environment) (n : Name) : Option ConstantInfo :=
      addition can create, does not shadow the imported one. -/
   env.constants.find?' n
 
+/-- `find?` for the kernel (`environment::find` and `environment::get`, `src/kernel/environment.cpp`), which records a
+read of the statement alone (`ConstMap.findSig?'`): every read of a constant's value the kernel makes is an unfold,
+which records itself (`type_checker::unfold_definition_core`). A member of the sealed set S (`sealedDataReaders`), its
+export name in `sealedDataSymbols`: only the kernel calls it. Lean code calls `find?`, which records the read whole. -/
+@[export lean_environment_find_sig, noinline, never_extract]
+private def findForKernel? (env : Environment) (n : Name) : Option ConstantInfo :=
+  env.constants.findSig?' n
+
 /--
 Returns the index of the module in which `declName` was declared, taking auxiliary code-generator
 constants into account; `none` if `declName` was declared in the current module. A name that
@@ -679,6 +687,40 @@ def ConstantKind.ofConstantInfo : ConstantInfo → ConstantKind
   | .inductInfo _ => .induct
   | .ctorInfo   _ => .ctor
   | .recInfo    _ => .recursor
+
+/-- What a constant's statement holds beside its name, universe names and type (C1 row 1 field `sig`, `sigLocalHash`):
+no field holds a value. -/
+inductive ConstSig.Data where
+  | defn (hints : ReducibilityHints) (safety : DefinitionSafety) (all : List Name)
+  | thm (all : List Name)
+  | «opaque» (isUnsafe : Bool) (all : List Name)
+  | «axiom» (val : AxiomVal)
+  | quot (val : QuotVal)
+  | induct (val : InductiveVal)
+  | ctor (val : ConstructorVal)
+  | recursor (val : RecursorVal)
+deriving Inhabited
+
+/-- A constant's statement (`Environment.findConstSig?`): what a reader of it may read, and nothing of a value. -/
+structure ConstSig where
+  toConstantVal : ConstantVal
+  kind : ConstantKind
+  /-- The rest of the statement; `none` for a declaration of the current module (`Environment.sigData?` reads it). -/
+  data? : Option ConstSig.Data := none
+deriving Inhabited
+
+def ConstSig.ofConstantInfo (c : ConstantInfo) : ConstSig where
+  toConstantVal := c.toConstantVal
+  kind := .ofConstantInfo c
+  data? := some <| match c with
+    | .defnInfo d => .defn d.hints d.safety d.all
+    | .thmInfo t => .thm t.all
+    | .opaqueInfo o => .opaque o.isUnsafe o.all
+    | .axiomInfo a => .axiom a
+    | .quotInfo q => .quot q
+    | .inductInfo i => .induct i
+    | .ctorInfo k => .ctor k
+    | .recInfo r => .recursor r
 
 /-- `ConstantInfo` variant that allows for asynchronous filling of components via tasks. -/
 structure AsyncConstantInfo where
@@ -1288,20 +1330,44 @@ def findTask (env : Environment) (n : Name) (skipRealize := false) : Task (Optio
   findTaskCore (skipRealize := skipRealize) env n
 
 /--
-Like `findAsync` but blocks on everything but the constant's body (if any), which is not accessible
-through the result.
+The statement of the constant `n` (`ConstSig`), which holds no value: an imported constant's lookup records a read of
+its statement alone (C1 row 1 field `sig`). Blocks on nothing but the constant's signature.
 -/
-def findConstVal? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantVal := do
-  -- Avoid going through `AsyncConstantInfo` for `base` access
-  if let some c := env.base.get env |>.constants.map₁.findConstCached? n then
-    return c.toConstantVal
-  env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantVal)
+@[noinline]
+def findConstSig? (env : Environment) (n : Name) (skipRealize := false) : Option ConstSig := do
+  if let some c := env.base.get env |>.constants.map₁.findConstSig? n then
+    return .ofConstantInfo c
+  env.findAsyncCore? n (skipRealize := skipRealize) |>.map fun c => { toConstantVal := c.toConstantVal, kind := c.kind }
+
+/--
+Like `findAsync` but blocks on everything but the constant's body (if any), which is not accessible
+through the result. An imported constant's lookup records a read of its statement alone (`findConstSig?`).
+-/
+def findConstVal? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantVal :=
+  (env.findConstSig? n skipRealize).map (·.toConstantVal)
+
+/-- `findAsync?` whose lookup of an imported constant records a read of its statement alone, though the constant it
+gives holds the value. A member of the sealed set S (`sealedDataReaders`): only these precise readers, which `import all`
+this file, may call it: `Meta.getUnfoldableConst?` and `Meta.getUnfoldableConstNoEx?`, which record a read of the value
+(`noteBodyRead`) before they hand the constant out or show it to a caller's predicate. -/
+@[noinline, never_extract]
+private def findAsyncSig? (env : Environment) (n : Name) (skipRealize := false) : Option AsyncConstantInfo := do
+  if let some c := env.base.get env |>.constants.map₁.findConstSig? n then
+    return .ofConstantInfo c
+  findAsyncCore? (skipRealize := skipRealize) env n
 
 /-- Like `findAsync?`, but blocks until the constant's info is fully available.  -/
 def find? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantInfo := do
   if let some c := env.base.get env |>.constants.map₁.findConstCached? n then
     return c
   env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantInfo)
+
+/--
+The statement data (`ConstSig.Data`) of `s`, which `findConstSig?` gave for `n`. That of a declaration of the current
+module is read from the whole constant (`find?`), which blocks until its elaboration ends.
+-/
+def sigData? (env : Environment) (n : Name) (s : ConstSig) : Option ConstSig.Data :=
+  s.data? <|> (env.find? n).bind (ConstSig.ofConstantInfo · |>.data?)
 
 /-- Checks if, in the public scope (`Environment.isExporting`), the given name refers to a
 definition with a visible body, i.e. `ConstantInfo.hasValue`. Recall that outside the module
@@ -1799,7 +1865,7 @@ def mainModule (env : Environment) : Name :=
   env.header.mainModule
 
 def isConstructor (env : Environment) (declName : Name) : Bool :=
-  env.findAsync? declName |>.any (·.kind == .ctor)
+  env.findConstSig? declName |>.any (·.kind == .ctor)
 
 def isSafeDefinition (env : Environment) (declName : Name) : Bool :=
   match env.findAsync? declName with
@@ -4542,11 +4608,11 @@ def getMaxHeight (env : Environment) (e : Expr) : UInt32 :=
     match overrides.find? constName with
     | some h => if h > max then h else max
     | none =>
-      match env.findAsync? constName with
-      | some { kind := .defn, constInfo := info, .. } =>
-        match info.get.hints with
-        | ReducibilityHints.regular h => if h > max then h else max
-        | _                           => max
+      match env.findConstSig? constName with
+      | some s@{ kind := .defn, .. } =>
+        match env.sigData? constName s with
+        | some (.defn (.regular h) _ _) => if h > max then h else max
+        | _ => max
       | _ => max
 
 end Lean

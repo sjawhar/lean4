@@ -1411,20 +1411,19 @@ static std::vector<attributed_read> * g_attributed = new std::vector<attributed_
 static mutex g_attributed_mutex;
 
 /* The kinds of attributed reads, one per recorder (`Lean.AttributedRead`). Every call site of one kind has one precision
-class (`Lean.ModuleUsage.classOfRead`), so a recorder whose sites differ in class is split into kinds: the own-table
-reads (`read_own_table_private`, `read_own_table_provider`) and the stored-axioms read (`read_axioms_provider`) record
-what `read_found_private` and `read_found_provider` record. */
+class (`Lean.ModuleUsage.classOfRead`), so a recorder whose sites differ in class is split into kinds. */
 enum attributed_kind : uint8_t {
     read_found = 1, read_resolved, read_decl, read_module, read_scope, read_state, read_instance, read_header,
     read_body, read_found_all, read_all_resolved, read_module_member, read_module_list, read_module_idx,
     read_module_order, read_toolchain_info, read_modules_under_ir, read_found_public, read_found_private,
     read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules, read_decl_providers,
-    read_own_table_private = 25, read_own_table_provider, read_axioms_provider,
     // a read by key of an indexed extension, a `modulesUnder` list
     read_tree_keyed = 28, read_modules_under_list = 29,
     // a module's IR array (`Lean.noteUsageModuleIR`) and an extension's state through its IR arrays
     // (`Lean.noteUsageStateIR`), which the writer asks through the `ir` selector alone
     read_module_ir = 30, read_state_ir = 31,
+    // a read of a constant's statement (`Lean.noteSigIn` by its view, `Lean.noteSigPrivate`, `Lean.noteSigProvider`)
+    read_sig_public = 33, read_sig_private, read_sig, read_sig_provider,
     // an import's header kind (`Lean.noteModuleHeaderKind`, C1 row 19's field `isModule`)
     read_module_header_kind = 43
 };
@@ -1549,9 +1548,10 @@ MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_found_private_cmd);
 MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_found_provider_cmd);
 // One set per kind, so that a name a thread read through another recorder in the same command is still recorded with
 // this kind's precision class.
-MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_own_table_private_cmd);
-MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_own_table_provider_cmd);
-MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_axioms_provider_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_sig_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_sig_public_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_sig_private_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_sig_provider_cmd);
 /* The roots of the compile's imported-constants views (`Lean.noteConstViews`): a lookup through the public base's
 serves selector `publicConst`, through the private base's `privateConst` (R6). Set once, by the compile's import, and
 kept for the process, so that no other object can take either address. */
@@ -1793,23 +1793,8 @@ static obj_res note_found_private_view(b_obj_arg n, obj_arg x) {
     return note_found_as(read_found_private, get_seen_found_private_cmd().get(), read_resolved_private,
         get_seen_resolved_private_cmd().get(), n, x);
 }
-/* `Lean.noteFoundPrivate`: an own table's entry for `n` read through the private state. */
-extern "C" LEAN_EXPORT obj_res lean_usage_note_found_private(b_obj_arg n, obj_arg x) {
-    return note_found_as(read_own_table_private, get_seen_own_table_private_cmd().get(), read_resolved_private,
-        get_seen_resolved_private_cmd().get(), n, x);
-}
 extern "C" LEAN_EXPORT obj_res lean_usage_note_found_provider(b_obj_arg n, obj_arg x) {
     return note_found_as(read_found_provider, get_seen_found_provider_cmd().get(), read_resolved,
-        get_seen_resolved_cmd().get(), n, x);
-}
-/* `Lean.noteOwnTableProvider`: an own table's entry for `n` read through the module that provides it. */
-extern "C" LEAN_EXPORT obj_res lean_usage_note_own_table_provider(b_obj_arg n, obj_arg x) {
-    return note_found_as(read_own_table_provider, get_seen_own_table_provider_cmd().get(), read_resolved,
-        get_seen_resolved_cmd().get(), n, x);
-}
-/* `Lean.noteAxiomsProvider`: the axioms stored for `n`, read through the module that provides it. */
-extern "C" LEAN_EXPORT obj_res lean_usage_note_axioms_provider(b_obj_arg n, obj_arg x) {
-    return note_found_as(read_axioms_provider, get_seen_axioms_provider_cmd().get(), read_resolved,
         get_seen_resolved_cmd().get(), n, x);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_found_in(b_obj_arg root, b_obj_arg n, obj_arg x) {
@@ -1823,6 +1808,27 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_found_in(b_obj_arg root, b_obj_ar
 /* `lean_usage_note_found_in` for native readers of an imported-constants view (`src/library/const_cache.cpp`). */
 extern "C" LEAN_EXPORT void lean_usage_record_found_in(b_obj_arg root, b_obj_arg n) {
     lean_usage_note_found_in(root, n, box(0));
+}
+/* Records a read of `n`'s statement through its loaded data whatever the exporting scope, such as a declaration's own
+entries in an extension's imported state (`Lean.noteSigPrivate`): selector `privateConst`. */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_sig_private(b_obj_arg n, obj_arg x) {
+    return note_found_as(read_sig_private, get_seen_sig_private_cmd().get(), read_resolved_private,
+        get_seen_resolved_private_cmd().get(), n, x);
+}
+/* Records a read of `n`'s statement through the imported-constants view `root` (`Lean.noteSigIn`), with the selector
+of the view it is, as `lean_usage_note_found_in` names it, and the lookup of its defining module through that view. */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_sig_in(b_obj_arg root, b_obj_arg n, obj_arg x) {
+    if (root == g_public_consts.load(std::memory_order_acquire))
+        return note_found_as(read_sig_public, get_seen_sig_public_cmd().get(), read_resolved_public,
+            get_seen_resolved_public_cmd().get(), n, x);
+    if (root == g_private_consts.load(std::memory_order_acquire))
+        return lean_usage_note_sig_private(n, x);
+    return note_found_as(read_sig, get_seen_sig_cmd().get(), read_resolved, get_seen_resolved_cmd().get(), n, x);
+}
+/* Records a read of `n`'s statement through the module that provides it (`Lean.noteSigProvider`). */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_sig_provider(b_obj_arg n, obj_arg x) {
+    return note_found_as(read_sig_provider, get_seen_sig_provider_cmd().get(), read_resolved,
+        get_seen_resolved_cmd().get(), n, x);
 }
 /* Records that `n`'s defining module was looked up in the imported-constants view `root` (`Lean.noteResolvedIn`):
 with the selector of the view it is, or `provider`'s kind when it is neither. */
@@ -1971,6 +1977,13 @@ extern "C" LEAN_EXPORT void lean_usage_note_body_read(b_obj_arg n) {
     hb_plant();
     compile_heap_keep(n);
     note_single(read_body, get_seen_body_reads(), *g_body_reads, n);
+}
+/* `lean_usage_note_body_read` for Lean code that hands out a constant to unfold (`Lean.noteBodyRead`): returns `x`. */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_value(b_obj_arg n, obj_arg x) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    compile_heap_keep(x);
+    lean_usage_note_body_read(n);
+    return x;
 }
 extern "C" LEAN_EXPORT uint8 lean_usage_found_all() { return atomic_load_explicit(&g_found_all, memory_order_relaxed); }
 extern "C" LEAN_EXPORT obj_res lean_usage_read_states() {

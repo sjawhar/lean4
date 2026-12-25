@@ -9,6 +9,7 @@ public import Lean.Declaration
 public import Init.System.IO
 import Init.Meta.Defs
 import Lean.Util.FoldConsts
+import Lean.Util.UsageSlices
 public section
 namespace Lean
 
@@ -25,9 +26,13 @@ it is elaborated cannot clear or switch off what its usage data will say.
 /-- Whether this process records usage: switched on by `runFrontend` when it will write an `.olean` and its question
 trace or contribution record (`--qtrace`, `--qcontrib`), never off. Off in the language server, which writes neither. -/
 private builtin_initialize usageRecordingRef : IO.Ref Bool ← IO.mkRef false
-/-- Constants of every declaration given to `addDecl` in this process, including those elaborated in an
-environment that is then discarded (`example`, `#eval`, `#guard`), and the names `recordUsedName` adds. -/
+/-- The names `recordUsedName` adds: names that reach compiled code or elaboration through code run or code compiled
+(the interpreter, the specialization cache, `@[csimp]`). -/
 private builtin_initialize usedByChecksRef : IO.Ref NameSet ← IO.mkRef {}
+/-- Constants of every declaration given to `addDecl` in this process, including those elaborated in an environment
+that is then discarded (`example`, `#eval`, `#guard`): terms that name them, whose reads ask their statement (C1 row 1
+field `sig`). -/
+private builtin_initialize declConstsRef : IO.Ref NameSet ← IO.mkRef {}
 /-- The keys looked up in the specialization cache while recording is on (`recordSpecLookup`), the latest first.
 A `List`: the value of a persistent reference is never exclusive, so an `Array` push would copy every key recorded
 before it. -/
@@ -107,6 +112,10 @@ def recordUsedName (n : Name) : BaseIO Unit := do
 def usedNames : BaseIO NameSet :=
   usedByChecksRef.get
 
+/-- The constants of the declarations given to `addDecl` so far (`recordDeclConsts`). -/
+def declConstNames : BaseIO NameSet :=
+  declConstsRef.get
+
 /--
 Records a lookup of `key` in the specialization cache when recording is on: whether an imported module provides
 the key, and which one, decides whether the module's compile reuses another module's specialization or makes its
@@ -175,7 +184,7 @@ def noteFoundNative {α : Type u} (n : @& Name) (x : α) : α := x
 
 /-- Marks a declaration's kernel data as read, independently of term uses, through an accessor the recorder cannot
 name: the trace asks it under every selector that could have served it (R6). A reader that knows its accessor calls
-`noteFoundIn`, `noteFoundPrivate` or `noteFoundProvider` instead. -/
+`noteFoundIn` or `noteFoundProvider` instead. -/
 @[inline, never_extract]
 def noteFound {α : Type u} (n : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteFoundNative n x
@@ -199,16 +208,6 @@ when it is neither. -/
 def noteFoundIn {α : Type u} {β : Type v} (root : @& α) (n : @& Name) (x : β) : β :=
   if Internal.isStage0 () then x else noteFoundInNative root n x
 
-@[never_extract, extern "lean_usage_note_found_private"]
-def noteFoundPrivateNative {α : Type u} (n : @& Name) (x : α) : α := x
-
-/-- `noteFound` for a read of `n`'s entry in an own table through the loaded state whatever the exporting scope, such
-as an extension's imported state keyed by declaration: selector `privateConst`, its own read kind (precision class
-`coarsePending(const sig, S5h)`, `ModuleUsage.classOfRead`). -/
-@[inline, never_extract]
-def noteFoundPrivate {α : Type u} (n : @& Name) (x : α) : α :=
-  if Internal.isStage0 () then x else noteFoundPrivateNative n x
-
 @[never_extract, extern "lean_usage_note_found_provider"]
 def noteFoundProviderNative {α : Type u} (n : @& Name) (x : α) : α := x
 
@@ -217,25 +216,6 @@ def noteFoundProviderNative {α : Type u} (n : @& Name) (x : α) : α := x
 def noteFoundProvider {α : Type u} (n : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteFoundProviderNative n x
 
-@[never_extract, extern "lean_usage_note_own_table_provider"]
-def noteOwnTableProviderNative {α : Type u} (n : @& Name) (x : α) : α := x
-
-/-- `noteFoundProvider` for a read of `n`'s entry in an own table through the module that provides it (a structure's
-info, a reducibility status): its own read kind, as `noteFoundPrivate` has (precision class
-`coarsePending(const sig, S5h)`). -/
-@[inline, never_extract]
-def noteOwnTableProvider {α : Type u} (n : @& Name) (x : α) : α :=
-  if Internal.isStage0 () then x else noteOwnTableProviderNative n x
-
-@[never_extract, extern "lean_usage_note_axioms_provider"]
-def noteAxiomsProviderNative {α : Type u} (n : @& Name) (x : α) : α := x
-
-/-- `noteFoundProvider` for a read of the axioms stored for `n` through the module that provides it: its own read kind
-(precision class `coarsePending(entry, S5h)`). -/
-@[inline, never_extract]
-def noteAxiomsProvider {α : Type u} (n : @& Name) (x : α) : α :=
-  if Internal.isStage0 () then x else noteAxiomsProviderNative n x
-
 @[never_extract, extern "lean_usage_note_found_all"]
 def noteFoundAllNative {α : Type u} (x : α) : α := x
 
@@ -243,6 +223,47 @@ def noteFoundAllNative {α : Type u} (x : α) : α := x
 @[inline, never_extract]
 def noteFoundAll {α : Type u} (x : α) : α :=
   if Internal.isStage0 () then x else noteFoundAllNative x
+
+@[never_extract, extern "lean_usage_note_sig_in"]
+def noteSigInNative {α : Type u} {β : Type v} (root : @& α) (n : @& Name) (x : β) : β := x
+
+/-- Marks a read of `n`'s statement (C1 row 1 field `sig`: its type, universe names and kind, and its own module's
+entries for it in the own tables, its reducibility status and instance entries among them) through the
+imported-constants view `root`, with that view's selector as `noteFoundIn` gives it. Only a reader whose result holds
+no value (`Environment.findConstVal?`, a declaration's own-table entry), or one that records each read of the value with
+`noteBodyRead` (the kernel's lookups, `Meta.getUnfoldableConst?`), may call it. -/
+@[inline, never_extract]
+def noteSigIn {α : Type u} {β : Type v} (root : @& α) (n : @& Name) (x : β) : β :=
+  if Internal.isStage0 () then x else noteSigInNative root n x
+
+@[never_extract, extern "lean_usage_note_sig_private"]
+def noteSigPrivateNative {α : Type u} (n : @& Name) (x : α) : α := x
+
+/-- `noteSigIn` for a read of `n`'s own-table entries in an extension's imported state, whatever the exporting scope:
+selector `privateConst`. -/
+@[inline, never_extract]
+def noteSigPrivate {α : Type u} (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteSigPrivateNative n x
+
+@[never_extract, extern "lean_usage_note_sig_provider"]
+def noteSigProviderNative {α : Type u} (n : @& Name) (x : α) : α := x
+
+/-- `noteSigIn` for a read of `n`'s statement through the module that provides it (`getModuleHandleFor?`): selector
+`provider`. -/
+@[inline, never_extract]
+def noteSigProvider {α : Type u} (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteSigProviderNative n x
+
+@[never_extract, extern "lean_usage_note_value"]
+def noteBodyReadNative {α : Type u} (n : @& Name) (x : α) : α := x
+
+/-- Marks a read of `n`'s value (C1 row 1 field `value`), as the kernel's unfold records one: by a reader that hands out
+`n`'s value to unfold. -/
+@[inline, never_extract]
+def noteBodyRead {α : Type u} (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteBodyReadNative n x
+
+builtin_initialize ModuleUsage.registerUsageSlice `S5h
 
 /-- The `noteUsageState` kind of public access to a persistent extension's `EnvExtension` wrapper
 (`EnvExtension.getState`, `modifyState`), which hands out every module's entries: every persistent extension
@@ -670,14 +691,16 @@ task was made. -/
 that command. `kind` names the recorder (`src/library/usage_digest.cpp`, `attributed_kind`): 1 `noteFound`, 2
 `noteResolved`, 3 `noteUsageDecl` (`a` the extension, `b` the declaration), 4 `noteUsageModule` (extension, module), 5
 `noteUsageScope` (extension, namespace), 6 `noteUsageState` and `ModuleData.entries` (extension), 7 `noteUsageInstance`,
-8 `noteUsageHeaders` (one row per module), 9 a kernel unfolding (`lean_usage_note_body_read`), 10 `noteFoundAll`, 11
+8 `noteUsageHeaders` (one row per module), 9 a read of a value (the kernel's unfolding, `lean_usage_note_body_read`, and
+`noteBodyRead`), 10 `noteFoundAll`, 11
 `noteAllResolved`, 12 `noteModuleMember`, 13 `noteModuleList`, 14 `noteModuleIdx`, 15 `noteModuleOrder`, 16
 `noteToolchainInfo`, 17 `noteModulesUnderAnyRuntimeIR` (the prefix), 18 `noteFoundIn` through the public base's view,
 19 `noteFoundIn` through the private base's view and `noteUsageDecl` of a digested extension, 20 `noteFoundProvider`,
-21 `noteResolvedIn` (and the lookup of 18) through the public base's view, 22 `noteResolvedIn` (and the lookup of 19
-and 25) through the private base's view, 23 `noteImportAllModules`, 24 `noteUsageDeclProviders` (extension, key), 25
-`noteFoundPrivate`, 26 `noteOwnTableProvider`, 27 `noteAxiomsProvider`, 28 `noteTreeKeyed` (the indexed extension), 29
-`noteModulesUnderList` (the prefix), 30 `noteUsageModuleIR` (extension, module), 31 `noteUsageStateIR` (extension), 43
+21 `noteResolvedIn` (and the lookup of 18 and 33) through the public base's view, 22 `noteResolvedIn` (and the lookup
+of 19 and 34) through the private base's view, 23 `noteImportAllModules`, 24 `noteUsageDeclProviders` (extension,
+key), 28 `noteTreeKeyed` (the indexed extension), 29 `noteModulesUnderList` (the prefix), 30 `noteUsageModuleIR`
+(extension, module), 31 `noteUsageStateIR` (extension), 33 `noteSigIn` through the public base's view, 34 `noteSigIn`
+through the private base's view and `noteSigPrivate`, 35 `noteSigIn` through any other, 36 `noteSigProvider`, 43
 `noteModuleHeaderKind` (module). An absent key is `Name.anonymous`. Every call site of one kind has one precision class
 (`ModuleUsage.classOfRead`). -/
 structure AttributedRead where
@@ -767,7 +790,7 @@ Not inlined, so that its work stays after the counter read and in the recorder h
   let names : Array Name := Id.run <| decl.foldExprM (fun acc e => pure (acc ++ exprConsts e)) #[]
   for n in names do
     let n ← usageKeep n
-    usedByChecksRef.modify (·.insert n)
+    declConstsRef.modify (·.insert n)
 
 /-- When recording is on, records the constants of `decl` as used, uncounted and in the recorder heap, as
 `recordUncounted` runs a record: a copy of `decl`, which `recordUncounted` would keep, is not needed, as only its

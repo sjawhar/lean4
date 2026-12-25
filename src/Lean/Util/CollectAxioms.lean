@@ -127,11 +127,12 @@ structure ExportedAxiomsState where
 
 instance : Inhabited ExportedAxiomsState := ⟨{}⟩
 
-/-- Look up pre-computed axioms for an imported declaration. -/
+/-- Look up pre-computed axioms for an imported declaration. The read is of `c`'s entry in its module's
+`exportedAxiomsExt` array alone (C1 row 4, `entry`): an edit of `c`'s proof that keeps its axioms changes no answer. -/
 def ExportedAxiomsState.find? (s : ExportedAxiomsState) (env : Environment)
     (c : Name) : Option (Array Name) :=
-  -- usage selector: provider; class: coarsePending(entry, S5h)
-  match noteAxiomsProvider c (env.getModuleHandleFor? c) with
+  -- usage selector: loaded; class: exact
+  match noteUsageDecl `Lean.exportedAxiomsExt c (env.getModuleHandleFor? c) with
   | some modIdx =>
     if h : modIdx.idx < s.importedModuleEntries.size then
       match s.importedModuleEntries[modIdx.idx].binSearch (c, #[]) (fun a b => Name.quickLt a.1 b.1) with
@@ -150,7 +151,19 @@ module boundaries.
 builtin_initialize exportedAxiomsExt :
     PersistentEnvExtension (Name × Array Name) (Name × Array Name) ExportedAxiomsState ←
   -- storeExportedAxioms fills localEntries before ordinary module output.
-  registerPersistentEnvExtensionWithPolicy (usagePolicy := { pureImport := some true }) (exportStateImports := false) {
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { pureImport := some true, declKeyed := true })
+    (entryKey? := some (·.1)) (exportStateImports := false)
+    -- a key's entry as the export below gives it, computed for that key alone: before `storeExportedAxioms` the
+    -- export depends on the environment's constants, not only on the state
+    (privateEntriesOf? := some fun env s k =>
+      match s.localEntries? with
+      | some entries => ((entries.binSearch (k, #[]) fun a b => Name.quickLt a.1 b.1).map (#[·])).getD #[]
+      | none =>
+        if env.checked.get.constants.map₂.contains k && ((env.setExporting true).find? k).isSome then
+          #[(k, CollectAxioms.runM (env.setExporting false) (CollectAxioms.collectAndGet s.find? k))]
+        else #[]) {
+    -- the name its `entry` questions take (`ExportedAxiomsState.find?`)
+    name          := `Lean.exportedAxiomsExt
     mkInitial     := pure {}
     addImportedFn := fun importedEntries => pure { importedModuleEntries := importedEntries }
     addEntryFn    := fun s _ => s

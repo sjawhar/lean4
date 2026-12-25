@@ -3,7 +3,8 @@
 # constant's statement asks `const n sig`, an unfolding of its value asks `const n value`, and the axioms a dependent's
 # own declarations take from it ask `entry Lean.exportedAxiomsExt n`. `T.A` changes; `T.B` imports it, `T.C` imports
 # `T.B`.
-s5h_cases="sg_proof sg_stmt sg_axioms sg_unfold sg_mention sg_irreducible"
+s5h_cases="sg_proof sg_stmt sg_axioms sg_unfold sg_mention sg_irreducible sg_attr sg_priv sg_priv_twin sg_native
+  sg_native_boxed sg_pred sg_inst_prio sg_inst_add"
 
 # `A` with the lines `$@` in namespace `T`.
 sg_a() { uf_w T/A.lean 'namespace T' "$@" 'end T'; }
@@ -62,3 +63,85 @@ sg_irreducible_s0() {
 }
 sg_irreducible_s1() { sg_a '@[irreducible] def myI : Nat := 6'; }
 sg_irreducible_check() { uf_expect T.B keep; uf_expect T.C keep; }
+
+# A's own module makes `myK` reducible: its own entries for a declaration are in the declaration's statement, so B,
+# which names `myK` only in a statement, compiles on it.
+sg_attr_s0() {
+  SG_B='theorem bM (h : myK = 3) : myK = 3 := h' SG_C='theorem tC : True := trivial' sg_files "$sg_def0"
+}
+sg_attr_s1() { sg_a "$sg_def0" 'attribute [reducible] myK'; }
+sg_attr_check() { uf_expect T.B compile question '^const T\.myK sig( |$)'; }
+sg_attr_obs=T.B
+
+## Controls of the statement readers: a reader of a statement that can reach the value is private and sealed, and a
+## trusted unfolding wrapper records the value before a predicate of the caller's sees it.
+# `K` imports `A` and logs a value through `$1` (or `$SG_K`).
+sg_k() { printf 'import Lean\nimport T.A\nopen Lean Meta Elab Command\n%s\n' "$1" > T/K.lean; }
+sg_k_files() { uf_lib; sg_a "$sg_def0"; sg_k "$1"; uf_w T.lean 'import T.K'; }
+
+# Private access: `K` runs the private `Environment.findAsyncSig?` by a name built at run time, takes `myK`'s value and
+# logs it. The reader is a member of the sealed set, so K's entry is uncacheable: a body edit upstream compiles K.
+# Twin: K reads `myK`'s statement through the public `Environment.findConstSig?`, which gives no value: K keeps.
+sg_priv_k='def T.findAsyncSigName : Name := mkPrivateNameCore (`Lean ++ `Environment) (`Lean ++ `Environment ++ `findAsyncSig?)
+run_cmd do
+  let f ← unsafe evalConst (Environment → Name → Bool → Option AsyncConstantInfo) T.findAsyncSigName
+  match f (← getEnv) `T.myK false with
+  | some c => logInfo m!"{c.toConstantInfo.value!}"
+  | none => logInfo "none"'
+sg_priv_s0() { sg_k_files "$sg_priv_k"; }
+sg_priv_s1() { sg_a "$sg_def1"; }
+sg_priv_check() { uf_expect T.K compile uncacheable:sealed; }
+sg_priv_obs=T.K
+sg_priv_twin_s0() {
+  sg_k_files $'run_cmd do\n  logInfo m!"{((← getEnv).findConstSig? `T.myK).map (·.toConstantVal.type)}"'
+}
+sg_priv_twin_s1() { sg_a "$sg_def1"; }
+sg_priv_twin_check() { uf_expect T.K keep; }
+
+# Native access: `K` binds the kernel's private lookup export (and, in `sg_native_boxed`, the boxed stem of its private
+# implementation) with `@[extern]`: K's entry is uncacheable, so the body edit compiles K.
+sg_native_s0() {
+  sg_k_files $'@[extern "lean_environment_find_sig"]\nopaque T.findSig (env : Kernel.Environment) (n : @& Name) : Option ConstantInfo'
+}
+sg_native_s1() { sg_a "$sg_def1"; }
+sg_native_check() { uf_expect T.K compile uncacheable:sealed; }
+sg_native_boxed_s0() {
+  sg_k_files $'@[extern "l___private_Lean_Environment_0__Lean_Kernel_Environment_findForKernel_x3f___boxed"]\nopaque T.findSig (env : Kernel.Environment) (n : Name) : Option ConstantInfo'
+}
+sg_native_boxed_s1() { sg_a "$sg_def1"; }
+sg_native_boxed_check() { uf_expect T.K compile uncacheable:sealed; }
+
+# A predicate of the caller's: `K` asks `getUnfoldableConst?` for `myK` under a `canUnfold` predicate that logs the
+# value and refuses the unfold. The wrapper records the value before the predicate sees it, so the body edit compiles K
+# on the value (and K's message changes).
+sg_pred_k='run_cmd liftTermElabM do
+  let r ← withCanUnfoldPred (fun _ info => do logInfo m!"{info.value!}"; return false) (getUnfoldableConst? `T.myK)
+  logInfo m!"{r.isSome}"'
+sg_pred_s0() { sg_k_files "$sg_pred_k"; }
+sg_pred_s1() { sg_a "$sg_def1"; }
+sg_pred_check() { uf_expect T.K compile question '^const T\.myK value( |$)'; }
+sg_pred_obs=T.K
+
+## Controls of own-table entries: A's own instance entries for `instA` are in its statement, and `K` reads them through
+## the instance readers that ask it.
+# `A` with class `Cl` and its instance `instA` under the attributes `$1`.
+sg_cls() { sg_a 'class Cl where' '  x : Nat' "$1 def instA : Cl := ⟨1⟩"; }
+sg_cls_files() { uf_lib; sg_cls "$1"; sg_k "$2"; uf_w T.lean 'import T.K'; }
+
+# The instance's priority changes; `K` logs it (`getInstancePriority?`): K compiles on the statement of `instA`.
+sg_inst_prio_s0() {
+  sg_cls_files '@[instance 100]' $'run_cmd do\n  logInfo m!"{← liftCoreM (getInstancePriority? `T.instA)}"'
+}
+sg_inst_prio_s1() { sg_cls '@[instance 200]'; }
+sg_inst_prio_check() { uf_expect T.K compile question '^const T\.instA sig( |$)'; }
+sg_inst_prio_obs=T.K
+
+# `instA` becomes an instance and stays instance-reducible (`@[instance] def` alone leaves it semireducible, which
+# would change its statement without any instance entry); `K` logs whether it is one (`isInstance`): K compiles on the
+# statement of `instA`, which differs only by the instance entry.
+sg_inst_add_s0() {
+  sg_cls_files '@[instance_reducible]' $'run_cmd do\n  logInfo m!"{← liftCoreM (isInstance `T.instA)}"'
+}
+sg_inst_add_s1() { sg_cls '@[instance_reducible, instance]'; }
+sg_inst_add_check() { uf_expect T.K compile question '^const T\.instA sig( |$)'; }
+sg_inst_add_obs=T.K

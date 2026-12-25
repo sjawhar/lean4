@@ -3,9 +3,9 @@ Lean/Attributes.lean
   noteUsageDecl [loaded] exact
   noteUsageDecl [loaded] exact
 Lean/Class.lean
-  noteFoundPrivate [privateConst] coarsePending(const sig, S5h)
-  noteFoundPrivate [privateConst] coarsePending(const sig, S5h)
-  noteFoundPrivate [privateConst] coarsePending(const sig, S5h)
+  noteSigPrivate [privateConst] exact
+  noteSigPrivate [privateConst] exact
+  noteSigPrivate [privateConst] exact
 Lean/Compiler/IR/CompilerM.lean
   noteFoundProvider [provider] exact
   noteFoundProvider [provider] exact
@@ -15,6 +15,7 @@ Lean/Compiler/MetaAttr.lean
   noteFoundProvider [provider] exact
 Lean/ConstTrie.lean
   noteFoundIn [publicConst, privateConst] exact
+  noteSigIn [publicConst, privateConst] exact
   noteFoundIn [publicConst, privateConst] exact
   noteResolvedIn [publicConst, privateConst] exact
   noteFoundAll [publicConst, privateConst, provider] wholeRead
@@ -68,12 +69,16 @@ Lean/Environment.lean
   noteUsageState [loaded] wholeRead
 Lean/ExtraModUses.lean
   noteUsageDeclProviders [loaded] exact
+Lean/Meta/GetUnfoldableConst.lean
+  noteBodyRead [publicConst, privateConst] exact
+  noteBodyRead [publicConst, privateConst] exact
+  noteBodyRead [publicConst, privateConst] exact
 Lean/Meta/Instances.lean
-  noteFoundPrivate [privateConst] coarsePending(const sig, S5h)
-  noteFoundPrivate [privateConst] coarsePending(const sig, S5h)
-  noteFoundPrivate [privateConst] coarsePending(const sig, S5h)
+  noteSigPrivate [privateConst] exact
+  noteSigPrivate [privateConst] exact
+  noteSigPrivate [privateConst] exact
 Lean/Meta/Match/MatcherInfo.lean
-  noteFoundPrivate [privateConst] coarsePending(const sig, S5h)
+  noteSigPrivate [privateConst] exact
 Lean/Meta/SynthInstance.lean
   noteUsageInstance [loaded] coarsePending(index, S5a)
   noteTreeKeyed [loaded] coarsePending(index, S5a)
@@ -91,18 +96,18 @@ Lean/Meta/Tactic/Simp/Types.lean
 Lean/Namespace.lean
   noteUsageScope [loaded] exact
 Lean/ReducibilityAttrs.lean
-  noteOwnTableProvider [provider] coarsePending(const sig, S5h)
+  noteSigProvider [provider] exact
 Lean/ScopedEnvExtension.lean
   noteUsageScope [loaded] exact
 Lean/Structure.lean
-  noteOwnTableProvider [provider] coarsePending(const sig, S5h)
+  noteSigProvider [provider] exact
 Lean/Util/CollectAxioms.lean
-  noteAxiomsProvider [provider] coarsePending(entry, S5h)
+  noteUsageDecl [loaded] exact
 Lean/Util/UsedByChecks.lean
   noteFound [publicConst, privateConst, provider] exact
 Init/Meta/Defs.lean
   getGithash [closure] exact
-files read: over 1000: true, call sites: 82
+files read: over 1000: true, call sites: 86
 unannotated: 0
 selectors the writer does not ask: 0
 sites with no class: 0
@@ -115,7 +120,7 @@ read kind 5 (noteUsageScope): exact
 read kind 6 (noteUsageState, noteModuleEntries, noteTreeWhole): wholeRead
 read kind 7 (noteUsageInstance): coarsePending(index, S5a)
 read kind 8 (noteUsageHeaders): wholeRead
-read kind 9 (native): coarsePending(const value, S5h)
+read kind 9 (noteBodyRead): exact
 read kind 10 (noteFoundAll): wholeRead
 read kind 11 (noteAllResolved): wholeRead
 read kind 12 (noteModuleMember): exact
@@ -131,19 +136,21 @@ read kind 21 (noteResolvedIn): exact
 read kind 22 (noteResolvedIn): exact
 read kind 23 (noteImportAllModules): wholeRead
 read kind 24 (noteUsageDeclProviders): exact
-read kind 25 (noteFoundPrivate): coarsePending(const sig, S5h)
-read kind 26 (noteOwnTableProvider): coarsePending(const sig, S5h)
-read kind 27 (noteAxiomsProvider): coarsePending(entry, S5h)
 read kind 28 (noteTreeKeyed): coarsePending(index, S5a)
 read kind 29 (noteModulesUnderList): exact
 read kind 30 (noteUsageModuleIR): exact
 read kind 31 (noteUsageStateIR): wholeRead
+read kind 33 (noteSigIn): exact
+read kind 34 (noteSigIn, noteSigPrivate): exact
+read kind 35 (noteSigIn): exact
+read kind 36 (noteSigProvider): exact
 read kind 43 (noteModuleHeaderKind): exact
 read kind issues: 0
-writer: term mention: const semantic coarsePending(const sig, S5h)
+writer: term mention: const sig exact
 writer: interpreted or output name: const semantic exact
 writer: derived name: resolve exact
 writer: derived name's constant: const semantic exact
+writer: derived name's constant of a term mention: const sig exact
 writer: extra module use: extra coarsePending(extra decl, S5k)
 writer: compiler code: extra coarsePending(code, S5i)
 writer: imported unification hint: extra coarsePending(tables, S5g)
@@ -154,13 +161,13 @@ writer: duplicate kernel declarations: closureLoads exact
 writer: githash read before the hook: toolchainInfo exact
 writer: IR array of an import with no data: modEntries coarsePending(code, S5i)
 finer kinds: index S5a, private S5f, privateIn S5f, const sig S5h, const value S5h, extra decl S5k, code S5i, inits S5i, tables S5g
-registered slices: []
+registered slices: ["S5h"]
 slice registry issues: 0
 precision issues: 0
 control: a registration whose recorder sites are absent is an issue: true
 control: an unregistered slice's recorder with call sites is an issue: true
 control: S5a registered is an issue at each site pending on it (sites: 2): true
 control: an exact index site with S5a unregistered is an issue: true, with S5a registered it is not: true
-control: a pending index site that names S5h is an issue: true
+control: a pending index site that names S5k is an issue: true
 control: a wholeRead site is never an issue: true
 control: an annotation with no class gives none: true

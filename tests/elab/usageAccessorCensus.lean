@@ -17,11 +17,10 @@ delivers each finer kind: a `coarsePending` class whose slice is registered, a `
 gives to another slice, and an `exact` site that records a finer kind whose slice is not registered each fail. -/
 open Lean ModuleUsage
 
-/-- Each recorder, with the kinds of read it records (`Lean.AttributedRead.kind`): `noteFoundIn` and `noteResolvedIn`
-record the kind of the view they are given, or their unknown-view kind. -/
+/-- Each recorder, with the kinds of read it records (`Lean.AttributedRead.kind`): `noteFoundIn`, `noteResolvedIn` and
+`noteSigIn` record the kind of the view they are given, or their unknown-view kind. -/
 def recorders : Array (String × Array UInt8) := #[
-  ("noteFound", #[1]), ("noteFoundIn", #[18, 19, 1]), ("noteFoundPrivate", #[25]), ("noteFoundProvider", #[20]),
-  ("noteOwnTableProvider", #[26]), ("noteAxiomsProvider", #[27]),
+  ("noteFound", #[1]), ("noteFoundIn", #[18, 19, 1]), ("noteFoundProvider", #[20]),
   ("noteResolved", #[2]), ("noteResolvedIn", #[21, 22, 2]), ("noteUsageDecl", #[3]), ("noteUsageDeclProviders", #[24]),
   ("noteUsageModule", #[4]),
   ("noteUsageModuleIR", #[30]), ("noteUsageScope", #[5]), ("noteUsageState", #[6]), ("noteUsageStateIR", #[31]),
@@ -30,7 +29,8 @@ def recorders : Array (String × Array UInt8) := #[
   ("noteModuleHeaderKind", #[43]),
   ("noteModuleList", #[13]), ("noteModuleIdx", #[14]), ("noteModuleOrder", #[15]), ("noteToolchainInfo", #[16]),
   ("getGithash", #[16]), ("noteModulesUnderAnyRuntimeIR", #[17]), ("noteImportAllModules", #[23]),
-  ("noteTreeKeyed", #[28]), ("noteTreeWhole", #[6]), ("noteModulesUnderList", #[29])]
+  ("noteTreeKeyed", #[28]), ("noteTreeWhole", #[6]), ("noteModulesUnderList", #[29]), ("noteSigIn", #[33, 34, 35]),
+  ("noteSigPrivate", #[34]), ("noteSigProvider", #[36]), ("noteBodyRead", #[9])]
 
 /-- The slice of the plan that delivers each finer kind (C1, "Precision class"), by `shapeLabel`: a `coarsePending`
 class names one of these kinds, and an `exact` site that records one needs its slice registered. -/
@@ -134,7 +134,8 @@ def precisionIssues (registered : Array Name) (table : Array (String × Name)) (
 /-- The recorders of C3's slice manifest that each slice adds beyond the base, by slice. S1 adds none: the
 recorders above are its base. A slice that changes `lean` adds its recorders to `recorders`, its row here, and its
 `builtin_initialize registerUsageSlice` line. -/
-def sliceRecorders : Array (Name × Array String) := #[]
+def sliceRecorders : Array (Name × Array String) :=
+  #[(`S5h, #["noteSigIn", "noteSigPrivate", "noteSigProvider", "noteBodyRead"])]
 
 /-- The registry's issues: a registered slice with no row in `table`, a registered slice one of whose recorders has no
 call site in the source (`called`), and an unregistered slice one of whose recorders has one. -/
@@ -259,8 +260,8 @@ partial def leanFiles (dir : System.FilePath) : IO (Array System.FilePath) := do
     {(precisionIssues registered finerKinds (all.push exactIndex)).size == precision.size + 1}, \
     with S5a registered it is not: \
     {(precisionIssues (registered.push `S5a) finerKinds #[exactIndex]).isEmpty}"
-  let otherSlice : Site := { name := "control", shapes := #[], cls := .coarsePending .index .none `S5h }
-  IO.println s!"control: a pending index site that names S5h is an issue: \
+  let otherSlice : Site := { name := "control", shapes := #[], cls := .coarsePending .index .none `S5k }
+  IO.println s!"control: a pending index site that names S5k is an issue: \
     {(precisionIssues registered finerKinds #[otherSlice]).size == 1}"
   let wholeSite : Site := { name := "control", shapes := #[(.whole, .none)], cls := .wholeRead }
   IO.println s!"control: a wholeRead site is never an issue: \

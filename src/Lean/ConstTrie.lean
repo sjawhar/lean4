@@ -303,9 +303,9 @@ public def sealedDataModules : Array Name := #[
   `Lean.Elab.Tactic.SimpTrace,
   `Lean.Elab.Tactic.Simpa,
   `Lean.EnvExtension, `Lean.ExtraModUses, `Lean.Meta.Basic, `Lean.Meta.Instances, `Lean.Meta.Match.MatcherInfo,
-  `Lean.Meta.SynthInstance, `Lean.Meta.Tactic.Grind.KeyedReads, `Lean.Meta.Tactic.Grind.Main,
-  `Lean.Meta.Tactic.Simp.KeyedReads, `Lean.Meta.Tactic.Simp.Rewrite, `Lean.Meta.Tactic.Simp.Types, `Lean.Namespace,
-  `Lean.ReducibilityAttrs,
+  `Lean.Meta.SynthInstance, `Lean.Meta.GetUnfoldableConst, `Lean.Meta.Tactic.Grind.KeyedReads,
+  `Lean.Meta.Tactic.Grind.Main, `Lean.Meta.Tactic.Simp.KeyedReads, `Lean.Meta.Tactic.Simp.Rewrite,
+  `Lean.Meta.Tactic.Simp.Types, `Lean.Namespace, `Lean.ReducibilityAttrs,
   `Lean.ScopedEnvExtension, `Lean.Structure, `Lean.Util.CollectAxioms, `Lean.Util.ModuleUsage.Compiled]
 
 -- `Thunk` fields have no `sizeOf` theorems
@@ -508,6 +508,19 @@ public def findConstCached? (t : ImportedConsts ConstantInfo) (n : Name) : Optio
   match t.findEntryCached? n with
   | some (c, _) => some c
   | none        => none
+
+/-- `findConstCached?` for a reader of `n`'s statement alone: records the read as `noteSigIn` (C1 row 1 field `sig`),
+not as a read of the whole constant, though the constant it returns holds the value. A member of the sealed set S
+(`sealedDataReaders`): only these precise readers, which `import all` this file, may call it: `Environment.findConstSig?`,
+whose result holds no value, and the kernel's lookups and `Environment.findAsyncSig?`, which record each read of the
+value they make (the kernel's unfold, `noteBodyRead`). Not inlined and never extracted, so that no caller holds a copy
+of its unrecorded body read. -/
+@[noinline, never_extract]
+def findConstSig? (t : ImportedConsts ConstantInfo) (n : Name) : Option ConstantInfo :=
+  -- usage selector: publicConst, privateConst; class: exact
+  noteSigIn t n <| match t.findEntryCachedRaw? n with
+    | some (c, _) => some c
+    | none        => none
 
 /--
 Like `findModIdxAux`, but only finds a first module before `bound`: nothing below a subtree of a
@@ -889,6 +902,14 @@ public def find?' (m : ConstMap) (n : Name) : Option ConstantInfo :=
   | r@(some _) => r
   | none       => m.map₂.find? n
 
+/-- `find?'` for the kernel's lookups, which record a read of the statement (`findConstSig?`): the kernel reads a
+constant's value only where it unfolds it, and that unfold records itself. A member of the sealed set S. -/
+@[noinline, never_extract]
+def findSig?' (m : ConstMap) (n : Name) : Option ConstantInfo :=
+  match m.map₁.findConstSig? n with
+  | r@(some _) => r
+  | none       => m.map₂.find? n
+
 public def contains (m : ConstMap) (n : Name) : Bool :=
   m.map₂.contains n || m.map₁.containsResolved n
 
@@ -966,7 +987,9 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Compiler.LCNF.Specialize, `Lean.Compiler.LCNF.Specialize.specCacheEntries),
   (`Lean.Compiler.MetaAttr, `Lean.declMetaEntriesRaw),
   (`Lean.Compiler.ModPkgExt, `Lean.Environment.getModulePackageByIdxRaw?),
+  (`Lean.ConstTrie, `Lean.ConstMap.findSig?'),
   (`Lean.ConstTrie, `Lean.ImportedConsts.containsResolvedImpl),
+  (`Lean.ConstTrie, `Lean.ImportedConsts.findConstSig?),
   (`Lean.ConstTrie, `Lean.ImportedConsts.findEntry?),
   (`Lean.ConstTrie, `Lean.ImportedConsts.findEntryCached?),
   (`Lean.ConstTrie, `Lean.ImportedConsts.findEntryCachedRaw?),
@@ -1001,6 +1024,7 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Environment, `Lean.Environment.const2ModHandleMemo),
   (`Lean.Environment, `Lean.Environment.const2ModHandleMemoUnsafe),
   (`Lean.Environment, `Lean.Environment.displayStats),
+  (`Lean.Environment, `Lean.Environment.findAsyncSig?),
   (`Lean.Environment, `Lean.Environment.forceLazyImportedViews.unsafe_impl_2),
   (`Lean.Environment, `Lean.Environment.getImportedKernelDuplicatesRaw),
   (`Lean.Environment, `Lean.Environment.getImportedKernelDuplicatesRaw.unsafe_1),
@@ -1026,6 +1050,7 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Environment, `Lean.EnvironmentHeader.moduleNamesRaw),
   (`Lean.Environment, `Lean.EnvironmentHeader.modulesRaw),
   (`Lean.Environment, `Lean.EnvironmentHeader.regions),
+  (`Lean.Environment, `Lean.Kernel.Environment.findForKernel?),
   (`Lean.Environment, `Lean.Kernel.Environment.extensions),
   (`Lean.Environment, `Lean.Kernel.Environment.irBaseExts),
   (`Lean.Environment, `Lean.ModuleHandle.idx),
@@ -1095,7 +1120,7 @@ public def sealedDataReaders : Array (Name × Name) := #[
   -- the extension's import callback, the initializer `builtin_initialize` makes (its name is hygienic, so it is built
   -- component by component), which indexes the imports' axiom tables by a handle's position
   (`Lean.Util.CollectAxioms, Name.num (Name.str (Name.str (Name.num (Name.str (Name.str (Name.str (Name.str
-    `Lean.initFn "_@") "Lean") "Util") "CollectAxioms") 1578352047) "_hygCtx") "_hyg") 2),
+    `Lean.initFn "_@") "Lean") "Util") "CollectAxioms") 3322247045) "_hygCtx") "_hyg") 2),
   (`Lean.Util.CollectAxioms, `Lean.exportedAxiomsState),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.TableEntries.ofExports),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.TableEntries.ofModule),
@@ -1105,14 +1130,17 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.exportedLocal),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.exportedNodes),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.exportedOwnRows),
+  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.exportedSigOf),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.exportedTables),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.exportedUsedNodes),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.importedExportedProvides?),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.importedOwnProvides),
+  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.importedSigOf),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.localDigestsOf),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ownNodes),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ownReadDigestsAt),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ownSpecKeys),
+  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.sigTableDigests),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.specCacheEntries),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.state),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.tableDigest),
@@ -1126,6 +1154,7 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.OwnData.initRowsOwn),
   (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.OwnData.instRows),
   (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.OwnData.modEntriesItem),
+  (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.OwnData.ofModuleData),
   (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.OwnData.scopeRows),
   (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.OwnData.tablesItem),
   (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.commandDeltas),
@@ -1155,6 +1184,7 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.Closure.providesIn?),
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.Closure.reads?),
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.Closure.resolveAnswer),
+  (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.SigTableRows.state),
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.commandInfosOf),
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.commandStateDigest),
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.exportedState),
@@ -1202,8 +1232,12 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Compiler_MetaAttr_0__Lean_declMetaEntriesRaw___boxed",
   "l___private_Lean_Compiler_ModPkgExt_0__Lean_Environment_getModulePackageByIdxRaw_x3f",
   "l___private_Lean_Compiler_ModPkgExt_0__Lean_Environment_getModulePackageByIdxRaw_x3f___boxed",
+  "l___private_Lean_ConstTrie_0__Lean_ConstMap_findSig_x3f_x27",
+  "l___private_Lean_ConstTrie_0__Lean_ConstMap_findSig_x3f_x27___boxed",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_containsResolvedImpl",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_containsResolvedImpl___boxed",
+  "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_findConstSig_x3f",
+  "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_findConstSig_x3f___boxed",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_findEntryCachedRaw_x3f",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_findEntryCachedRaw_x3f___boxed",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_findEntryCached_x3f",
@@ -1293,6 +1327,8 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Environment_0__Lean_Environment_displayStats___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_forceLazyImportedViews_unsafe__impl__2",
   "l___private_Lean_Environment_0__Lean_Environment_forceLazyImportedViews_unsafe__impl__2___boxed",
+  "l___private_Lean_Environment_0__Lean_Environment_findAsyncSig_x3f",
+  "l___private_Lean_Environment_0__Lean_Environment_findAsyncSig_x3f___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_getImportedKernelDuplicatesRaw",
   "l___private_Lean_Environment_0__Lean_Environment_getImportedKernelDuplicatesRaw___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_getImportedKernelDuplicatesRaw_unsafe__1",
@@ -1317,6 +1353,8 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Environment_0__Lean_Environment_serverBaseExts___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_serverBaseExts___default",
   "l___private_Lean_Environment_0__Lean_Environment_serverBaseExts___default___boxed",
+  "l___private_Lean_Environment_0__Lean_Kernel_Environment_findForKernel_x3f",
+  "l___private_Lean_Environment_0__Lean_Kernel_Environment_findForKernel_x3f___boxed",
   "l___private_Lean_Environment_0__Lean_Kernel_Environment_extensions",
   "l___private_Lean_Environment_0__Lean_Kernel_Environment_extensions___boxed",
   "l___private_Lean_Environment_0__Lean_Kernel_Environment_irBaseExts",
@@ -1442,8 +1480,8 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Structure_0__Lean_structureState", "l___private_Lean_Structure_0__Lean_structureState___boxed",
   "l___private_Lean_Util_CollectAxioms_0__Lean_ExportedAxiomsState_find_x3f",
   "l___private_Lean_Util_CollectAxioms_0__Lean_ExportedAxiomsState_find_x3f___boxed",
-  "l___private_Lean_Util_CollectAxioms_0__Lean_initFn_00___x40_Lean_Util_CollectAxioms_1578352047____hygCtx___hyg_2_",
-  "l___private_Lean_Util_CollectAxioms_0__Lean_initFn_00___x40_Lean_Util_CollectAxioms_1578352047____hygCtx___hyg_2____boxed",
+  "l___private_Lean_Util_CollectAxioms_0__Lean_initFn_00___x40_Lean_Util_CollectAxioms_3322247045____hygCtx___hyg_2_",
+  "l___private_Lean_Util_CollectAxioms_0__Lean_initFn_00___x40_Lean_Util_CollectAxioms_3322247045____hygCtx___hyg_2____boxed",
   "l___private_Lean_Util_CollectAxioms_0__Lean_exportedAxiomsState",
   "l___private_Lean_Util_CollectAxioms_0__Lean_exportedAxiomsState___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_TableEntries_ofExports",
@@ -1458,10 +1496,12 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedDigestOf___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedLocal",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedLocal___boxed",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedOwnRows",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedOwnRows___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedNodes",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedNodes___boxed",
+  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedOwnRows",
+  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedOwnRows___boxed",
+  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedSigOf",
+  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedSigOf___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedTables",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedTables___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedUsedNodes",
@@ -1470,6 +1510,8 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_importedExportedProvides_x3f___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_importedOwnProvides",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_importedOwnProvides___boxed",
+  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_importedSigOf",
+  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_importedSigOf___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_localDigestsOf",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_localDigestsOf___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_ownNodes",
@@ -1478,6 +1520,8 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_ownReadDigestsAt___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_ownSpecKeys",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_ownSpecKeys___boxed",
+  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_sigTableDigests",
+  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_sigTableDigests___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_specCacheEntries",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_specCacheEntries___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_state",
@@ -1504,6 +1548,8 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_OwnData_instRows___boxed",
   "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_OwnData_modEntriesItem",
   "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_OwnData_modEntriesItem___boxed",
+  "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_OwnData_ofModuleData",
+  "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_OwnData_ofModuleData___boxed",
   "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_OwnData_scopeRows",
   "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_OwnData_scopeRows___boxed",
   "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_OwnData_tablesItem",
@@ -1562,6 +1608,8 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_Closure_reads_x3f___boxed",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_Closure_resolveAnswer",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_Closure_resolveAnswer___boxed",
+  "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_SigTableRows_state",
+  "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_SigTableRows_state___boxed",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_commandInfosOf",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_commandInfosOf___boxed",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_commandStateDigest",
@@ -1578,7 +1626,7 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_reconstructedOf___boxed",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_traceOf",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_traceOf___boxed",
-  "lean_imported_consts_find_entry_cached", "lean_imported_consts_find_entry_cached_raw",
+  "lean_environment_find_sig", "lean_imported_consts_find_entry_cached", "lean_imported_consts_find_entry_cached_raw",
   "lean_imported_consts_find_mod_idx_cached", "lean_ir_export_entries", "lean_ir_find_env_decl",
   "lean_ir_find_env_decl_boxed", "lean_run_init_attrs", "lean_spec_cache_entries",
   "lean_usage_obj_digest",
