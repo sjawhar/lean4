@@ -448,7 +448,7 @@ def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
     store, control, start, toolchain := ← Std.Mutex.new none, verifiedFallback
     contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[], pending := ← Std.Mutex.new #[]
     storeUnwritable := ← Std.Mutex.new none, checkFailed := ← Std.Mutex.new none
-    stopCheckpoints := ← IO.mkRef false, checkpointWarnings := ← Std.Mutex.new #[]
+    stopCheckpoints := ← IO.mkRef false, checkpointWarnings := ← Std.Mutex.new #[], runtimes := ← Std.Mutex.new {}
   }
 
 def mkBuildContext
@@ -570,15 +570,23 @@ def writeUsageEntries (bctx : BuildContext) (entries : Array Lake.Usage.Entry) :
       return
 
 /--
-The check of the toolchain against the build's start pin (`UsageContext.start`, `Lean.Toolchain.admitAgainst`): `none`
-when it passes, else why. A toolchain without `compilerDigest` (bound by its githash) has no admission, and passes.
+The check of the toolchain against the build's start pin (`UsageContext.start`, `Lean.Toolchain.admitAgainst`), and of
+each Lean runtime the build's keys bind (`UsageContext.runtimes`) against a fresh measurement (`measureRuntime`): `none`
+when both pass, else why. A toolchain without `compilerDigest` (bound by its githash) has no admission; its runtimes are
+still checked.
 -/
 def checkToolchain (bctx : BuildContext) : BaseIO (Option String) := do
-  let some (.ok pin) := bctx.usage.start | return none
-  match ← (Lean.Toolchain.admitAgainst pin).toBaseIO with
-  | .ok (.ok ()) => return none
-  | .ok (.error (file, why)) => return some s!"{file}: {why}"
-  | .error err => return some s!"could not check the toolchain at {pin.root}: {err}"
+  if let some (.ok pin) := bctx.usage.start then
+    match ← (Lean.Toolchain.admitAgainst pin).toBaseIO with
+    | .ok (.ok ()) => pure ()
+    | .ok (.error (file, why)) => return some s!"{file}: {why}"
+    | .error err => return some s!"could not check the toolchain at {pin.root}: {err}"
+  for (_, p) in (← bctx.usage.runtimes.atomically get).toList do
+    let now ← measureRuntime p.lean p.env
+    unless now == p.digest? do
+      return some s!"{p.lean} --runtime-digest: the Lean runtime changed during the build \
+        ({p.digest?.getD "unmeasured"} when the build's keys took it, {now.getD "unmeasured"} now)"
+  return none
 
 /--
 A checkpoint of the build's commit (PC14 r9, r10; `Lake.traceCommitted`). It takes the publications queued so far

@@ -405,6 +405,27 @@ prints the value; every compile writes the value it measured into the `.qtrace` 
 developer box, a pod, a Buck worker), lets machines with identical host libraries share entries, and moves no key when
 an image changes a package that no compile maps.
 
+The module's key binds the same runtime (plan task 4.21). A Lake cache restore is a mapping found by input hash and a
+trace replay a saved trace with that hash; neither runs the identity's check, so Lake mixes the runtime digest that the
+module's compile identity uses into every module's trace and so into its input hash, compiled and kept modules alike
+(`Lake.localRuntimeDigest`, which the identity takes too). The runtime joins the build's start pin: its first
+measurement in the build, per `lean` and compile environment, is pinned (`UsageContext.runtimes`), and every check of
+the build (each checkpoint and the final one, `Lake.commitCheckpoint`) measures it again. A runtime replaced during the
+build (the same paths and environment, other bytes) fails the check as a toolchain replacement does: the segment does
+not commit, and the build fails naming the runtime. Where the runtime cannot be measured, the key holds a value no other
+Lake process has: no saved trace or cache entry matches it, the module compiles (the log names why), and the build
+publishes nothing for it: no Lake cache mapping, remote cache queue line, `-o` entry, store blob or store entry
+(`Module.recordEntry` and `Module.storeQTrace` refuse first, since the self-check does not look at the runtime). The
+interface for a runtime chosen after the module's setup: the input hash is a function of the runtime digest,
+`Lake.ModulePreSetup.withRuntime` (src/lake/Lake/Build/Infos.lean), which computes the module's trace and local trace
+again from the runtime-free traces of its setup (`traceNoRuntime`, `localNoRuntime`) and its read record's trace.
+`Module.recFetchPreSetup` calls it for the local runtime; a fallback from a service's pinned runtime to a local compile
+calls it again with the local runtime and sets the job's trace to the result before any restore or publication. Rows:
+`usageToolchainControls` row `runtimekey` (a build on R1, then R2, neither replays nor restores R1's results; R1 again
+restores); `buildCommit` row `runtime` (R1 then R2 within one Lake process fails the build naming the runtime);
+`remoteCachePush` case `case_push_unmeasured` (a failed probe: no mapping, queue line, `-o` entry or store entry; the
+same build with the probe working publishes each).
+
 What loads after startup is bound when it loads:
 
 - After every `lean_dynlib_load` (a plugin or dynamic library, `src/library/dynlib.cpp`), `lean` reads
