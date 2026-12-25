@@ -188,8 +188,17 @@ are not sealed by their form, each with the reason its hidden data is no unrecor
 def privateDataAllowed : List (Name × String) := []
 
 /-- A public declaration that returns a position as a number (r25's `ModuleIdx`) with no record: the inventory's planted
-failure. -/
+failure, with one that hides the number behind a type alias and one that hides it in a structure's field. -/
 def plantedPos (_ : Lean.Environment) : Option Lean.ModuleIdx := none
+
+def PlantedPosArray := Array Lean.ModuleIdx
+
+def plantedPosArray (_ : Lean.Environment) : PlantedPosArray := #[]
+
+structure PlantedPosBox where
+  pos : Lean.ModuleIdx
+
+def plantedPosBox (_ : Lean.Environment) : Option PlantedPosBox := none
 
 /-- The public declarations that return a position as a number (`ModuleIdx`, r25's `Nat`, in their result type), each
 with the question its read records, which decides the number. -/
@@ -1406,13 +1415,33 @@ run_cmd do
   IO.println s!"types hiding a field (a private field, or a private constructor with fields): {hiding.size}; sealed by \
     their form: {fmt sealedTypes}; explained: {(hiding.filter (allowedTypes.contains ·)).size}; neither: \
     {fmt undecided}; explained but hiding none: {fmt (allowedTypes.filter (!hiding.contains ·)).toArray}"
-  -- every public declaration whose result type names `ModuleIdx` (matched as a constant, before any unfolding: it is
-  -- `Nat`) is reviewed (`natPositionReturns`): each records the question that decides the number it returns
+  -- every public declaration whose result type names `ModuleIdx`, or a type that holds it (a type alias whose value
+  -- names it, a structure or inductive whose constructor takes it, transitively; matched as constants, before any
+  -- unfolding: it is `Nat`), is reviewed (`natPositionReturns`): each records the question that decides the number
+  let typeFormers := env.constants.fold (init := #[]) fun acc n ci => match ci with
+    | .defnInfo dv => if (resultType dv.type).isSort then acc.push (n, ci) else acc
+    | .inductInfo _ => acc.push (n, ci)
+    | _ => acc
+  let posTypes : Std.HashSet Name := Id.run do
+    let mut s : Std.HashSet Name := ({} : Std.HashSet Name).insert ``Lean.ModuleIdx
+    let mut changed := true
+    while changed do
+      changed := false
+      for (n, ci) in typeFormers do
+        if s.contains n then continue
+        let holds := match ci with
+          | .defnInfo dv => dv.value.getUsedConstants.any s.contains
+          | .inductInfo iv => iv.ctors.any fun c => (env.find? c).any fun cc => cc.type.getUsedConstants.any s.contains
+          | _ => false
+        if holds then
+          s := s.insert n
+          changed := true
+    return s
   let natReturns := env.constants.fold (init := #[]) fun acc n ci => Id.run do
     if isPrivateName n || n.isInternal || ci.isTheorem || isAuxRecursor env n || Lean.Meta.isMatcherCore env n then
       return acc
     let r := resultType ci.type
-    if !r.getUsedConstants.contains ``Lean.ModuleIdx then return acc
+    if !r.getUsedConstants.any posTypes.contains then return acc
     if r.getAppFn.constName?.any natPositionClasses.contains then return acc
     return acc.push n
   let reviewed := natPositionReturns.map (·.1)
