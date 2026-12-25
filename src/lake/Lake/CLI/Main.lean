@@ -1387,8 +1387,9 @@ protected def usage : CliM PUnit := do
       let .ok sel ← selection | exit (← unknown "the store selection failed")
       match ← loaded with
       | .error why => exit (← unknown why)
-      | .ok ws => exit <| ← Lake.Usage.auditUnknownOnError sub json opts.usage.report?
-          (Lake.Usage.auditSampleCli ws sel opts.usage json)
+      | .ok ws =>
+        let run := Lake.Usage.auditSampleCli ws sel opts.usage json
+        exit <| ← Lake.Usage.auditUnknownOnError sub json opts.usage.report? run
     | "clean" =>
       let .ok sel ← selection | exit (← unknown "the store selection failed")
       let lakeMode? : Option Lake.Usage.CleanLakeMode ← if opts.usage.cleanManifest?.isSome then pure none else do
