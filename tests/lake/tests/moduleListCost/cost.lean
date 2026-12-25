@@ -18,10 +18,11 @@ def measureReads (env : Environment) (r : Nat) (read : Environment → Nat → N
   if acc == n * r + 1 then IO.println "the sum is impossible"
   return (n, r * n, t1 - t0, h1 - h0)
 
-/-- One row: `read` over the closure of `Init` (`small`) and of `Lean` (`big`); the time ratio must stay below twice the
-reads ratio (about the reads ratio when a read costs O(1), about its square when a read costs O(closure)); with
-`allocs`, the allocations per read must not grow by one or more (a read that builds the closure's handles allocates one
-per module). -/
+/-- One row: `read` over the closure of `Init` (`small`) and of `Lean` (`big`); the time ratio must stay below 1.5 times
+the reads ratio, so the time per read grows by less than half from the small closure to the big one (it stays about the
+same when a read costs O(1); a read that also costs O(closure), even a cheap pointer compare per module, grows it by
+more: inc-dc8a262089d0.AobfSf measured 1.9 times per read, against 1.1 here); with `allocs`, the allocations per read
+must not grow by one or more (a read that builds the closure's handles allocates one per module). -/
 def row (name : String) (small big : Environment) (r : Nat) (allocs : Bool) (read : Environment → Nat → Nat) :
     IO Bool := do
   let (n1, r1, t1, a1) ← measureReads small r read
@@ -32,8 +33,8 @@ def row (name : String) (small big : Environment) (r : Nat) (allocs : Bool) (rea
   let s := r2.toFloat / r1.toFloat
   let ratio := t2.toFloat / t1.toFloat
   IO.println s!"{name}: closure {n1}: {r1} reads in {t1 / 1000000} ms, {a1} allocations; closure {n2}: {r2} reads in \
-    {t2 / 1000000} ms, {a2} allocations; reads ratio {s}, time ratio {ratio} (fails at {2 * s})"
-  let mut ok := decide (ratio < 2 * s)
+    {t2 / 1000000} ms, {a2} allocations; reads ratio {s}, time ratio {ratio} (fails at {1.5 * s})"
+  let mut ok := decide (ratio < 1.5 * s)
   if allocs then
     let p1 := a1.toFloat / r1.toFloat
     let p2 := a2.toFloat / r2.toFloat
