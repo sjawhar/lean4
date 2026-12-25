@@ -553,7 +553,7 @@ def runPlan (plan : CompilePlan) (setup : ModuleSetup) (inputs out : FilePath) (
     (if plan.leanEnv.any (·.1 == "PATH") then #[] else #[("PATH", some (leanCompilePath plan.lean))]) ++
     plan.leanEnv.map fun (n, v) => (n, some v)
   let child ← IO.Process.spawn {
-    cmd := plan.lean.toString, args, cwd := inputs / "src", env, inheritEnv := Platform.isWindows
+    cmd := plan.lean.toString, args, cwd := some (inputs / "src"), env, inheritEnv := Platform.isWindows
     stdin := .null, stdout := .null, stderr := .null }
   repeat
     if let some code ← child.tryWait then return some code
