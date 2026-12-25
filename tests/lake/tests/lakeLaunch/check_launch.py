@@ -35,7 +35,8 @@ def rows(lean, fake):
     return [
         Row('lean-plain', lean, ['./Plain.lean'] + olean, {'rc': 0, 'kinds': {'olean', 'ilean', 'c', 'messages'}},
             files={'Plain.lean': PLAIN}),
-        Row('lean-module', lean, ['./Mod.lean'] + olean, {'rc': 0, 'kinds': {'olean', 'ilean', 'c', 'messages'}},
+        Row('lean-module', lean, ['./Mod.lean'] + olean,
+            {'rc': 0, 'kinds': {'olean', 'ilean', 'c', 'messages', 'olean_server', 'olean_private', 'ir_sig', 'ir'}},
             files={'Mod.lean': MODULE}),
         Row('lean-error', lean, ['./Bad.lean'] + olean, {'rc': 1, 'digests': False}, files={'Bad.lean': BAD}),
         Row('ok', fake, ['ok'] + olean, {'rc': 0, 'kinds': {'olean', 'ilean', 'c', 'messages'}}),
