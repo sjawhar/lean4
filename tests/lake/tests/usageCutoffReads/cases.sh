@@ -24,6 +24,11 @@ reads_cases="rd_doc rd_doc_first rd_doc_inherit rd_doc_verso rd_range rd_tag
   rd_tag_other rd_param_other rd_enum_other rd_find_other rd_moddoc_other rd_state_other
   rd_none_doc rd_none_range rd_none_proof rd_none_tag rd_none_use
   rd_doc:cache rd_find:cache rd_none_doc:cache"
+# the instance-name readers of S5a's `index` questions, carried from LINUX-4034's c-index: an instance attribute given in
+# another module than the declaration's, and both readers in one module (after the cases above, so that each keeps its
+# slice)
+reads_cases+=" rd_isinst_attr rd_instprio_attr rd_instgrid_member_own rd_instgrid_prio_own rd_instgrid_member_other
+  rd_instgrid_prio_other"
 if [ -z "${CASES:-}" ]; then
   CASES= i=0
   for c in $reads_cases; do

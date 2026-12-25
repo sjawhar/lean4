@@ -5,6 +5,7 @@
 source "$(dirname "${BASH_SOURCE[0]}")/../common.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/reads.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/modules.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/treekeys.sh"
 # With `MODULE_FIXTURES=1` every Lean file a case writes is made a `module` file (`modulize.py`) right after the case
 # writes a state's files, the cases `module-exceptions.txt` lists are skipped, and those `module-xfail.txt` lists are
 # expected to fail.
@@ -28,7 +29,8 @@ cd work
 # (`perkey_unrelated_spec`). A case may also check the build itself with `CASE_c_check`, run in the cut tree, where
 # each build's decision records are `../CASE.N.dec.jsonl` (N = 0, 0r, 1, 2; `usage_decision`).
 # A case writes its state-0 files with `CASE_s0` and the files state 1 changes with `CASE_s1`, both in the
-# package directory.
+# package directory. A case that defines `CASE_env` (printing `NAME=VALUE` words) builds its cut tree with those
+# variables set, the test switches of a removal control, say; its fresh and clean builds run without them.
 
 # Store the Lake cache, and with it the usage store (`.lake/cache/usage/v1`), in each package's directory, never the
 # system cache.
@@ -64,9 +66,10 @@ build_outputs() { (cd "$1" && find . \( -name '*.olean*' -o -name '*.ilean' -o -
 # too; the state-1 tree is built a second time, and both builds are observed (`cut/CASE_cache.obs`, `.obs2`). A case
 # that defines `CASE_drop` has it run in the cut tree after the state-0 build, to remove outputs, and state 0 built
 # again from the cache (`cut/CASE_cache.0r.log`), so that the state-1 build decides on modules restored from it.
-# After the other comparisons the cut tree's outputs are compared with a clean build of the same sources at the same
-# path (see the end of `run_case`). Returns 0 when every check passes, 3 when only `CASE_xfail_check` fails, 2 when
-# state 0 does not build and 1 otherwise.
+# With `$2 = stale`, B's state-0 outputs (`b_outputs`) replace those of the state-1 build before the comparisons
+# (`run_stale`). After the other comparisons the cut tree's outputs are compared with a clean build of the same sources
+# at the same path (see the end of `run_case`). Returns 0 when every check passes, 3 when only `CASE_xfail_check`
+# fails, 2 when state 0 does not build and 1 otherwise.
 run_case() {
   local c=$1 mode=${2:-}
   local n=$c${mode:+_$mode}
@@ -74,8 +77,15 @@ run_case() {
   echo "=== $n"
   mkdir -p "$cut" "$fresh"
   local -a env=()
+  local cm=
   if [ "$mode" = cache ]; then
     env=(LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true "LAKE_CACHE_DIR=$PWD/cut/$n.cache")
+    cm=1
+  fi
+  if declare -F "${c}_env" > /dev/null; then
+    local -a case_env
+    read -r -a case_env <<< "$("${c}_env")"
+    env+=("${case_env[@]}")
   fi
   if ! (cd "$cut" && "${c}_s0" && modulize &&
       env "${env[@]}" LAKE_USAGE_DECISIONS="$PWD/../$n.0.dec.jsonl" "$LAKE" build -v > ../$n.0.log 2>&1); then
@@ -91,10 +101,20 @@ run_case() {
       return 1
     fi
   fi
+  local planted=$PWD/cut/$n.planted
+  if [ "$mode" = stale ]; then
+    rm -rf "$planted.s0"
+    mkdir -p "$planted.s0"
+    b_outputs "$cut/.lake/build" > "$planted"
+    (cd "$cut/.lake/build" && xargs -r cp --parents -t "$planted.s0" < "$planted")
+  fi
   (cd "$cut" && "${c}_s1" && modulize)
   rc=0
   (cd "$cut" && env "${env[@]}" LAKE_USAGE_DECISIONS="$PWD/../$n.1.dec.jsonl" "$LAKE" build -v > ../$n.1.log 2>&1) ||
     rc=$?
+  if [ "$mode" = stale ]; then
+    (build=$PWD/$cut/.lake/build && cd "$planted.s0" && xargs -r cp --remove-destination --parents -t "$build" < "$planted")
+  fi
   (cd "$cut" && observe $rc ../$n.1.log) > cut/$n.obs
   local cutrc=$rc rcs=0
   if [ "$mode" = cache ]; then
@@ -113,13 +133,13 @@ run_case() {
   (cd "$fresh" && "${c}_s0" && modulize && "${c}_s1" && modulize && "$LAKE" build -v > ../$n.log 2>&1) || rc=$?
   (cd "$fresh" && observe $rc ../$n.log) > fresh/$n.obs
   local ok=1 o t f
-  for o in cut/$n.obs ${mode:+cut/$n.obs2 cut/$n.shared.obs}; do
+  for o in cut/$n.obs ${cm:+cut/$n.obs2 cut/$n.shared.obs}; do
     if ! diff -u fresh/$n.obs "$o"; then
       ok=0
       echo "FAILURE: $n: $o (the cut tree) differs from a fresh build (fresh/$n.obs, above as ---)"
     fi
   done
-  for t in "$cut" ${mode:+"cut/$n.shared"}; do
+  for t in "$cut" ${cm:+"cut/$n.shared"}; do
     for f in $(cd "$fresh/.lake/build/ir" && find . -name '*.c' | LC_ALL=C sort); do
       if ! cmp -s "$fresh/.lake/build/ir/$f" "$t/.lake/build/ir/$f"; then
         ok=0
@@ -146,7 +166,7 @@ run_case() {
   # message embeds in its `.olean`, with the build directory and the tree's own store removed, so that it compiles
   # every module. When a build fails, the outputs both builds produced are compared.
   local kept trc name
-  for t in "$cut" ${mode:+"cut/$n.shared"}; do
+  for t in "$cut" ${cm:+"cut/$n.shared"}; do
     kept="$t.kept"
     name=${t##*/}
     trc=$cutrc
@@ -190,6 +210,28 @@ run_case() {
     if [ $ok = 0 ]; then return 1; fi
     return 3
   fi
+}
+
+# T.B's outputs below build directory `$1`: its `.olean` files, `.ilean`, `.ir`, `.ir.sig` and C file.
+b_outputs() {
+  (cd "$1" && find . \( -path './lib/lean/T/B.*' -o -path './ir/T/B.c' \) \( -name '*.olean*' -o -name '*.ilean' \
+    -o -name '*.ir' -o -name '*.ir.sig' -o -name '*.c' \) | LC_ALL=C sort)
+}
+
+# The planted control of the comparisons with a fresh and a clean build (`NAME:stale`): `run_case` in stale mode, whose
+# comparisons must fail, and only on B's planted outputs (`cut/NAME_stale.planted`). Its log is indented, so that the
+# failures it must report do not read as the suite's.
+run_stale() {
+  local n=${1}_stale out fails named
+  out=$(run_case "$1" stale 2>&1)
+  printf '%s\n' "$out" | sed 's/^/  /'
+  fails=$(grep "^FAILURE: $n: " <<< "$out" || true)
+  named=$(grep -F -f <(sed 's|^\./||; s|$| |' "cut/$n.planted") <<< "$fails" || true)
+  if [ ! -s "cut/$n.planted" ] || [ -z "$fails" ] || [ "$named" != "$fails" ]; then
+    echo "FAILURE: $n: the comparisons must fail on B's state-0 outputs (cut/$n.planted), and only on them"
+    return 1
+  fi
+  echo "stale control: the comparisons failed on B's planted outputs only"
 }
 
 lakefile_app() {
@@ -2537,7 +2579,8 @@ if [ -z "$cases" ]; then
   done
 fi
 failed=()
-# `NAME:cache` runs a case with the artifact cache (see `run_case`).
+# `NAME:cache` runs a case with the artifact cache, `NAME:stale` with B's state-0 outputs planted (see `run_case`; a
+# stale run is judged by `run_stale`).
 # Each case ends with one line `CASE NAME: PASS`, `CASE NAME: FAIL` or, for a listed module exception, `CASE NAME: SKIP`.
 # A case that fails for a named defect or a missing member outside the usage cutoff names it in a variable `NAME_xfail`
 # and puts the one check that defect fails in `NAME_xfail_check`: it ends with `CASE NAME: XFAIL` when that check alone
@@ -2545,18 +2588,19 @@ failed=()
 # build included. With `MODULE_FIXTURES=1` a case `module-xfail.txt` lists, whose named defect is a difference from a
 # fresh build, ends with `XFAIL` whichever check fails and `XPASS` once none does. Neither XFAIL nor XPASS fails the test.
 for c in $cases; do
-  xfail_var="${c%:cache}_xfail"
+  xfail_var="${c%%:*}_xfail"
   xfail=${!xfail_var:-} xfail_any=
   if [ "${MODULE_FIXTURES:-}" = 1 ]; then
-    skip=$(awk -v c="${c%:cache}" '$1 == c { $1 = ""; sub(/^ +/, ""); print; exit }' "$fixtures_dir/module-exceptions.txt")
+    skip=$(awk -v c="${c%%:*}" '$1 == c { $1 = ""; sub(/^ +/, ""); print; exit }' "$fixtures_dir/module-exceptions.txt")
     if [ -n "$skip" ]; then echo "CASE $c: SKIP $skip"; continue; fi
     if [ -z "$xfail" ]; then
-      xfail_any=$(awk -v c="${c%:cache}" '$1 == c { $1 = ""; sub(/^ +/, ""); print; exit }' "$fixtures_dir/module-xfail.txt")
+      xfail_any=$(awk -v c="${c%%:*}" '$1 == c { $1 = ""; sub(/^ +/, ""); print; exit }' "$fixtures_dir/module-xfail.txt")
     fi
   fi
   rc=0
   case $c in
     *:cache) run_case "${c%:cache}" cache || rc=$? ;;
+    *:stale) run_stale "${c%:stale}" || rc=$? ;;
     *) run_case $c || rc=$? ;;
   esac
   if [ -n "$xfail_any" ]; then

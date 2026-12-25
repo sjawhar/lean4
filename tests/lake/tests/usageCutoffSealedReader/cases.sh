@@ -51,6 +51,36 @@
 #                          (`env.header.moduleNames`), a public field: elaborating the projection finds the header's
 #                          private constructor by name, which builds sealed data and reads none; N's record must name no
 #                          reader past the seal
+# The readers of the indexed extensions' keyed state (S5a of LINUX-2693, carried from LINUX-4034's seal): the by-key
+# getters, whose callers in the toolchain read the state only by key (their reads become `index` questions), and the
+# raw reader of the running simp set. Each is in S (`sealedDataReaders`), so code outside the toolchain that reaches one
+# and lists the state is refused a keep as every read past the seal is (S3's verdict, kept here): a plain N by `open
+# private` (rule `uncacheable:sealed`), a `module` N through `meta import all` of the reader's module (`seal-breach`).
+#   simpraw        NO GAP  a plain N reads the running simp set through the raw reader `Simp.Context.simpTheoremsUnsealed`,
+#                          reached by `open private ... from Lean.Meta.Tactic.Simp.Types` with a direct import of that
+#                          module, in a simproc of its own that runs in its `simp` and logs the set's lemma count
+#   simprawlean    NO GAP  the same with only `import Lean` (through T.OpenPrivate)
+#   simprawmodule  NO GAP  the same reader reached by a `module` K that `import all`s Lean.Meta.Tactic.Simp.Types and
+#                          wraps it; N's simproc calls K's wrapper
+#   simprawallmodule  NO GAP  the same reader with M and N `module` files and no K: N reaches it through `meta import
+#                          all Lean.Meta.Tactic.Simp.Types` (its simproc is meta code)
+#   simpbykey      NO GAP  a plain N calls the simp tactic's private by-key getter `getSimpTheoremsByKey`
+#                          (Lean.Meta.Tactic.Simp.KeyedReads) by `open private` and counts the set's lemmas
+#   simpextbykey   NO GAP  the same with the getter under it, `SimpExtension.getTheoremsByKey`, on the default simp set
+#   simprocbykey   NO GAP  the same with `Simp.getSimprocsByKey`, counting the simprocs' names, the edit adding a simproc
+#   grindbykey     NO GAP  the same with grind's `Grind.Extension.getStateByKey` on the default grind extension, counting
+#                          its E-matching theorems, the edit adding a grind theorem
+#   liabykey       NO GAP  the same with `Grind.getLiaExtensionsByKey` (Lean.Meta.Tactic.Grind.Main), the edit adding
+#                          a `@[lia]` theorem
+#   grindparamsbykey  NO GAP  the same with `Grind.mkParamsByKey` (Lean.Meta.Tactic.Grind.Main), the edit adding a
+#                          grind theorem
+#   simpctxbykey   NO GAP  the same with the simp tactics' context builder `mkSimpContextByKey`
+#                          (Lean.Elab.Tactic.SimpByKey), counting the names of the simprocs it reads by key, the edit
+#                          adding a simproc
+#   simpbykeymodule, simpextbykeymodule, simprocbykeymodule, grindbykeymodule, liabykeymodule, grindparamsbykeymodule,
+#   simpctxbykeymodule
+#                  NO GAP  each by-key case above with M and N `module` files, N reaching the getter through
+#                          `meta import all` of its module instead of `open private`
 #   openprivate    NO GAP  a plain N with no `import all` and no K, that reads M's entries through Batteries'
 #                          `open private ... from <module>` (copied in OpenPrivate.lean.in)
 #   openprivatein  NO GAP  the same through `open private ... in <declaration>`, which finds the private names in a
@@ -212,6 +242,10 @@
 # seal, or none: genericreader, genericraw, headerproj). The test fails unless every case gives the outcome it
 # requires, and when it ran no case.
 sealed_cases="direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall levels openviaplain openwrap openprivctl privfield privfieldctl unfoldbody unfoldctl implby implbyctl extstateimpl extstatewrap extstatecast extstatecastsrv extstatecases extstatecasesimpl extstateproj extstatematch elimforms elimctl unsafecast openprivatectl openviaplainctl openwrapctl extstatectl extstatewrapctl forgemod forgestate forgemodctl forgedeclcore forgesigcore forgeexport forgeaddentry forgescoped forgeexportctl forgeaddentryctl forgescopedctl forgehides forgehidesnote entriesunreg entriesreg kindbuiltintag kindbuiltinadd kindtag kindmapfind kindmapcontains kindhastag kindparam kindenum kindhelperctl openprivate@direct openprivatein@direct openviaplain@direct openwrap@direct openprivctl@direct privfield@direct privfieldctl@direct unfoldbody@direct unfoldctl@direct implby@direct implbyctl@direct extstateimpl@direct extstatewrap@direct extstatecast@direct extstatecastsrv@direct extstatecases@direct extstatecasesimpl@direct extstateproj@direct extstatematch@direct elimforms@direct elimctl@direct openprivatectl@direct openviaplainctl@direct openwrapctl@direct extstatectl@direct extstatewrapctl@direct forgemod@direct forgestate@direct forgemodctl@direct forgedeclcore@direct forgesigcore@direct forgeexport@direct forgeaddentry@direct forgescoped@direct forgehides@direct forgehidesnote@direct extstatecasesimpl@drop-getStateImpl+takeApart extstatecast@drop-stateArrays extstatecastsrv@drop-stateArrays extstateimpl@drop-getStateImpl+stateArrays extstatewrap@drop-getStateImpl+stateArrays extstatecases@drop-takeApart extstateproj@drop-takeApart extstatematch@drop-takeApart elimforms@drop-takeApart"
+# the readers of the indexed extensions' keyed state (S5a), after the cases above, so that each keeps its slice
+sealed_cases+=" simpraw simprawlean simprawmodule simprawallmodule simpbykey simprocbykey grindbykey simpextbykey liabykey
+  grindparamsbykey simpctxbykey simpbykeymodule simpextbykeymodule simprocbykeymodule grindbykeymodule liabykeymodule
+  grindparamsbykeymodule simpctxbykeymodule"
 : "${SLICE:=1}" "${SLICES:=1}"
 if [ -z "${CASES:-}" ]; then
   CASES= i=0
@@ -257,6 +291,45 @@ sealedRule() {
     openwrap|extstatewrap) echo 'sealed-closure' ;;
     customextcore) echo 'uncacheable:sealed _private.Lean.Compiler.LCNF.PhaseExt.0.Lean.Compiler.LCNF.getDigestedSigCore?' ;;
     customdeclcore) echo 'uncacheable:sealed _private.Lean.Compiler.LCNF.PhaseExt.0.Lean.Compiler.LCNF.getDigestedDeclCore?' ;;
+    simpraw|simprawlean|simpbykey|simprocbykey|grindbykey|simpextbykey|liabykey|grindparamsbykey|simpctxbykey)
+      echo 'uncacheable:sealed' ;;
+    simprawmodule|simprawallmodule|*bykeymodule) echo 'seal-breach' ;;
+  esac
+}
+# bykey CASE -- for a by-key getter's case, plain or `module` (`simpbykey`, `simpbykeymodule`, ...), and for the raw
+# reader's `module` case (`simprawallmodule`, whose simproc logs the count): the namespaces N opens (bk_ns), the
+# getter's module (bk_mod) and the name N opens it by (bk_open), and N's count through it (bk_keyed); false for another
+# case
+bykey() {
+  case "${1%module}" in
+    simpbykey)
+      bk_ns='Lean Meta' bk_mod=Lean.Meta.Tactic.Simp.KeyedReads bk_open=getSimpTheoremsByKey
+      bk_keyed='(← getSimpTheoremsByKey).lemmaNames.fold (fun n _ => n + 1) 0' ;;
+    simpextbykey)
+      bk_ns='Lean Meta' bk_mod=Lean.Meta.Tactic.Simp.KeyedReads bk_open=SimpExtension.getTheoremsByKey
+      bk_keyed='(← SimpExtension.getTheoremsByKey simpExtension).lemmaNames.fold (fun n _ => n + 1) 0' ;;
+    simprocbykey)
+      bk_ns='Lean Meta Simp' bk_mod=Lean.Meta.Tactic.Simp.KeyedReads bk_open=getSimprocsByKey
+      bk_keyed='(← getSimprocsByKey).simprocNames.fold (fun n _ => n + 1) 0' ;;
+    grindbykey)
+      bk_ns='Lean Meta Grind' bk_mod=Lean.Meta.Tactic.Grind.KeyedReads bk_open=Extension.getStateByKey
+      bk_keyed='(Extension.getStateByKey grindExt env).ematch.getOrigins.length' ;;
+    liabykey)
+      bk_ns='Lean Meta Grind' bk_mod=Lean.Meta.Tactic.Grind.Main bk_open=getLiaExtensionsByKey
+      bk_keyed="(← MetaM.run' getLiaExtensionsByKey).foldl (fun n s => n + s.ematch.getOrigins.length) 0" ;;
+    grindparamsbykey)
+      bk_ns='Lean Meta Grind' bk_mod=Lean.Meta.Tactic.Grind.Main bk_open=mkParamsByKey
+      bk_keyed="(← MetaM.run' (mkParamsByKey {} false)).extensions.foldl (fun n s => n + s.ematch.getOrigins.length) 0" ;;
+    simpctxbykey)
+      bk_ns='Lean Elab Tactic Meta' bk_mod=Lean.Elab.Tactic.SimpByKey bk_open=mkSimpContextByKey
+      # its simprocs' names, as the simp set it returns is sealed in a `Simp.Context`
+      bk_keyed="(← MetaM.run' (Term.TermElabM.run' (((mkSimpContextByKey (← \`(tactic| simp)) false).run"
+      bk_keyed+=" { elaborator := .anonymous }).run' { goals := [] }))).simprocs.foldl"
+      bk_keyed+=" (fun n s => n + s.simprocNames.fold (fun k _ => k + 1) 0) 0" ;;
+    simprawall)
+      bk_ns='Lean Meta Simp' bk_mod=Lean.Meta.Tactic.Simp.Types bk_open=Context.simpTheoremsUnsealed
+      bk_keyed='(← getContext).simpTheoremsUnsealed.foldl (fun n s => n + s.lemmaNames.fold (fun k _ => k + 1) 0) 0' ;;
+    *) return 1 ;;
   esac
 }
 # The cases whose edit adds an entry and no name (`attribute [simp]` on M's T.m1, an equation): the plain-file seal
@@ -405,6 +478,18 @@ edit() {
   if seal_edit "$2"; then printf 'attribute [simp] T.m1\n' >> "$1/T/M.lean"; return; fi
   case "${2%%@*}" in
     inlinedmodule) printf '@[simp] public theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
+    simprocbykey|simpctxbykey)
+      printf 'open Lean Meta Simp in\nsimproc T.sp2 (Nat.succ _) := fun _ => return .continue\n' >> "$1/T/M.lean" ;;
+    simprocbykeymodule|simpctxbykeymodule)
+      printf 'public section\nopen Lean Meta Simp in\nsimproc T.sp2 (Nat.succ _) := fun _ => return .continue\nend\n' \
+        >> "$1/T/M.lean" ;;
+    grindbykey|grindparamsbykey) printf '@[grind =] theorem T.m2 (n : Nat) : T.g n = n := rfl\n' >> "$1/T/M.lean" ;;
+    grindbykeymodule|grindparamsbykeymodule)
+      printf '@[grind =] public theorem T.m2 (n : Nat) : T.g n = n := rfl\n' >> "$1/T/M.lean" ;;
+    liabykey) printf '@[lia =] theorem T.m2 (n : Nat) : T.g n = n := rfl\n' >> "$1/T/M.lean" ;;
+    liabykeymodule) printf '@[lia =] public theorem T.m2 (n : Nat) : T.g n = n := rfl\n' >> "$1/T/M.lean" ;;
+    simpbykeymodule|simpextbykeymodule|simprawallmodule)
+      printf '@[simp] public theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
     customext|customextcore|forgesigcore)
       printf 'run_cmd Lean.modifyEnv fun env => Lean.PersistentEnvExtension.addEntry (T.myExt : Lean.PersistentEnvExtension _ _ _) env { (default : Lean.Compiler.LCNF.Signature .impure) with name := `T.m1, levelParams := [`u] }\n' \
         >> "$1/T/M.lean" ;;
@@ -436,6 +521,16 @@ import Lean" ;; esac
   printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
   case "$2" in
     inlinedmodule) printf 'module\npublic theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+    simprocbykey|simpctxbykey) printf 'import Lean\ntheorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+    grindbykey|liabykey|grindparamsbykey)
+      printf 'def T.g (n : Nat) : Nat := n\ntheorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+    simpbykeymodule|simpextbykeymodule|simprawallmodule)
+      printf 'module\npublic theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+    simprocbykeymodule|simpctxbykeymodule)
+      printf 'module\npublic meta import Lean\npublic theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+    grindbykeymodule|liabykeymodule|grindparamsbykeymodule)
+      # exposed, so that the public `rfl` theorem the edit adds unfolds it
+      printf 'module\n@[expose] public def T.g (n : Nat) : Nat := n\npublic theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
     customext|customextcore|forgesigcore)
       printf 'import Lean\ninitialize T.myExt : Lean.Compiler.LCNF.SigExt .impure ← Lean.Compiler.LCNF.mkSigDeclExt .impure `T.myExt\n' \
         > "$1/T/K.lean"
@@ -878,6 +973,60 @@ def T.cnt (env : Environment) (opts : Options) : Except String Nat := do
       printf 'module\npublic import Init.Data.String.Basic\nimport all Init.Data.String.Defs\npublic def T.shout (s : String) : String := s ++ "!"\n' \
         > "$1/T/K.lean"
       imports='import T.K'; count='T.shout "same"' ;;
+    simpraw|simprawlean)
+      cp "$sealed_dir/OpenPrivate.lean.in" "$1/T/OpenPrivate.lean"
+      imports='import T.OpenPrivate'
+      [ "$2" = simpraw ] && imports+='
+import Lean.Meta.Tactic.Simp.Types'
+      pre='open Lean Meta Simp
+open private Context.simpTheoremsUnsealed from Lean.Meta.Tactic.Simp.Types
+def T.f (n : Nat) : Nat := n
+/-- Logs the running simp set'"'"'s lemma count, read through the raw reader. -/
+simproc T.countSet (T.f _) := fun _ => do
+  let n : Nat := (Context.simpTheoremsUnsealed (← getContext)).foldl
+    (fun (n : Nat) (s : SimpTheorems) => n + s.lemmaNames.fold (fun (k : Nat) _ => k + 1) 0) 0
+  logInfo m!"entries of T.M: {n}"
+  return .continue'
+      count='0'; post='example : T.f 1 = T.f 1 := by simp [T.countSet]' ;;
+    simprawmodule)
+      printf '%s\n' 'module' 'public import Lean' 'import all Lean.Meta.Tactic.Simp.Types' \
+        "/-- The running simp set's lemma count, read through the raw reader. -/" \
+        'public def T.rawSetCount (c : Lean.Meta.Simp.Context) : Nat :=' \
+        '  c.simpTheoremsUnsealed.foldl (fun n s => n + s.lemmaNames.fold (fun k _ => k + 1) 0) 0' > "$1/T/K.lean"
+      imports='import T.K'
+      pre='open Lean Meta Simp
+def T.f (n : Nat) : Nat := n
+simproc T.countSet (T.f _) := fun _ => do
+  logInfo m!"entries of T.M: {T.rawSetCount (← getContext)}"
+  return .continue'
+      count='0'; post='example : T.f 1 = T.f 1 := by simp [T.countSet]' ;;
+    simprawallmodule)
+      bykey "$2"
+      header='module
+meta import Lean'
+      imports="meta import all $bk_mod"
+      # `simproc_decl`: in a `module` file the global `simproc` attribute takes only a public declaration
+      pre="open $bk_ns
+def T.f (n : Nat) : Nat := n
+simproc_decl T.countSet (T.f _) := fun _ => do
+  let n : Nat := $bk_keyed
+  logInfo m!\"entries of T.M: {n}\"
+  return .continue"
+      count='0'; post='example : T.f 1 = T.f 1 := by simp [T.countSet]' ;;
+    simpbykey|simprocbykey|grindbykey|simpextbykey|liabykey|grindparamsbykey|simpctxbykey|simpbykeymodule|\
+    simpextbykeymodule|simprocbykeymodule|grindbykeymodule|liabykeymodule|grindparamsbykeymodule|simpctxbykeymodule)
+      bykey "$2"
+      pre="open $bk_ns"; count=$bk_keyed
+      case "$2" in
+        *module)
+          header='module
+meta import Lean'
+          imports="meta import all $bk_mod" ;;
+        *)
+          cp "$sealed_dir/OpenPrivate.lean.in" "$1/T/OpenPrivate.lean"
+          imports='import T.OpenPrivate'
+          pre+=$'\n'"open private $bk_open from $bk_mod" ;;
+      esac ;;
   esac
   [ -n "$direct" ] && header="$DIRECT_IMPORTS
 $header"
