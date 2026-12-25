@@ -429,12 +429,13 @@ def mkDecisionSink? : BaseIO (Option DecisionSink) := do
     discard <| (IO.eprintln s!"LAKE_USAGE_DECISIONS: cannot open {path}: {e}").toBaseIO
     return none
 
-/-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, the control it
-holds now, the directory beside the store where the toolchain's verification goes when the toolchain's own directory is
-not writable, and the toolchain's admission now, with its pin (`Lean.Toolchain.admitPinned`; none for a toolchain
-without `compilerDigest`). -/
+/-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, its memo
+seeded with the store's toolchain index (`Lake.Usage.ToolchainIndex.load`), the control it holds now, the directory
+beside the store where the toolchain's verification goes when the toolchain's own directory is not writable, and the
+toolchain's admission now, with its pin (`Lean.Toolchain.admitPinned`; none for a toolchain without `compilerDigest`). -/
 def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
   let store ← Lake.Usage.Store.local (usageStoreCache ws.lakeEnv ws.lakeCache) ws.root.dir
+  let toolchainIndex ← Lake.Usage.ToolchainIndex.load store.root ws.lakeEnv.lean.sysroot store.memo
   let control ← match ← store.control.toBaseIO with
     | .ok c => pure c
     | .error e => pure (.error (toString e))
@@ -449,7 +450,7 @@ def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
     contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[], pending := ← Std.Mutex.new #[]
     storeUnwritable := ← Std.Mutex.new none, checkFailed := ← Std.Mutex.new none
     stopCheckpoints := ← IO.mkRef false, checkpointWarnings := ← Std.Mutex.new #[], runtimes := ← Std.Mutex.new {}
-    checkpointNow := ← IO.mkRef (pure ())
+    checkpointNow := ← IO.mkRef (pure ()), toolchainIndex
   }
 
 def mkBuildContext
@@ -691,6 +692,21 @@ def Workspace.startBuild
   let compute := Job.async build (caption := caption)
   compute.run.run'.run bctx |>.run nilTrace
 
+/--
+Reports how the build found the store's toolchain index (`Lake.Usage.ToolchainIndex.load`), and saves a new one when the
+build's memo indexed more of the toolchain than it was seeded with (`Lake.Usage.ToolchainIndex.save`). A store that
+cannot be written saves none; a failed save fails no build, and is reported.
+-/
+def writeToolchainIndex (bctx : BuildContext) (logger : MonadLog BaseIO) : BaseIO Unit := do
+  let state := bctx.usage.toolchainIndex
+  unless state.note.isEmpty do logger.logEntry (.trace state.note)
+  if (← bctx.usage.storeUnwritable.atomically get).isSome then return
+  match ← (Lake.Usage.ToolchainIndex.save bctx.usage.store.root state bctx.usage.store.memo).toBaseIO with
+  | .ok (some note) => logger.logEntry (.trace note)
+  | .ok none => pure ()
+  | .error e => logger.logEntry (.warning s!"toolchain index: could not save it ({e}), so the next build indexes the \
+      toolchain's records again")
+
 def finalizeBuild
   (cfg : BuildConfig) (bctx : BuildContext) (mctx : MonitorContext) (result : BuildResult α)
 : IO α := do
@@ -707,6 +723,9 @@ def finalizeBuild
     print! mctx.out s!"lake: retries: {stats.retried}\n"
   reportResult cfg mctx.out result
   writeStamps
+  -- The toolchain index of a build whose toolchain changed during it (`settleBuild` retracted its results) is not saved
+  if retracted?.isNone then
+    writeToolchainIndex bctx mctx.logger
   -- The stats of the cache entries the build saved, read at rest now that their tick has passed
   storePendingEntryStats
   if let some mt := bctx.moduleTimes? then
