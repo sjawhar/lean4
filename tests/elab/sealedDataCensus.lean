@@ -176,6 +176,17 @@ private structure PlantedStates where
 /-- An update that copies the state array unchanged: a move, not a read, so it stays out of S. -/
 private def plantedCopy (s : PlantedStates) : PlantedStates := { s with other := 1 }
 
+/-- A type that hides a field from user code (a private field) and is neither sealed by its form nor explained: the
+scan's planted failure. -/
+structure PlantedHandle where
+  private pos : Nat
+  name : Lean.Name
+
+/-- Types that hide a field from user code (a private field, or a private constructor with fields) whose eliminators
+are not sealed by their form, each with the reason its hidden data is no unrecorded read of the imports or the closure.
+-/
+def privateDataAllowed : List (Name × String) := []
+
 /-- A function that projects the state array and inspects it: a read, so it joins S. -/
 private def plantedInspect (s : PlantedStates) : Nat := s.exts.size
 
@@ -1347,6 +1358,25 @@ run_cmd do
     |>.filterMap fun f => (getProjFnForField? env ``Lean.EnvironmentHeader f).filter isPrivateName
   IO.println s!"private fields of EnvironmentHeader: {hdrFields.size}; missing from Lean.sealedDataReaders: \
     {(hdrFields.filter fun p => !shipped.contains s!"Lean.Environment {(privateToUserName? p).getD p}").toList}"
+  -- every type that hides a field from user code (a private field, or a private constructor with fields on a type that
+  -- is no structure) is sealed by its form (`holdsRawStates`), so that its eliminators, no-confusion principles and
+  -- matchers, which stay callable and read every field, are sealed reads; or it is explained (`privateDataAllowed`)
+  let hiding := env.constants.fold (init := #[]) fun acc n ci => Id.run do
+    let .inductInfo iv := ci | return acc
+    let hides := if isStructure env n then
+        (getStructureFields env n).any fun f => (getProjFnForField? env n f).any isPrivateName
+      else iv.ctors.any fun c => isPrivateName c && match env.find? c with
+        | some (.ctorInfo cv) => cv.numFields > 0
+        | _ => false
+    return if hides then acc.push n else acc
+  let allowedTypes := privateDataAllowed.map (·.1)
+  let fmt (ns : Array Name) : List String :=
+    (ns.map fun n => toString ((privateToUserName? n).getD n)).qsort (· < ·) |>.toList
+  let sealedTypes := hiding.filter (Lean.ModuleUsage.holdsRawStates env)
+  let undecided := hiding.filter fun n => !Lean.ModuleUsage.holdsRawStates env n && !allowedTypes.contains n
+  IO.println s!"types hiding a field (a private field, or a private constructor with fields): {hiding.size}; sealed by \
+    their form: {fmt sealedTypes}; explained: {(hiding.filter (allowedTypes.contains ·)).size}; neither: \
+    {fmt undecided}; explained but hiding none: {fmt (allowedTypes.filter (!hiding.contains ·)).toArray}"
   IO.println s!"planted transitive helper plantedRawNat in S: \
     {s.toList.any (fun n => privateToUserName? n == some `plantedRawNat)}"
   -- check 5: private state of the sealed modules is a reader or explained
