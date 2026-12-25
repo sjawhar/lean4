@@ -32,15 +32,14 @@ elab "reduceA" : term => do
   return value
 def i : Nat := reduceA
 LEAN
-  # W's compile finishes the outage from outside it: the runtime holds it at a probe under the toolchain (keyed) while
-  # `promote_watcher` snapshots I's outputs, removes the down file and waits for a successful probe (LINUX-2693: a
-  # compile that wrote the snapshot or removed the down file itself would have no key)
-  cat > "$1/T/W.lean" <<'LEAN'
-import T.I
-/-! Finish the outage only after `I` has compiled locally, then wait for a successful probe: the test holds it. -/
-#eval show IO Unit from do discard ((← IO.appPath).withFileName "lake-test-hold-promote").pathExists
-def w : Nat := i
-LEAN
+  # W's compile finishes the outage from outside it: the runtime holds it at a probe under the toolchain (`hold_probe`,
+  # keyed on both routes) while `promote_watcher` snapshots I's outputs, removes the down file and waits for a
+  # successful probe: a compile that wrote the snapshot or removed the down file itself would have no key
+  {
+    printf 'import T.I\n/-! Finish the outage only after `I` has compiled locally, then wait for a successful probe: the test holds it. -/\n'
+    hold_probe promote
+    printf 'def w : Nat := i\n'
+  } > "$1/T/W.lean"
   cat > "$1/T/M.lean" <<'LEAN'
 import T.I
 import T.W
@@ -92,10 +91,11 @@ FAKE_CAS="$W/reference-cas" check_record_tree reference "$W/reference" "$W/refer
   "${inventory[@]}"
 compare_record_trees promote "$tree" reference "$W/reference" "${inventory[@]}"
 
-# B was compiled on the service. During an outage A compiles here: in the `changed` arm A's value expression changed,
-# so B's question about `a` changes and B compiles here; in `unchanged` B's questions hold and B is kept from the local
-# usage store. Recover only after that, promote B with A, and check B against the A that M would get: in `changed` the
-# service's A exports another value, and B's promotion fails, so no B stands against it.
+# B was compiled on the service. During an outage A compiles here. In the `changed` arm A's `a` becomes an elaborator
+# that gives 1 in a local compile and 2 on the service: here it gives 1, the answer of B's question about `a` holds,
+# and B is kept from the local usage store; in `unchanged` B's questions hold too. Recover only after that, promote
+# B with A, and check B against the A that M would get: in `changed` the service's A exports 2, B's promotion (its own
+# action, run against that A) fails, and the build fails, so no B stands against it.
 write_recovery_a() {
   if [ "$1" = unchanged ]; then
     write_a "$2" "$3"
@@ -163,9 +163,9 @@ LEAN
   if [ "$arm" = changed ]; then
     test_cmd_fails remote_build "$arm" "$tree" afterRecovery
     test_cmd_eq $'T.A\nT.B' run_targets "$arm"
-    test_cmd_eq $'error T.M\nlocal T.A\nlocal T.B' remote_results "$arm"
+    test_cmd_eq $'error T.M\nkept T.B\nlocal T.A' remote_results "$arm"
     match_text "promoting T.B: the build service's run exited with code 1" "$W/$arm.out"
-    test_cmd usage_compiled "$(decisions "$arm")" T.B question 'const a '
+    test_cmd usage_kept "$(decisions "$arm")" T.B
     cat > "$tree/Check.lean" <<'LEAN'
 import T.A
 /-! The import really changed; B's old proof could not have been kept against this output. -/
