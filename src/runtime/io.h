@@ -41,6 +41,14 @@ extern "C" LEAN_EXPORT void lean_io_record_name(char const * name, char const * 
 extern "C" LEAN_EXPORT void lean_io_record_read_handle(char const * path, char const * op, int fd, FILE * fp);
 extern "C" LEAN_EXPORT void lean_io_record_read_bytes(FILE * fp, void const * p, size_t n);
 extern "C" LEAN_EXPORT void lean_io_record_read_closed(FILE * fp);
+/* Creates a new file beside `dest` for writing, exclusively (`O_CREAT|O_EXCL`), named `<dest>.tmp.<16 random hex
+   digits>`, and returns its descriptor, with its name in `tmp`; it tries another name on `EEXIST`, and returns -1 with
+   `errno` on any other failure. So no two writers, whatever their process IDs, share a temporary file, and no write
+   reaches a file another process created. A writer renames the file over `dest` once it holds all the bytes. */
+LEAN_EXPORT int create_exclusive_temp(char const * dest, std::string & tmp);
+/* How many bytes a writer that replaces `dest` may write before it fails with `EIO`: all of them, unless the test hook
+   `LEAN_TEST_FAIL_WRITE` names a suffix of `dest` (io.cpp). */
+LEAN_EXPORT size_t write_fail_budget(char const * dest);
 void initialize_io();
 void finalize_io();
 }

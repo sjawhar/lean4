@@ -53,6 +53,36 @@ public def Answer.holds (now : Answer) (recorded : Digest) : Bool := now.digest.
 public def Answer.unanswered (why : String) : Answer :=
   {digest := unvouchedDigest, text := s!"unanswered ({why})"}
 
+/-- A closure module's whole `EffectiveImport` as people read it (C1 row 19): each modifier that holds, then its IR
+phases, such as `exported, data, IR, runtime`. -/
+public def entryText (e : ClosureEntry) : String :=
+  let flags := (if e.importAll then ["all"] else []) ++ (if e.isExported then ["exported"] else []) ++
+    (if e.isMeta then ["meta"] else []) ++ (if e.hasData then ["data"] else []) ++ (if e.hasIR then ["IR"] else [])
+  let phases := match e.irPhases with | .runtime => "runtime" | .comptime => "comptime" | .all => "all phases"
+  ", ".intercalate (flags ++ [phases])
+
+/-- The `EffectiveImport` of module `m` whose `module` answer (`Answer.closureEntry`) is `d`, found among every
+combination of its fields (96); `none` when none gives `d`, such as an answer with another digest mixed in
+(`Answer.mixOutside`). -/
+public def entryOfAnswer? (m : Name) (d : Digest) : Option ClosureEntry := Id.run do
+  for importAll in [false, true] do
+    for isExported in [false, true] do
+      for isMeta in [false, true] do
+        for hasData in [false, true] do
+          for hasIR in [false, true] do
+            for irPhases in [IRPhases.runtime, .comptime, .all] do
+              let e : ClosureEntry := {module := m, importAll, isExported, isMeta, irPhases, hasData, hasIR}
+              if Lean.ModuleUsage.Answer.closureEntry e == d then return some e
+  return none
+
+/-- A recorded answer `d` to `q` as people read it: for a `module` question, the `EffectiveImport` it answers
+(`entryOfAnswer?`), so that a reason names the modifier that changed; else `Answer.ofDigest`. -/
+public def Answer.ofRecorded (q : Question) (d : Digest) : Answer :=
+  if q.kind != .module || d == Digest.absent then Answer.ofDigest d else
+    match entryOfAnswer? q.names[0]! d with
+    | some e => {digest := d, text := s!"({entryText e})"}
+    | none => Answer.ofDigest d
+
 /-- Whether `cm` runs the initializers of its non-`meta` declarations (`runInitAttrForMod`'s `initRuntime`). -/
 def ClosureModule.initRuntime (cm : ClosureModule) (inServer : Bool) : Bool :=
   inServer || cm.irPhases != .runtime
@@ -156,6 +186,16 @@ def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Dige
   let held := if held.size ≥ 2 then held.qsort (fun x y => x.1 < y.1) else held
   return held.map fun (_, m, d) => (m, d)
 
+/-- The holders `held` of an `entry` question `q` that its reader read (C1 row 4): with field `providers` all of them;
+with field `none` only the key's declaring module, the module the key's `resolve` answer names (the one
+`getModuleIdxFor?` gives the compile), so that another module's entries under the key never count. -/
+def Answerer.readHolders (a : Answerer) (q : Question) (held : Array (Name × Digest)) :
+    BaseIO (Array (Name × Digest)) := do
+  if q.kind != .entry || q.field == .providers then return held
+  let some (declarer, _) := (← a.holders {kind := .resolve, names := #[q.names[1]!], selector := .provider})[0]?
+    | return #[]
+  return held.filter (·.1 == declarer)
+
 /-- The closure as `Question.closureAnswer` reads it: each module's `EffectiveImport`, in import order. -/
 public def Closure.entries (c : Closure) : Array ClosureEntry := c.modules.map (·.entry)
 
@@ -186,7 +226,8 @@ def Answerer.text (a : Answerer) (q : Question) (d : Digest) (provider? : Option
     let some cm := a.closure.find? m | return m.toString
     let row? := (cm.viewFor q.selector).bind (cm.constRow? · q.names[0]!)
     return row?.elim m.toString fun r => s!"{m} ({kindsLabel r.kinds})"
-  | .module, _ => return (a.closure.find? q.names[0]!).elim d.hex (viewText ·.loadedView)
+  | .module, _ =>
+    return (a.closure.find? q.names[0]!).elim d.hex fun cm => s!"{viewText cm.loadedView} ({entryText cm.entry})"
   | .moduleIdx, _ => return (a.closure.position[q.names[0]!]?).elim d.hex toString
   | .toolchainInfo, _ => return a.githash
   | _, some m => return s!"{d.hex} ({m})"
@@ -202,7 +243,7 @@ def Answerer.compute (a : Answerer) (q : Question) : BaseIO Answer := do
       else if q.selector == .closure then
         return Answer.unanswered "an item question with no selector"
       else
-        let held ← a.holders q
+        let held ← a.readHolders q (← a.holders q)
         pure (Question.combine q held, held[0]?.map (·.1))
   -- what people read is the answer itself; what is compared is the answer with the closure's `outside` digest mixed in
   return {digest := Lean.ModuleUsage.Answer.mixOutside digest a.outside?, provider?, text := a.text q digest provider?}
@@ -219,6 +260,6 @@ recorded and the current answer. -/
 public def firstChanged (t : Trace) (answer : Question → Answer) : Option (Question × Answer × Answer) :=
   t.questions.findSome? fun (q, d) =>
     let new := answer q
-    if new.holds d then none else some (q, Answer.ofDigest d, new)
+    if new.holds d then none else some (q, Answer.ofRecorded q d, new)
 
 end Lake.Usage

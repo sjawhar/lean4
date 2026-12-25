@@ -174,12 +174,13 @@ so a settled stamp there with a nonzero `ctimeNsec` stands for the same bytes in
 @[extern "lean_usage_stamps_fine"]
 opaque stampsFine (path : @& System.FilePath) : IO Bool
 
-/-- Writes `bytes` to `path` as a new file renamed over it, never changing the file at `path` in place: a stamp
-(`fileDigestStamped`) cannot tell a file being rewritten in place, whose write stalls mid-copy, from one at rest. -/
-def writeFileReplacing (path : System.FilePath) (bytes : ByteArray) : IO Unit := do
-  let tmp := path.addExtension s!"tmp.{← IO.Process.getPID}"
-  IO.FS.writeBinFile tmp bytes
-  IO.FS.rename tmp path
+/-- Writes `bytes` to `path` as a new temporary file beside it, created exclusively with a random name, renamed over
+`path` (`lean_io_write_file_replacing`): it never changes the file at `path` in place, which a stamp
+(`fileDigestStamped`) could not tell from one at rest, a process may hold mapped, or a cache entry may share, and never
+writes into another writer's temporary file, whatever its process ID. The read record holds it as one `create` of
+`path`. -/
+@[extern "lean_io_write_file_replacing"]
+opaque writeFileReplacing (path : @& System.FilePath) (bytes : @& ByteArray) : IO Unit
 
 /-- The file's bytes, with the stamp of the file they were read from if it stands for them, as for
 `fileDigestStamped`. -/

@@ -1,17 +1,22 @@
 import Lean.Util.ModuleUsage.Contrib
 import Lean.Util.UsedByChecks
-/-! The `.qtrace` and `.qcontrib` records, version 1 (C2 of `doc/dev/usage-trace.md`): a trace with three commands
-and one question of each kind (all four `const` fields, each through its kind's default selector, and one `const`
-question through another, R6) and a `module` file's contribution record with three views and every section
-round-trip byte for byte, and their bytes are the golden hex of `usageTraceCodec.lean.out.expected`. A key one view
-lacks gives no item through it (no view stands in for another), and the `inits` item combines the loaded view's rows
-with the IR view's as the initializer runner reads them. `decode?` refuses wrong magic, version 2, a table out of
-order, a row twice, sealed readers out of order or twice, trailing bytes, a wrong question count, a wrong
+/-! The `.qtrace` record, version 2, and the `.qcontrib` record, version 1 (C2 of `doc/dev/usage-trace.md`): a trace
+with three commands and one question of each kind (all four `const` fields, each through its kind's default selector,
+and one `const` question through another, R6), each with the precision classes of the sites that asked it (one
+question asked by two sites of different classes holds both, sorted), and a `module` file's contribution record with
+three views and every section round-trip byte for byte, and their bytes are the golden hex of
+`usageTraceCodec.lean.out.expected`. A key one view lacks gives no item through it (no view stands in for another),
+and the `inits` item combines the loaded view's rows with the IR view's as the initializer runner reads them.
+`decode?` refuses wrong magic, versions 1 and 3, a table out of order, a row twice, a question with no precision
+class, with classes out of order or one twice, or with a pending class that names no slice, sealed readers out of
+order or twice, search loads beside `searchFree` or twice, trailing bytes, a wrong question count, a wrong
 question-table digest (for a contribution record, a view's `moduleDigest` that is not its rows' digest, and a row of a
 view it does not list), and a record over 256 MiB; a record of exactly 256 MiB is refused for its bytes, not its size.
-`version?` reads the version alone. The recorders of C1 rows 19 to 24 record nothing before imported-read recording is
-on, and what they are given after, attributed to the command that read. An independent reader of the layout checks the
-golden hex against the values below: `python3 tests/elab/usageTraceCodec.qrecords.py`. -/
+`version?` reads the version alone, and the header reads from the shortest prefix that holds it. The recorders of C1
+rows 19 to 24 record nothing before imported-read recording is on, and what they are given after, attributed to the
+command that read. Field `providers` (tag 9) is an `entry` question's alone: a record with any other kind's question
+asking it is refused, and `noteUsageDeclProviders` records read kind 24. An independent reader of the layout checks
+the golden hex against the values below: `python3 tests/elab/usageTraceCodec.qrecords.py`. -/
 open Lean ModuleUsage
 
 def hex (b : ByteArray) : String :=
@@ -78,12 +83,24 @@ def cmd (i : Nat) (asked : Array Question) (locals : Array (Question × Digest))
 
 def docF : Question := { kind := .entry, names := #[`Lean.docStringExt, `Demo.f] }
 
+/-- The precision classes of the sites that asked `q`: the simp extension's `whole` question was asked by a
+`wholeRead` site and by a site pending on S5a's `index`, so it holds both, sorted. -/
+def classesOf (q : Question) : Array PrecisionClass :=
+  match q.kind, q.field with
+  | .whole, _ => #[.wholeRead, .coarsePending .index .none `S5a]
+  | .extra, _ => #[.coarsePending .extra .decl `S5k]
+  | .const, .sig => #[.coarsePending .const .sig `S5h]
+  | .tables, _ => #[.coarsePending .tables .none `S5g]
+  | .allConsts, _ | .allResolved, _ | .modules, _ => #[.wholeRead]
+  | _, _ => #[.exact]
+
 def trace : Trace := {
   module := `Demo.C, identity := b32 0x11, githash := "0123456789abcdef0123456789abcdef01234567",
   runtimeDigest := some (b32 0x22), searchFree := true,
   flags := #[(.sealed, "refusedDescriptor.Lean.docStringExt"), (.io, "noskip:compilerCode")],
   sealedReaders := #[`refusedDescriptor.Lean.docStringExt, `Lean.Environment.foo].qsort Name.quickLt,
   questions := questions,
+  classes := questions.map (classesOf ·.1),
   commands := #[
     cmd 0 #[{ kind := .resolve, names := #[`Demo.helper] }, { kind := .ns, names := #[`Demo] }] #[],
     cmd 1 #[docF, { kind := .const, names := #[`Nat.add], field := .semantic }] #[(docF, dg 401)],
@@ -118,6 +135,19 @@ def refusal {α : Type} : Except String α → String
   IO.println s!"table digest: {refusal (Trace.decode? (b.set! 6 (b[6]! ^^^ 1)))}"
   let readersTwice : Trace := { trace with sealedReaders := trace.sealedReaders ++ trace.sealedReaders }
   IO.println s!"sealed readers twice: {refusal (Trace.decode? readersTwice.encode)}"
+  -- the precision classes: never none, sorted, each once, a pending one naming its slice
+  let wholeId := idOf { kind := .whole, names := #[`Lean.Meta.simpExtension] }
+  let withClasses (i : Nat) (cs : Array PrecisionClass) : Trace := { trace with classes := trace.classes.set! i cs }
+  let classes := (Trace.decode? trace.encode).map fun t => t.classes[wholeId]!.map (·.render)
+  IO.println s!"classes of the whole question: {classes.toOption}"
+  IO.println s!"no class: {refusal (Trace.decode? (withClasses 0 #[]).encode)}"
+  IO.println s!"classes out of order: \
+    {refusal (Trace.decode? (withClasses wholeId #[.coarsePending .index .none `S5a, .wholeRead]).encode)}"
+  IO.println s!"a class twice: {refusal (Trace.decode? (withClasses 0 #[.exact, .exact]).encode)}"
+  IO.println s!"a pending class with no slice: \
+    {refusal (Trace.decode? (withClasses 0 #[.coarsePending .index .none .anonymous]).encode)}"
+  let unlisted : Trace := { trace with classes := #[] }
+  IO.println s!"a question without its class list: {refusal (Trace.decode? unlisted.encode)}"
   -- the header: a compile that loaded through the search path is no `searchFree` one, and its loads are a sorted set
   let loads := #[`Init.Prelude, `Lake.Util.Version].qsort Name.quickLt
   let loaded : Trace := { trace with searchFree := false, searchLoads := loads }
@@ -127,11 +157,11 @@ def refusal {α : Type} : Except String α → String
   IO.println s!"search loads beside searchFree: {refusal (Trace.decode? beside.encode)}"
   let loadsTwice : Trace := { loaded with searchLoads := loads ++ loads }
   IO.println s!"search loads twice: {refusal (Trace.decode? loadsTwice.encode)}"
-  -- the header reads from a prefix of the record, which a reuse route reads of a stored trace: this trace's header,
-  -- up to its search loads, is its first 187 bytes
-  let head := (Trace.decodeHead? (b.extract 0 200)).map fun h => (h.module, h.searchFree, h.searchLoads)
-  IO.println s!"header from the first 200 bytes: {head.toOption}"
-  IO.println s!"header from the first 20 bytes: {refusal (Trace.decodeHead? (b.extract 0 20))}"
+  -- the header reads from a prefix of the record, which a reuse route reads of a stored trace: its 187 bytes, and not
+  -- one fewer
+  let head := (Trace.decodeHead? (b.extract 0 187)).map fun h => (h.module, h.searchFree, h.searchLoads)
+  IO.println s!"header from the first 187 bytes: {head.toOption}"
+  IO.println s!"header from the first 186 bytes: {refusal (Trace.decodeHead? (b.extract 0 186))}"
 
 def sortedBy {α : Type} (key : α → Name) (xs : Array α) : Array α := xs.qsort fun a b => Name.quickLt (key a) (key b)
 
@@ -232,3 +262,38 @@ def recorded : IO String := do
   withUsageCommand 6 noteAll
   IO.println s!"reads on, twice in command 5 and once in 6: [{← recorded}]"
   IO.println s!"command restored: {(← usageCommand) == before}"
+
+-- An unknown field tag decodes to nothing, never to field `none` (fail-closed; a bare `none` inside `Field`'s
+-- namespace once named `Field.none`, LINUX-2693).
+#guard (Field.ofTag? 200).isNone && (Field.ofTag? 255).isNone
+#guard (Field.ofTag? 0) == some .none && (Field.ofTag? 7) == some .importAll
+
+/-- A trace whose one question is of kind `k` with field `providers` (tag 9), its key of the shape `k` takes, asked by
+one `exact` site. -/
+def providersTrace (k : QKind) : Trace :=
+  let names : Array Name := match k.keyNames with
+    | 0 => #[] | 1 => #[`Demo.f] | _ => ordered `Demo.A `Demo.B
+  let words : Array UInt64 := match k with | .spec => #[1, 2] | .index => #[3] | _ => #[]
+  { trace with
+    questions := #[({ kind := k, names, words, selector := k.defaultSelector, field := .providers }, dg 7)]
+    classes := #[#[.exact]], commands := #[], unattributed := #[] }
+
+/-- Calls `noteUsageDeclProviders` once; its result is printed, so the call is no dead code. -/
+def noteProviders : IO Unit :=
+  IO.println s!"{noteUsageDeclProviders `Lean.indirectModUseExt `Demo.f (7 : Nat)}"
+
+-- Field `providers` (C1 row 4): an `entry` question asks it and its record round-trips; a question of any other kind
+-- that asks it makes the record unusable; tag 10 names no field. `noteUsageDeclProviders` records read kind 24.
+#eval show IO Unit from do
+  IO.println s!"field tags: 9 is {(Field.ofTag? 9).map (·.label)}, 10 is {(Field.ofTag? 10).map (·.label)}"
+  let q : Question :=
+    { kind := .entry, names := #[`Lean.indirectModUseExt, `T.aUsed], selector := .loaded, field := .providers }
+  IO.println s!"render: {q.render}"
+  for k in QKind.all do
+    let t := providersTrace k
+    match Trace.decode? t.encode with
+    | .ok d => IO.println s!"{k.label} providers: accepted, round-trips: {d == t && d.encode == t.encode}"
+    | .error e => IO.println s!"{k.label} providers: {e}"
+  withUsageCommand 7 noteProviders
+  let rows := (← attributedReads).filter fun r => r.cmd == 7 && r.kind == 24
+  IO.println s!"kind-24 reads of command 7: {rows.map fun r => s!"{r.kind} {r.a} {r.b}"}"

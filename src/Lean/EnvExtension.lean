@@ -44,8 +44,9 @@ def SimplePersistentEnvExtension.replayOfFilter (p : σ → α → Bool)
     let newEntries := newEntries.filter (p s)
     (newEntries, newEntries.foldl (init := s) addEntryFn)
 
-/-- Registers a simple extension; `usagePolicy`, `entryKey?` and `exportStateImports` are as in
-`registerPersistentEnvExtensionWithPolicy`. The default exporter reads only the local-entry list, so
+/-- Registers a simple extension; `usagePolicy`, `entryKey?`, `exportStateImports` and `privateEntriesOf?` are as in
+`registerPersistentEnvExtensionWithPolicy`, `privateEntriesOf?` taking the state with its local-entry list. The
+default exporter reads only the local-entry list, so
 `exportStateImports` has an effect only with a custom `exportEntriesFnEx?`, which must prove the
 same before setting it to false. Its import callback is a pure function of the entries
 (`SimplePersistentEnvExtensionDescr.addImportedFn`), so the extension is pure at import (`ImportReadPolicy.pureImport`)
@@ -55,9 +56,10 @@ state, which holds the imported entries whenever `addImportedFn` uses them. -/
 def registerSimplePersistentEnvExtensionWithPolicy {α σ : Type} [Inhabited σ]
     (descr : SimplePersistentEnvExtensionDescr α σ) (usagePolicy : ImportReadPolicy := {})
     (entryKey? : Option (α → Name) := none) (exportStateImports : Bool := true)
-    (mark? : Option ToolchainMark := none) :
+    (mark? : Option ToolchainMark := none)
+    (privateEntriesOf? : Option (Environment → List α × σ → Name → Array α) := none) :
     IO (SimplePersistentEnvExtension α σ) :=
-  registerPersistentEnvExtensionWithPolicy (mark? := mark?)
+  registerPersistentEnvExtensionWithPolicy (mark? := mark?) (privateEntriesOf? := privateEntriesOf?)
       (usagePolicy := { usagePolicy with pureImport := some (usagePolicy.pureImport.getD true) })
       (entryKey? := entryKey?) (exportStateImports := descr.exportEntriesFnEx?.isSome && exportStateImports) {
     name            := descr.name,
@@ -163,10 +165,13 @@ they pass (`mark?`). It builds every function it registers itself, the exporter 
 hold for it; it names no mark itself, so that only the two helpers pass this module's (LINUX-2693). -/
 private def mkTagDeclarationExtensionCore (name : Name) (asyncMode : EnvExtension.AsyncMode)
     (logWrites : Bool) (exportPrivate : Bool) (mark? : Option ToolchainMark) : IO TagDeclarationExtension :=
-  -- The exporter reads the local entries and the environment's own declarations, never the imported state
+  -- The exporter reads the local entries and the environment's own declarations, never the imported state. Both
+  -- exporters' private level is the local-entry list sorted, so a key's entries there are its copies in that list.
   registerSimplePersistentEnvExtensionWithPolicy (mark? := mark?)
       (usagePolicy := { declKeyed := true, stateImports := false, pureReplay := true })
-      (entryKey? := some id) (exportStateImports := false) {
+      (entryKey? := some id) (exportStateImports := false)
+      (privateEntriesOf? := some fun _ ((entries, _) : List Name × NameSet) k =>
+        entries.foldl (init := #[]) fun es e => if e == k then es.push e else es) {
     name          := name,
     logWrites     := logWrites,
     addImportedFn := fun _ => {},
@@ -233,11 +238,11 @@ def isTagged (ext : TagDeclarationExtension) (env : Environment) (declName : Nam
   if ext.refused then EnvExtension.refuseDescriptor ext.name false else
   match env.getModuleIdxFor? declName with
   | some modIdx =>
-    -- usage selector: loaded
+    -- usage selector: loaded; class: exact
     noteUsageDecl ext.name declName <|
       (ext.getModuleEntriesRaw env modIdx).binSearchContains declName Name.quickLt
   | none        =>
-    -- usage selector: loaded
+    -- usage selector: loaded; class: exact
     noteUsageDecl ext.name declName <|
       (PersistentEnvExtension.getLocalState (asyncMode := asyncMode) (asyncDecl := declName) ext env).2.contains declName
 
@@ -250,7 +255,12 @@ structure MapDeclarationExtension (α : Type) extends PersistentEnvExtension (Na
 deriving Inhabited
 
 /-- A `MapDeclarationExtension`. Not inlined and not specialized: its body names this module's toolchain mark
-(`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
+(`toolchainMark`), which a copy in other code would name too (LINUX-2693).
+
+Its keyed reader (`PersistentEnvExtension.privateEntriesOf?`) exports a key's one entry alone, which gives that key's
+entries of the whole export only for an exporter that maps each entry on its own, as the default one and every one
+Lean's tree passes do; so only a registration made while the toolchain initializes (the condition of
+`mintToolchainMark`), whose exporter is the toolchain's code, has one. -/
 @[noinline, nospecialize]
 def mkMapDeclarationExtension (name : Name := by exact decl_name%)
     (asyncMode : EnvExtension.AsyncMode := .async .mainEnv)
@@ -262,20 +272,25 @@ def mkMapDeclarationExtension (name : Name := by exact decl_name%)
         let exported := all.filter fun (n, _) =>
           (env.setExporting true).contains (skipRealize := false) n
         { exported, server := exported, «private» := all }) :
-    IO (MapDeclarationExtension α) :=
+    IO (MapDeclarationExtension α) := do
+  -- `find?` and `contains` binary-search the declaring module's array, so the helper sorts whatever the exporter
+  -- returns: an exporter that filters or reorders cannot make a read find another declaration's entry or miss its
+  -- own, and every function the policy's relaxed flags vouch for stays the helper's (LINUX-2693).
+  let sort (a : Array (Name × α)) := a.qsort fun a b => Name.quickLt a.1 b.1
+  let toolchainExporter := (← IO.initializing) && !(← pluginLoading)
   .mk <$> registerPersistentEnvExtensionWithPolicy (mark? := toolchainMark)
       (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true })
-      (entryKey? := some Prod.fst) {
+      (entryKey? := some Prod.fst)
+      (privateEntriesOf? := if !toolchainExporter then none else some fun env (s : NameMap α) k =>
+        match s.find? k with
+        | none => #[]
+        | some v => (sort (exportEntriesFn env (({} : NameMap α).insert k v)).«private»).filter (·.1 == k)) {
     name            := name,
     logWrites       := logWrites,
     mkInitial       := pure {}
     addImportedFn   := fun _ => pure {}
     addEntryFn      := fun s (n, v) => s.insert n v
-    -- `find?` and `contains` binary-search the declaring module's array, so the helper sorts whatever the exporter
-    -- returns: an exporter that filters or reorders cannot make a read find another declaration's entry or miss its
-    -- own, and every function the policy's relaxed flags vouch for stays the helper's (LINUX-2693).
     exportEntriesFnEx env s :=
-      let sort (a : Array (Name × α)) := a.qsort fun a b => Name.quickLt a.1 b.1
       let e := exportEntriesFn env s
       { exported := sort e.exported, server := sort e.server, «private» := sort e.«private» }
     asyncMode
@@ -318,13 +333,13 @@ def find? [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) 
   if ext.refused then EnvExtension.refuseDescriptor ext.name none else
   match env.getModuleIdxFor? declName with
   | some modIdx =>
-    -- usage selector: loaded
+    -- usage selector: loaded; class: exact
     match noteUsageDecl ext.name declName <|
         (ext.getModuleEntriesRaw (level := level) env modIdx).binSearch (declName, default) (fun a b => Name.quickLt a.1 b.1) with
     | some e => some e.2
     | none   => none
   | none =>
-    -- usage selector: loaded
+    -- usage selector: loaded; class: exact
     noteUsageDecl ext.name declName <|
       (ext.toPersistentEnvExtension.getLocalState (asyncMode := asyncMode) (asyncDecl := declName) env).find? declName
 
@@ -334,11 +349,11 @@ def contains [Inhabited α] (ext : MapDeclarationExtension α) (env : Environmen
   if ext.refused then EnvExtension.refuseDescriptor ext.name false else
   match env.getModuleIdxFor? declName with
   | some modIdx =>
-    -- usage selector: loaded
+    -- usage selector: loaded; class: exact
     noteUsageDecl ext.name declName <|
       (ext.getModuleEntriesRaw env modIdx).binSearchContains (declName, default) (fun a b => Name.quickLt a.1 b.1)
   | none        =>
-    -- usage selector: loaded
+    -- usage selector: loaded; class: exact
     noteUsageDecl ext.name declName <|
       (ext.toPersistentEnvExtension.getLocalState (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
 

@@ -16,6 +16,11 @@ fault in one of the two definitions or in a record, so the compile's entry is no
 the difference is counted, as a `selfCheck` record (DECISION.json's `record`, no verdict) with rule `selfCheckMiss`.
 A compile whose trace names a module its loader found through the search path (`Trace.searchLoads`) fails the
 self-check the same way: Lake answers from the records `importArts` names, which that compile did not load.
+
+It checks only the answers the trace recorded, each computed on both sides by the one definition they share. A question
+the compile never recorded, or one whose definition does not describe what the compile read, agrees on both sides; the
+comparison of a keep's outputs with a fresh compile's (the fault suite's clean build, the sampled recompile, the clean
+rebuild of merged commits) is what catches those.
 -/
 
 open Lean Lean.ModuleUsage System

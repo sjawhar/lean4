@@ -198,7 +198,9 @@ def registerTagAttribute (name : Name) (descr : String)
   let ext : PersistentEnvExtension Name Name NameSet ←
       registerPersistentEnvExtensionWithPolicy (mark? := toolchainMark)
       (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true })
-      (entryKey? := some id) {
+      (entryKey? := some id)
+      -- the private level is the tagged set, sorted
+      (privateEntriesOf? := some fun _ (s : NameSet) k => if s.contains k then #[k] else #[]) {
     name            := ref
     logWrites       := logWrites
     mkInitial       := pure {}
@@ -249,7 +251,7 @@ def hasTag (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
   if attr.ext.refused then EnvExtension.refuseDescriptor attr.ext.name false else
   match env.getModuleIdxFor? decl with
   | some modIdx =>
-    -- usage selector: loaded
+    -- usage selector: loaded; class: exact
     noteUsageDecl attr.ext.name decl <|
       (attr.ext.getModuleEntriesRaw env modIdx).binSearchContains decl Name.quickLt
   | none        =>
@@ -294,7 +296,14 @@ def registerParametricAttributeExt (ref : Name) (preserveOrder : Bool := false)
     IO (PersistentEnvExtension (Name × α) (Name × α) (List Name × NameMap α)) :=
   registerPersistentEnvExtensionWithPolicy (mark? := toolchainMark)
       (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true })
-      (entryKey? := some Prod.fst) {
+      (entryKey? := some Prod.fst)
+      -- the private level holds a key's parameter once per entry of it in `decls` when `preserveOrder`, else once
+      (privateEntriesOf? := some fun _ ((decls, m) : List Name × NameMap α) k =>
+        match m.find? k with
+        | none => #[]
+        | some v =>
+          if preserveOrder then decls.foldr (init := #[]) (fun n es => if n == k then es.push (n, v) else es)
+          else #[(k, v)]) {
     name            := ref
     logWrites       := logWrites
     mkInitial       := pure ([], {})
@@ -341,7 +350,7 @@ def getParamFromExt? [Inhabited α]
   if ext.refused then EnvExtension.refuseDescriptor ext.name none else
   match env.getModuleIdxFor? decl with
   | some modIdx =>
-    -- usage selector: loaded
+    -- usage selector: loaded; class: exact
     let entry? := noteUsageDecl ext.name decl <| if preserveOrder then
       (ext.getModuleEntriesRaw env modIdx).find? (·.1 == decl)
     else
@@ -388,7 +397,9 @@ def registerEnumAttributes (attrDescrs : List (Name × String × α))
   let ext : PersistentEnvExtension (Name × α) (Name × α) (NameMap α) ←
       registerPersistentEnvExtensionWithPolicy (mark? := toolchainMark)
       (usagePolicy := { declKeyed := true, stateImports := false, pureImport := some true, pureReplay := true })
-      (entryKey? := some Prod.fst) {
+      (entryKey? := some Prod.fst)
+      -- the private level is the map's entries, sorted by key
+      (privateEntriesOf? := some fun _ (m : NameMap α) k => match m.find? k with | some v => #[(k, v)] | none => #[]) {
     name            := ref
     mkInitial       := pure {}
     addImportedFn   := fun _ _ => pure {}
@@ -432,7 +443,7 @@ def getValue [Inhabited α] (attr : EnumAttributes α) (env : Environment) (decl
   if attr.ext.refused then EnvExtension.refuseDescriptor attr.ext.name none else
   match env.getModuleIdxFor? decl with
   | some modIdx =>
-    -- usage selector: loaded
+    -- usage selector: loaded; class: exact
     match noteUsageDecl attr.ext.name decl <|
         (attr.ext.getModuleEntriesRaw env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1) with
     | some (_, val) => some val

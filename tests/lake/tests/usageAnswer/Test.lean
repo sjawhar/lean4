@@ -6,7 +6,8 @@ Lake's answers from contribution records (C1, R1-R6), over synthetic records of 
 For every keyed kind: no holder answers `absent` (R1); a closure module that adds, removes or changes an item under the
 key changes the answer; a module that joins or leaves with no item under the key, or a move of modules that hold none,
 leaves it as it is (R2); two holders that swap their order change an ordered answer (R3). Then the kinds with rules of
-their own: `resolve` of a missing name becomes the joined declarer's answer; `ns` is `public` when a holder's import is
+their own: `entry` with field `none` reads the key's declaring module alone, with `providers` every holder (C1 row 4);
+`resolve` of a missing name becomes the joined declarer's answer; `ns` is `public` when a holder's import is
 exported, and stays so when a second module registers the namespace; a compatible duplicate that becomes conflicting
 changes `closureLoads`; `extra`, `header`, `modEntries`, `allConsts`; the closure kinds (`module`, `modules`,
 `moduleIdx`, `moduleOrder`, `modulesUnder`); `toolchainInfo`. Then the views (R6): each question's selector chooses
@@ -86,7 +87,8 @@ def keyedCases : Array KeyedCase := #[
   {q := {kind := .const, names := #[`X], field := .sig}, add := fun n c => {c with consts := #[constRow n .sig]}},
   {q := {kind := .resolve, names := #[`X]},
    add := fun n c => {c with consts := #[constRow 0 .semantic (kinds := (n + 1).toUInt8)]}},
-  {q := {kind := .entry, names := #[`ext, `X]}, add := fun n c => {c with entries := #[(.plain, `ext, `X, dig n)]}},
+  {q := {kind := .entry, names := #[`ext, `X], field := .providers},
+   add := fun n c => {c with entries := #[(.plain, `ext, `X, dig n)]}},
   {q := {kind := .scope, names := #[`ext, `N]},
    add := fun n c => {c with scopedEntries := #[(.plain, `ext, `N, dig n)]}},
   {q := {kind := .index, names := #[`ext], words := #[1, 2]},
@@ -123,11 +125,36 @@ def keyed (failures : IO.Ref (Array String)) (k : KeyedCase) : IO Unit := do
     let jab ← answerOf #[k.add 0 a, k.add 1 b, j] #[`J, `A, `B] q
     check failures (jab.digest == ab.digest) s!"{l}: only the holders' relative order counts (R3)"
 
+/-- C1 row 4's two fields over the same records: `A` declares `X` and holds an entry under it, `J` holds one under `X`
+without declaring it. Field `none` (a declaring-module reader: a map, tag or attribute lookup) answers from `A` alone,
+so `J`'s entry never counts and a key no module declares is absent; field `providers` (an all-contributors reader: the
+indirect lookup, a keyed-entries lookup) answers from both. -/
+def entryFields (failures : IO.Ref (Array String)) : IO Unit := do
+  let declarer (n : Nat) := {record `A with consts := #[constRow 0 .semantic], entries := #[(.plain, `ext, `X, dig n)]}
+  let other := {record `J with entries := #[(.plain, `ext, `X, dig 7)]}
+  let ask' (f : Field) : Question := ask {kind := .entry, names := #[`ext, `X], field := f}
+  let alone ← answerOf #[declarer 1] #[`A] (ask' .none)
+  check failures (alone.digest == Lean.ModuleUsage.Answer.ordered #[(`A, dig 1)])
+    "entry none: the declaring module's entries"
+  let withOther ← answerOf #[declarer 1, other] #[`A, `J] (ask' .none)
+  check failures (withOther.digest == alone.digest) "entry none: another module's entry under the key never counts"
+  let changed ← answerOf #[declarer 2, other] #[`A, `J] (ask' .none)
+  check failures (changed.digest != alone.digest) "entry none: the declaring module's change changes it"
+  let undeclared ← answerOf #[record `A, other] #[`A, `J] (ask' .none)
+  check failures (undeclared.digest == Digest.absent) "entry none: absent when no module declares the key"
+  let pAlone ← answerOf #[declarer 1] #[`A] (ask' .providers)
+  let pWithOther ← answerOf #[declarer 1, other] #[`A, `J] (ask' .providers)
+  check failures (pWithOther.digest != pAlone.digest) "entry providers: another module's entry under the key counts"
+  let pUndeclared ← answerOf #[record `A, other] #[`A, `J] (ask' .providers)
+  check failures (pUndeclared.digest == Lean.ModuleUsage.Answer.ordered #[(`J, dig 7)])
+    "entry providers: a key no module declares is answered by its holders"
+
 /-- The views (R6), each over a root `module` file whose imports are `module` files. -/
 def views (failures : IO.Ref (Array String)) : IO Unit := do
   let viewOf (recs : Array Contrib) (imports : Array Import) (q : Question) : IO Digest :=
     return (← answerIn recs imports q (rootIsModule := true)).digest
   let constX (s : Selector) : Question := {kind := .const, names := #[`X], selector := s, field := .semantic}
+  let entryX : Question := {kind := .entry, names := #[`ext, `X], selector := .loaded, field := .providers}
   -- one module reached by plain, `public`, `import all` and `meta` paths: Lean's fixed point, in any order
   let l := {modRecord `L with consts := #[constRow 3 .semantic (view := .private)]}
   let a := modRecord `A #[{module := `L, importAll := true, isExported := false}]
@@ -156,11 +183,9 @@ def views (failures : IO.Ref (Array String)) : IO Unit := do
     "views: a private-only constant is absent through publicConst"
   check failures ((← viewOf #[lp] pubAll (constX .privateConst)) == dig 1)
     "views: a private-only constant is present through privateConst for an import all importer"
-  check failures ((← viewOf #[lp] pubAll {kind := .entry, names := #[`ext, `X], selector := .loaded}) ==
-      Lean.ModuleUsage.Answer.ordered #[(`L, dig 2)])
+  check failures ((← viewOf #[lp] pubAll entryX) == Lean.ModuleUsage.Answer.ordered #[(`L, dig 2)])
     "views: a private-only entry is present through loaded for an import all importer"
-  check failures ((← viewOf #[lp] #[{module := `L}] {kind := .entry, names := #[`ext, `X], selector := .loaded}) ==
-      Digest.absent)
+  check failures ((← viewOf #[lp] #[{module := `L}] entryX) == Digest.absent)
     "views: a private-only entry is absent through loaded for a plain importer"
   let constY (s : Selector) : Question := {kind := .const, names := #[`Y], selector := s, field := .semantic}
   check failures ((← viewOf #[lp] pubAll (constY .privateConst)) == Digest.absent)
@@ -197,8 +222,7 @@ def views (failures : IO.Ref (Array String)) : IO Unit := do
   let lo := {modRecord `L with entries := #[(.exported, `ext, `X, dig 10), (.ir, `ext, `X, dig 11)]}
   let co := modRecord `C #[{module := `L, isMeta := true, isExported := false}]
   let irOnly : Array Import := #[{module := `C, isMeta := true}]
-  check failures ((← viewOf #[lo, co] irOnly {kind := .entry, names := #[`ext, `X], selector := .loaded}) ==
-      Lean.ModuleUsage.Answer.ordered #[(`L, dig 11)])
+  check failures ((← viewOf #[lo, co] irOnly entryX) == Lean.ModuleUsage.Answer.ordered #[(`L, dig 11)])
     "views: an IR-only import answers loaded questions from its IR part"
   check failures ((← viewOf #[lo, co] irOnly qmL) == Lean.ModuleUsage.Answer.closureEntry {
       module := `L, importAll := false, isExported := false, isMeta := true, irPhases := .comptime, hasData := false,
@@ -333,6 +357,18 @@ def main : IO UInt32 := do
   let privImport ← answerIn #[modRecord `L] #[{module := `L, isExported := false}] qmL (rootIsModule := true)
   check failures (plainImport.digest != allImport.digest) "module L: `import all` changes its answer"
   check failures (plainImport.digest != privImport.digest) "module L: a private import changes its answer"
+  -- What people read of a changed `module` answer names the modifier that changed: the current answer gives the loaded
+  -- view and the modifiers, a recorded one the modifiers it answers (`Answer.ofRecorded`, found among the 96
+  -- combinations), so a private import reads as losing `exported`; any other kind's recorded answer stays its hex
+  let hasSub (s t : String) : Bool := (s.splitOn t).length > 1
+  let recPlain := (Answer.ofRecorded qmL plainImport.digest).text
+  let recPriv := (Answer.ofRecorded qmL privImport.digest).text
+  check failures (plainImport.text.endsWith recPlain && privImport.text.endsWith recPriv && recPlain != recPriv &&
+      hasSub recPlain "exported" && !hasSub recPriv "exported")
+    s!"module L: the private import's render names `exported`: recorded {recPlain} → current {privImport.text}"
+  check failures ((Answer.ofRecorded {kind := .tables} (dig 3)).text == (dig 3).hex &&
+      (Answer.ofRecorded qmL Digest.absent).text == "absent")
+    "a recorded answer of another kind reads as its hex, an absent one as absent"
   -- `modulesUnder Lean` (C1 row 24), a root `module` file whose imports are `module` files
   let recs := #[modRecord `Lean, modRecord `Lean.X, modRecord `LeanX, modRecord `Other, modRecord `Lean.Y]
   let anyIR : Question := {kind := .modulesUnder, names := #[`Lean], field := .anyRuntimeIR}
@@ -390,6 +426,7 @@ def main : IO UInt32 := do
   let whole ← answerIn recs #[rt `Other, {module := `Lean.X, importAll := true}] {kind := .modules}
     (rootIsModule := true)
   check failures (whole.digest != ia) "modules: the whole list is another question than its `importAll` part"
+  entryFields failures
   views failures
   let fs ← failures.get
   if fs.isEmpty then

@@ -253,8 +253,50 @@ def main():
     r = run("check", root)
     case("check", r.returncode == 0, r.stdout.strip().replace("\n", "; "))
     case("check-recomputes", f"digest {before}" in r.stdout)
+    # A rebuild with no input changed skips steps 2 to 5 (`compiler-digest.state` beside the tree); without the state
+    # the steps run again on the unchanged tree and stamp nothing
+    r = build(root)
+    case("build-again-skips", r.returncode == 0 and "no input changed since the last build" in r.stdout and
+         "stamped" not in r.stdout, r.stdout.strip().replace("\n", "; "))
+    if os.path.exists(os.path.join(root, "compiler-digest.state")):
+        os.remove(os.path.join(root, "compiler-digest.state"))
     r = build(root)
     case("build-again", r.returncode == 0 and "stamped 0 files" in r.stdout, r.stdout.strip().replace("\n", "; "))
+    # Each kind of input runs the steps again: a toolchain file's stamp, a source the readback takes, the arguments;
+    # then the next rebuild skips
+    for how, change, extra in (
+            ("a toolchain file touched", lambda: os.utime(os.path.join(root, "lib/lean/Lake/Foo.olean")), ()),
+            ("a readback source touched", lambda: os.utime(os.path.join(root + "-src", "Init/Prelude.lean")), ()),
+            ("a toolchain file added", lambda: open(os.path.join(root, "lib/lean/extra.txt"), "w").close(), ()),
+            # A pruned output (the fast loop's prune_stale): the manifest must stop listing it
+            ("a toolchain file deleted", lambda: os.remove(os.path.join(root, "lib/lean/extra.txt")), ()),
+            ("another argument", lambda: None, ("--sources", root + "-src"))):
+        change()
+        r = build(root, *extra)
+        case(f"rebuild after {how} runs the steps", r.returncode == 0 and "stamped 0 files" in r.stdout,
+             r.stdout.strip().replace("\n", "; "))
+        r = build(root, *extra)
+        case(f"then skips", r.returncode == 0 and "no input changed since the last build" in r.stdout,
+             r.stdout.strip().replace("\n", "; "))
+    # The skip trusts stamps on the build's path only: an output changed in place with its size and modification time
+    # kept is found by `check`, which recomputes from the bytes as `lean --verify-toolchain` and admission do; the
+    # next build runs the steps (its status-change time moved)
+    p = os.path.join(root, "lib/lean/Lean/Elab.olean")
+    st = os.stat(p)
+    with open(p, "r+b") as f:
+        f.seek(-1, os.SEEK_END)
+        last = f.read(1)[0]
+        f.seek(-1, os.SEEK_END)
+        f.write(bytes([last ^ 1]))
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+    same = os.stat(p).st_size == st.st_size and os.stat(p).st_mtime_ns == st.st_mtime_ns
+    r = run("check", root)
+    case("check finds an output changed with its size and modification time kept",
+         same and r.returncode != 0 and "lib/lean/Lean/Elab.olean" in r.stdout + r.stderr,
+         (r.stdout + r.stderr).strip().split("\n")[0])
+    r = build(root)
+    case("rebuild after it runs the steps", r.returncode == 0 and "stamped" in r.stdout,
+         r.stdout.strip().replace("\n", "; "))
 
     # The tree of test.sh's admission rows: the same, with a `bin/lean` that runs (`RUNNABLE_LEAN`)
     r = build(tree("admit", runnable=True))

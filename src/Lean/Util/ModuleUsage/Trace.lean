@@ -17,13 +17,14 @@ compile identity (`Enc.bytes`, 32 bytes); the toolchain githash (`Enc.str`); the
 compile's start (`Enc.opt` of `Enc.bytes`, 32 bytes); `searchFree` (`Enc.bool`) and the search loads (`Enc.name` each,
 in `Name.quickLt` order, each once, none when `searchFree`); the flags, each its tag and detail (`Enc.str`), in that
 order and each once; the sealed readers the compile named (`Enc.name` each, in `Name.quickLt` order, each once); the
-name table (`Enc.nameTable`); the question table, each question its kind tag, its key and field (`Enc.questionKey`) and
-its answer (`Enc.digest`), in `Question.cmp` order and each once; the command table, each command its index, the digests
-of its syntax and of its starting and ending states, its byte range, its flag bits (1 `positionRead`, 2
-`nonPersistentWrite`), the ids of the questions it asked, and its local answers (id, `Enc.digest`), in index order; and
-the ids of the questions no command asked. Ids are positions in the question table, each list in increasing order.
-Nothing in it varies between two compiles of the same inputs. The header, up to the search loads, reads alone
-(`Trace.decodeHead?`).
+name table (`Enc.nameTable`); the question table, each question its kind tag, its key and field (`Enc.questionKey`),
+its answer (`Enc.digest`) and the precision classes of the sites that asked it (`Enc.varray` of `Enc.precisionClass`,
+in `PrecisionClass.cmp` order, each once, never none), in `Question.cmp` order and each once; the command table, each
+command its index, the digests of its syntax and of its starting and ending states, its byte range, its flag bits (1
+`positionRead`, 2 `nonPersistentWrite`), the ids of the questions it asked, and its local answers (id, `Enc.digest`),
+in index order; and the ids of the questions no command asked. Ids are positions in the question table, each list in
+increasing order. Nothing in it varies between two compiles of the same inputs. The header, up to the search loads,
+reads alone (`Trace.decodeHead?`).
 -/
 
 namespace Lean.ModuleUsage
@@ -109,6 +110,9 @@ structure Trace where
   sealedReaders : Array Name := #[]
   /-- Every question asked with the imported part of the answer the compile saw, in `Question.cmp` order, each once. -/
   questions : Array (Question × Digest)
+  /-- Per question id, the precision classes (C1) of the recorder sites that asked it, in `PrecisionClass.cmp` order,
+  each once, never none. The answerer and the self-check never read them. -/
+  classes : Array (Array PrecisionClass) := #[]
   commands : Array CommandInfo := #[]
   /-- The ids of the questions asked while no command ran on the asking thread, in increasing order. -/
   unattributed : Array Nat := #[]
@@ -123,12 +127,12 @@ def Trace.version : Nat := 2
 def Trace.magic : ByteArray := "QTRC".toUTF8
 
 /-- The bytes of `t`. Each table is written as given: a trace whose tables are not sorted and unique, as `Trace`'s
-fields say, encodes to bytes `decode?` refuses. -/
+fields say, or whose question lacks its class list, encodes to bytes `decode?` refuses. -/
 def Trace.encode (t : Trace) : ByteArray :=
   let names := nameTableOf (t.questions.foldl (fun acc (q, _) => acc ++ q.names) #[])
   let ids := nameIds names
-  let table := (t.questions.foldl (init := ({} : Enc)) fun e (q, a) =>
-    (e.u8 q.kind.tag |>.questionKey ids q).digest a).buf
+  let table := (t.questions.zipIdx.foldl (init := ({} : Enc)) fun e ((q, a), i) =>
+    (e.u8 q.kind.tag |>.questionKey ids q |>.digest a).varray (t.classes[i]?.getD #[]) Enc.precisionClass).buf
   let e : Enc := ⟨(((⟨Trace.magic⟩ : Enc).uvar Trace.version).uvar t.questions.size).buf ++ sha256 table⟩
   let e := e.name t.module |>.bytes t.identity |>.str t.githash |>.opt t.runtimeDigest Enc.bytes
     |>.bool t.searchFree |>.varray t.searchLoads Enc.name
@@ -241,9 +245,11 @@ private def Trace.decodeM : Dec Trace := do
   let tableStart ← get
   let mut prev? : Option (QKind × Array Nat × Array UInt64 × Selector × Field) := none
   let mut questions : Array (Question × Digest) := #[]
+  let mut classes : Array (Array PrecisionClass) := #[]
   for i in [0:count] do
     let q ← tryCatch (Dec.questionIds names.size) fun e => throw s!"question {i} of {count}: {e}"
     let a ← Dec.digest
+    let cs ← tryCatch Dec.precisionClasses fun e => throw s!"question {i}: {e}"
     if let some p := prev? then
       match cmpQuestionIds p q with
       | .lt => pure ()
@@ -254,6 +260,7 @@ private def Trace.decodeM : Dec Trace := do
     let question : Question := { kind, names := ns.map (names[·]!), words, selector, field }
     if let some why := question.malformed? then throw s!"question {i}: {why}"
     questions := questions.push (question, a)
+    classes := classes.push cs
   unless sha256 ((← read).extract tableStart (← get)) == tableDigest do
     throw s!"the question table does not match its digest or its count ({count})"
   let mut commands : Array CommandInfo := #[]
@@ -286,12 +293,12 @@ private def Trace.decodeM : Dec Trace := do
   Dec.done
   checkNamesUsed names (questions.foldl (fun acc (q, _) => acc ++ q.names) #[])
   return { module, identity, githash, runtimeDigest, searchFree, searchLoads, flags, sealedReaders, questions,
-           commands, unattributed }
+           classes, commands, unattributed }
 
 /-- Reads the bytes `Trace.encode` writes, refusing any others: another magic or version, a record over 256 MiB, a
 question table that does not match its count and digest, tables out of order or with a repeated row, sealed readers
-or search loads out of order or twice, search loads beside `searchFree`, a question C1 does not allow, and trailing
-bytes. -/
+or search loads out of order or twice, search loads beside `searchFree`, a question C1 does not allow, a question
+whose class list is empty, out of order or holds a class twice, and trailing bytes. -/
 def Trace.decode? (bytes : ByteArray) : Except String Trace :=
   Dec.run Trace.decodeM bytes
 
@@ -301,8 +308,8 @@ def bytesHex (b : ByteArray) : String :=
   b.foldl (init := "") fun s x => (s.push (d (x >>> 4))).push (d (x &&& 15))
 
 /-- `t` for people (`lake usage dump`): a line per header field, search load, flag, sealed reader, question (its id,
-the question with its selector, the answer) and command (its fields, then its question ids and local answers), and
-the unattributed question ids. -/
+the question with its selector, the answer, the precision classes of the sites that asked it) and command (its fields,
+then its question ids and local answers), and the unattributed question ids. -/
 def Trace.dumpLines (t : Trace) : Array String := Id.run do
   let mut out := #[s!"qtrace version {Trace.version}", s!"module {t.module}", s!"identity {bytesHex t.identity}",
     s!"githash {t.githash}", s!"runtimeDigest {t.runtimeDigest.elim "none" bytesHex}", s!"searchFree {t.searchFree}"]
@@ -310,7 +317,8 @@ def Trace.dumpLines (t : Trace) : Array String := Id.run do
   for (f, d) in t.flags do out := out.push s!"flag {f.label}{if d.isEmpty then "" else s!": {d}"}"
   for n in t.sealedReaders do out := out.push s!"sealed reader {n}"
   for ((q, a), i) in t.questions.zipIdx do
-    out := out.push s!"question {i}: {q} [{q.selector.label}] = {(q.answerLabel? a).getD a.hex}"
+    let cs := ", ".intercalate ((t.classes[i]?.getD #[]).toList.map (·.render))
+    out := out.push s!"question {i}: {q} [{q.selector.label}] = {(q.answerLabel? a).getD a.hex} classes [{cs}]"
   for c in t.commands do
     out := out.push s!"command {c.idx}: bytes {c.startPos}-{c.stopPos}, syntax {c.syntaxDigest.hex}, start {c.startState.hex}, end {c.endState.hex}, positionRead {c.positionRead}, nonPersistentWrite {c.nonPersistentWrite}"
     out := out.push s!"  questions {c.questions}"

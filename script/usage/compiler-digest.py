@@ -33,6 +33,11 @@ part (the core libraries are compiled by the previous stage's `lean`, which writ
 fails the build; (5) write the manifest over the final tree, then check that the digest recomputed from the stamped tree
 is unchanged, that every stamp is the digest's, that every `.qcontrib` holds the SHA-256 of each of its module's parts,
 and, with `--run-lean`, that `lean --compiler-digest` prints the digest and `lean --verify-toolchain` passes.
+
+`build` writes `compiler-digest.state` beside the tree (outside `bin/`, `lib/`, `include/` and `share/`, so in no
+install): its inputs (`build_inputs`) once steps 2 to 5 passed. A `build` whose inputs are those skips the steps, so a
+rebuild that changed nothing costs no recomputation. Only `build` reads the state: `check`, `lean --verify-toolchain` and
+a build's admission of its toolchain recompute from the files.
 """
 
 import argparse
@@ -45,6 +50,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 MANIFEST_HEADER = "lean-compiler-digest-manifest 1"
 DIGEST_HEADER = "lean-compiler-digest 1"
@@ -67,6 +73,8 @@ CORE_OUTPUT = re.compile(r"^lib/lean/(Init|Std|Lean)(/[^/]+)*\.(olean|olean\.ser
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 NOT_MANIFESTED = {MANIFEST_FILE, VERIFIED_FILE}
+STATE_FILE = "compiler-digest.state"
+STATE_HEADER = "lean-compiler-digest-state 1"
 
 
 class DigestError(Exception):
@@ -520,9 +528,52 @@ def manifest_githash(root):
     return ("" if g == "-" else g), (meta, entries)
 
 
+def build_inputs(root, args):
+    """What steps 2 to 5 read, as text compared whole with the last passing build's: this script's bytes, the arguments,
+    and the stamp (device, inode, size, modification and status-change times in nanoseconds) of every toolchain file but
+    the `.verified` file, which admission writes, of the `--readback-lean` program, and of the source the readback takes
+    for each toolchain module with every place it looks before it (`readback`)."""
+    def stamp(path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return "absent"
+        return f"{st.st_dev}\t{st.st_ino}\t{st.st_size}\t{st.st_mtime_ns}\t{st.st_ctime_ns}"
+    lines = [STATE_HEADER, f"script\t{exact_sha256(os.path.abspath(__file__))}",
+             "args\t" + "\t".join(str(a) for a in [args.githash, args.run_lean, args.readback_lean, *args.sources])]
+    if args.readback_lean:
+        lines.append(f"readback-lean\t{stamp(args.readback_lean)}")
+    files = toolchain_files(root)
+    lines += [f"file\t{f}\t{stamp(os.path.join(root, f))}" for f in files if f != VERIFIED_FILE]
+    for f in files:
+        if f.startswith("lib/lean/") and f.endswith(".olean"):
+            rel = f[len("lib/lean/"):-len(".olean")]
+            for d in args.sources:
+                s = os.path.join(d, rel + ".lean")
+                if os.path.isfile(s):
+                    lines.append(f"source\t{s}\t{stamp(s)}")
+                    break
+                lines.append(f"source\t{s}\tabsent")
+    return "\n".join(lines) + "\n"
+
+
 def cmd_build(args):
     root, githash = args.root, args.githash
     check_githash(githash)
+    start = time.monotonic()
+    state = os.path.join(root, STATE_FILE)
+    inputs = build_inputs(root, args)
+    try:
+        with open(state, encoding="utf-8") as f:
+            unchanged = f.read() == inputs
+    except OSError:
+        unchanged = False
+    if unchanged:
+        print(f"compilerDigest: no input changed since the last build ({inputs.count(chr(10)) - 1} stamps): steps 2 to 5 "
+              f"skipped in {time.monotonic() - start:.2f} s")
+        return 0
+    if os.path.exists(state):
+        os.remove(state)
     # (2)
     files = [f for f in toolchain_files(root) if f != DIGEST_FILE]
     identity = compute_identity(root, files, githash)
@@ -568,6 +619,8 @@ def cmd_build(args):
             raise DigestError(f"lean --compiler-digest printed {printed!r}, not {digest}")
         subprocess.run([lean, "--verify-toolchain"], check=True)
     print(f"manifest of {len(files) + 1} files written; checks passed")
+    write_atomic(state, build_inputs(root, args).encode())
+    print(f"steps 2 to 5 in {time.monotonic() - start:.2f} s")
     return 0
 
 

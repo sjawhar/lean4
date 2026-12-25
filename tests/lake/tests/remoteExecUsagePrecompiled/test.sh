@@ -45,10 +45,11 @@ inventory=(U:leaf P:precompiled T.B:plain)
 make_precompiled "$W/remote"
 remote_build cold "$W/remote" T.B:elabArts
 check_record_requests cold "$W/remote" "${inventory[@]}"
+# The module libraries of U and P (`dynlib`, D22), which the compiles of P and T.B load, are actions of their own
 test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/cold.jsonl" --modules U,P,T.B --unique \
   --expect 'P|U|T.B:kind=lean,result=executed' \
   --expect 'P:c.o.export|U:c.o.export:kind=c,result=executed,outputs.o=digest' \
-  --expect 'cutoff/P:shared|cutoff/U:shared:kind=shared,result=executed,outputs.so=digest'
+  --expect 'P:dynlib|U:dynlib:kind=shared,result=executed,outputs.so=digest'
 match_text '0 cached (0 from manifest), 3 executed, 0 local; other actions: 0 cached, 4 executed, 0 local' "$W/cold.out"
 check_record_tree cold "$W/remote" "$LAKE_CACHE_DIR" store cold "${inventory[@]}"
 

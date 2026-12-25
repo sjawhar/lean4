@@ -27,14 +27,14 @@ export LAKE_REMOTE_EXEC_CC LAKE_REMOTE_EXEC_PATH="$(dirname "$lld"):/usr/bin:/bi
 export LAKE_CC_ENV=LAKE_REMOTE_EXEC_CC,LAKE_REMOTE_EXEC_SYSROOT,LAKE_REMOTE_EXEC_PATH
 MODS=Nat0,Nat0.Tac,Nat0.Use,Use2
 # The native targets of `lake build Use2 Nat0:shared`: the object of each module, the module libraries that the
-# compiles of Nat0.Use and Nat0 load, and the library that Use2's compile loads
+# compiles of Nat0.Use, Nat0 and Use2 load (Use2 loads Nat0's, D22), and the library `Nat0:shared` names
 OBJS='Nat0.Tac:c.o.export|Nat0.Use:c.o.export|Nat0:c.o.export'
-LIBS='Nat0.Tac:dynlib|Nat0.Use:dynlib|native/Nat0:shared'
+LIBS='Nat0.Tac:dynlib|Nat0.Use:dynlib|Nat0:dynlib|native/Nat0:shared'
 # Their actions, as `natives` prints them
-NATIVES='CCompile:Nat0.Tac:c.o.export CCompile:Nat0.Use:c.o.export CCompile:Nat0:c.o.export LinkShared:Nat0.Tac:dynlib LinkShared:Nat0.Use:dynlib LinkSharedLibrary:native/Nat0:shared'
+NATIVES='CCompile:Nat0.Tac:c.o.export CCompile:Nat0.Use:c.o.export CCompile:Nat0:c.o.export LinkShared:Nat0.Tac:dynlib LinkShared:Nat0.Use:dynlib LinkShared:Nat0:dynlib LinkSharedLibrary:native/Nat0:shared'
 # Their files in the tree, and the targets of `lake query` that give each one's path
-FILES='.lake/build/ir/Nat0/Tac.c.o.export .lake/build/ir/Nat0/Use.c.o.export .lake/build/ir/Nat0.c.o.export .lake/build/lib/lean/native_Nat0_Tac.so .lake/build/lib/lean/native_Nat0_Use.so .lake/build/lib/libnative_Nat0.so'
-QUERY='+Nat0.Tac:o.export +Nat0.Use:o.export +Nat0:o.export +Nat0.Tac:dynlib +Nat0.Use:dynlib Nat0:shared'
+FILES='.lake/build/ir/Nat0/Tac.c.o.export .lake/build/ir/Nat0/Use.c.o.export .lake/build/ir/Nat0.c.o.export .lake/build/lib/lean/native_Nat0_Tac.so .lake/build/lib/lean/native_Nat0_Use.so .lake/build/lib/lean/native_Nat0.so .lake/build/lib/libnative_Nat0.so'
+QUERY='+Nat0.Tac:o.export +Nat0.Use:o.export +Nat0:o.export +Nat0.Tac:dynlib +Nat0.Use:dynlib +Nat0:dynlib Nat0:shared'
 # The header of Nat0/Use.lean as the editor sends it to `lake setup-file` on standard input
 USE_HEADER='{"isModule":false,"imports":[{"module":"Nat0.Tac","isMeta":false,"isExported":true,"importAll":false}]}'
 
@@ -133,7 +133,7 @@ row_N1() (
     --expect "$OBJS:kind=c,result=executed,action=digest,outputs.o=digest,exitCode=0,code=null" \
     --expect "$LIBS:kind=shared,result=executed,action=digest,outputs.so=digest,exitCode=0,code=null" \
     --unique
-  match_text "other actions: 0 cached, 6 executed, 0 local" "$NW/N1.out"
+  match_text "other actions: 0 cached, 7 executed, 0 local" "$NW/N1.out"
 )
 
 # N2: the objects and the libraries are at the paths that Lake gives them (`Module.coExportFile`,
@@ -278,17 +278,17 @@ build_N11() (
 # object's job builds it on the service (`executed`, counted), and each consumer takes the service's bytes. The
 # libraries that link the objects, and Nat0.Use and Nat0, whose compiles load those libraries, are out of date, and
 # build on the service too. Nat0.Tac replays (`local-cache`, no record), and is promoted when its object's request
-# takes its C file. Use2's request takes Nat0's library by the digest of the service's output, and the files hold the
-# service's bytes
+# takes its C file. Use2's request takes Nat0's module library (D22) by the digest of the service's output, and the
+# files hold the service's bytes
 row_N11() (
   build_N11
   state N11; export FAKE_LOG="$NW/N11.fake.log"
   check_lines "$NW/N11.jsonl" --modules "$MODS" --expect 'Nat0|Nat0.Use|Use2:result=executed' \
     --expect 'Nat0.Tac:result=local-cache,action=null,outputs=null,code=null' \
     --expect "$OBJS|$LIBS:result=executed,action=digest,outputs=digests,exitCode=0,code=null" --unique
-  match_text "other actions: 0 cached, 6 executed, 0 local" "$NW/N11.out"
+  match_text "other actions: 0 cached, 7 executed, 0 local" "$NW/N11.out"
   test_cmd_eq "$NATIVES" natives
-  test_cmd by_service_digest Use2 native/Nat0:shared
+  test_cmd by_service_digest Use2 Nat0:dynlib
   test_cmd fake_bytes $FILES
   test_cmd "$PYTHON" "$TEST_DIR/probe_check.py" --fake "$FAKE_LOG" "inputs=$FAKE_CAS"
 )
@@ -354,12 +354,13 @@ row_N14() (
 # hash from before a promotion stays: it is a valid compile of inputs that this tree no longer holds, and no check
 # reads it. `--no-build` builds nothing, the next build sends no request, and the build's mappings serve a fresh tree:
 # a copy of the sources and a new Lake cache that holds only the artifacts that the mappings name, which `lake cache
-# add` installs. With service mode off, the fresh tree restores every target with no compile or link, but the objects,
-# with the bytes that the row's tree holds: on this tree an object's trace with service mode off also holds the local
-# C compiler's identity (`addCcTrace`), which a trace of service mode does not, so the objects compile again here. They
-# compile with the service's compiler as the fake runs it (LAKE_REMOTE_EXEC_CC with LAKE_REMOTE_EXEC_PATH as its whole
-# environment), so with the service's bytes, and no link needs to run again; Lake's own compiler (the toolchain's
-# `bin/clang` and its internal flags, where the toolchain has one, as CI's does) would give other bytes.
+# add` installs. With service mode off, the fresh tree restores every target with no compile or link, but the objects
+# and libraries, with the bytes that the row's tree holds: on this tree an object's or a library's trace with service
+# mode off also holds the local C compiler's and linker's identity (`addCcTrace`, `addLinkerTrace`), which a trace of
+# service mode does not (it holds the service's tools), so the objects compile and the libraries link again here. They
+# do so with the service's compiler and linker as the fake runs them (LAKE_REMOTE_EXEC_CC with LAKE_REMOTE_EXEC_PATH as
+# its whole environment), so with the service's bytes; Lake's own compiler (the toolchain's `bin/clang` and its internal
+# flags, where the toolchain has one, as CI's does) would give other bytes.
 row_N15() (
   local f fresh="$NW/N15-fresh"
   local -a promoted=(Nat0.Tac Nat0.Use Nat0.Slow)
@@ -369,18 +370,19 @@ row_N15() (
   printf '#!/bin/sh\nexec "$LAKE_REMOTE_EXEC_CC" -g "$@" -L "$LAKE_REMOTE_EXEC_SYSROOT/lib"\n' > "$NW/N15.bin/cc"
   chmod +x "$NW/N15.bin/cc"
   # The module's compile brings the build service back from outside it: the runtime holds it at a probe under the
-  # toolchain (keyed, so that its key stays the one a fresh tree computes) while a watcher of this row removes the
+  # toolchain by path (a lookup that finds nothing, which the key holds on both routes, as `hold_probe` of
+  # usage-cutoff.sh; `IO.appPath` would leave a service compile with no key) while a watcher of this row removes the
   # fake's down file, waits until the fake answered a `hello` as reachable (at most 120 s), and 2 s more, then releases
-  # it (LINUX-2693: a compile that read or removed the down file itself would have no key)
+  # it: a compile that read or removed the down file itself would have no key
   local down gate
   down=$(mktemp -u /tmp/lake-remoteExec-N15-down-XXXXXX)
   gate=$(mktemp -u /tmp/lake-remoteExec-N15-gate-XXXXXX)
-  cat > Nat0/Slow.lean << 'EOF'
+  cat > Nat0/Slow.lean << EOF
 import Nat0.Use
 
 /-! A module whose compile the row holds while it brings the build service back. -/
 
-#eval show IO Unit from do discard ((← IO.appPath).withFileName "lake-test-hold-n15").pathExists
+#eval show IO Unit from do discard (System.FilePath.pathExists r#"$LAKE_REMOTE_EXEC_SYSROOT/bin/lake-test-hold-n15"#)
 
 def slow : Nat := zero
 EOF
@@ -448,7 +450,7 @@ for _, v in [json.loads(l) for l in open(sys.argv[1]) if l.strip()][1:]:
     test_cmd "$PYTHON" -c 'import re, sys
 built = re.findall(r"Built (\S+)", open("produced.out").read())
 print(built)
-sys.exit(1 if [t for t in built if not re.search(r":c\.o(\.export)?$", t)] else 0)'
+sys.exit(1 if [t for t in built if not re.search(r":(c\.o(\.export)?|dynlib|shared)$", t)] else 0)'
   )
   for f in $FILES .lake/build/ir/Nat0/Slow.c.o.export .lake/build/lib/lean/Nat0.olean \
       .lake/build/lib/lean/Nat0/{Tac,Use,Slow}.olean .lake/build/lib/lean/Use2.olean; do
@@ -457,33 +459,34 @@ sys.exit(1 if [t for t in built if not re.search(r":c\.o(\.export)?$", t)] else 
   rm -f "$down" "$gate" "$gate.waiting"
 )
 
-# N16: the shared library of `ext/`'s library Ext0, whose package has an `extern_lib`, is an action of the service
-# (`LinkSharedLibrary`), as any other library's: on Linux its link takes no library as an argument, the external
-# library neither. The `extern_lib` and its object build here and write no line. UseExt, which precompiles its
-# imports, compiles on the service too: its request takes that library by the digest of the service's output, and its
-# compile loads it and the external library and runs the external function (`native_decide`). The package's
-# `lakefile.lean` imports Lake, so the row's toolchain has the `.olean` files of the test's Lake (`own_toolchain`)
+# N16: the module library of `ext/`'s library Ext0 (`Ext0:dynlib`, D22), whose package has an `extern_lib`, is an
+# action of the service (`LinkShared`), as any other module library: on Linux its link takes no library as an argument,
+# the external library neither. The `extern_lib` and its object build here and write no line. UseExt, which
+# precompiles its imports, compiles on the service too: its request takes that module library by the digest of the
+# service's output, and its compile loads it and the external library and runs the external function
+# (`native_decide`). The package's `lakefile.lean` imports Lake, so the row's toolchain has the `.olean` files of the
+# test's Lake (`own_toolchain`)
 row_N16() (
   own_toolchain "$NW/N16.tc"
   export LAKE="$NW/N16.tc/bin/lake"
   enter N16 ext; logs N16
   test_run build UseExt
-  test_cmd_eq 'CCompile:Ext0:c.o.export LinkSharedLibrary:ext/Ext0:shared' natives
+  test_cmd_eq 'CCompile:Ext0:c.o.export LinkShared:Ext0:dynlib' natives
   check_lines "$NW/N16.jsonl" --modules Ext0,UseExt --expect 'Ext0|UseExt:kind=lean,result=executed' \
     --expect 'Ext0:c.o.export:kind=c,result=executed,action=digest,outputs.o=digest,exitCode=0,code=null' \
-    --expect 'ext/Ext0:shared:kind=shared,result=executed,action=digest,outputs.so=digest,exitCode=0,code=null' \
+    --expect 'Ext0:dynlib:kind=shared,result=executed,action=digest,outputs.so=digest,exitCode=0,code=null' \
     --unique
-  test_cmd_eq 'Ext0:c.o.export=executed ext/Ext0:shared=executed' native_lines "$NW/N16.jsonl"
-  test_cmd by_service_digest UseExt ext/Ext0:shared
-  test_cmd fake_bytes .lake/build/lib/libext_Ext0.so
+  test_cmd_eq 'Ext0:c.o.export=executed Ext0:dynlib=executed' native_lines "$NW/N16.jsonl"
+  test_cmd by_service_digest UseExt Ext0:dynlib
+  test_cmd fake_bytes .lake/build/lib/lean/ext_Ext0.so
 )
 
 # N17: with `nativeLibDir = "../lib"`, Nat0's library is outside the build directory and has no path in the input
 # root. `lake build Nat0:shared` links it here with LEAN_CC, a script that logs its arguments and runs the service's C
 # compiler with the toolchain's library directory: no request is `LinkSharedLibrary`, the link writes no line, and the
 # end-of-build line counts the objects and module libraries only. Nat0's modules compile on the service. Then `lake
-# build Use2`, whose compile loads that library, sends no request: Use2 fails with the code `request`, and the
-# message names the library's file
+# build Use2`: no compile loads a library's whole shared library (D22), so Use2's compile loads Nat0's module library,
+# which is below the build directory: Use2 compiles on the service, and its request names no file of that library
 row_N17() (
   local lines='Nat0.Tac:c.o.export=executed Nat0.Tac:dynlib=executed Nat0.Use:c.o.export=executed'
   lines="$lines Nat0.Use:dynlib=executed Nat0:c.o.export=executed"
@@ -498,7 +501,7 @@ row_N17() (
   export LEAN_CC="$NW/N17.bin/cc"
   lake_out build Nat0:shared
   cp produced.out "$NW/N17.out"
-  test_cmd_eq "${NATIVES% LinkSharedLibrary:native/Nat0:shared}" natives
+  test_cmd_eq "${NATIVES% LinkShared:Nat0:dynlib LinkSharedLibrary:native/Nat0:shared}" natives
   test_cmd_eq "$lines" native_lines "$NW/N17.jsonl"
   check_lines "$NW/N17.jsonl" --modules Nat0,Nat0.Tac,Nat0.Use \
     --expect 'Nat0|Nat0.Tac|Nat0.Use:kind=lean,result=executed'
@@ -506,15 +509,17 @@ row_N17() (
   test_exp -f .lake/lib/libnative_Nat0.so
   match_text "-shared -o $PWD/.lake/build/../lib/libnative_Nat0.so " "$NW/N17.cc.log"
   logs N17-use
-  test_err "$PWD/.lake/build/../lib/libnative_Nat0.so has no path in the action's input root" build Use2
-  test_cmd_eq 0 count_method run
-  check_lines "$NW/N17-use.jsonl" --modules "$MODS" --expect 'Use2:kind=lean,result=error,code=request' \
+  test_run build Use2
+  test_cmd_eq "" run_rels Use2 libnative_Nat0.so
+  test_cmd by_service_digest Use2 Nat0:dynlib
+  check_lines "$NW/N17-use.jsonl" --modules "$MODS" --expect 'Use2:kind=lean,result=executed' \
     --expect 'Nat0|Nat0.Tac|Nat0.Use:kind=lean,result=local-cache,action=digest'
 )
 
-# N18: with `nativeLibDir = "./lib"`, the name of Nat0's library in the input root has no `.` component: the
-# `LinkSharedLibrary` request's output and Use2's input for that file are the same name. Use2's request takes the file
-# by the digest of the service's output, and the file holds the fake's bytes
+# N18: with `nativeLibDir = "./lib"`, the name of Nat0's library in the input root has no `.` component, which the
+# `LinkSharedLibrary` request's output has. No compile loads a library's whole shared library (D22): Use2's request
+# takes Nat0's module library by the digest of the service's output and names no file of Nat0's library, and that
+# library's file holds the fake's bytes
 row_N18() (
   local rel=native/native.0/lib/libnative_Nat0.so
   enter N18 native; logs N18
@@ -522,15 +527,15 @@ row_N18() (
   test_run build Use2 Nat0:shared
   test_cmd_eq "$NATIVES" natives
   test_cmd_eq "$rel" run_rels native/Nat0:shared libnative_Nat0.so
-  test_cmd_eq "$rel" run_rels Use2 libnative_Nat0.so
-  test_cmd by_service_digest Use2 native/Nat0:shared
+  test_cmd_eq "" run_rels Use2 libnative_Nat0.so
+  test_cmd by_service_digest Use2 Nat0:dynlib
   test_cmd fake_bytes .lake/build/lib/libnative_Nat0.so
 )
 
 # N19: with `nativeLibDir` and `leanLibDir` both `../lib`, Nat0's library is below the `leanLibDir`, which Lake names
-# as a whole, so it has a path in the input root: the `LinkSharedLibrary` request runs on the service, its output and
-# Use2's input for that file are the same name, Use2's request takes the file by the digest of the service's output,
-# and the file holds the fake's bytes
+# as a whole, so it has a path in the input root: the `LinkSharedLibrary` request runs on the service with that name as
+# its output. Use2's request takes Nat0's module library by the digest of the service's output and names no file of
+# Nat0's library (D22), and that library's file holds the fake's bytes
 row_N19() (
   local rel=lib/native.0/libnative_Nat0.so
   enter N19 native; logs N19
@@ -538,8 +543,8 @@ row_N19() (
   test_run build Use2 Nat0:shared
   test_cmd_eq "$NATIVES" natives
   test_cmd_eq "$rel" run_rels native/Nat0:shared libnative_Nat0.so
-  test_cmd_eq "$rel" run_rels Use2 libnative_Nat0.so
-  test_cmd by_service_digest Use2 native/Nat0:shared
+  test_cmd_eq "" run_rels Use2 libnative_Nat0.so
+  test_cmd by_service_digest Use2 Nat0:dynlib
   FAKE_BYTES_LIB=.lake/lib test_cmd fake_bytes .lake/lib/libnative_Nat0.so
 )
 

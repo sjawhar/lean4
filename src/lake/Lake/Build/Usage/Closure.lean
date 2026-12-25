@@ -58,7 +58,7 @@ public structure ClosureModule where
 /-- `cm`'s effective import, as the compile's environment holds it (`Lean.EffectiveImport`). -/
 public def ClosureModule.entry (cm : ClosureModule) : ClosureEntry := {
   module := cm.name, importAll := cm.importAll, isExported := cm.isExported, isMeta := cm.isMeta
-  irPhases := cm.irPhases, hasData := cm.hasData, hasIR := cm.hasIR }
+  irPhases := cm.irPhases, hasData := cm.hasData, hasIR := cm.hasIR, isModule := cm.loaded.contrib.isModule }
 
 /-- The view of `cm` that a read through `s` sees (C1 R6, `Selector.view?`), or `none` when `cm` serves no such read. -/
 public def ClosureModule.viewFor (cm : ClosureModule) (s : Selector) : Option View :=
