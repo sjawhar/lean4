@@ -18,7 +18,7 @@ namespace Lake
 
 /-- The state of the build service for a build's end-of-build line (contract C5.1). -/
 public inductive RemoteState
-  /-- No command used the service (a command other than `lake build` that sent no request). -/
+  /-- A command other than `lake build` made no decision on the service (`remoteDecisionState`). -/
   | idle
   /-- The service answered and is in use. -/
   | ok
@@ -40,15 +40,12 @@ public instance : ToString RemoteState := ⟨RemoteState.toString⟩
 /--
 Counts for a build's end-of-build line: Lean module results, and separately C-object and
 shared-library results ("other actions"). A result is `cached` (served by the service), `executed`
-(the service ran the action for this build, a compile that failed there included), or `local`
-(compiled on this machine by the fallback `local`, because the service did not answer or its
-toolchain mismatched). Each target counts once: one whose outputs the service made but could not
-deliver, and that the fallback then compiled, counts as `local`.
+(the service ran the action, including a compile that failed there), or `local` (compiled on this
+machine). Each run sent past the action cache to recover a lost output adds another service result.
 `retried` (on a separate `lake: retries:` line) counts job restarts of build-service actions after
 unavailable-service attempts, for Lean modules and other actions together (`retryWhileUnavailable`).
 It does not count the individual requests within an attempt: promotions and lost-input recovery
 (`runRetryingLost`, `rerunLostBlob`) can send requests again without restarting the job's action.
-A `hello` that only asks whether the service answers is not counted.
 The `lake: usage:` line also counts modules that the decision kept instead of compiling.
 `unavailableFailures` (not in the line) counts unavailable-service failures under `fail` and
 toolchain-mismatch failures under `wait` or `fail`. The line's `(0 from manifest)` is always 0: it

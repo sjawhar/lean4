@@ -8,12 +8,11 @@ OUT=.lake/build/lib/lean/T
 PYTHON=${PYTHON:-python3}
 mkdir -p "$W/tmp"
 export TMPDIR="$W/tmp"
-export LAKE_REMOTE_EXEC_CLIENT="$HERE/../remoteExec/fake_lean_remote.py"
-export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
 LAKE_REMOTE_EXEC_SYSROOT=$(lean --print-prefix)
 export LAKE_REMOTE_EXEC_SYSROOT
 export LAKE_REMOTE_EXEC_FALLBACK=fail FAKE_CAS="$W/cas"
 export LAKE_CACHE_DIR="$W/cache" LAKE_ARTIFACT_CACHE=false
+export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
 unset LAKE_REMOTE_EXEC LAKE_REMOTE_EXEC_LOG LAKE_REMOTE_EXEC_SKIP_CACHE LAKE_RESTORE_ARTIFACTS LAKE_USAGE_DECISIONS
 unset LAKE_REMOTE_CACHE LAKE_REMOTE_CACHE_QUEUE
 
@@ -93,10 +92,11 @@ build_at() {
 # decisions LABEL: the decision records of the build LABEL (`build_at`), for `usage_kept` and `usage_compiled`.
 decisions() { printf '%s\n' "$W/$1.decisions.jsonl"; }
 
-remote_build() {
+remote_build() (
+  lake_test_reclient "$W" || return
   LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_LOG="$W/$1.requests" LAKE_REMOTE_EXEC_LOG="$W/$1.jsonl" \
     build_at "$@"
-}
+)
 
 # hold_probe NAME: a line of Lean that holds the compile of the module it is in while the build sets
 # `LAKE_TEST_HOLD_AFTER=lake-test-hold-NAME=GATE` and GATE does not exist, as `hold_eval` (../common.sh) does, keeping

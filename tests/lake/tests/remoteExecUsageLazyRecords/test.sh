@@ -39,8 +39,7 @@ make_lazy() {
 targets=(T.B T.C)
 mods=(M T.A T.B T.C)
 
-# fetches LABEL TREE: for each record of each module, how many times the build LABEL materialized it with the module's
-# outputs (`eager`) and fetched it by its digest (`fetched`)
+# Count native downloads by digest. The native tool receives temporary paths.
 fetches() {
   "$PYTHON" "$RECORD_CHECK" fetches "$W/$1.requests" "$2" "${mods[@]}"
 }
@@ -51,7 +50,7 @@ fetches() {
 no_fetches() {
   local label=$1 tree=$2 store=$3
   shift 3
-  test_cmd "$PYTHON" - "$W/$label.requests" "$tree" "$store" "$@" <<'PY'
+  "$PYTHON" - "$W/$label.requests" "$tree" "$store" "$@" <<'PY'
 import hashlib, json, os, sys
 log, tree, store, mods = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 files = [f for row in map(json.loads, open(log).read().splitlines()) if row.get('method') == 'materialize'
@@ -71,7 +70,7 @@ for mod in mods:
             assert shas, f'UNKNOWN: {mod} has no {ext} in the tree and no entry in {store}'
         own = os.path.realpath(f'{stem}.{ext}')
         hits = [f for f in files if f['digest'].split('/')[0] in shas or os.path.realpath(f['path']) == own]
-        assert not hits, (mod, ext, hits)
+        assert not hits, ('downloaded record', mod, ext, hits)
 print('no record of', ' '.join(mods), 'was materialized')
 PY
 }
@@ -95,16 +94,21 @@ test_cmd_eq $'cached M\ncached T.A\ncached T.B\ncached T.C' remote_results cache
 cp -r "$W/cached-cache" "$W/restored-cache"
 cp -r "$W/cached-cache" "$W/index-cache"
 cp "$W/cached/$OUT/B.olean" "$W/cached-B.olean"
+if no_fetches cached "$W/cached" "$W/cached-cache/usage/v1" T.B > "$W/no-fetch-control" 2>&1; then
+  echo 'FAILURE: the download check missed the seeded record fetch' >&2
+  exit 1
+fi
+match_text 'downloaded record' "$W/no-fetch-control"
 
 if want a; then
-  test_cmd_eq "M qtrace eager=1 fetched=0
-M qcontrib eager=1 fetched=0
-T.A qtrace eager=1 fetched=0
-T.A qcontrib eager=1 fetched=0
-T.B qtrace eager=1 fetched=0
-T.B qcontrib eager=1 fetched=0
-T.C qtrace eager=1 fetched=0
-T.C qcontrib eager=1 fetched=0" fetches cached "$W/cached"
+  test_cmd_eq "M qtrace downloads=1
+M qcontrib downloads=1
+T.A qtrace downloads=1
+T.A qcontrib downloads=1
+T.B qtrace downloads=1
+T.B qcontrib downloads=1
+T.C qtrace downloads=1
+T.C qcontrib downloads=1" fetches cached "$W/cached"
   for mod in "${mods[@]}"; do
     test_cmd entry_binds "$W/cached-cache/usage/v1" "$W/cached" "$mod"
   done
@@ -116,7 +120,7 @@ if want b; then
   test_cmd_eq 'executed T.A' remote_results cached-edit executed
   test_cmd_eq 'kept T.B' remote_results cached-edit kept
   test_cmd_eq T.A run_targets cached-edit
-  no_fetches cached-edit "$W/cached" "$W/cached-cache/usage/v1" T.B T.C M
+  test_cmd no_fetches cached-edit "$W/cached" "$W/cached-cache/usage/v1" T.B T.C M
   assert_kept cached-edit "$W/cached" T.B "$W/cached-B.olean"
   clean_compare cached-edit "$W/cached" T.B
 fi
@@ -136,18 +140,19 @@ if want c; then
     assert_no_keep lost
     test_cmd usage_compiled "$(decisions lost)" T.B store-unreadable
   )
-  # The service is down, and the fallback builds here
+  # Service mode fails closed; a plain build can still keep the verified local entry.
   (
-    export FAKE_CAS="$W/down-cas" LAKE_CACHE_DIR="$W/down-cache" LAKE_REMOTE_EXEC_FALLBACK=local FAKE_DOWN_FILE="$W/down"
+    export FAKE_CAS="$W/down-cas" LAKE_CACHE_DIR="$W/down-cache" FAKE_DOWN_FILE="$W/down"
     cp -r "$W/cas" "$FAKE_CAS"
     make_lazy "$W/down-tree"
     remote_build down-cached "$W/down-tree" "${targets[@]}"
     cp "$W/down-tree/$OUT/B.olean" "$W/down-B.olean"
     unused_edit "$W/down-tree"
     touch "$W/down"
-    remote_build down "$W/down-tree" -v "${targets[@]}"
-    test_cmd_eq 'local T.A' remote_results down local
-    test_cmd_eq 'kept T.B' remote_results down kept
+    remote_status 75 down-refused "$W/down-tree" -v "${targets[@]}"
+    hello_only down-refused
+    test_cmd cmp "$W/down-B.olean" "$W/down-tree/$OUT/B.olean"
+    build_at down "$W/down-tree" -v "${targets[@]}"
     assert_kept down "$W/down-tree" T.B "$W/down-B.olean"
     clean_compare down "$W/down-tree" T.B
   )
@@ -176,7 +181,7 @@ if want d; then
   LAKE_CACHE_DIR="$W/restored-cache" remote_build restored-edit "$W/restored" -v "${targets[@]}"
   compiled restored-edit T.A
   test_cmd_eq 'kept T.B' remote_results restored-edit kept
-  no_fetches restored-edit "$W/restored" "$W/restored-cache/usage/v1" T.B T.C M
+  test_cmd no_fetches restored-edit "$W/restored" "$W/restored-cache/usage/v1" T.B T.C M
   assert_kept restored-edit "$W/restored" T.B "$W/cached-B.olean"
   clean_compare restored-edit "$W/restored" T.B
 fi
@@ -199,13 +204,14 @@ if want h; then
     remote_build recover-cached "$W/recover" "${targets[@]}"
     cp "$W/recover/$OUT/B.olean" "$W/recover-B.olean"
     unused_edit "$W/recover"
-    LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNREACHABLE=1 remote_build recover-outage "$W/recover" -v "${targets[@]}"
-    test_cmd_eq 'local T.A' remote_results recover-outage local
-    test_cmd_eq 'kept T.B' remote_results recover-outage kept
+    FAKE_UNREACHABLE=1 remote_status 75 recover-refused "$W/recover" -v "${targets[@]}"
+    hello_only recover-refused
+    build_at recover-outage "$W/recover" -v "${targets[@]}"
     assert_kept recover-outage "$W/recover" T.B "$W/recover-B.olean"
-    # the service is back: nothing compiles here (A, which the fallback built, replays: no record is asked for)
+    # The unchanged tree can replay the result of the ordinary build.
     remote_build recover-back "$W/recover" "${targets[@]}"
-    test_cmd_eq '' remote_results recover-back local
+    test_cmd_eq '' remote_results recover-back executed
+    test_cmd_eq '' remote_results recover-back cached
     printf '\ndef unusedAgain : Nat := 0\n' >> "$W/recover/T/A.lean"
     remote_build recover-keep "$W/recover" -v "${targets[@]}"
     test_cmd_eq 'kept T.B' remote_results recover-keep kept

@@ -12,7 +12,7 @@ import sys
 
 
 PACKAGE = 'cutoff'
-REMOTE_LIB = f'lib/{PACKAGE}.0/'
+REMOTE_LIB = f'lib/{PACKAGE}/'
 # The question records every module compile writes (`lean --qtrace --qcontrib --qtimes`, C2)
 RECORDS = ('qtrace', 'qcontrib', 'qtimes')
 
@@ -78,8 +78,7 @@ def check_requests(log, tree, inventory):
         target = req['target']
         kind = inventory[target]
         rel = module_path(target)
-        # The source under both of its names (`remoteClientSrcPath`): the client's first, then its path in the
-        # package, which `lean` reads; both by path, never inline
+        # The worker receives both snapshots and Lean reads the package-relative spelling.
         source, pkg_source = f'src/{rel}.lean', f'{rel}.lean'
         out = REMOTE_LIB + rel
         argv, outputs = req['argv'], req['outputs']
@@ -92,19 +91,18 @@ def check_requests(log, tree, inventory):
         assert argv[at:at + 3] == flags and identity.startswith('--qtrace-identity=') and \
             len(identity.split('=', 1)[1]) == 64, (target, 'the record flags are not together with the identity', argv)
         assert all(f'{out}.{ext}' in outputs for ext in RECORDS), (target, outputs)
-        assert not [file for file in req['files'] if file['rel'] in (source, pkg_source)], (target, req['files'])
         inputs = [item for item in req['inputs'] if item['rel'] in (source, pkg_source)]
-        assert [item['rel'] for item in inputs] == [source, pkg_source], (target, inputs)
-        assert req['inputs'][:2] == inputs, (target, req['inputs'][:2])
-        for item in inputs:
-            assert os.path.samefile(item['path'], tree / f'{rel}.lean'), item
+        assert sorted(item['rel'] for item in inputs) == sorted((source, pkg_source)), (target, inputs)
+        assert all(item.get('path') and not item.get('digest') for item in inputs), (target, inputs)
+        assert f'./{pkg_source}' in argv, (target, argv)
 
         source_bytes = (tree / f'{rel}.lean').read_bytes()
         _, action = module_action(entries, target)
         assert action['argv'] == argv and action['outputs'] == outputs, (target, action, req)
         src_inputs = [[path, content, executable] for path, content, executable in action['inputs']
-                      if path == source]
-        assert src_inputs == [[source, digest(source_bytes), False]], (target, src_inputs)
+                      if path in (source, pkg_source)]
+        assert sorted(src_inputs) == sorted([[path, digest(source_bytes), False]
+                                              for path in (source, pkg_source)]), (target, src_inputs)
         assert (out + '.olean.private' in outputs) == (kind in ('module', 'postponed')), (target, outputs)
         assert ('-c' in argv) == (kind != 'postponed'), (target, argv)
         workspace_imports = [path for path, _, _ in action['inputs'] if path.startswith(REMOTE_LIB)]
@@ -129,7 +127,9 @@ def service_record(actions, cas, target, base, parts):
             continue
         # Separate the module path from the extension, which may itself contain a dot.
         prefix, ext = rel.split('/' + module_path(target) + '.', 1)
-        assert prefix in (REMOTE_LIB.rstrip('/'), f'ir/{PACKAGE}.0'), (target, output)
+        assert prefix in (REMOTE_LIB.rstrip('/'), f'ir/{PACKAGE}'), (target, output)
+        if ext in ('messages', 'digests.json'):
+            continue
         actual[ext] = {'digest': output['digest'], 'executable': output['executable']}
     for ext, data in {'olean': base.with_suffix('.olean').read_bytes(),
                       'qtrace': (parts / f'{target}.qtrace').read_bytes(),
@@ -218,18 +218,15 @@ def materialized_files(log):
 
 
 def record_fetches(log, tree, modules, exts=('qtrace', 'qcontrib')):
-    """Print, for each record EXT (default `.qtrace` and `.qcontrib`) of each module, how many files of the fake's
-    `materialize` requests in LOG had its digest (from the service record of the module's trace): `eager` those written
-    at the record's own path with the module's other outputs, `fetched` those written elsewhere."""
+    """Count each record digest at the native tool boundary during the build."""
     files = materialized_files(log)
     for target in modules:
         base = stem(tree, target)
         outputs = read_json(base.with_suffix('.trace'))['remote']['outputs']
         for ext in exts:
             d = outputs[ext]['digest']
-            own = os.path.realpath(base.parent / f'{base.name}.{ext}')
-            hits = [os.path.realpath(item['path']) == own for item in files if item['digest'] == d]
-            print(f'{target} {ext} eager={hits.count(True)} fetched={hits.count(False)}')
+            hits = sum(item['digest'] == d for item in files)
+            print(f'{target} {ext} downloads={hits}')
 
 
 def main():

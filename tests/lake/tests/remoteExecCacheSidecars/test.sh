@@ -24,9 +24,9 @@ PY
 test_exp -f "$MAP"
 cp "$MAP" "$W/mapping-before.json"
 export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_FALLBACK=fail
-export LAKE_REMOTE_EXEC_CLIENT="$HERE/../remoteExec/fake_lean_remote.py"
-export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
+lake_test_reclient "$W"
 export LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)" FAKE_CAS="$W/cas"
+usage_cutoff_off
 
 # Force the trace-based cache path. The service does not answer, so only a restore builds the tree.
 rm "$B/D.olean"
@@ -48,12 +48,24 @@ for f in M.olean D.olean D.ilean; do
   test_exp -f "$W/readonly/.lake/build/lib/lean/T/$f"
 done
 test_cmd cmp "$W/D.olean" "$W/readonly/.lake/build/lib/lean/T/D.olean"
-python3 - "$W/writable.log" "$W/readonly.log" <<'PY'
+# A separate cold build proves this recorder sees real compiler requests.
+mkdir "$W/cold"
+cp -r "$W/seed/lakefile.toml" "$W/seed/T" "$W/cold/"
+FAKE_LOG="$W/cold.log" LAKE_CACHE_DIR="$W/cold-cache" \
+  test_run -d "$W/cold" build T.D
+python3 - "$W/cold.log" "$W/writable.log" "$W/readonly.log" <<'PY'
 import json, sys
-for path in sys.argv[1:]:
-    rows = [json.loads(line) for line in open(path) if line.strip()]
-    assert [row['method'] for row in rows if 'method' in row] == ['hello'], (path, rows)
+from pathlib import Path
+
+def runs(path):
+    return [r["params"]["target"] for r in map(json.loads, path.read_text().splitlines())
+            if r.get("method") == "run"] if path.exists() else []
+
+assert sorted(runs(Path(sys.argv[1]))) == ["T.D", "T.M"], sys.argv[1]
+for name in sys.argv[2:]:
+    assert not runs(Path(name)), (name, runs(Path(name)))
 PY
+rm "$(usage_store)/ctl/cutoff"
 
 # The writable restore above deliberately left ordinary outputs in the cache.
 unset LAKE_REMOTE_EXEC

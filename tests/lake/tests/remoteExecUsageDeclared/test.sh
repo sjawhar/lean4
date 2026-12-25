@@ -1,166 +1,129 @@
 #!/usr/bin/env bash
-# Copyright (c) 2026 Theorem Labs. All rights reserved.
-# Released under Apache 2.0 license as described in the file LICENSE.
-
-# The build service applies a module's `lean-remote.json` declaration to a source that Lake sends by path. The fake
-# finds the module's root as the client does: from the source's local path. T.D declares a file and the `large` memory
-# class; T.S declares `importSources` for its import T.A. Each reads its declared input while it elaborates, so it
-# compiles only with its declaration. The declared modules' compiles read files that Lake does not hand them (only
-# their declarations stage them), so their read records are not known and their compiles write no usage store entry
-# (LINUX-2693, layer 1; C4), and their records name the declared file. Each runs with plain sources and with executable
-# ones (`exec`), in two copies of the tree, whose clients differ only in whether their `hello` holds `inlineSourcePath`,
-# which Lake does not read: each source goes by path, with the same actions.
-# Then, once:
-# - later: a client that loses `inlineSourcePath` after the build started still runs every module.
-
 source ../common.sh
 ./clean.sh
 source ../remoteExec/usage-cutoff.sh
-source ../remoteExec/usage-source.sh
+source ../remoteExec/typed-needs.sh
 
 make_declared() {
   local tree=$1
-  make_pkg "$tree" declared
+  mkdir -p "$tree/T" "$tree/data"
+  cat > "$tree/lakefile.toml" <<'TOML'
+name = "declared"
+[[input_file]]
+name = "fileInput"
+path = "data/input.txt"
+[[input_file]]
+name = "importSource"
+path = "T/A.lean"
+[[lean_lib]]
+name = "Imported"
+roots = ["T.A"]
+[[lean_lib]]
+name = "FileReader"
+roots = ["T.D"]
+needs = ["fileInput"]
+[[lean_lib]]
+name = "SourceReader"
+roots = ["T.S"]
+needs = ["importSource"]
+TOML
   write_a "$tree"
-  mkdir -p "$tree/data"
   printf 'declared input\n' > "$tree/data/input.txt"
-  cat > "$tree/lean-remote.json" <<'JSON'
-{"moduleInputs": {"T.D": {"files": ["data/input.txt"], "memory": "large"}, "T.S": {"importSources": true}}}
-JSON
+  printf 'T.D\n' > "$tree/large-modules"
   cat > "$tree/T/D.lean" <<'LEAN'
-/-! Reads `data/input.txt`, which only its `lean-remote.json` declaration puts in the action's input root. -/
 #eval show IO Unit from do
   let text ← IO.FS.readFile "data/input.txt"
-  unless text == "declared input\n" do throw (IO.userError s!"unexpected declared input: {text}")
-  IO.println "D read its declared file"
+  IO.println s!"D-INPUT: {text.trimAscii.copy}"
 def d : Nat := 1
 LEAN
   cat > "$tree/T/S.lean" <<'LEAN'
 import T.A
-/-! Reads the source of its import `T.A`, which only `importSources` puts in the action's input root. -/
 #eval show IO Unit from do
-  let text ← IO.FS.readFile "src/T/A.lean"
-  unless (text.splitOn "def a").length > 1 do throw (IO.userError s!"unexpected import source: {text}")
-  IO.println "S read its import's source"
+  IO.println s!"S-INPUT-SIZE: {(← IO.FS.readBinFile "T/A.lean").size}"
 def s : Nat := a + 1
 LEAN
 }
 
-check_lines() {
-  local label=$1
-  shift
-  test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$label.jsonl" "$@"
+actions_of() {
+  local label=$1 tree=$2 d=$3 s=$4
+  typed_action "$label" "$tree" T.A -data/input.txt -data/legacy-only.txt memory=std
+  typed_action "$label" "$tree" T.D data/input.txt -src/data/input.txt -data/legacy-only.txt "memory=$d"
+  typed_action "$label" "$tree" T.S T/A.lean -src/T/A.lean -data/input.txt -data/legacy-only.txt "memory=$s"
 }
 
-# source_form LABEL TREE TARGET: how each run request of TARGET sent its source, under both of its names in the input
-# root, the client's `src/<Module/Path>.lean` first and its path in the package, which `lean` reads
-# (`remoteClientSrcPath`): `inline` for two inline entries with its bytes, the first with its local path as `path`,
-# each with `executable: true` exactly when the file has an executable bit, and no path input; `path` for the first two
-# inputs by path and no inline entry.
-source_form() {
-  "$PYTHON" - "$W/$1.requests" "$2" "$3" <<'PY'
-import json, os, sys
-from pathlib import Path
-
-log, tree, target = sys.argv[1:]
-source = Path(tree) / (target.replace('.', '/') + '.lean')
-pkg = target.replace('.', '/') + '.lean'
-src = 'src/' + pkg
-for row in map(json.loads, Path(log).read_text().splitlines()):
-    if row.get('method') != 'run' or row['params']['target'] != target:
-        continue
-    inputs = row['params']['inputs']
-    rels = [item['rel'] for item in inputs]
-    files = [item for item in row['params']['files'] if item['rel'] in (src, pkg)]
-    if [f['rel'] for f in files] == [src, pkg] and src not in rels and pkg not in rels:
-        executable = os.stat(source).st_mode & 0o111 != 0
-        for entry in files:
-            assert entry['contents'].encode('utf-8') == source.read_bytes(), (target, 'inline bytes', entry['rel'])
-            assert entry.get('executable', False) is executable, (target, 'executable', entry)
-        assert os.path.isabs(files[0]['path']) and os.path.samefile(files[0]['path'], source), (target, files[0])
-        assert 'path' not in files[1], (target, files[1])
-        print('inline')
-    elif not files and rels[:2] == [src, pkg] and rels.count(src) == 1 and rels.count(pkg) == 1 and \
-            all(os.path.samefile(i['path'], source) for i in inputs[:2]):
-        print('path')
-    else:
-        raise AssertionError((target, rels, files))
-PY
-}
-
-# check_declared_actions LABEL TREE: in the fake's action log, which names no local path, T.D's action takes the
-# declared file and T.S's takes T.A's source, each at its rel and under `src/`, with its digest and no executable
-# bit; each takes its own source with its file's executable bit; T.D has the declared memory class, T.S the
-# request's.
-check_declared_actions() {
-  "$PYTHON" - "$W/$1.requests.actions" "$2" <<'PY'
-import hashlib, json, os, sys
-from pathlib import Path
-
-log, tree = Path(sys.argv[1]), Path(sys.argv[2])
-def identity(rel):
-    data = (tree / rel).read_bytes()
-    return [f'{hashlib.sha256(data).hexdigest()}/{len(data)}', os.stat(tree / rel).st_mode & 0o111 != 0]
-acts = [json.loads(line) for line in log.read_text().splitlines()]
-assert str(tree) not in json.dumps(acts), 'the action log names a local path'
-for module, declared, memory in (('T/D', 'data/input.txt', 'large'), ('T/S', 'T/A.lean', 'std')):
-    # `lean` reads the source by its path in the package; the input root holds it under the client's name too
-    mine = [act for act in acts if f'./{module}.lean' in act['argv']]
-    assert len(mine) == 1, (module, mine)
-    inputs = {rel: [digest, executable] for rel, digest, executable in mine[0]['inputs']}
-    for rel in (f'src/{module}.lean', f'{module}.lean'):
-        assert inputs.get(rel) == identity(f'{module}.lean'), (module, 'source', rel, inputs)
-    for rel in (declared, 'src/' + declared):
-        assert inputs.get(rel) == identity(declared) and not inputs[rel][1], (module, rel, inputs)
-    assert mine[0]['platform']['memory'] == memory, (module, mine[0]['platform'])
-print('the declared inputs and memory are in the actions')
-PY
-}
-
-# declared_arm MODE HELLO: builds T.D and T.S in a fresh tree whose declared sources are `plain` or have an
-# executable bit (`exec`), for a client with (`inline`) or without (`by-path`) inlineSourcePath. The by-path arm
-# runs after the inline arm of its mode, whose actions it must have.
 declared_arm() (
-  local mode=$1 hello=$2 label="$1-$2" tree="$W/$1-$2"
+  local mode=$1 control=$2 label="$1-$2" tree="$W/$1-$2"
   export LAKE_CACHE_DIR="$tree.cache" FAKE_CAS="$tree.cas"
-  if [ "$hello" = by-path ]; then export FAKE_INLINE_SOURCE_PATH=0; fi
-  echo "$label: T.D and T.S with $mode sources go by path"
   make_declared "$tree"
   if [ "$mode" = exec ]; then chmod +x "$tree/T/D.lean" "$tree/T/S.lean"; fi
-  remote_build "$label" "$tree" T.D:elabArts T.S:elabArts
-  test_cmd_eq $'executed T.A\nexecuted T.D\nexecuted T.S' remote_results "$label"
-  match_text 'D read its declared file' "$W/$label.out"
-  match_text "S read its import's source" "$W/$label.out"
-  for mod in T.A T.D T.S; do test_cmd_eq path source_form "$label" "$tree" "$mod"; done
-  test_cmd check_declared_actions "$label" "$tree"
-  if [ "$hello" = by-path ]; then
-    check_lines "$label" --modules T.A,T.D,T.S --expect '*:result=executed,action=digest' \
-      --same-as "$W/$mode-inline.jsonl:action"
+  if [ "$control" = by-path ]; then
+    # Neither legacy filename participates in a native Action. These are
+    # negative controls for precedence and the fallback name independently.
+    printf '{"moduleInputs":{"T.D":{"files":["data/legacy-only.txt"],"memory":"std"}}}\n' \
+      > "$tree/lean-remote.json"
+    printf 'must not be staged\n' > "$tree/data/legacy-only.txt"
   fi
-  usage_has_entry "$(usage_store)" T.A
-  for mod in D S; do
-    assert_no_source_key "T.$mod"
-    test_cmd grep -q '"known":false' "$tree/$OUT/$mod.reads.json"
+  LAKE_REMOTE_EXEC_LARGE_MODULES="$tree/large-modules" remote_build "$label" "$tree" T.D:elabArts T.S:elabArts
+  test_cmd_eq $'T.A\nT.D\nT.S' sort < <(run_targets "$label")
+  match_text 'D-INPUT: declared input' "$W/$label.out"
+  match_text "S-INPUT-SIZE: $(wc -c < "$tree/T/A.lean" | tr -d ' ')" "$W/$label.out"
+  actions_of "$label" "$tree" large std > "$W/$label.keys"
+  check_lines "$label" --modules T.A,T.D,T.S --expect '*:result=executed,exitCode=0,code=null,action=digest'
+  for mod in A D S; do
+    test_cmd typed_reads "$tree/$OUT/$mod.reads.json" known
+    usage_has_entry "$(usage_store)" "T.$mod"
   done
-  test_cmd grep -q 'data/input.txt' "$tree/$OUT/D.reads.json"
+  if [ "$control" = by-path ]; then
+    test_cmd cmp "$W/$mode-inline.keys" "$W/$label.keys"
+    # Invalid primary input also leaves the native action unchanged.
+    local primary="$tree-primary"
+    mkdir "$primary"
+    cp -a "$tree/lakefile.toml" "$tree/T" "$tree/data" "$tree/large-modules" "$primary/"
+    printf 'not a Lake configuration file\n' > "$primary/build-remote.json"
+    LAKE_CACHE_DIR="$primary.cache" FAKE_CAS="$primary.cas" \
+      LAKE_REMOTE_EXEC_LARGE_MODULES="$primary/large-modules" \
+      remote_build "$label-primary" "$primary" T.D:elabArts T.S:elabArts
+    check_lines "$label-primary" --modules T.A,T.D,T.S --expect '*:result=executed,exitCode=0,code=null,action=digest'
+    actions_of "$label-primary" "$primary" large std > "$W/$label-primary.keys"
+    test_cmd cmp "$W/$label.keys" "$W/$label-primary.keys"
+  fi
 )
 
+# Keep the historical row names. The two arms now compare native path
+# staging across independent directories and legacy-file controls.
 for mode in plain exec; do
   declared_arm "$mode" inline
   declared_arm "$mode" by-path
 done
+test_cmd_fails cmp "$W/plain-inline.keys" "$W/exec-inline.keys"
 
+# The old reconnect variant changes the input and memory routing between
+# invocations; both inputs remain typed and both new workers see new Actions.
 (
-  echo 'later: a client that loses inlineSourcePath after the build started still runs every module'
-  export FAKE_INLINE_SOURCE_PATH_LATER="$W/later.state"
-  export LAKE_CACHE_DIR="$W/later.cache" FAKE_CAS="$W/later.cas"
   tree="$W/later"
+  export LAKE_CACHE_DIR="$tree.cache" FAKE_CAS="$tree.cas" LAKE_REMOTE_EXEC_LARGE_MODULES="$tree/large-modules"
   make_declared "$tree"
+  remote_build later-before "$tree" T.D:elabArts T.S:elabArts
+  actions_of later-before "$tree" large std > "$W/later-before.keys"
+  memory_tree="$W/memory-only"
+  make_declared "$memory_tree"
+  printf 'T.S\n' > "$memory_tree/large-modules"
+  LAKE_CACHE_DIR="$memory_tree.cache" FAKE_CAS="$memory_tree.cas" \
+    LAKE_REMOTE_EXEC_LARGE_MODULES="$memory_tree/large-modules" \
+    remote_build memory-only "$memory_tree" T.D:elabArts T.S:elabArts
+  actions_of memory-only "$memory_tree" std large > "$W/memory-only.keys"
+  mapfile -t before < "$W/later-before.keys"
+  mapfile -t changed < "$W/memory-only.keys"
+  test_exp "${#before[@]}" = 3 -a "${#changed[@]}" = 3
+  test_exp "${before[0]}" = "${changed[0]}" -a "${before[1]}" != "${changed[1]}" -a "${before[2]}" != "${changed[2]}"
+  printf 'new declared input\n' > "$tree/data/input.txt"
+  printf '\n-- an unused change to the imported source\n' >> "$tree/T/A.lean"
+  printf 'T.S\n' > "$tree/large-modules"
   remote_build later "$tree" T.D:elabArts T.S:elabArts
-  test_exp "$(grep -c hello "$W/later.state")" -ge 2
-  test_cmd_eq $'T.A\nT.D\nT.S' sort < <(run_targets later)
-  test_cmd_eq $'executed T.A\nexecuted T.D\nexecuted T.S' remote_results later
-  check_lines later --modules T.A,T.D,T.S --expect '*:result=executed,exitCode=0,code=null'
-  no_match_text 'no longer reads the path of an inline source' "$W/later.out"
-  for mod in T.A T.D T.S; do test_cmd_eq path source_form later "$tree" "$mod"; done
+  match_text 'D-INPUT: new declared input' "$W/later.out"
+  match_text "S-INPUT-SIZE: $(wc -c < "$tree/T/A.lean" | tr -d ' ')" "$W/later.out"
+  actions_of later "$tree" std large > "$W/later.keys"
+  test_cmd_fails cmp "$W/later-before.keys" "$W/later.keys"
+  test_cmd typed_reads "$tree/$OUT/D.reads.json" known
+  test_cmd typed_reads "$tree/$OUT/S.reads.json" known
 )

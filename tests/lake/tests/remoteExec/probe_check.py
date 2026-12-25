@@ -310,7 +310,8 @@ def check_inputs(L, d):
             with open(os.path.join(ac, name)) as f:
                 made |= {o.get("digest") for o in json.load(f).get("outputs") or []}
     taken = [(rel, digest) for a in read_jsonl(L.fake_path + ".actions") for rel, digest, _ in a.get("inputs") or []
-             if rel != "setup.json" and not rel.endswith((".lean", ".rsp"))]
+             if rel not in ("setup.json", "tools/lean_messages.py")
+             and not rel.startswith("setup/") and not rel.endswith((".lean", ".rsp"))]
     if not taken:
         raise Fail("no action of the fake's log takes a build artifact as an input")
     bad = sorted({rel for rel, digest in taken if digest not in made})
@@ -577,6 +578,8 @@ def self_test():
                        "outputs": [{"rel": "lib/chain/Chain/C1.olean", "digest": svc, "executable": False}]}, f)
         metadata = (["Chain/C2.lean", "e" * 64 + "/40", False],
                     ["setup.json", "f" * 64 + "/30", False],
+                    ["setup/Chain/C2.json", "f" * 64 + "/30", False],
+                    ["tools/lean_messages.py", "0" * 64 + "/60", False],
                     ["lib/chain/Chain/C2.so.rsp", "b" * 64 + "/20", False])
 
         def acted(*inputs):

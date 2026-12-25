@@ -3,16 +3,13 @@ source ../common.sh
 ./clean.sh
 source ../remoteExec/usage-cutoff.sh
 
-# A and I finish locally. W brings the service back during its own local compile (the test holds it from outside),
-# so M's service request has to promote A, I and W instead of reusing their local files.
+# An ordinary build writes A, I and W. A later native request for M must promote their outputs before using them.
 # A's value is 1 when it compiles locally and 2 on the service. It tells them apart by `LAKE_TEST_PROMOTION_SIDE`, a
 # variable `LAKE_LEAN_ENV` names, so its value (`local`) is in the key and A keeps its key; the fake service runs every
-# action with `service` in its place (`FAKE_ACTION_ENV`), as a service whose outputs differ from a local compile's
-# under the same key. A read of anything the key does not hold (the working directory, or probing the outage file)
-# would leave A with no key (LINUX-2693). The outage's down file is the fake's signal, not A's input.
+# action with `service` in its place (`FAKE_ACTION_ENV`), so the native compile produces different bytes.
+# Reading a value outside the action's inputs would leave A without a known read record.
 export LAKE_LEAN_ENV=LAKE_TEST_PROMOTION_SIDE LAKE_TEST_PROMOTION_SIDE=local
 export FAKE_ACTION_ENV=LAKE_TEST_PROMOTION_SIDE=service
-outage=$(mktemp -d /tmp/lake-promoted.XXXXXX)
 make_promotion() {
   make_pkg "$1"
   cat > "$1/T/A.lean" <<LEAN
@@ -32,11 +29,8 @@ elab "reduceA" : term => do
   return value
 def i : Nat := reduceA
 LEAN
-  # W's compile finishes the outage from outside it: the runtime holds it at a probe under the toolchain (`hold_probe`,
-  # keyed on both routes) while `promote_watcher` snapshots I's outputs, removes the down file and waits for a
-  # successful probe: a compile that wrote the snapshot or removed the down file itself would have no key
   {
-    printf 'import T.I\n/-! Finish the outage only after `I` has compiled locally, then wait for a successful probe: the test holds it. -/\n'
+    printf 'import T.I\n/-! A transitive dependency whose ordinary output must be replaced. -/\n'
     hold_probe promote
     printf 'def w : Nat := i\n'
   } > "$1/T/W.lean"
@@ -55,28 +49,14 @@ tree="$W/remote"
 before="$W/before"
 make_promotion "$tree"
 mkdir "$before"
-touch "$outage/down"
-# promote_watcher: once W's compile holds, snapshots A's and I's outputs into `before`, removes the down file, waits until
-# the fake answered a `hello` as reachable and 2 s more (so that Lake processes it before the importer starts), then
-# releases W
-( for _ in $(seq 1 3000); do
-    if [ -e "$outage/promote.waiting" ]; then
-      for pair in "A.olean T.A.olean" "I.olean T.I.olean" "I.trace I.trace"; do
-        set -- $pair
-        cp "$tree/$OUT/$1" "$before/$2"
-      done
-      rm -f "$outage/down"
-      for _ in $(seq 1 1200); do grep -q '"reachable": true' "$W/promote.requests" 2>/dev/null && break; sleep 0.1; done
-      sleep 2
-      touch "$outage/promote"
-      exit 0
-    fi
-    sleep 0.05
-  done ) &
-PROMOTION_TREE="$tree" PROMOTION_SNAPSHOT="$before" FAKE_DOWN_FILE="$outage/down" LAKE_REMOTE_EXEC_FALLBACK=local \
-  LAKE_TEST_HOLD_AFTER="lake-test-hold-promote=$outage/promote" remote_build promote "$tree" T.M:elabArts
+build_at promote-local "$tree" -v T.W:elabArts
+for mod in A I W; do match_text "Built T.$mod" "$W/promote-local.out"; done
+cp "$tree/$OUT/A.olean" "$before/T.A.olean"
+cp "$tree/$OUT/I.olean" "$before/T.I.olean"
+cp "$tree/$OUT/I.trace" "$before/I.trace"
+remote_build promote "$tree" -v T.M:elabArts
 check_record_requests promote "$tree" "${inventory[@]}"
-test_cmd_eq $'executed T.M\nlocal T.A\nlocal T.I\nlocal T.W' remote_results promote
+test_cmd_eq $'executed T.M' remote_results promote executed
 test_cmd_eq $'T.A\nT.I\nT.W\nT.M' run_targets promote
 test_cmd "$PYTHON" "$RECORD_CHECK" promotion-inputs "$W/promote.requests" "$tree" "$before"
 
@@ -91,11 +71,9 @@ FAKE_CAS="$W/reference-cas" check_record_tree reference "$W/reference" "$W/refer
   "${inventory[@]}"
 compare_record_trees promote "$tree" reference "$W/reference" "${inventory[@]}"
 
-# B was compiled on the service. During an outage A compiles here. In the `changed` arm A's `a` becomes an elaborator
-# that gives 1 in a local compile and 2 on the service: here it gives 1, the answer of B's question about `a` holds,
-# and B is kept from the local usage store; in `unchanged` B's questions hold too. Recover only after that, promote
-# B with A, and check B against the A that M would get: in `changed` the service's A exports 2, B's promotion (its own
-# action, run against that A) fails, and the build fails, so no B stands against it.
+# The ordinary edit keeps B in both arms because it still proves a = 1.
+# The native build revalidates that proof against the promoted A. In the
+# changed arm A exports 2, so B's own action fails and M never reaches the worker.
 write_recovery_a() {
   if [ "$1" = unchanged ]; then
     write_a "$2" "$3"
@@ -115,28 +93,7 @@ LEAN
 check_recovery_keep() (
   local arm=$1 tree="$W/recovery-$1" value=1 expected_a=1
   export LAKE_CACHE_DIR="$tree/cache" FAKE_CAS="$tree/cas"
-  mkdir -p "$tree/T"
-  cat > "$tree/lakefile.lean" <<'LEAN'
-import Lake
-import Lake.Build.RemoteExec
-open Lake DSL
-
-/-! Fetch the importer only after Lake's re-probe has accepted the service. -/
-package recovery
-lean_lib T
-
-target afterRecovery : Unit := do
-  let some b ← findModule? `T.B | error "no T.B"
-  let some m ← findModule? `T.M | error "no T.M"
-  discard (← b.elabArts.fetch).await
-  let some down ← IO.getEnv "FAKE_DOWN_FILE" | error "no FAKE_DOWN_FILE"
-  IO.FS.removeFile down
-  for _ in [0:1200] do
-    if (← remoteDecision?) matches some .active then
-      return (← m.elabArts.fetch).map (fun _ => ())
-    IO.sleep 100
-  error "the service did not come back"
-LEAN
+  make_pkg "$tree" recovery
   write_recovery_a "$arm" "$tree" 1
   cat > "$tree/T/B.lean" <<'LEAN'
 import T.A
@@ -145,6 +102,7 @@ theorem b : a = 1 := rfl
 LEAN
   remote_build "$arm-seed" "$tree" T.B:elabArts
   test_cmd_eq $'executed T.A\nexecuted T.B' remote_results "$arm-seed"
+  cp "$tree/$OUT/B.olean" "$W/$arm-seed-B.olean"
 
   if [ "$arm" = changed ]; then
     value=valueAfterRecovery
@@ -158,14 +116,14 @@ import T.B
 example : a = $expected_a := rfl
 example : a = 1 := b
 LEAN
-  export FAKE_DOWN_FILE="$outage/$(basename "$tree")-down" LAKE_REMOTE_EXEC_FALLBACK=local
-  touch "$FAKE_DOWN_FILE"
+  build_at "$arm-local" "$tree" -v T.B:elabArts
+  test_cmd usage_kept "$(decisions "$arm-local")" T.B
+  test_cmd cmp "$W/$arm-seed-B.olean" "$tree/$OUT/B.olean"
   if [ "$arm" = changed ]; then
-    test_cmd_fails remote_build "$arm" "$tree" afterRecovery
+    test_cmd_fails remote_build "$arm" "$tree" T.M:elabArts
     test_cmd_eq $'T.A\nT.B' run_targets "$arm"
-    test_cmd_eq $'error T.M\nkept T.B\nlocal T.A' remote_results "$arm"
+    test_cmd_eq 'error T.M' remote_results "$arm" error
     match_text "promoting T.B: the build service's run exited with code 1" "$W/$arm.out"
-    test_cmd usage_kept "$(decisions "$arm")" T.B
     cat > "$tree/Check.lean" <<'LEAN'
 import T.A
 /-! The import really changed; B's old proof could not have been kept against this output. -/
@@ -173,13 +131,11 @@ example : a = 2 := rfl
 LEAN
     test_cmd "$LAKE" -d "$tree" env lean "$tree/Check.lean"
   else
-    remote_build "$arm" "$tree" afterRecovery
+    remote_build "$arm" "$tree" T.M:elabArts
     test_cmd_eq $'T.A\nT.B\nT.M' run_targets "$arm"
-    test_cmd_eq $'executed T.M\nkept T.B\nlocal T.A' remote_results "$arm"
-    test_cmd usage_kept "$(decisions "$arm")" T.B
+    test_cmd_eq $'executed T.M' remote_results "$arm" executed
   fi
 )
 
 check_recovery_keep changed
 check_recovery_keep unchanged
-rm -rf "$outage"

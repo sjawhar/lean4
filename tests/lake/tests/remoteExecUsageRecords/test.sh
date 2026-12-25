@@ -39,26 +39,45 @@ check_pair cold true true store
   assert_no_records "$tree/$OUT/Bad"
 )
 
-# The fake materializes the real bytes but reports a wrong digest, so neither arm may certify B: B gets no usage store
-# entry, while A, whose digests are right, gets one.
+# The worker reports a wrong digest but returns the original bytes at that
+# address. The native download must reject those bytes before publishing B.
 for ext in olean qtrace; do (
   label="mismatch-$ext"
   tree="$W/$label"
   export LAKE_CACHE_DIR="$W/$label-cache" FAKE_CAS="$W/$label-cas"
   make_records "$tree"
-  FAKE_WRONG_OUTPUT_DIGEST="T.B:$ext" remote_build "$label" "$tree" T.B:elabArts
-  test_cmd_eq $'executed T.A\nexecuted T.B' remote_results "$label"
-  for f in A.qtrace A.qcontrib B.qtrace B.qcontrib B.olean; do test_exp -s "$tree/$OUT/$f"; done
-  test_cmd "$PYTHON" "$RECORD_CHECK" wrong-digest "$W/$label.jsonl" T.B "$ext" "$tree/$OUT/B.$ext"
+  status=0
+  FAKE_WRONG_OUTPUT_DIGEST="T.B:$ext" remote_build "$label" "$tree" T.B:elabArts || status=$?
+  test_exp "$status" = 1
+  match_text 'does not match' "$W/$label.out"
+  test_cmd "$PYTHON" - "$W/$label.requests" "$FAKE_CAS" "$ext" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+log, cas, ext = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+rows = [json.loads(line) for line in log.read_text().splitlines()]
+result, = [r['result'] for r in rows
+           if r.get('answer') == 'run' and r['target'] == 'T.B' and 'result' in r]
+out, = [o for o in result['outputs'] if o['rel'].endswith(f'/T/B.{ext}')]
+wrong, size = out['digest'].split('/')
+data = (cas / wrong).read_bytes()
+assert len(data) == int(size) and hashlib.sha256(data).hexdigest() != wrong, (ext, out)
+assert any(r.get('method') == 'materialize' and
+           any(x['digest'] == out['digest'] for x in r['params']['files']) for r in rows), rows
+PY
+  test_exp ! -e "$tree/$OUT/B.trace"
+  test_exp ! -e "$tree/$OUT/B.$ext"
   usage_has_entry "$(usage_store)" T.A
   usage_no_entry "$(usage_store)" T.B
+  remote_build "$label-control" "$tree" T.B:elabArts
+  test_exp -s "$tree/$OUT/B.$ext"
+  usage_has_entry "$(usage_store)" T.B
 ); done
 
-# A service run that answers OOM changes nothing of A: its outputs, its question records and its trace stay as the
-# seed's compile left them, byte for byte, so the records still describe the outputs beside them, and the trace, whose
-# input hash is the seed's, sends A to the service again next time.
-(
-  label=oom
+# A typed worker error must preserve the verified seed. A signed compiler
+# failure reaches ordinary cleanup and cannot leave the old result in the tree.
+for fault in service-error compiler-result; do (
+  label="oom-$fault"
   tree="$W/$label"
   export LAKE_CACHE_DIR="$W/$label-cache" FAKE_CAS="$W/$label-cas"
   make_pkg "$tree"
@@ -69,14 +88,32 @@ for ext in olean qtrace; do (
   (cd "$tree/$OUT" && sha256sum A.*) > "$W/$label-seed.sums"
   write_a "$tree" 2
   status=0
-  LAKE_REMOTE_EXEC_FALLBACK=local FAKE_ERROR_TARGET=T.A:OOM \
-    remote_build "$label" "$tree" T.A:elabArts || status=$?
-  test_exp "$status" = 1
+  if [ "$fault" = service-error ]; then
+    FAKE_ERROR_TARGET=T.A:OOM remote_build "$label" "$tree" T.A:elabArts || status=$?
+    test_exp "$status" = 1
+    match_text 'ResourceExhausted' "$W/$label.out"
+    test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$label.jsonl" --modules T.A --unique \
+      --expect 'T.A:kind=lean,result=error,code=INTERNAL,action=null,exitCode=null'
+    test_cmd diff "$W/$label-seed.sums" <(cd "$tree/$OUT" && sha256sum A.*)
+  else
+    FAKE_FIELDS=new FAKE_OOM_TARGET=T.A remote_build "$label" "$tree" T.A:elabArts || status=$?
+    test_exp "$status" = 1
+    test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$label.jsonl" --modules T.A --unique \
+      --expect 'T.A:kind=lean,result=executed,exitCode=-1,action=digest,stdoutDigest=digest,terminationSignal=null,limits=null'
+    for ext in qtrace qcontrib olean trace; do test_exp ! -e "$stem.$ext"; done
+    test_cmd "$PYTHON" - "$W/$label.jsonl" "$FAKE_CAS" <<'PY'
+import json, sys
+from pathlib import Path
+
+row, = [r for r in map(json.loads, open(sys.argv[1])) if r['target'] == 'T.A']
+assert (Path(sys.argv[2]) / row['stdoutDigest'].split('/')[0]).read_bytes() == b'T.A: started\n'
+PY
+  fi
   test_cmd_eq T.A run_targets "$label"
-  test_cmd_eq 'oom T.A' remote_results "$label"
-  match_text "the build service's run of T.A failed: T.A: the service answered OOM" "$W/$label.out"
-  test_cmd diff "$W/$label-seed.sums" <(cd "$tree/$OUT" && sha256sum A.*)
-)
+  remote_build "$label-retry" "$tree" T.A:elabArts
+  test_cmd_eq T.A run_targets "$label-retry"
+  test_cmd_eq 'executed T.A' remote_results "$label-retry"
+); done
 
 check_pair restore-off true false store
 check_pair writes-off false true no-cache

@@ -12,6 +12,72 @@ source ../common.sh
 
 source ../remoteCache/lib.sh
 
+file_faults() {
+  [ -e "$WORK_DIR/file-faults.so" ] || test_cmd cc -shared -fPIC -o "$WORK_DIR/file-faults.so" "$TEST_DIR/FileFaults.c"
+}
+
+mkdir -p cold
+awk 'BEGIN { for (i = 0; i < 64; i++) printf "line %d of the text output\n", i }' > cold/input.txt
+cat > cold/lakefile.lean << 'EOF'
+import Lake
+import Lake.Build.Usage.Store
+open System Lake DSL
+
+package cold
+
+input_file src where
+  path := "input.txt"
+
+@[default_target]
+target out (pkg) : FilePath := do
+  withCurrPackage pkg do
+    let file := pkg.buildDir / "out.txt"
+    buildFileAfterDep file (← src.fetch) (text := true) fun src => do
+      createParentDirs file
+      IO.FS.writeFile file (← IO.FS.readFile src)
+
+script atomic (args) do
+  let [file, size] := args | return 2
+  match ← (writeFileAtomic file ("".pushn 'a' size.toNat!)).toBaseIO with
+  | .ok _ => return 0
+  | .error e =>
+    let code := match e with
+      | .permissionDenied _ c _ => toString c
+      | _ => "none"
+    IO.eprintln s!"atomic: error code {code}: {e}"
+    return 3
+
+script index (args) do
+  let [dir, scope, data] := args | return 2
+  let store ← Lake.Usage.Store.ofDir dir "."
+  let identity := sha256Bytes scope.toUTF8
+  let blob ← store.putBytes "fixture output".toUTF8
+  let entry : Lake.Usage.Entry := {
+    module := `Fixture, identity, trace := blob, contrib := blob, reads := none, times := none,
+    commands := none, outputs := #[("olean", some blob)], toolchain := "fixture", compiler := blob,
+    writer := "lake", commit := some data, createdAt := ""
+  }
+  match ← (store.write entry).toBaseIO with
+  | .ok _ => return 0
+  | .error e =>
+    let code := match e with
+      | .permissionDenied _ c _ => toString c
+      | _ => "none"
+    IO.eprintln s!"index: error code {code}: {e}"
+    return 3
+
+script extra (args) do
+  let [dir, hash, ext] := args | return 2
+  let some hash := Hash.ofString? hash | return 2
+  -- The first descriptor is already cached, so this cannot contact the service.
+  let service := CacheService.downloadArtsService "http://127.0.0.1:9"
+  let descrs := #[artifactWithExt hash, artifactWithExt hash ext]
+  let (ok?, log) ← LoggerIO.captureLog (service.downloadArtifacts descrs ⟨dir⟩ (.ofString "extra"))
+  for entry in log.entries do
+    IO.eprintln s!"extra: {entry}"
+  return if ok?.isSome then 0 else 3
+EOF
+
 # A library of 16 modules, none of which imports another, so that a build of it reads all their
 # mappings (and then their artifacts) at once
 mkdir -p Many
@@ -434,9 +500,8 @@ assert status["failures"] >= 16, status
 ' "$CACHE_DIR/remote-status-read.json"
 }
 
-case_service_cached_mapping() {
+case_read_mapping_metadata() {
   # A writable restore rewrites the remote metadata; a read-only restore retains it.
-  # Both keep the mapping while pruning its blobs, and neither may fetch them in service mode.
   local mode
   for mode in writable readonly; do
     if [ "$mode" = readonly ]; then sed_i '/^enableArtifactCache = true$/d' lakefile.toml; fi
@@ -454,21 +519,411 @@ if sys.argv[2] == 'readonly':
 else:
     assert all(not m.get('service') and not m.get('sha256') for m in maps), maps
 PY
-    test_cmd rm -rf .lake/build
-    find "$CACHE_DIR/artifacts" -type f -delete
-    : > "$SERVER_LOG"
-    LAKE_REMOTE_CACHE=ok LAKE_REMOTE_EXEC=grpc://fake:1 \
-      LAKE_REMOTE_EXEC_CLIENT="$LIB_DIR/../remoteExec/fake_lean_remote.py" \
-      LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001 \
-      LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)" \
-      FAKE_CAS="$WORK_DIR/service-$mode-cas" FAKE_LOG="$WORK_DIR/service-$mode.log" \
-      test_run build Test
-    test_cmd_eq 0 count 'GET ' "$SERVER_LOG"
-    test_exp -s "$WORK_DIR/service-$mode.log"
   done
 }
 
+# Service-route reads and retained prefetch use the real reclient fixture in tests/lake/reclient.
 run_cases case_read_through case_read_404 case_read_invalid_mapping case_read_bad_artifact \
   case_read_bad_descriptor case_read_transport case_read_status case_read_artifact_status \
   case_read_status_persistence case_read_silent case_read_shared_runs case_read_compile_slots \
-  case_read_slot_wait_time case_read_fast_refusals case_service_cached_mapping
+  case_read_slot_wait_time case_read_fast_refusals case_read_mapping_metadata
+
+# Archives must not hold their modules' importers while another archive is downloading.
+sed_i '/^enableArtifactCache = true$/d' lakefile.toml
+echo 'def apart := 1' > Apart.lean
+cat >> lakefile.toml << 'EOF'
+
+[[lean_lib]]
+name = "Apart"
+EOF
+ARCHIVES="$TEST_DIR/archives.py"
+archives() { test_cmd "$PYTHON" "$ARCHIVES" "$@"; }
+
+# Lake's `leantar` in these cases is a shim (`archives.py shim`) in a `LEAN_SYSROOT` farm of the
+# toolchain: it runs the real one and records each unpack run in `$UNPACK_LOG`
+SYSROOT="$(norm_path "$("$LAKE" env printenv LEAN_SYSROOT)")"
+test_exp -x "$SYSROOT/bin/leantar"
+FARM="$WORK_DIR/farm"
+mkdir -p "$FARM/bin"
+for e in "$SYSROOT"/*; do [ "$(basename "$e")" = bin ] || ln -s "$e" "$FARM/$(basename "$e")"; done
+for e in "$SYSROOT"/bin/*; do
+  [ "$(basename "$e")" = leantar ] || ln -s "$e" "$FARM/bin/$(basename "$e")"
+done
+printf '#!/usr/bin/env bash\nexec %q %q shim %q "$@"\n' "$PYTHON" "$ARCHIVES" "$SYSROOT/bin/leantar" \
+  > "$FARM/bin/leantar"
+chmod +x "$FARM/bin/leantar"
+export UNPACK_LOG="$WORK_DIR/unpack-runs"
+# The prior readonly-cache case removed the package's cache setting. These fetches need a writable
+# cache, as a tree fetch does, so the producer's archives and each restore's outputs are cached.
+export LAKE_ARTIFACT_CACHE=true
+
+# The machine that uploads builds the three libraries once, in a cache of its own, with each
+# module's archive: the mappings that `-o` writes then name each module's archive alone, as those of
+# the shared remote cache do
+ARCHIVE_CACHE_DIR="$WORK_DIR/archive-cache"
+test_cmd rm -rf .lake/build
+LAKE_CACHE_DIR="$ARCHIVE_CACHE_DIR" LAKE_RESTORE_ARTIFACTS=true \
+  test_run build Many Chain Apart -o archives.jsonl
+match_text '.ltar' archives.jsonl
+test_cmd rm -rf archive-build
+test_cmd cp -r .lake/build archive-build
+archive_of() { "$PYTHON" "$ARCHIVES" archive archives.jsonl "archive-build/lib/lean/$1.trace"; }
+
+# seed_archives ARG...: the remote cache holds the mappings and archives of `archives.jsonl` alone
+# (`seed_remote.py`, with its arguments ARG...)
+seed_archives() {
+  rm -rf "$STORE_DIR/a0"
+  "$PYTHON" "$TEST_DIR/seed_remote.py" --store "$STORE_DIR/a0" --scope "$(remote_scope)" \
+    --outputs archives.jsonl --cache "$ARCHIVE_CACHE_DIR" --build archive-build "$@"
+}
+
+# restore_archives SERVICE VAR=VALUE...: a fresh tree and cache restore the three libraries from the
+# remote cache SERVICE with the shim and the environment VAR=VALUE..., and compile nothing
+restore_archives() {
+  local service=$1
+  shift
+  fresh
+  : > "$UNPACK_LOG"
+  (export LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$FARM" LAKE_REMOTE_CACHE="$service" \
+    LAKE_RESTORE_ARTIFACTS=true "$@"
+    test_not_out 'Built ' -v build Many Chain Apart)
+}
+
+case_archives_alone() {
+  seed_archives
+  restore_archives slow
+  archives alone "$UNPACK_LOG"
+  archives snapshot .lake/build "$WORK_DIR/alone.json"
+  restore_archives slow
+  archives alone "$UNPACK_LOG"
+  archives snapshot .lake/build "$WORK_DIR/repeated.json"
+  archives same "$WORK_DIR/alone.json" "$WORK_DIR/repeated.json"
+  echo "# archives_alone: passed"
+}
+
+case_archives_bad() {
+  # Fail after leantar writes M7, so rejection must clear its outputs before compilation.
+  local bad failed
+  bad="$(seed_archives --bad sha256 --bad-target Many.M3)"
+  test_exp -n "$bad"
+  failed="$(archive_of Many/M7)"
+  fresh
+  : > "$UNPACK_LOG"
+  (export LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$FARM" FAIL_ARCHIVE="$failed" \
+    LAKE_REMOTE_CACHE=slow LAKE_RESTORE_ARTIFACTS=true
+    test_out 'SHA-256' -v build Many Chain Apart)
+  archives built produced.out Many.M3 Many.M7
+  match_text "$failed did not unpack" produced.out
+  match_text "injected failure for $failed" produced.out
+  test_exp ! -e "$CACHE_DIR/artifacts/$bad"
+  archives alone "$UNPACK_LOG" "$failed"
+  match_text 'moved it to:' produced.out
+  archives snapshot .lake/build "$WORK_DIR/bad.json"
+  archives same "$WORK_DIR/alone.json" "$WORK_DIR/bad.json" Many/M3. Many/M7.
+  echo "# archives_bad: passed"
+}
+
+case_archives_truncated() {
+  # A truncated local archive bypasses download validation, but only its module may compile.
+  local m5
+  m5="$(archive_of Many/M5)"
+  test_cmd rm -rf staging
+  LAKE_CACHE_DIR="$ARCHIVE_CACHE_DIR" test_run cache stage archives.jsonl staging
+  fresh
+  test_run cache unstage staging
+  test_cmd chmod u+w "$CACHE_DIR/artifacts/$m5"
+  "$PYTHON" -c 'import os, sys; os.truncate(sys.argv[1], os.path.getsize(sys.argv[1]) // 2)' \
+    "$CACHE_DIR/artifacts/$m5"
+  : > "$UNPACK_LOG"
+  (export LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$FARM" LAKE_RESTORE_ARTIFACTS=true
+    test_out "$m5: file is corrupted" -v build Many Chain Apart)
+  archives built produced.out Many.M5
+  archives alone "$UNPACK_LOG" "$m5"
+  archives snapshot .lake/build "$WORK_DIR/truncated.json"
+  archives same "$WORK_DIR/alone.json" "$WORK_DIR/truncated.json" Many/M5.
+  echo "# archives_truncated: passed"
+}
+
+case_archives_ready_not_held() {
+  # Both downloads that restore `Apart`, its mapping and then its archive, first get no answer
+  # (`slowlisted`): Lake gives each up after 3 s without progress and reads it again 1 s later, so
+  # `Apart`'s archive arrives no sooner than 8 s after the restore starts. Meanwhile the four modules
+  # of `Chain`, each of which waits for the one it imports, restore: no unpack waits for an archive
+  # that has not arrived. Lake's read limits (`remoteReadLimits`: 3 s without progress, one retry)
+  # bound how long a read can go unanswered and still succeed, so the check holds as long as
+  # `Chain`'s four restores take less than those 8 s.
+  local apart c4
+  apart="$(archive_of Apart)"
+  c4="$(archive_of Chain/C4)"
+  seed_archives
+  { "$PYTHON" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() + ".art")' \
+      "$ARCHIVE_CACHE_DIR/artifacts/$apart"
+    "$PYTHON" -c 'import json, sys; print(str(json.load(open(sys.argv[1]))["depHash"]) + ".json")' \
+      archive-build/lib/lean/Apart.trace
+  } > "$STORE_DIR/slow-objects"
+  restore_archives slowlisted
+  archives before "$UNPACK_LOG" "$c4" "$apart"
+  echo "# archives_ready_not_held: passed"
+}
+
+case_archives_reads_coalesce() {
+  # The reads that come together go in one `curl` run, which waits 50 ms for the reads that come
+  # after its first: the 16 mappings of `Many`, which the jobs of its modules read at once, then
+  # their 16 archives, take 2 runs when each burst arrives within that wait, where a run for each
+  # read that finds one free would take at least 8. The check allows up to 7, so that a busy
+  # machine that spreads a burst over several waits still passes.
+  local runs
+  seed_archives
+  fresh
+  rm -f "$WORK_DIR/curl-runs"
+  (export CURL="$WORK_DIR/count-curl.sh" LAKE_REMOTE_CACHE=ok LAKE_RESTORE_ARTIFACTS=true
+    test_not_out 'Built ' build Many)
+  runs="$(grep -c . "$WORK_DIR/curl-runs")"
+  echo "the restore took $runs curl runs, of $(tr '\n' ' ' < "$WORK_DIR/curl-runs")reads"
+  test_cmd_eq 32 "$PYTHON" -c 'import sys; print(sum(int(l) for l in open(sys.argv[1])))' "$WORK_DIR/curl-runs"
+  test_exp "$runs" -le 7
+  echo "# archives_reads_coalesce: passed"
+}
+
+olean_hash() {
+  "$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["outputs"]["o"][0].split(".")[0])' "$1"
+}
+
+case_archives_stale_hash() {
+  # The read-only cache cannot rewrite the planted hash; trusting it after unpack would change C3's input.
+  local c2 lib=.lake/build/lib/lean/Chain stale want
+  c2="$(archive_of Chain/C2)"
+  stale="$(olean_hash archive-build/lib/lean/Chain/C1.trace)"
+  want="$(olean_hash archive-build/lib/lean/Chain/C2.trace)"
+  test_exp "$stale" != "$want"
+  test_cmd rm -rf staging
+  LAKE_CACHE_DIR="$ARCHIVE_CACHE_DIR" test_run cache stage archives.jsonl staging
+  fresh
+  test_run cache unstage staging
+  mkdir -p "$lib"
+  cat archive-build/lib/lean/Chain/C1.olean > "$lib/C2.olean"
+  printf %s "$stale" > "$lib/C2.olean.hash"
+  echo stale > "$lib/C2.olean.server"
+  printf %s "$stale" > "$lib/C2.olean.server.hash"
+  : > "$UNPACK_LOG"
+  (unset LAKE_ARTIFACT_CACHE
+    export LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$FARM" LAKE_RESTORE_ARTIFACTS=true
+    test_not_out 'Built ' -v build Chain)
+  match_text "$c2" "$UNPACK_LOG"
+  test_cmd cmp archive-build/lib/lean/Chain/C2.olean "$lib/C2.olean"
+  test_exp ! -e "$lib/C2.olean.server"
+  test_exp ! -e "$lib/C2.olean.server.hash"
+  if [ -e "$lib/C2.olean.hash" ]; then test_cmd_eq "$want" cat "$lib/C2.olean.hash"; fi
+  echo "# archives_stale_hash: passed"
+}
+
+case_atomic_write_failure() {
+  # RLIMIT_FSIZE catches both buffered writes (2000 bytes) and writes larger than the stream buffer.
+  if [ "$UNAME" != Linux ]; then
+    echo "# atomic_write_failure: the failing write comes from a Linux preload, not run"
+    return
+  fi
+  local dir="$WORK_DIR/atomic" old="$WORK_DIR/atomic-old" out="$WORK_DIR/atomic.out"
+  local new size prior dest ino output rc
+  file_faults
+  test_cmd rm -rf "$dir"
+  mkdir -p "$dir"
+  printf 'old bytes\n' > "$old"
+  for size in 2000 65536; do
+    new="$WORK_DIR/atomic-new-$size"
+    head -c "$size" /dev/zero | tr '\0' a > "$new"
+    for prior in present absent; do
+      dest="$dir/$prior-$size"
+      if [ "$prior" = present ]; then
+        cp "$old" "$dest"
+        ino=$(stat -c %i "$dest")
+      fi
+      echo "\$ (preload: files in $dir/ stop at 16 bytes; lake -d cold script run atomic $dest $size)"
+      rc=0
+      # A pipe keeps Lake's output outside the file-size limit.
+      output=$(env LD_PRELOAD="$WORK_DIR/file-faults.so" LAKE_TEST_SMALL_FILES="$dir/" \
+        LAKE_TEST_SMALL_FILES_TRACE=1 "$LAKE" -d cold script run atomic "$dest" "$size" 2>&1) || rc=$?
+      printf '%s\n' "$output" > "$out"
+      cat "$out"
+      echo "exit code $rc; files in $dir:"
+      ls -li "$dir"
+      test_cmd_eq 1 grep -c '^file-faults: open ' "$out"
+      match_pat "^file-faults: open $dest\\.[0-9]+\\.[0-9]+\\.[0-9a-f]+\\.tmp\$" "$out"
+      if [ "$size" = 2000 ]; then
+        match_pat '^file-faults: fwrite 2000 of 2000 full$' "$out"
+        match_pat '^file-faults: (fflush|fclose) -1 27$' "$out"
+      else
+        match_pat '^file-faults: fwrite [0-9]+ of 65536 short 27$' "$out"
+      fi
+      if [ "$prior" = present ]; then
+        test_cmd cmp "$old" "$dest"
+        test_cmd_eq "$ino" stat -c %i "$dest"
+      else
+        test_exp ! -e "$dest" -a ! -L "$dest"
+      fi
+      archives leaks "$dir"
+      test_exp "$rc" = 3
+      match_pat '^atomic: error code 27: ' "$out"
+      test_run -d cold script run atomic "$dest" "$size"
+      test_cmd cmp "$new" "$dest"
+      archives leaks "$dir"
+    done
+  done
+}
+
+case_usage_index_failure() {
+  # A damaged entry blob must not be indexed, and a failed index update must not replace the prior index.
+  if [ "$UNAME" != Linux ]; then
+    echo "# usage_index_failure: the failing write comes from a Linux preload, not run"
+    return
+  fi
+  local out="$WORK_DIR/usage-index.out" control="$WORK_DIR/usage-index-control"
+  local section prior cache scope identity idx snapshot ino output rc entry
+  file_faults
+  for prior in present absent; do
+    scope="reuse-$prior"
+    identity=$(printf '%s' "$scope" | sha256sum)
+    identity=${identity%% *}
+    test_run -d cold script run index "$control" "$scope" new
+    entry=$("$PYTHON" -c 'import json, sys
+keys = json.load(open(sys.argv[1]))
+assert len(keys) == 1 and len(keys[0]) == 64, keys
+print(keys[0])' "$control/idx/$identity")
+    test_cmd "$PYTHON" -c 'import hashlib, json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+data = p.read_bytes()
+assert hashlib.sha256(data).hexdigest() == p.name and json.loads(data)["commit"] == "new"' \
+      "$control/cas/$entry"
+    for section in cas idx; do
+      cache="$WORK_DIR/usage-index-$prior-$section"
+      idx="$cache/idx/$identity"
+      snapshot="$cache.prior"
+      if [ "$prior" = present ]; then
+        test_run -d cold script run index "$cache" "$scope" old
+        test_cmd cp "$idx" "$snapshot"
+        ino=$(stat -c %i "$idx")
+      else
+        test_run -d cold script run index "$cache" unrelated old
+      fi
+      test_exp ! -e "$cache/cas/$entry"
+      rc=0
+      # A pipe keeps Lake's output outside the file-size limit.
+      output=$(env LD_PRELOAD="$WORK_DIR/file-faults.so" LAKE_TEST_SMALL_FILES="$cache/$section/" \
+        LAKE_TEST_SMALL_FILES_TRACE=1 "$LAKE" -d cold script run index "$cache" "$scope" new 2>&1) || rc=$?
+      printf '%s\n' "$output" > "$out"
+      cat "$out"
+      test_cmd_eq 1 grep -c '^file-faults: open ' "$out"
+      if [ "$section" = cas ]; then
+        match_pat "^file-faults: open $cache/cas/$entry\\.tmp\\.[0-9]+\\.[0-9a-f]+$" "$out"
+        test_exp ! -e "$cache/cas/$entry"
+      else
+        match_pat "^file-faults: open $idx\\.tmp\\.[0-9]+\\.[0-9a-f]+$" "$out"
+        test_cmd cmp "$control/cas/$entry" "$cache/cas/$entry"
+      fi
+      match_pat '^file-faults: fwrite ([0-9]+) of \1 full$' "$out"
+      match_pat '^file-faults: fflush -1 27$' "$out"
+      test_exp "$rc" = 3
+      match_pat '^index: error code 27: ' "$out"
+      if [ "$prior" = present ]; then
+        test_cmd cmp "$snapshot" "$idx"
+        test_cmd_eq "$ino" stat -c %i "$idx"
+      else
+        test_exp ! -e "$idx" -a ! -L "$idx"
+      fi
+      test_cmd_eq "" find "$cache" -name '*.tmp.*'
+      test_run -d cold script run index "$cache" "$scope" new
+      test_cmd cmp "$control/cas/$entry" "$cache/cas/$entry"
+      "$PYTHON" - "$idx" "$entry" "$snapshot" <<'PY'
+import json, pathlib, sys
+index, new, old = sys.argv[1:]
+previous = json.loads(pathlib.Path(old).read_bytes()) if pathlib.Path(old).exists() else []
+assert json.loads(pathlib.Path(index).read_bytes()) == [new, *previous]
+PY
+    done
+  done
+}
+
+case_artifact_copy_failure() {
+  # With the first descriptor cached, another extension exercises writeArtifactCopy without a transfer.
+  if [ "$UNAME" != Linux ]; then
+    echo "# artifact_copy_failure: the failing write comes from a Linux preload, not run"
+    return
+  fi
+  local cache="$WORK_DIR/copy-cache" out="$WORK_DIR/copy.out" hash entry copy size output rc
+  file_faults
+  test_cmd rm -rf "$cache" cold/.lake/build
+  LAKE_ARTIFACT_CACHE=true LAKE_CACHE_DIR="$cache" test_run -d cold build out
+  hash=$(cat cold/.lake/build/out.txt.hash)
+  entry="$cache/artifacts/$hash.art"
+  copy="$cache/artifacts/$hash.c"
+  test_exp -f "$entry"
+  size=$(wc -c < "$entry")
+  test_exp "$size" -lt 4096
+  echo "\$ (preload: files at $copy stop at 16 bytes; lake -d cold script run extra $cache $hash c)"
+  rc=0
+  output=$(env LD_PRELOAD="$WORK_DIR/file-faults.so" LAKE_TEST_SMALL_FILES="$copy" \
+    LAKE_TEST_SMALL_FILES_TRACE=1 "$LAKE" -d cold script run extra "$cache" "$hash" c 2>&1) || rc=$?
+  printf '%s\n' "$output" > "$out"
+  cat "$out"
+  echo "exit code $rc; files in $cache/artifacts:"
+  ls -li "$cache/artifacts"
+  test_cmd_eq 1 grep -c '^file-faults: open ' "$out"
+  match_pat "^file-faults: open $copy\\.[0-9]+\\.[0-9]+\\.[0-9a-f]+\\.tmp\$" "$out"
+  match_pat "^file-faults: fwrite $size of $size full\$" "$out"
+  match_pat '^file-faults: (fflush|fclose) -1 27$' "$out"
+  test_exp ! -e "$copy" -a ! -L "$copy"
+  archives leaks "$cache"
+  test_exp "$rc" = 3
+  match_pat '^extra: error: failed to copy artifact: .*\(error code: 27\)$' "$out"
+  test_run -d cold script run extra "$cache" "$hash" c
+  test_cmd cmp "$entry" "$copy"
+  archives leaks "$cache"
+}
+
+case_place_copy_failure() {
+  # EXDEV forces placeFileAs to copy the cached C file through its temporary before compiling it.
+  if [ "$UNAME" != Linux ]; then
+    echo "# place_copy_failure: the failing write comes from a Linux preload, not run"
+    return
+  fi
+  local name=.lake/build/ir/Apart.c out="$WORK_DIR/place.out" log="$WORK_DIR/place-cross-device.log"
+  local src size output rc
+  file_faults
+  fresh
+  test_out 'Built Apart' build Apart
+  src=$("$LAKE" query +Apart:c)
+  echo "the C file of Apart: $src"
+  test_exp "${src#"$CACHE_DIR/artifacts/"}" != "$src"
+  size=$(wc -c < "$src")
+  test_exp "$size" -lt 4096
+  test_cmd rm -rf .lake/build "$log"
+  echo "\$ (preload: no hard link to ir/Apart.c, files stop at 16 bytes once a .src.tmp file is created; lake -v build +Apart:c.o.export)"
+  rc=0
+  output=$(env LD_PRELOAD="$WORK_DIR/file-faults.so" LAKE_TEST_CROSS_DEVICE=ir/Apart.c \
+    LAKE_TEST_CROSS_DEVICE_LOG="$log" LAKE_TEST_SMALL_FILES=.src.tmp LAKE_TEST_SMALL_FILES_TRACE=1 \
+    "$LAKE" -v build +Apart:c.o.export 2>&1) || rc=$?
+  printf '%s\n' "$output" > "$out"
+  cat "$out"
+  echo "exit code $rc; files in .lake/build/ir:"
+  ls -li .lake/build/ir || true
+  match_pat 'ir/Apart\.c$' "$log"
+  match_pat 'could not hard link .*, copying instead' "$out"
+  test_cmd_eq 1 grep -c '^file-faults: open ' "$out"
+  match_pat '^file-faults: open .*ir/Apart\.c\.o\.export\.[0-9]+\.src\.tmp$' "$out"
+  match_pat "^file-faults: fwrite $size of $size full\$" "$out"
+  match_pat '^file-faults: (fflush|fclose) -1 27$' "$out"
+  test_exp ! -e "$name" -a ! -L "$name"
+  test_cmd_eq "" find .lake/build -name '*.src.tmp'
+  test_exp "$rc" != 0
+  match_pat 'could not copy .* to .*ir/Apart\.c: .*\(error code: 27\)$' "$out"
+  (export LD_PRELOAD="$WORK_DIR/file-faults.so" LAKE_TEST_CROSS_DEVICE=ir/Apart.c LAKE_TEST_CROSS_DEVICE_LOG="$log"
+    test_out 'Built Apart:c.o' -v build +Apart:c.o.export)
+  test_cmd cmp "$src" "$name"
+  test_exp "$(stat -c %i "$src")" != "$(stat -c %i "$name")"
+  test_exp -f .lake/build/ir/Apart.c.o.export
+  test_cmd_eq "" find .lake/build -name '*.src.tmp'
+}
+
+run_cases case_archives_alone case_archives_bad case_archives_truncated \
+  case_archives_ready_not_held case_archives_reads_coalesce case_archives_stale_hash \
+  case_atomic_write_failure case_usage_index_failure case_artifact_copy_failure case_place_copy_failure

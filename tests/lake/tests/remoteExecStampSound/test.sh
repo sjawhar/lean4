@@ -108,10 +108,14 @@ echo "stamps in service mode: $STAMPING"
 VARIANT_OLEAN="$W/variant.olean"
 VARIANT_HASH=$(cat "$W/variant/$OUT/A.olean.hash")
 
-# Without a service record, nothing asks for one: the outputs of the `local` fallback's compile replay (or are taken by
-# their stamp)
-FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local new_case norecord
-lines norecord-fill '*:result=local,action=null,outputs=null,exitCode=0,code=null'
+# A plain build supplies outputs without a service record for the stamp check.
+T="$W/norecord"
+make_tree "$T"
+export LAKE_CACHE_DIR="$W/norecord.cache"
+(unset LAKE_REMOTE_EXEC; test_run -d "$T" build T.B)
+for stem in A B; do test_exp -s "$T/$OUT/$stem.olean"; done
+FAKE_UNREACHABLE=1 build norecord-settle "$T"
+lines norecord-settle '*:result=local-cache|stamp,action=null,outputs=null,exitCode=null,code=null'
 observe norecord
 expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
 expect_raw 'T.A:stamp,T.B:stamp'
@@ -143,9 +147,9 @@ find "$LAKE_CACHE_DIR/artifacts" -type f ! -name '*.ltar' -delete
 test_exp "$(find "$LAKE_CACHE_DIR/artifacts" -type f -name '*.ltar' | wc -l)" -gt 0
 T="$W/archive"
 make_tree "$T"
-FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local build archive-fill "$T"
+FAKE_UNREACHABLE=1 build archive-fill "$T"
 lines archive-fill '*:result=local-cache,action=null,outputs=null,code=null'
-FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local build archive-settle "$T"
+FAKE_UNREACHABLE=1 build archive-settle "$T"
 observe archive
 expect_runs 0 T.A,T.B
 expect_results T.A:cached,T.B:cached T.A:cached,T.B:executed T.A:executed,T.B:cached T.A:executed,T.B:executed

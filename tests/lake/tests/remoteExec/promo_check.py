@@ -23,8 +23,7 @@ Also, each key of OUTPUTS is the `depHash` of a trace file of the tree. Exits 1 
 """
 import argparse, glob, hashlib, json, os, subprocess, sys, tempfile
 
-# The keys of a module's trace outputs that describe a compiler artifact.
-MODULE_KEYS = ("o", "i", "rs", "r", "c", "b")
+MODULE_KEYS = ("o", "i", "rs", "r", "c", "b", "rd", "qc")
 IR_EXTS = ("c", "bc")
 
 
@@ -101,7 +100,9 @@ class Checker:
         outs = remote.get("outputs") or {}
         for name, path in files.items():
             got = (outs.get(name) or {}).get("digest")
-            if os.path.isfile(path) and got != digest(path):
+            if not os.path.isfile(path):
+                self.fail(what, "the recorded output %s is missing at %s" % (name, path))
+            elif got != digest(path):
                 self.fail(what, "the record's digest of %s is %s, the file's %s" % (name, got, digest(path)))
 
     def entry(self, what, dep_hash):
@@ -164,12 +165,16 @@ class Checker:
             return
         outs, dep = trace.get("outputs") or {}, trace["depHash"]
         descrs = module_descrs(outs)
+        for key, ext in (("rd", "reads.json"), ("qc", "qcontrib")):
+            descr = outs.get(key)
+            if not isinstance(descr, str) or split_descr(descr)[1] != ext:
+                self.fail(what, "the trace does not describe %s" % ext)
         files = {split_descr(d)[1]: self.module_file(rel, split_descr(d)[1]) for d in descrs}
         for d in descrs:
             self.described(what, d, files[split_descr(d)[1]])
         records = {"qtrace": os.path.join(self.parts, mod + ".qtrace"),
                    "qcontrib": os.path.join(self.parts, mod + ".qcontrib")}
-        self.record(what, trace.get("remote"), {**files, **records})
+        self.record(what, trace.get("remote"), {**{k: v for k, v in files.items() if k != "reads.json"}, **records})
         self.stored(what, mod, rel)
         e = self.entry(what, dep)
         if e is not None:
@@ -177,6 +182,9 @@ class Checker:
             if sorted(module_descrs(data)) != sorted(descrs) or e.get("remote") != trace.get("remote"):
                 self.fail(what, "the Lake cache's entry under %s is %s with record %s"
                           % (dep, json.dumps(data, sort_keys=True), e.get("remote")))
+            for key in ("rd", "qc", "qcs"):
+                if data.get(key) != outs.get(key):
+                    self.fail(what, "its trace and cache entry differ on %s" % key)
         self.archive(what, rel, dep, files)
 
     def archive(self, what, rel, dep, files):
@@ -195,6 +203,9 @@ class Checker:
                 got = os.path.join(ir if ext in IR_EXTS else lib, base + "." + ext)
                 if not os.path.isfile(got) or not same_bytes(got, path):
                     self.fail(what, "the archive %s does not hold the bytes of %s" % (ltar, path))
+            for ext in ("usepack", "usage", "resolved", "usekey"):
+                if os.path.exists(os.path.join(lib, base + "." + ext)):
+                    self.fail(what, "the archive %s holds an unexpected .%s" % (ltar, ext))
 
     def keys(self):
         deps = set()

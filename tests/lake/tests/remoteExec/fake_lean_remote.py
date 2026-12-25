@@ -703,6 +703,8 @@ def materialize(p):
         if file_digest(tmp) != digest: os.remove(tmp); raise Err("INTERNAL", "digest mismatch")
         os.chmod(tmp, 0o555 if f.get("executable") else 0o444); os.replace(tmp, f["path"])
         written += 1; nbytes += int(digest.split("/")[1])
+    append(LOG, {"answer": "materialize", "written": written, "present": present,
+                 "bytes": nbytes, "t": time.time(), "pid": os.getpid()})
     return {"written": written, "present": present, "bytes": nbytes}
 
 
@@ -713,7 +715,8 @@ def hello(p):
     _inline_source_path = res.get("inlineSourcePath") is True
     # The answer too, with its time, so a test can tell when the service answered again, and which
     # connection (fake process) answered
-    append(LOG, {"answer": "hello", "reachable": res["reachable"], "t": time.time(), "pid": os.getpid()})
+    append(LOG, {"answer": "hello", "reachable": res["reachable"], "t": time.time(), "pid": os.getpid(),
+                 "toolchainVerified": res.get("toolchainVerified"), "toolchainGithash": res.get("toolchainGithash")})
     return res
 
 
@@ -733,8 +736,10 @@ def hello_answer(p):
         return {"daemonVersion": "fake", "daemonPid": os.getpid(), "reachable": False,
                 "reason": "fake: unreachable", "toolchainVerified": False}
     client = p.get("leanGithash") or ""
+    real_lean = os.environ.get("FAKE_VERIFY_COMPILER")
+    actual = subprocess.check_output([real_lean, "--githash"], text=True).strip() if real_lean else client
     mismatch = nth > 1 and (os.environ.get("FAKE_UNVERIFIED_LATER") or sequence == "mismatch-after-outage")
-    githash = "0" * 40 if mismatch else (os.environ.get("FAKE_GITHASH") or client)
+    githash = "0" * 40 if mismatch else (os.environ.get("FAKE_GITHASH") or actual)
     res = {"daemonVersion": "fake", "daemonPid": os.getpid(), "reachable": True,
            "toolchainVerified": bool(githash) and githash == client}
     if githash:
