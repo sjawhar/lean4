@@ -230,7 +230,7 @@ where
                     value := .code closedCode, inlineAttr? := some .noinline }
       -- saved with normalized ids, as the pass manager saves (`saveMono`): its fresh ids carry the command's name
       -- generator, whose state depends on the earlier commands
-      (← normalizeFVarIds decl).saveMono
+      decl.saveMono
       modify fun s => { s with decls := s.decls.push decl }
       return name
 
