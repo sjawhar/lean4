@@ -16,7 +16,8 @@ test_out '"options":{"weak.foo":"bar"}' -v lean Lib/Basic.lean
 
 # Test that imported workspace modules are pre-resolved
 # for both other workspace modules and external files
-test_out '"importArts":{"Lib.Basic":[[' -v lean Lib.lean
+# (each import's artifacts, with its contribution record, `{"arts":[[…]],"contrib":…}`)
+test_out '"importArts":{"Lib.Basic":{"arts":[[' -v lean Lib.lean
 test_out '"importArts":{"Lib' -v lean Test.lean
 
 # Test running a file works outside the workspace and working directory
