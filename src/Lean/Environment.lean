@@ -404,26 +404,19 @@ def EnvironmentHeader.importOf (self : EnvironmentHeader) (idx : ModuleHandle) :
   | some h => self.modulesRaw[h.idx]!
   | none => default
 
-/-- The direct imports of module `idx.module`, as its header lists them; none when this closure does not hold it. The
-module is found through `ownHandle?`, by name when the handle's position holds another module (a handle of another
-closure, or `default`), so the data read is always the recorded module's. A read records a `header` question for that
-module (`noteUsageHeaders`), whose answer is the digest of its header, so another module's header changing changes
-nothing this read asked. -/
+/-- The direct imports of module `idx`, as its header lists them. A read records a `header` question for that module
+(`noteUsageHeaders`), whose answer is the digest of its header, so another module's header changing changes nothing
+this read asked. -/
 @[noinline] def EnvironmentHeader.importsOf (self : EnvironmentHeader) (idx : ModuleHandle) : Array Import :=
   -- usage selector: loaded; class: wholeRead
-  noteUsageHeaders #[idx.module] <| match self.ownHandle? idx with
-    | some h => (self.moduleDataSealed.get[h.idx]!).imports
-    | none => #[]
+  noteUsageHeaders #[idx.module] (self.moduleDataSealed.get[idx.idx]!).imports
 
-/-- The names of the constants module `idx.module` declares, in its order; none when this closure does not hold it.
-The module is found through `ownHandle?`, as in `importsOf`. A read records a `header` question for that module
+/-- The names of the constants module `idx` declares, in its order. A read records a `header` question for that module
 (`noteUsageHeaders`), whose answer covers its constant names: the header digest hashes the module's private-level
 constant names in this order, of which the names at a lower level are the exported subset sorted by name. -/
 @[noinline] def EnvironmentHeader.constNamesOf (self : EnvironmentHeader) (idx : ModuleHandle) : Array Name :=
   -- usage selector: loaded; class: wholeRead
-  noteUsageHeaders #[idx.module] <| match self.ownHandle? idx with
-    | some h => (self.moduleDataSealed.get[h.idx]!).constNames
-    | none => #[]
+  noteUsageHeaders #[idx.module] (self.moduleDataSealed.get[idx.idx]!).constNames
 
 /-- The handles of the imported modules whose names have the prefix `pfx` (`Name.isPrefixOf`, quoted components
 included), in import order. Records the `list` field of the `modulesUnder` question about `pfx`
