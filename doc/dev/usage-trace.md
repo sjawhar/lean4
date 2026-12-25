@@ -270,6 +270,11 @@ the entry (C4) and Lake's build trace hold that.
 
 A `.qcontrib` is a function of the module's own outputs only: its size grows with the module, never with its closure.
 
+Both decoders refuse a record with a tag or flag byte the format does not define: a question's kind, selector or field,
+a trace flag, a view, a visibility, a section, a name component's tag, an option's tag, a flag bit (the record's, an
+import's, a command's), an `inits` row's `meta` byte, or a `consts` row's kinds bit other than 1 (kernel constant) and 2
+(compiled name). `tests/elab/usageEnumTags.lean` checks each over all 256 byte values.
+
 `.qtimes` is JSON lines, not canonical, read only by measurement: per command, its index, the thread CPU nanoseconds of
 its elaboration thread and attributed tasks, and its heartbeats.
 
