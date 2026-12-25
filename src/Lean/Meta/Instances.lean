@@ -15,6 +15,7 @@ import Init.While
 import Lean.OriginalConstKind
 import Lean.ProjFns
 import all Lean.ScopedEnvExtension  -- for the raw state reader of the instance-name readers below
+public import Lean.Util.ModuleUsage.TreeRegistry
 public section
 
 namespace Lean.Meta
@@ -93,8 +94,10 @@ def Instances.erase [Monad m] [MonadError m] (d : Instances) (declName : Name) :
     throwError "`{.ofConstName declName}` does not have [instance] attribute"
   return d.eraseCore declName
 
-builtin_initialize instanceExtension : SimpleScopedEnvExtension InstanceEntry Instances ←
-  registerSimpleScopedEnvExtension {
+-- Registered as indexed where it is made, from the new extension itself: an initializer that named
+-- `instanceExtension` would be one more reader of its imported state for the read-site census.
+builtin_initialize instanceExtension : SimpleScopedEnvExtension InstanceEntry Instances ← do
+  let ext ← registerSimpleScopedEnvExtension {
     initial  := {}
     addEntry := addInstanceEntry
     exportEntry? := fun _ e =>
@@ -102,6 +105,8 @@ builtin_initialize instanceExtension : SimpleScopedEnvExtension InstanceEntry In
       else ⟨none, none, some e⟩
     trackGen := true
   }
+  ModuleUsage.registerIndexedExtension { name := ext.ext.name, classReads := true }
+  return ext
 
 private def mkInstanceKey (e : Expr) : MetaM (Array InstanceKey) := do
   let type ← inferType e

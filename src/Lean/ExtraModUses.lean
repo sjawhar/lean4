@@ -147,7 +147,7 @@ def recordExtraModUseCore [MonadLiftT IO m] (mod : Name) (isMeta : Bool) (hint :
 /-- Records the extra module use of `mod` that `indirectExtraModUses` finds, as `recordUncounted` runs a record: the
 entry is built in the recorder heap, from what a recorder may keep of `mod` (`usageKeep`). -/
 @[noinline] def noteIndirectExtraModUse (mod : @& Name) (isExported : Bool) : BaseIO Unit := do
-  let heartbeats ← IO.getNumHeartbeats
+  let heartbeats ← IO.getNumHeartbeatsUnobserved
   usageHeapEnter
   let mod ← usageKeep mod
   extraModUsesByChecksRef.modify (·.insert { module := mod, isExported, isMeta := false })

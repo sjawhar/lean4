@@ -17,7 +17,15 @@
 s5a_keep_cases="jr_simp_other"
 s5e_keep_cases="ic_export_twin"
 s5g_keep_cases="lk_derived_twin"
-s5i_keep_cases="ic_macro_twin cl_parser"
+s5i_keep_cases="ic_macro_twin cl_parser ke_key"
+
+# Cases outside the model's trust boundary (plan task 3.3): a module that is not strict and breaks type abstraction to
+# read Environment internals (an `unsafeCast` to a mirror of `EnvironmentHeader`) reads past every recorder, and its
+# keep is wrong by design of the model. Each such case documents that its keep happens: the harness reports its
+# differences from the clean build instead of failing, and fails it if the final build equals the clean one (the keep is
+# no longer wrong). Strict mode refuses the cast (`unsafe`, tests/elab/usageStrict.lean); machcsl-riscv's CI scans its
+# pinned libraries for such casts (a regression check, not a proof).
+out_of_model_cases="oom_mirror"
 
 uf_w() {
   local f=$1
@@ -1245,6 +1253,33 @@ seal_casesraw_s1() { seal_evalraw_s1; }
 seal_casesraw_check() { uf_expect T.B compile uncacheable:sealed; }
 seal_casesraw_obs=T.B
 
+# The imports' compacted regions, a private header field (one region per imported module part): `seal_regions`'s B
+# evaluates the private projection by its name (`Meta.evalExpr` of the constant, which compiles a use of it; core Lean
+# has no `open private`) and counts them, the closure's size with no record. The field is sealed
+# (`Lean.sealedDataReaders`), so B compiles (`uncacheable:sealed`) after an unrelated join; `seal_evalraw_twin` is its
+# twin too.
+seal_regions_b=$'import Lean\ndef b0 : Nat := x0
+#eval show Lean.MetaM Unit from do
+  let n := Lean.Name.mkNum `_private.Lean.Environment 0 ++ `Lean.EnvironmentHeader.regions
+  let ty := Lean.mkForall `h .default (Lean.mkConst ``Lean.EnvironmentHeader)
+    (Lean.mkApp (Lean.mkConst ``Array [Lean.levelZero]) (Lean.mkConst ``Lean.CompactedRegion))
+  let f ← unsafe Lean.Meta.evalExpr (Lean.EnvironmentHeader → Array Lean.CompactedRegion) ty (Lean.mkConst n)
+  Lean.logInfo m!"regions: {(f (← Lean.getEnv).header).size}"'
+seal_regions_s0() { jr_files "$seal_regions_b"; }
+seal_regions_s1() { seal_evalraw_s1; }
+seal_regions_check() { uf_expect T.B compile uncacheable:sealed; }
+seal_regions_obs=T.B
+# The same read through the header's eliminator: `seal_regions_cases`'s B takes the header apart with `casesOn` and
+# counts the private `regions` it gets positionally (the fifth field). A structure with sealed fields has its
+# eliminators sealed by their form, so B compiles (`uncacheable:sealed`); `seal_evalraw_twin` is its twin too.
+seal_regions_cases_b=$'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do
+  let n := (← Lean.getEnv).header.casesOn (motive := fun _ => Nat) fun _ _ _ _ regions _ _ _ _ _ => regions.size
+  Lean.logInfo m!"regions: {n}"'
+seal_regions_cases_s0() { jr_files "$seal_regions_cases_b"; }
+seal_regions_cases_s1() { seal_evalraw_s1; }
+seal_regions_cases_check() { uf_expect T.B compile uncacheable:sealed; }
+seal_regions_cases_obs=T.B
+
 # A truncated trace in the local store (bytes cut, name not recomputed): B's trace, so B compiles with
 # `store-unreadable` after J joins. Twin: A's trace, which no decision of this build reads.
 st_trunc_s0() { jr_files "$jr_b_plain"; }
@@ -1386,6 +1421,218 @@ ia_attr_join_obs=T.B
 ia_attr_join_twin_s0() { ia_files; ia_x ''; }
 ia_attr_join_twin_s1() { uf_w T/G.lean 'import T.A' 'def gOther : Nat := 1' 'attribute [simp] T.aOther'; ia_x 'import T.G'; }
 ia_attr_join_twin_check() { uf_expect T.B keep; }
+# One module's declaration list (`EnvironmentHeader.constNamesOf`, for machcsl's per-module reports): B prints how many
+# constants A declares. `hd_constnames`: A gains a constant: B compiles on A's `header` question, whose digest covers
+# A's constant names. Twin: the body of A's `myQ`, which B never reads, changes, and no name does: kept.
+hd_b=$'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  let env ← Lean.getEnv\n  let some i := env.getModuleIdx? `T.A | return\n  Lean.logInfo m!"consts: {(env.header.constNamesOf i).size}"'
+hd_constnames_s0() { jr_files "$hd_b"; }
+hd_constnames_s1() { jr_a 'def aNew : Nat := 9'; }
+hd_constnames_check() { uf_expect T.B compile question '^header T\.A( |$)'; }
+hd_constnames_obs=T.B
+hd_constnames_twin_s0() { jr_files "$hd_b"; }
+hd_constnames_twin_s1() {
+  uf_w T/A.lean 'class MyC (α : Type) where' '  v : Nat' 'instance instA : MyC Nat := ⟨1⟩' \
+    'def myF (n : Nat) : Nat := n' 'def myG (n : Nat) : Nat := n' 'def myQ (n : Nat) : Nat := n + 0' \
+    '@[simp] theorem myF_myG (n : Nat) : myF (myG n) = n := rfl' 'namespace Foo' 'def f : Nat := 1' 'end Foo'
+}
+hd_constnames_twin_check() { uf_keep_bc; }
+
+## Keyed entries (PC-S3-entries, R2.6.2), machcsl-shaped: `Reg` registers `eciLike`, a keyed-entries extension keyed
+## by its values' first component; `Add1` adds an entry under `k`; `Mid` imports `Add1`; `Imp` imports `Mid` only and
+## prints the entries `findEntries eciLike k` gives, so it asks `entry eciLike k`.
+
+# ke_files MID_IMPORTS...: the package, with `Mid` importing `T.Add1` and the modules MID_IMPORTS.
+ke_files() {
+  uf_lib
+  uf_w T/Reg.lean 'import Lean' \
+    'initialize eciLike : Lean.KeyedEntriesExtension (Lean.Name × Nat) ← Lean.registerKeyedEntriesExtension (·.1)' \
+    'def addEci (k : Lean.Name) (v : Nat) : Lean.Elab.Command.CommandElabM Unit :=' \
+    '  Lean.modifyEnv fun env => eciLike.add env (k, v)'
+  uf_w T/Add1.lean 'import T.Reg' 'run_cmd addEci `k 1'
+  { echo 'import T.Add1'; for m in "$@"; do echo "import T.$m"; done; echo 'def mid0 : Nat := 0'; } > T/Mid.lean
+  uf_w T/Imp.lean 'import T.Mid' \
+    '#eval show Lean.CoreM Unit from do' \
+    '  Lean.logInfo m!"k: {(eciLike.findEntries (← Lean.getEnv) `k).map fun (m, (_, v)) => (m, v)}"'
+  uf_w T.lean 'import T.Imp'
+}
+# (a) `Add2`, which `Imp` reaches only through `Mid`, joins with an entry under `k`: `Imp` compiles on `entry eciLike k`
+# and prints both entries. Twin: `Add2` adds its entry under `j`: `Imp` is kept.
+ke_join_s0() { ke_files; }
+ke_join_s1() { uf_w T/Add2.lean 'import T.Reg' 'run_cmd addEci `k 2'; ke_files Add2; }
+ke_join_check() { uf_expect T.Imp compile question '^entry [^ ]*eciLike k( |$)'; }
+ke_join_obs=T.Imp
+ke_join_twin_s0() { ke_files; }
+ke_join_twin_s1() { uf_w T/Add2.lean 'import T.Reg' 'run_cmd addEci `j 2'; ke_files Add2; }
+ke_join_twin_check() { uf_expect T.Imp keep; }
+
+# Control: `getState` on a keyed-entries extension is refused. `Imp` finds `eciLike` in the registry of persistent
+# extensions and reads its whole state: the read is refused (a panic and a refusal record in `Imp`'s `sealedReads`), so
+# `Imp` is not kept, and `T`, which imports it, compiles with `sealed-closure` naming `T.Imp`. Without the refusal the
+# read would only record the whole state, and `T` would be kept. The refusal's panic prints a backtrace whose addresses
+# differ from build to build (and the usage build starts `lean` with a cleared environment, so `LEAN_BACKTRACE` cannot
+# turn it off): the reader runs the read inside `IO.FS.withIsolatedStreams` and drops what it printed.
+ke_getstate_imp() {
+  uf_w T/Imp.lean 'import T.Mid' \
+    '#eval show Lean.CoreM Unit from do' \
+    '  let exts ← Lean.persistentEnvExtensionsRef.get' \
+    '  let env ← Lean.getEnv' \
+    '  for e in exts do' \
+    '    if (toString e.name).endsWith "eciLike" then' \
+    '      -- the read runs inside the isolation (`lazyPure`); the state is used (its address), so the compiler keeps' \
+    '      -- the call; the message is the same in every build' \
+    '      let (_, s) ← (IO.FS.withIsolatedStreams (IO.lazyPure fun _ => e.getState env) :' \
+    '        IO (String × Lean.EnvExtensionState))' \
+    '      Lean.logInfo m!"read {e.name}: {if (unsafe ptrAddrUnsafe s) == 0 then "none" else "a state"}"'
+}
+ke_getstate_s0() { ke_files; ke_getstate_imp; }
+ke_getstate_s1() { uf_w T/Add2.lean 'import T.Reg' 'run_cmd addEci `j 2'; ke_files Add2; ke_getstate_imp; }
+ke_getstate_check() { uf_expect T.Imp notkeep; uf_expect T compile sealed-closure; uf_expect_field T provider T.Imp; }
+
+# (b) Throwing-callback control: `Thr` registers `thrExt` the ordinary way (`registerPersistentEnvExtension`, its own
+# import callback, which throws on an entry of value 13). `Add1` gains such an entry. The callback's import-time read
+# of the entries makes every importer depend on them: `Mid`, whose source does not change and which imports `Add1`, is
+# compiled again on that read (its import then fails, as a clean build's does), never kept. The keyed twin is
+# `ke_join_twin`, which keeps a reader by key across an entry under another key.
+ke_throw_files() {
+  ke_files
+  uf_w T/Thr.lean 'import Lean' \
+    'initialize thrExt : Lean.PersistentEnvExtension Nat Nat (Array Nat) ←' \
+    '  Lean.registerPersistentEnvExtension {' \
+    '    mkInitial := pure #[]' \
+    '    addEntryFn := fun s n => s.push n' \
+    '    exportEntriesFnEx := fun _ s => .uniform s' \
+    '    addImportedFn := fun mods => do' \
+    '      for es in mods do' \
+    '        for n in es do' \
+    '          if n == 13 then throw (IO.userError "marker entry")' \
+    '      return #[]' \
+    '  }'
+  uf_w T/Add1.lean 'import T.Reg' 'import T.Thr' 'run_cmd addEci `k 1' "$@"
+}
+ke_throw_s0() { ke_throw_files; }
+ke_throw_s1() { ke_throw_files 'run_cmd Lean.modifyEnv fun env => thrExt.addEntry env 13'; }
+ke_throw_check() { uf_expect T.Mid compile question 'thrExt'; }
+# the marker entry makes `Thr`'s import callback throw in `Mid`'s import, as in the clean build
+ke_throw_buildfails=1
+
+# (c) The key function only: `Reg`'s key function `eciKey` changes so that `Add1`'s unchanged raw entry `(j, 1)` moves
+# from `j` to `k`. `Add1` compiles (its compile ran the key function), its new record files the entry under `k`, and
+# `Impk` (reading `k`) compiles. `Impm`, which reads the unrelated key `m`, runs no key function, but it reads
+# `eciLike`, an `initialize` constant, whose initializer's semantic digest covers the `eciKey` it calls: it compiles on
+# that `const …initFn… semantic` question (s5i-keep: sound but coarse; S5i, which answers interpreted code and
+# initializer effects as entries, turns this into a keep).
+ke_key_files() {
+  uf_lib
+  uf_w T/Reg.lean 'import Lean' \
+    "def eciKey (p : Lean.Name × Nat) : Lean.Name := $1" \
+    'initialize eciLike : Lean.KeyedEntriesExtension (Lean.Name × Nat) ← Lean.registerKeyedEntriesExtension eciKey' \
+    'def addEci (k : Lean.Name) (v : Nat) : Lean.Elab.Command.CommandElabM Unit :=' \
+    '  Lean.modifyEnv fun env => eciLike.add env (k, v)'
+  uf_w T/Add1.lean 'import T.Reg' 'run_cmd addEci `j 1'
+  local key
+  for key in k m; do
+    uf_w "T/Imp$key.lean" 'import T.Add1' \
+      '#eval show Lean.CoreM Unit from do' \
+      "  Lean.logInfo m!\"$key: {(eciLike.findEntries (← Lean.getEnv) \`$key).map fun (m, (_, v)) => (m, v)}\""
+  done
+  uf_w T.lean 'import T.Impk' 'import T.Impm'
+}
+ke_key_s0() { ke_key_files 'p.1'; }
+ke_key_s1() { ke_key_files 'if p.2 == 1 then `k else p.1'; }
+ke_key_check() {
+  uf_expect T.Add1 compile
+  uf_expect T.Impk compile
+  uf_expect T.Impm compile question '^const [^ ]*T\.Reg[^ ]*initFn[^ ]* semantic$'
+}
+ke_key_obs=T.Impk
+
+# (d) Contributors an ordinary scan of the direct imports misses. `ke_allimp`: `Add2` is reached only through `Imp`'s
+# `import all T.Mid`, which `import`s `Add2` without `public` (module files); it gains an entry under `k`: `Imp` compiles
+# on `entry eciLike k`. `ke_irimp`: `Add2` is loaded without its data (`Imp` `meta import`s `Mid`, which imports `Add2`
+# without `public`), so `Imp` loads only `Add2`'s IR part, and a keyed-entries extension exports no entries through IR
+# (its entries are not IR exports, although an IR part does carry IR-exported extension arrays); it gains an entry under
+# `k`: `Imp` sees none of `Add2`'s entries, its answer does not change and it is kept, as a fresh compile would see
+# none either (PC-S3-entries' (d) expected a change there). Each module that runs `Reg`'s code at compile time
+# (`run_cmd`, `#eval`) `meta import`s it.
+ke_mod_files() {
+  uf_lib
+  vw_w Reg 'public import Lean' \
+    'public initialize eciLike : Lean.KeyedEntriesExtension (Lean.Name × Nat) ← Lean.registerKeyedEntriesExtension (·.1)' \
+    'public def addEci (k : Lean.Name) (v : Nat) : Lean.Elab.Command.CommandElabM Unit :=' \
+    '  Lean.modifyEnv fun env => eciLike.add env (k, v)'
+  vw_w Add2 'public meta import T.Reg' "$1"
+  vw_w Mid "$2" 'public def mid0 : Nat := 0'
+  vw_w Imp "$3" 'public meta import T.Reg' 'import Lean' \
+    '#eval show Lean.CoreM Unit from do' \
+    '  Lean.logInfo m!"k: {(eciLike.findEntries (← Lean.getEnv) `k).map fun (m, (_, v)) => (m, v)}"'
+  { echo module; echo 'import T.Imp'; } > T.lean
+}
+ke_allimp_s0() { ke_mod_files 'public def a2 : Nat := 0' 'import T.Add2' 'import all T.Mid'; }
+ke_allimp_s1() { ke_mod_files 'run_cmd addEci `k 2' 'import T.Add2' 'import all T.Mid'; }
+ke_allimp_check() { uf_expect T.Imp compile question '^entry [^ ]*eciLike k( |$)'; }
+ke_allimp_obs=T.Imp
+ke_irimp_s0() {
+  ke_mod_files 'public def a2 : Nat := 0' 'import T.Add2' 'meta import T.Mid'
+}
+ke_irimp_s1() { ke_mod_files 'run_cmd addEci `k 2' 'import T.Add2' 'meta import T.Mid'; }
+ke_irimp_check() { uf_expect T.Imp keep; }
+
+# A toolchain-only primitive run by name (`Lean.toolchainOnlyPrimitives`): `B` runs the private native that sets the
+# command its reads are charged to (`usageSetCommandNative`) through `evalConst`, with the command it already has; the
+# run is sealed (`toolchainOnly.…` in B's `sealedReads`), so B is uncacheable, not even kept across a join of an
+# unrelated module (no output shows the join: the seal refuses the keep whatever B reads). Twin: `B` runs a private
+# toolchain function that reads nothing (`include_str`'s path display) the same way and is kept, so the not-keep is the
+# seal's.
+tc_eval_b() {
+  printf '%s\n' 'import Lean' 'def b0 : Nat := x0' '#eval show Lean.CoreM Unit from do' \
+    "  let n := Lean.Name.mkNum \`_private.$1 0 ++ \`$2" \
+    "  let f ← unsafe Lean.evalConst ($3) n (checkMeta := false)" "  $4" '  Lean.logInfo m!"ran"'
+}
+tc_evalprim_s0() {
+  jr_files "$(tc_eval_b Lean.Util.UsedByChecks Lean.usageSetCommandNative 'UInt64 → BaseIO Unit' \
+    'f (← Lean.usageCommand)')"
+}
+tc_evalprim_s1() { jr_join 'namespace JNew' 'def jUnrelated : Nat := 7' 'end JNew'; }
+tc_evalprim_check() { uf_expect T.B compile uncacheable:sealed; }
+tc_evalprim_twin_s0() {
+  jr_files "$(tc_eval_b Lean.Elab.BuiltinTerm Lean.Elab.Term.normalizeIncluded 'System.FilePath → String × Bool' \
+    'let _ := f "a/../b"')"
+}
+tc_evalprim_twin_s1() { tc_evalprim_s1; }
+tc_evalprim_twin_check() { uf_expect T.B keep; }
+
+# `displayStats`, a toolchain-only primitive (`Lean.toolchainOnlyPrimitives`): it prints the imports' region count and
+# sizes, which no record covers, so `B`, whose `#eval` runs it, is sealed (`toolchainOnly.…` in B's `sealedReads`) and
+# never kept, here across a join of an unrelated module, which changes those numbers. B discards the printed report
+# (`withIsolatedStreams`), whose sizes differ from build to build, so its messages match a clean build's. Twin: the
+# same `#eval` without the call is kept, so the not-keep is the seal's.
+ds_stats_b() {
+  printf '%s\n' 'import Lean' 'def b0 : Nat := x0' '#eval show Lean.CoreM Unit from do' "$@" '  Lean.logInfo m!"ran"'
+}
+ds_stats_s0() {
+  jr_files "$(ds_stats_b '  let env ← Lean.getEnv' \
+    '  let _ ← (IO.FS.withIsolatedStreams env.displayStats : IO (String × Unit))')"
+}
+ds_stats_s1() { jr_join 'namespace JNew' 'def jUnrelated : Nat := 7' 'end JNew'; }
+ds_stats_check() { uf_expect T.B compile uncacheable:sealed; }
+ds_stats_twin_s0() { jr_files "$(ds_stats_b)"; }
+ds_stats_twin_s1() { ds_stats_s1; }
+ds_stats_twin_check() { uf_expect T.B keep; }
+
+# Out of the model (`out_of_model_cases`; S3Accept's acc_mirror, S3Lead's ruling 19): `B`, not strict, reads the
+# header's module list through a structure laid out as `EnvironmentHeader` and an `unsafeCast`, which no recorder sees.
+# A join of an unrelated module changes what `B` prints, and `B` is kept: the wrong keep this case documents. The
+# strict variant fails `unsafe` (tests/elab/usageStrict.lean, S3Accept's s3AcceptEscapes Mirror).
+oom_mirror_b=$'import Lean\nstructure FakeHeader where\n  trustLevel : UInt32\n  mainModule : Lean.Name\n  isModule : Bool
+  imports : Array Lean.Import\n  regions : Array USize\n  modulesRaw : Array Lean.EffectiveImport
+  moduleNamesRaw : Array Lean.Name
+unsafe def peekModsImpl (h : Lean.EnvironmentHeader) : Nat := (unsafeCast h : FakeHeader).moduleNamesRaw.size
+@[implemented_by peekModsImpl] opaque peekMods (h : Lean.EnvironmentHeader) : Nat\ndef b0 : Nat := x0
+#eval show Lean.CoreM Unit from do Lean.logInfo m!"mods: {peekMods (← Lean.getEnv).header}"'
+oom_mirror_s0() { jr_files "$oom_mirror_b"; }
+oom_mirror_s1() { jr_join 'namespace JNew' 'def jUnrelated : Nat := 7' 'end JNew'; }
+oom_mirror_check() { uf_expect T.B keep; }
+oom_mirror_obs=T.B
 
 # A map declaration extension's entry under a declaration that another module holds (C1 row 4's field `none`): `K`
 # registers `kExt` through `mkMapDeclarationExtension`; `A` declares `aUsed` and gives it the entry 1; B prints
@@ -1465,5 +1712,7 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
   ia_attr_join ia_attr_join_twin ek_map_nondecl ek_map_nondecl_twin io_unrelated io_unrelated_twin seal_evalraw
-  seal_evalraw_twin seal_casesraw hk_to_plain hk_to_plain_twin hk_to_module_plain hk_to_module_module cl_parser
-  cl_parser_twin cl_det"
+  seal_evalraw_twin seal_casesraw seal_regions hk_to_plain hk_to_plain_twin hk_to_module_plain hk_to_module_module
+  cl_parser cl_parser_twin cl_det seal_regions_cases
+  hd_constnames hd_constnames_twin ke_join ke_join_twin ke_throw ke_key ke_allimp ke_irimp
+  ke_getstate tc_evalprim tc_evalprim_twin ds_stats ds_stats_twin oom_mirror"

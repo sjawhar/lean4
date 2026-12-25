@@ -41,6 +41,9 @@ extern "C" LEAN_EXPORT void lean_io_record_name(char const * name, char const * 
 extern "C" LEAN_EXPORT void lean_io_record_read_handle(char const * path, char const * op, int fd, FILE * fp);
 extern "C" LEAN_EXPORT void lean_io_record_read_bytes(FILE * fp, void const * p, size_t n);
 extern "C" LEAN_EXPORT void lean_io_record_read_closed(FILE * fp);
+/* Reports a read of kind `kind` (`clock`, `heartbeats`, `random`, `getenv`, `file`, `process`) with its detail to strict
+   mode's observer, if one is installed and the thread is not in an exemption (see io.cpp). */
+extern "C" LEAN_EXPORT void lean_io_observe_boundary_cstr(char const * kind, char const * detail);
 /* Creates a new file beside `dest` for writing, exclusively (`O_CREAT|O_EXCL`), named `<dest>.tmp.<16 random hex
    digits>`, and returns its descriptor, with its name in `tmp`; it tries another name on `EEXIST`, and returns -1 with
    `errno` on any other failure. So no two writers, whatever their process IDs, share a temporary file, and no write
