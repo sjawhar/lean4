@@ -739,7 +739,7 @@ private def traceFlags (snap : ReadSnapshot) (inputs : TraceInputs) (io : Array 
   let flags := io.foldl (fun fs d => fs.push (.io, d)) flags
   let flags := if inputs.runtimeDigest?.isNone then flags.push (.runtime, "no runtime digest") else flags
   let flags := if inputs.runtimeSweepOk then flags else flags.push (.runtime, "mapping changed during the compile")
-  (flags.qsort fun a b => a.1.tag < b.1.tag || (a.1.tag == b.1.tag && a.2 < b.2)).eraseReps
+  sortDedup flags fun a b => a.1.tag < b.1.tag || (a.1.tag == b.1.tag && a.2 < b.2)
 
 /-- The trace of a compile of `env` whose recorded reads are `snap` (`ReadSnapshot.take`, taken after every other
 output), with its command table `cmds` (`CommandInfo.questions` and `localAnswers` filled here): every recorded read
@@ -823,8 +823,8 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   let isModule := env.header.modulesRaw.mapIdx fun i _ => moduleData[i]?.any (·.isModule)
   -- the toolchain modules' loaded views, each read once and only when a question reaches it
   let extOf (e : Name) := (exts.find? e).map (·.ext)
-  let scopeExts := (questions.filterMap fun q => if q.kind == .scope then q.names[0]? else none).qsort Name.quickLt
-    |>.eraseReps
+  let scopeExts := sortDedup (questions.filterMap fun q => if q.kind == .scope then q.names[0]? else none)
+    Name.quickLt
   let own : Array (Option (Thunk OwnLoaded)) := env.header.moduleNamesRaw.mapIdx fun i m =>
     if !inputs.toolchainModules.contains m then none else
       some <| Thunk.mk fun _ =>
@@ -873,7 +873,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   let ownEntries ← IO.mkRef {}
   let mut commands := #[]
   for cmd in cmds do
-    let qs := ((byAttribution[cmd.idx.toUInt64 + 2]?).getD #[]).qsort (· < ·) |>.eraseReps
+    let qs := sortDedup ((byAttribution[cmd.idx.toUInt64 + 2]?).getD #[]) (· < ·)
     let mut locals : Array (Nat × Digest) := #[]
     if let some cmdEnv := inputs.cmdEnvs[cmd.idx]? then
       for i in qs do
@@ -886,7 +886,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   return {
     module := env.mainModule, identity := inputs.identity, githash := inputs.githash
     runtimeDigest := inputs.runtimeDigest?, searchFree := inputs.searchFree && inputs.searchLoads.isEmpty
-    searchLoads := inputs.searchLoads, flags := traceFlags snap inputs (io.qsort (· < ·)).eraseReps
+    searchLoads := inputs.searchLoads, flags := traceFlags snap inputs io
     sealedReaders := inputs.sealedReaders, questions := table
     classes := rows.map (fun (_, _, cs) => PrecisionClass.normalize cs), commands, unattributed }
 

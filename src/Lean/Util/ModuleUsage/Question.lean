@@ -471,10 +471,18 @@ def Question.answerLabel? (q : Question) (d : Digest) : Option String :=
 /-- The largest record a reader decodes: 256 MiB. -/
 def maxRecordSize : Nat := 256 * 1024 * 1024
 
+/-- `xs` sorted by `lt`, each element once (as `(xs.qsort lt).eraseReps` gives it, for a strict order `lt` whose
+equivalence is `==`). The copies go before the sort: `Array.qsort` (a Lomuto quicksort) takes time quadratic in the
+number of copies of one element, and the records' arrays can hold one element tens of thousands of times (an
+extension's name in each `entry` question, a flag's text once per read, a question once per time a command asked it). -/
+def sortDedup [BEq α] [Hashable α] (xs : Array α) (lt : α → α → Bool) : Array α :=
+  let m := xs.foldl (init := (Std.HashMap.emptyWithCapacity xs.size : Std.HashMap α Unit)) fun m x => m.insert x ()
+  (m.fold (init := Array.emptyWithCapacity m.size) fun acc x _ => acc.push x).qsort lt
+
 /-- The names of a record's name table, from all the names it refers to: each once, in `Name.quickLt` order, so that
 ids compare as their names do. -/
 def nameTableOf (names : Array Name) : Array Name :=
-  (names.qsort Name.quickLt).foldl (init := #[]) fun acc n => if acc.back? == some n then acc else acc.push n
+  sortDedup names Name.quickLt
 
 /-- The id of each name of `table` (from `nameTableOf`). -/
 def nameIds (table : Array Name) : Std.HashMap Name Nat :=
