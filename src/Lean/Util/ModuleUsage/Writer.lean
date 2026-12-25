@@ -111,8 +111,10 @@ private def ownTableNames : Array Name :=
   #[ext.name, extE.name, providesExt.name, tableExt.name, extDigestsExt.name, extDigestsExtE.name]
 
 /-- The questions the compile asked, each once, in the order first asked (`ids` gives each its index), with the
-attribution of each ask (repeats kept) and the precision classes of the sites that asked it; and the trace flags that
-the reads give. -/
+commands that asked each and the precision classes of the sites that asked it; and the trace flags that the reads give.
+An attribution is kept once per run of asks: a repeat right after the same attribution is dropped when it is asked, and
+one that other attributions interleave (commands whose threads overlap) is dropped when `traceOf` builds the command
+table. -/
 private structure Asked where
   ids : Std.HashMap Question Nat := {}
   questions : Array Question := #[]
@@ -120,11 +122,15 @@ private structure Asked where
   classes : Array (Array PrecisionClass) := #[]
   io : Array String := #[]
 
+/-- Whether `xs` ends with `x`. -/
+@[inline] private def endsWith {α : Type} [BEq α] [Inhabited α] (xs : Array α) (x : α) : Bool :=
+  xs.size != 0 && xs[xs.size - 1]! == x
+
 private def Asked.ask : Asked → Question → Attribution → PrecisionClass → Asked
   | { ids, questions, attributions, classes, io }, q, by_, cls =>
     match ids[q]? with
     | some i =>
-      { ids, questions, io, attributions := attributions.modify i (·.push by_)
+      { ids, questions, io, attributions := attributions.modify i fun as => if endsWith as by_ then as else as.push by_
         classes := classes.modify i fun cs => if cs.contains cls then cs else cs.push cls }
     | none =>
       { ids := ids.insert q questions.size, questions := questions.push q, io
@@ -738,12 +744,23 @@ private def ownEntriesByExport (x : PersistentEnvExtension EnvExtensionEntry Env
 private def ownEntriesDigest? (group : Array EnvExtensionEntry) : Option Digest :=
   if group.isEmpty then none else some (entryDigest (keyedEntriesValue group))
 
-/-- The local part (C1 R4) of `q`'s answer for a command that started from `env`, in the current module's own data;
-`none` where it is absent or not computed. Computed over the commands before that one (R4): constants that `env` holds
-(their digests and providers, which the final environment holds once a constant exists, as its type and value do:
-the module's digests and provides are stored only at its end, `setLocalDigests`, so they are read from `final`),
-namespaces and declaration entries. A constant a later command adds (a derived constant realized after the command,
-e.g. an equation lemma of an earlier definition) has no local part for it.
+/-- The local part (C1 R4) of a question's answer for each command, as `localPart` finds it once per question: none
+(`never`); `d` for a command that started where constant `n` exists (`ifConst`); `d` for one that started where
+namespace `n` exists (`ifNs`); or what `f` reads from the environment the command started from (`fromEnv`). -/
+private inductive LocalPart where
+  | never
+  | ifConst (n : Name) (d : Digest)
+  | ifNs (n : Name) (d : Digest)
+  | fromEnv (f : Environment → BaseIO (Option Digest))
+  deriving Inhabited
+
+/-- The local part (C1 R4) of `q`'s answer in the current module's own data, for every command at once
+(`LocalPart`), with `Digest.absent` taken for none. It is computed over the commands before the one that asked (R4):
+constants that the command's environment holds (their digests and providers, which the final environment `final` holds
+once a constant exists, as its type and value do: the module's digests and provides are stored only at its end,
+`setLocalDigests`, so they are read from `final`, once per question), namespaces and declaration entries. An imported
+name has none, and a constant a later command adds (a derived constant realized after the command, e.g. an equation
+lemma of an earlier definition) has none for that command.
 
 A declaration entry's local part is the key's entries read from the command's own extension state by the
 registration's keyed reader (`ownEntriesByKey?`): one lookup, however many entries the module holds, also when every
@@ -753,52 +770,49 @@ once per extension state: commands whose environments hold the same state object
 and a command that changed the state regroups once. This takes an extension's private-level export to be a function
 of its state, as every exporter in Lean's tree makes it (`«private» := all`; only the exported and server levels
 consult the environment). -/
-private def localPart (final env : Environment) (q : Question)
-    (index : IO.Ref (Std.HashMap Name OwnEntryIndex)) (exts : NameMap ExtInfo) :
-    BaseIO (Option Digest) := do
+private def localPart (final : Environment) (q : Question) (index : IO.Ref (Std.HashMap Name OwnEntryIndex))
+    (exts : NameMap ExtInfo) : LocalPart := Id.run do
   let n := q.names[0]?.getD .anonymous
-  let st := ext.getStateRaw (asyncMode := .mainOnly) final
-  let ownDigests? : Option (Array (Name × Digest)) :=
-    if q.selector == .publicConst && final.header.isModule then st.localExported?.map (·.1)
-    else st.localDigests?.map (·.1)
-  let theorems : Array (Name × Digest) :=
-    match extDigestsExt.getStateRaw final with
-    | some (r, rE?) => if q.selector == .publicConst && final.header.isModule then (rE?.getD {}).ownTheorems
-      else r.ownTheorems
-    | none => #[]
-  let findRow (rows : Array (Name × Digest)) (x : Name) := (rows.binSearch (x, default) nameDigestLt).map (·.2)
+  let constPart (d : Digest) : LocalPart := if d == .absent then .never else .ifConst n d
   match q.kind with
   | .const | .resolve =>
-    if (final.getModuleHandleFor? n).isSome then return none
-    -- the constant itself, not only its owner, must exist when the command starts
-    unless env.checked.get.constants.contains n do return none
-    let some own := ownDigests? | return none
+    if (final.getModuleHandleFor? n).isSome then return .never
+    let pub := q.selector == .publicConst && final.header.isModule
+    let st := ext.getStateRaw (asyncMode := .mainOnly) final
+    let some own := (if pub then st.localExported? else st.localDigests?).map (·.1) | return .never
     if q.kind == .resolve then
-      let some (kernel, extra) := providesExt.getStateRaw final |>.map (·.1) | return none
+      let some (kernel, extra) := providesExt.getStateRaw final |>.map (·.1) | return .never
       let kinds := kindsIn kernel extra n
-      return if kinds == 0 then none else some (Answer.resolve final.mainModule kinds)
-    let some (sem, ex) := constItem (findRow own) (findRow theorems) n | return none
-    return some (match q.field with | .semantic | .value => sem | .exact => ex | _ => .absent)
+      return if kinds == 0 then .never else constPart (Answer.resolve final.mainModule kinds)
+    let theorems : Array (Name × Digest) :=
+      match extDigestsExt.getStateRaw final with
+      | some (r, rE?) => if pub then (rE?.getD {}).ownTheorems else r.ownTheorems
+      | none => #[]
+    let findRow (rows : Array (Name × Digest)) (x : Name) := (rows.binSearch (x, default) nameDigestLt).map (·.2)
+    let some (sem, ex) := constItem (findRow own) (findRow theorems) n | return .never
+    return constPart (match q.field with | .semantic | .value => sem | .exact => ex | _ => .absent)
   | .ns =>
-    return if (namespacesExt.getStateRaw env).map₂.contains n then some (Answer.nsItem true) else none
+    let d := Answer.nsItem true
+    return if d == .absent then .never else .ifNs n d
   | .entry =>
-    let some x := exts.find? n | return none
-    let some key := x.ext.entryKey? | return none
+    let some x := exts.find? n | return .never
+    let some key := x.ext.entryKey? | return .never
     let k := q.names[1]!
-    if let some group := ownEntriesByKey? x.ext env k then return ownEntriesDigest? group
-    let xs := exportedState x.ext env
-    let cached := (← index.get)[n]?.bind fun (xs', gs) => if sameState xs xs' then some gs else none
-    let groups ← match cached with
-      | some gs => pure gs
-      | none =>
-        -- the extension's private-level export at `env`, grouped by key, kept under its state `xs`
-        let es := (x.ext.exportedEntriesForOutput env).get .private
-        let gs := es.foldl (init := ({} : Std.HashMap Name (Array EnvExtensionEntry))) fun gs e =>
-          gs.alter (key e) fun g? => some ((g?.getD #[]).push e)
-        index.modify (·.insert n (xs, gs))
-        pure gs
-    return (groups[k]?).bind ownEntriesDigest?
-  | _ => return none
+    return .fromEnv fun env => do
+      if let some group := ownEntriesByKey? x.ext env k then return ownEntriesDigest? group
+      let xs := exportedState x.ext env
+      let cached := (← index.get)[n]?.bind fun (xs', gs) => if sameState xs xs' then some gs else none
+      let groups ← match cached with
+        | some gs => pure gs
+        | none =>
+          -- the extension's private-level export at `env`, grouped by key, kept under its state `xs`
+          let es := (x.ext.exportedEntriesForOutput env).get .private
+          let gs := es.foldl (init := ({} : Std.HashMap Name (Array EnvExtensionEntry))) fun gs e =>
+            gs.alter (key e) fun g? => some ((g?.getD #[]).push e)
+          index.modify (·.insert n (xs, gs))
+          pure gs
+      return (groups[k]?).bind ownEntriesDigest?
+  | _ => return .never
 
 /-- The trace flags of the compile, each with its detail, sorted by tag and detail, each once. -/
 private def traceFlags (snap : ReadSnapshot) (inputs : TraceInputs) (io : Array String) :
@@ -826,21 +840,24 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   for x in (← persistentEnvExtensionsRef.get) do exts := exts.insert x.name { ext := x }
   let mut asked : Asked := {}
   for r in snap.reads do asked := questionsOf env exts r asked
-  -- the constants each command's terms name, through the views the command found them in (a `provider` read gives the
-  -- loaded view, as `privateConst` does); through either constant map when it recorded no lookup of the name
-  let mut foundVia : Std.HashMap (Attribution × Name) (Array Selector) := {}
+  -- the constants each command's terms name, through the views the command found them in (bit 1 `publicConst`, bit 2
+  -- `privateConst`; a `provider` read gives the loaded view, as `privateConst` does); through either constant map when
+  -- it recorded no lookup of the name. Only a read of a name its command's terms name is looked up here.
+  let mut foundVia : Std.HashMap (Attribution × Name) UInt8 := {}
   for r in snap.reads do
-    let sels : Array Selector := match r.kind with
-      | 1 => #[.publicConst, .privateConst] | 18 => #[.publicConst] | 19 | 20 | 25 | 26 | 27 => #[.privateConst]
-      | _ => #[]
-    unless sels.isEmpty do
-      foundVia := foundVia.alter (r.cmd, r.a) fun ss? => some (sels.foldl (fun ss s =>
-        if ss.contains s then ss else ss.push s) (ss?.getD #[]))
+    let views : UInt8 := match r.kind with
+      | 1 => 3 | 18 => 1 | 19 | 20 | 25 | 26 | 27 => 2 | _ => 0
+    if views != 0 && r.cmd ≥ 2 && (inputs.cmdUsed[(r.cmd - 2).toNat]?).any (·.contains r.a) then
+      foundVia := foundVia.alter (r.cmd, r.a) fun v? => some (v?.getD 0 ||| views)
   for (used, k) in inputs.cmdUsed.zipIdx do
     let by_ := k.toUInt64 + 2
     for n in used.toArray do
-      for s in (foundVia[(by_, n)]?).getD #[.publicConst, .privateConst] do
-        asked := asked.ask { kind := .const, names := #[n], selector := s, field := .semantic } by_
+      let views := (foundVia[(by_, n)]?).getD 3
+      if views &&& 1 != 0 then
+        asked := asked.ask { kind := .const, names := #[n], selector := .publicConst, field := .semantic } by_
+          WriterSite.termMention.cls
+      if views &&& 2 != 0 then
+        asked := asked.ask { kind := .const, names := #[n], selector := .privateConst, field := .semantic } by_
           WriterSite.termMention.cls
   -- what the module's outputs and its interpreted code depend on, and the derived names the compiler reads with them
   let mut roots : Std.HashSet Name := {}
@@ -919,11 +936,10 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   -- an import with no data gives `const` and `resolve` no item: its IR array stands in
   for (m, as) in c.irArrayQuestions asked.questions asked.attributions do
     for a in as do asked := asked.ask m a WriterSite.irArray.cls
-  -- the table: the questions in `Question.cmp` order, and the position there of each (`idOf`, by its index in `asked`)
+  -- the table: the questions in `Question.cmp` order (`order` gives the index in `asked` of each id)
   let order := (Array.range asked.questions.size).qsort fun i j =>
     Question.cmp asked.questions[i]! asked.questions[j]! == .lt
   let questions := order.map (asked.questions[·]!)
-  let idOf : Array Nat := order.zipIdx.foldl (init := Array.replicate order.size 0) fun ids (j, k) => ids.set! j k
   let specs : Array (Nat × Array (Digest × Name)) :=
     if questions.any (·.kind == .spec) then
       (Array.range c.entries.size).filterMap fun i =>
@@ -949,29 +965,37 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     let (d, qio) := c.answer q inputs.githash specs
     io := io ++ qio
     table := table.push (q, Answer.mixOutside d outside?)
-  -- per command, the ids of the questions it asked (the slot of attribution `k + 2`), and the ids of those asked while
-  -- no command ran on the asking thread (attribution 0) or by a command outside the table
+  -- per command, the ids of the questions it asked (the slot of attribution `k + 2`), visited in increasing order, so
+  -- that each list is in increasing order and holds each id once; and the ids of those asked while no command ran on
+  -- the asking thread (attribution 0) or by a command outside the table
   let commandCount := cmds.size.toUInt64
   let slots := cmds.foldl (fun n cmd => max n (cmd.idx + 3)) 2
   let mut byCommand : Array (Array Nat) := Array.replicate slots #[]
-  let mut unattributedAt : Array Bool := Array.replicate order.size false
-  for (as, j) in asked.attributions.zipIdx do
-    let k := idOf[j]!
-    for a in as do
-      if a == 0 || (a ≥ 2 && a - 2 ≥ commandCount) then unattributedAt := unattributedAt.set! k true
-      if a ≥ 2 && a.toNat < slots then byCommand := byCommand.modify a.toNat (·.push k)
-  -- per command, the questions it asked and their local parts
+  let mut unattributed : Array Nat := #[]
+  for k in [0:order.size] do
+    let mut outside := false
+    for a in asked.attributions[order[k]!]! do
+      if a == 0 || (a ≥ 2 && a - 2 ≥ commandCount) then outside := true
+      if a ≥ 2 && a.toNat < slots then
+        byCommand := byCommand.modify a.toNat fun ks => if endsWith ks k then ks else ks.push k
+    if outside then unattributed := unattributed.push k
+  -- per command, the questions it asked and their local parts, each question's found once (`localPart`)
   let ownEntries ← IO.mkRef {}
+  let parts := if inputs.cmdEnvs.isEmpty then #[] else questions.map (localPart env · ownEntries exts)
   let mut commands := #[]
   for cmd in cmds do
-    let qs := sortDedup byCommand[cmd.idx + 2]! (· < ·)
+    let qs := byCommand[cmd.idx + 2]!
     let mut locals : Array (Nat × Digest) := #[]
     if let some cmdEnv := inputs.cmdEnvs[cmd.idx]? then
+      let consts := cmdEnv.checked.get.constants
+      let namespaces := (namespacesExt.getStateRaw cmdEnv).map₂
       for i in qs do
-        if let some d ← localPart env cmdEnv questions[i]! ownEntries exts then
-          if d != .absent then locals := locals.push (i, d)
+        match parts[i]! with
+        | .never => pure ()
+        | .ifConst n d => if consts.contains n then locals := locals.push (i, d)
+        | .ifNs n d => if namespaces.contains n then locals := locals.push (i, d)
+        | .fromEnv f => if let some d ← f cmdEnv then if d != .absent then locals := locals.push (i, d)
     commands := commands.push { cmd with questions := qs, localAnswers := locals }
-  let unattributed := (Array.range order.size).filter (unattributedAt[·]!)
   return {
     module := env.mainModule, identity := inputs.identity, githash := inputs.githash
     runtimeDigest := inputs.runtimeDigest?, searchFree := inputs.searchFree && inputs.searchLoads.isEmpty
