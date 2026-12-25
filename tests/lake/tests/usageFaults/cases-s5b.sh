@@ -93,4 +93,43 @@ cat_new_check() {
   uf_expect T.C compile question '^whole Lean\.attributeExtension'
 }
 
-s5b_cases="pr_prio_join pr_prio_edit pr_unused tk_split tk_twin mc_used mc_other el_prio dl_print cat_new"
+# The builtin token table is a public `IO.Ref`, so an imported initializer can write it around the refused builtin
+# routes. `s5b_init_token`: A's `initialize` inserts the token `qq` in place of `zz`; B declares `qq`, so a clean B no
+# longer parses; B compiles on the closure's initializers (`inits`, row 16). The mutant `s5b-mutant-no-inits` (the
+# writer asks no row 16) keeps B. Twin: A gains a plain declaration and inserts `zz` in both states.
+s5b_b_qq=$'def b0 : Nat := x0\ndef qq : Nat := 1\n#check (qq : Nat)'
+s5b_init_a() {
+  uf_w T/A.lean 'import Lean' "initialize Lean.Parser.builtinTokenTable.modify fun t => t.insert \"$1\" \"$1\"" \
+    'def myF (n : Nat) : Nat := n' "${@:2}"
+}
+s5b_init_token_s0() { jr_package; s5b_init_a zz; jr_x ''; jr_b "$s5b_b_qq"; jr_c; }
+s5b_init_token_s1() { s5b_init_a qq; }
+s5b_init_token_check() { uf_expect T.B compile question '^inits'; }
+s5b_init_token_obs=T.B
+s5b_init_token_buildfails=1
+s5b_init_token_twin_s0() { s5b_init_token_s0; }
+s5b_init_token_twin_s1() { s5b_init_a zz 'def aPlain : Nat := 5'; }
+s5b_init_token_twin_check() { uf_keep_bc; }
+
+# `s5b_init_callee`: A's initializer is unchanged; the function it calls, in A2, changes the token it inserts from `zz`
+# to `qq`, so a clean B no longer parses. B compiles on the code that run calls (`code`, row 10, from S5i; before S5i the
+# interpreter's fetch of the called declaration asks row 1, `const`). The mutant `s5b-mutant-init-no-code` (an
+# initializer run asks no row 10) waits for S5i on the head. Twin: A2 gains a plain declaration.
+s5b_init_a2() { uf_w T/A2.lean "def tokenToAdd : String := \"$1\"" "${@:2}"; }
+s5b_init_callee_s0() {
+  jr_package A2; s5b_init_a2 zz
+  uf_w T/A.lean 'import Lean' 'import T.A2' \
+    'initialize Lean.Parser.builtinTokenTable.modify fun t => t.insert tokenToAdd tokenToAdd' \
+    'def myF (n : Nat) : Nat := n'
+  jr_x ''; jr_b "$s5b_b_qq"; jr_c
+}
+s5b_init_callee_s1() { s5b_init_a2 qq; }
+s5b_init_callee_check() { uf_expect T.B compile question '^(code|const|inits) '; }
+s5b_init_callee_obs=T.B
+s5b_init_callee_buildfails=1
+s5b_init_callee_twin_s0() { s5b_init_callee_s0; }
+s5b_init_callee_twin_s1() { s5b_init_a2 zz 'def a2Plain : Nat := 5'; }
+s5b_init_callee_twin_check() { uf_keep_bc; }
+
+s5b_cases="pr_prio_join pr_prio_edit pr_unused tk_split tk_twin mc_used mc_other el_prio dl_print cat_new
+  s5b_init_token s5b_init_token_twin s5b_init_callee s5b_init_callee_twin"
