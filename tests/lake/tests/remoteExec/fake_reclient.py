@@ -112,6 +112,9 @@ def request(flags, argv, file_digest):
         "workingDirectory": "",
         "skipCacheLookup": flags["remote_accept_cache"] == "false",
         "doNotCache": flags.get("remote_update_cache") == "false",
+        # The flags that decide what the service may store or run locally, as Lake passed them
+        "rewrapperFlags": {k: flags.get(k) for k in ("exec_strategy", "remote_accept_cache", "remote_update_cache",
+                                                     "env_var_allowlist")},
     }, {"root": str(root), "inputs": staged}
 
 

@@ -78,6 +78,13 @@ Knobs, all through the environment:
                       its `timeoutSecs` and answers TIMEOUT as above (`new`: with the digests of the
                       streams it wrote); any other action runs to its end
   FAKE_UNAVAILABLE_TARGET a target name: its `run` answers UNAVAILABLE, as a service that did not answer
+  FAKE_UNAVAILABLE_TIMES `TARGET:N`: the first N `run`s of TARGET (counted in any fake on this CAS:
+                      `<FAKE_CAS>.unavailable-<TARGET>-<i>`) answer UNAVAILABLE, and later ones run
+  FAKE_WORKERS        a directory of workers (see `pick_worker`): each runs the actions it gets with its own `sysroot`
+                      in place of the session's, so each maps its own runtime files; FAKE_WORKER_SEQUENCE `w1,w2,…`
+                      gives the workers of successive actions (the last repeats); FAKE_WORKER_DROP_REQUIRE names a
+                      worker that drops `--require-runtime`. Each run logs `{"answer": "staged"}` (each staged
+                      input's digest and executable bit, and the action's environment) and `{"answer": "worker"}`
   FAKE_UPLOAD_TIMEOUT_REPLY_ONCE `TARGET:SECONDS`: the first `run` of TARGET (once in any fake on this CAS:
                       `<FAKE_CAS>.timeout-reply-<TARGET>`) sleeps SECONDS, then returns a simulated UNAVAILABLE
                       upload-timeout reply using the live bridge's message. This tests Lake's reaction at the
@@ -500,6 +507,15 @@ def run(p):
     check_module_inputs(p, target)
     p = apply_declaration(p)
     if named("FAKE_UNAVAILABLE_TARGET", target): raise Err("UNAVAILABLE", f"{target}: the service did not answer")
+    times_target, sep, times = (os.environ.get("FAKE_UNAVAILABLE_TIMES") or "").rpartition(":")
+    if sep and times_target == target:
+        for i in range(int(times)):
+            try:
+                os.close(os.open(f"{os.path.normpath(CAS)}.unavailable-{target}-{i}",
+                                 os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                raise Err("UNAVAILABLE", f"{target}: the service did not answer")
+            except FileExistsError:
+                continue
     reply_target, sep, reply_s = (os.environ.get("FAKE_UPLOAD_TIMEOUT_REPLY_ONCE") or "").rpartition(":")
     if sep and reply_target == target and first_timeout_reply(target):
         if _gone.wait(float(reply_s)): check_gone()
