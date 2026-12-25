@@ -5,7 +5,8 @@
 # directly and through another module; a `module` file importing a `module` file privately, publicly, and through
 # another module; a `module` library whose code generation is postponed (`compiler.postponeCompile`), directly and
 # transitively; and J5's shape across packages: Batteries 4453b52d's own `Batteries/Tactic/Unreachable.lean` and
-# `Batteries/Linter/UnreachableTactic.lean` (copied verbatim under `batteries/`) in a path package `batteries`, a
+# `Batteries/Linter/UnreachableTactic.lean` (copied verbatim under `batteries/`, with a root `Batteries.lean` that
+# imports both, as Batteries' library root does) in a path package `batteries`, a
 # package `mid` that requires it, and a workspace that requires both, whose plain file sets
 # `linter.unreachableTactic` and reaches the registrar only through `mid`, by a plain or a `module` file of `mid`; and,
 # as MachCSLMeta is, a library of the workspace with `precompileModules` loaded beside it, whose module imports the
@@ -51,9 +52,8 @@ w Mixed/T.lean 'import Mod.M' 'set_option regopt.mod false in' 'def Mixed.t : Na
 
 # J5's shape across packages (work/batteries, work/mid, work/ws)
 mkdir -p "$here/work/batteries" "$here/work/mid/Mid" "$here/work/ws/W"
-cp -r "$here/batteries/Batteries" "$here/work/batteries/"
-printf '%s\n' 'name = "batteries"' '[[lean_lib]]' 'name = "Batteries"' 'globs = ["Batteries.+"]' \
-  > "$here/work/batteries/lakefile.toml"
+cp -r "$here/batteries/Batteries" "$here/batteries/Batteries.lean" "$here/work/batteries/"
+printf '%s\n' 'name = "batteries"' '[[lean_lib]]' 'name = "Batteries"' > "$here/work/batteries/lakefile.toml"
 printf '%s\n' 'name = "mid"' '[[require]]' 'name = "batteries"' 'path = "../batteries"' \
   '[[lean_lib]]' 'name = "Mid"' 'globs = ["Mid.+"]' > "$here/work/mid/lakefile.toml"
 printf '%s\n' 'import Batteries.Linter.UnreachableTactic' 'def Mid.use : Nat := 1' > "$here/work/mid/Mid/Use.lean"
