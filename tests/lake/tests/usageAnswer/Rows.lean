@@ -153,7 +153,7 @@ def roundtrip (memo : Memo) (records : Array (String × Sha256)) (recordDir : St
   discard <| unsafe (CompactedRegion.save file `usageAnswerRoundtrip t #[] none : IO Compactor)
   let (t', _) ← unsafe (CompactedRegion.read (α := ToolchainIndex) file #[] : IO (ToolchainIndex × CompactedRegion))
   let seeded ← Memo.new
-  ToolchainIndex.seed seeded t'
+  ToolchainIndex.seed seeded t' recordDir
   return seeded
 
 def ruleOf : Verdict → String
