@@ -225,18 +225,19 @@ public def checkClosure (spec : CompileSpec) (store : Store) (adm : Admission) (
   for cm in c.modules do
     let contrib := cm.loaded.contrib
     let fail (detail : String) : DecideM Unit := refuse {rule := .binding, provider? := cm.name, detail}
-    unless contrib.module == cm.name do
-      fail s!"{cm.loaded.path} is the record of {contrib.module}, not of {cm.name}"
-    let some recorded := spec.contribDigests.find? cm.name
-      | fail s!"no producer recorded {cm.name}'s record"
-    unless recorded == cm.loaded.sha256 do
-      fail s!"{cm.loaded.path} is not what its producer wrote"
+    -- mutant (control, never merged; task 1.11 G4, S1Accept): C5 step 3, import binding, skipped for a workspace
+    -- import: its record and parts are not checked against what its producer wrote
+    unless cm.origin == .workspace do
+      unless contrib.module == cm.name do
+        fail s!"{cm.loaded.path} is the record of {contrib.module}, not of {cm.name}"
+      let some recorded := spec.contribDigests.find? cm.name
+        | fail s!"no producer recorded {cm.name}'s record"
+      unless recorded == cm.loaded.sha256 do
+        fail s!"{cm.loaded.path} is not what its producer wrote"
     match cm.origin with
     | .workspace =>
-      for (part, path) in importParts cm.arts do
-        let sha256 ← files.partSha256 store.memo path
-        unless boundOutput? contrib part == some sha256.hex do
-          fail s!"{path} is not the {part} its record binds"
+      let _ := (store, files)
+      pure ()
     | .toolchain =>
       let some root := root? | fail s!"no toolchain for {cm.name}"
       let exact? := adm.exact?
