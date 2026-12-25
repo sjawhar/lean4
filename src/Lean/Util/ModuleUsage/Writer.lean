@@ -616,11 +616,25 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     if r.kind == 24 && stands r.cmd r.a then continue
     if r.kind == 7 && classReaders.any (stands r.cmd ·) then continue
     asked := questionsOf env exts indexed r asked
-  -- an overflowed recorder may have lost the name reads of a command that read no set by key (`IndexWriter.part` asks
-  -- each name of every extension), so each indexed extension is then read whole, by the module as a whole
+  -- `wholeOf cmd n`: extension `n` read whole by command `cmd`; a registration with no extension of that name makes the
+  -- trace uncacheable instead
+  let wholeOf (cmd : UInt64) (n : Name) (asked : Asked) : Asked :=
+    if (exts.find? n).isSome then questionsOf env exts indexed { cmd, kind := 6, a := n, b := .anonymous } asked
+    else { asked with io := asked.io.push s!"index: {n} is registered as indexed but no extension has that name" }
+  -- a name or symbol read names no extension (`IndexWriter.part` asks it of every extension that answers it), so a
+  -- registration the writer cannot answer (registered twice, no family, no extension) is read whole by each command that
+  -- made one, keyed read or not
+  let unanswered := indexed.fold (init := #[]) fun acc n _ => if iw.targets.contains n then acc else acc.push n
+  unless unanswered.isEmpty do
+    let nameCmds : Std.HashSet UInt64 := snap.treeRows.foldl (init := {}) fun s r =>
+      if r.1.size ≥ 3 && (r.1[2]! == 6 || r.1[2]! == 7) then s.insert r.1[0]! else s
+    for cmd in nameCmds do
+      for n in unanswered do asked := wholeOf cmd n asked
+  -- an overflowed recorder (its query capacity or frame depth exceeded; a query past the node budget keeps its unknown
+  -- positions instead) may have lost the name reads of a command that read no set by key, so every registered indexed
+  -- extension is then read whole, by the module as a whole
   unless snap.treeComplete do
-    for (n, _) in iw.targets.toArray do
-      asked := questionsOf env exts indexed { cmd := 0, kind := 6, a := n, b := .anonymous } asked
+    for (n, _) in indexed.toArray do asked := wholeOf 0 n asked
   -- a running simp set's accessor's whole read names its extension by tag, a hash of the name: each extension with
   -- that tag is asked, so that all must hold
   let byTag : Std.HashMap UInt64 (Array Name) := indexed.fold (init := {}) fun m n _ =>

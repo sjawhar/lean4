@@ -191,6 +191,38 @@ s5a_name_nokey_twin_s1() {
 }
 s5a_name_nokey_twin_check() { uf_keep_bc; }
 
+## Registrations the writer cannot answer by name fail closed (the gate's ruling on F2, round 2). J's initializer, which
+## runs in each importer, registers `Lean.Meta.simpExtension` as indexed a second time, so B's registry holds it as
+## unresolved (`indexedExtensions` maps it to `none`). `s5a_name_dupreg`: B only opens `NQ` (the activation's name read
+## of `nT`) and reads no set by key; J gives `nT` the simp attribute: B compiles on the simp set's `whole` question, which
+## its `open NQ` command asked. `s5a_name_noext`: J registers `s5aNoSuchExt`, which names no extension: B's name read
+## makes its trace uncacheable. `s5a_overflow_dupreg`: B makes 1,000,001 distinct instance queries, past the recorder's
+## capacity, and reads no simp set; J's simp attribute on `nT` compiles B on the simp set's `whole` question, which the
+## overflow asks of every registered indexed extension, the unresolved one included.
+s5a_reg_j() { # REGISTERED [LINES]: J, which imports Lean and registers REGISTERED as indexed at each importer's import
+  uf_w T/J.lean 'import T.A' 'import Lean' \
+    "initialize Lean.ModuleUsage.registerIndexedExtension { name := \`$1 }" "${@:2}"
+}
+s5a_reg_files() { # REGISTERED B-BODY
+  jr_package
+  jr_a 'theorem nT (n : Nat) : myQ (myG n) = myQ n := rfl' 'namespace NQ' 'attribute [scoped simp ←] nT' 'end NQ' \
+    'class MyN (n : Nat) where' 'instance (n : Nat) : MyN n := ⟨⟩'
+  s5a_reg_j "$1"; jr_x 'import T.J'; jr_b "$2"; jr_c
+}
+s5a_name_dupreg_s0() { s5a_reg_files Lean.Meta.simpExtension $'open NQ\ndef b0 : Nat := x0'; }
+s5a_name_dupreg_s1() { s5a_reg_j Lean.Meta.simpExtension 'attribute [simp] nT'; }
+s5a_name_dupreg_check() {
+  uf_expect T.B compile question '^whole Lean\.Meta\.simpExtension( |$)'
+  uf_expect T.C keep
+}
+s5a_name_noext_s0() { s5a_reg_files s5aNoSuchExt $'open NQ\ndef b0 : Nat := x0'; }
+s5a_name_noext_s1() { s5a_reg_j s5aNoSuchExt 'def jPlain : Nat := 1'; }
+s5a_name_noext_check() { uf_expect T.B compile uncacheable:io; uf_expect T.C keep; }
+s5a_overflow_b=$'import Lean\ndef b0 : Nat := x0\nset_option maxHeartbeats 0 in\nopen Lean Meta in\n#eval show MetaM Unit from do\n  for i in [0:1000001] do\n    discard <| synthInstance? (mkApp (mkConst ``MyN) (mkRawNatLit i))'
+s5a_overflow_dupreg_s0() { s5a_reg_files Lean.Meta.simpExtension "$s5a_overflow_b"; }
+s5a_overflow_dupreg_s1() { s5a_reg_j Lean.Meta.simpExtension 'attribute [simp] nT'; }
+s5a_overflow_dupreg_check() { uf_expect T.B compile question '^whole Lean\.Meta\.simpExtension( |$)'; }
+
 ## Fail-closed readers (PC-S5a §7; plan v33's rule: an undecodable trace gives `store-unreadable`, an undecodable
 ## contribution record `binding`, each naming the unknown item). `s5a_fc_qtrace`: B's stored trace gets a question of kind
 ## tag 99 (the blob, the entry naming it and the identity's index rewritten under their new SHA-256s, so only the tag is
@@ -243,4 +275,5 @@ s5a_fc_qcontrib_twin_check() { uf_keep_bc; }
 s5a_cases="s5a_simp_sel s5a_simp_samehead s5a_simp_otherroot s5a_inst_prio s5a_inst_othertype s5a_inst_otherclass
   s5a_grind_found s5a_grind_unfound s5a_probe_samebucket s5a_probe_newbucket s5a_probe_builtin s5a_probe_builtin_twin
   s5a_probe_builtin_sel s5a_simproc_code s5a_simproc_code_twin s5a_libset_join s5a_ownchk s5a_libsimp s5a_name_nokey
-  s5a_name_nokey_twin s5a_fc_qtrace s5a_fc_qtrace_twin s5a_fc_qcontrib s5a_fc_qcontrib_twin"
+  s5a_name_nokey_twin s5a_name_dupreg s5a_name_noext s5a_overflow_dupreg s5a_fc_qtrace s5a_fc_qtrace_twin
+  s5a_fc_qcontrib s5a_fc_qcontrib_twin"
