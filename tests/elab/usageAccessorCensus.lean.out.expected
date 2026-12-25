@@ -51,13 +51,14 @@ Lean/Environment.lean
   noteResolved [provider] exact
   noteAllResolved [provider] wholeRead
   noteUsageModule [loaded] exact
-  noteUsageModule [ir] exact
+  noteUsageModuleIR [ir] exact
   noteUsageDecl [loaded] exact
   noteUsageModule [loaded] exact
   noteUsageModule [loaded] exact
   noteUsageState [loaded] wholeRead
   noteUsageState [loaded] wholeRead
-  noteUsageState [loaded, ir] wholeRead
+  noteUsageState [loaded] wholeRead
+  noteUsageStateIR [ir] wholeRead
   noteUsageState [loaded] wholeRead
 Lean/ExtraModUses.lean
   noteResolved [provider] exact

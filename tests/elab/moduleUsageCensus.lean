@@ -1507,7 +1507,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Compiler.LCNF.Specialize.findSpecCache?]),
   (.usageInternal, "audited usage/output probes use raw accessors without hiding user callbacks", [
     `Lean.recordExtraModUseFromDecl, `Lean.ModuleUsage.state, `Lean.ModuleUsage.ownIndirect,
-    `Lean.ModuleUsage.importedOwnProvides, `Lean.ModuleUsage.TableEntries.ofModule,
+    `Lean.ModuleUsage.importedOwnProvides, `Lean.ModuleUsage.importedExportedProvides?,
+    `Lean.ModuleUsage.TableEntries.ofModule,
     `Lean.ModuleUsage.TableEntries.ofExports,
     `Lean.ModuleUsage.tableRecord?,
     `Lean.ModuleUsage.tableDigest,

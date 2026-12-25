@@ -23,7 +23,8 @@ def recorders : Array (String × Array UInt8) := #[
   ("noteFound", #[1]), ("noteFoundIn", #[18, 19, 1]), ("noteFoundPrivate", #[25]), ("noteFoundProvider", #[20]),
   ("noteOwnTableProvider", #[26]), ("noteAxiomsProvider", #[27]),
   ("noteResolved", #[2]), ("noteResolvedIn", #[21, 22, 2]), ("noteUsageDecl", #[3]), ("noteUsageModule", #[4]),
-  ("noteUsageScope", #[5]), ("noteUsageState", #[6]), ("noteModuleEntries", #[6]), ("noteUsageInstance", #[7]),
+  ("noteUsageModuleIR", #[30]), ("noteUsageScope", #[5]), ("noteUsageState", #[6]), ("noteUsageStateIR", #[31]),
+  ("noteModuleEntries", #[6]), ("noteUsageInstance", #[7]),
   ("noteUsageHeaders", #[8]), ("noteFoundAll", #[10]), ("noteAllResolved", #[11]), ("noteModuleMember", #[12]),
   ("noteModuleList", #[13]), ("noteModuleIdx", #[14]), ("noteModuleOrder", #[15]), ("noteToolchainInfo", #[16]),
   ("getGithash", #[16]), ("noteModulesUnderAnyRuntimeIR", #[17]), ("noteImportAllModules", #[23])]

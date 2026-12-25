@@ -125,8 +125,8 @@ def selectorsOf : UInt8 → Array Selector
   | 18 | 21 => #[.publicConst]
   | 19 | 22 | 25 => #[.privateConst]
   | 2 | 11 | 20 | 26 | 27 => #[.provider]
-  | 4 | 6 => #[.loaded, .ir]
-  | 3 | 5 | 7 | 8 => #[.loaded]
+  | 30 | 31 => #[.ir]
+  | 3 | 4 | 5 | 6 | 7 | 8 => #[.loaded]
   | _ => #[.closure]
 
 /-- The kind and field of each question `questionsOf` asks for a read of recorder kind `k`; none for a kind it does not
@@ -204,13 +204,13 @@ private def questionsWith (env : Environment) (exts : NameMap ExtInfo) (r : Attr
             { kind := .modEntries, names := #[r.a, i.module], selector := s }
         | none => each acc fun s => { kind := .entry, names := #[r.a, r.b], selector := s }
       else { acc with io := acc.io.push s!"undigested extension:{r.a}" }
-  | 4 =>
+  | 4 | 30 =>
     let acc := (moduleRowsOf acc r.a).getD acc
     each acc fun s => { kind := .modEntries, names := #[r.a, r.b], selector := s }
   | 5 =>
     if r.a == namespacesExt.name then each acc fun s => { kind := .ns, names := #[r.b], selector := s }
     else each acc fun s => { kind := .scope, names := #[r.a, r.b], selector := s }
-  | 6 =>
+  | 6 | 31 =>
     let acc := (moduleRowsOf acc r.a).getD acc
     each acc fun s => { kind := .whole, names := #[r.a], selector := s }
   | 7 => each acc fun s => { kind := .inst, names := #[r.a], selector := s }
@@ -408,8 +408,16 @@ private def Closure.constAnswer (c : Closure) (n : Name) (s : Selector) (f : Fie
     unless item == .absent do rows := rows.push (c.name i, item)
   return (Answer.first rows, io)
 
-/-- `resolve` of `n` through selector `s`: each declarer that serves `s` (R6) with its kinds in that view, which the
-compile's environment holds only for the loaded view (the `io` flag names a declarer whose view it lacks). -/
+/-- Module `i`'s provides (kernel and compiled names) in view `v`, if the compile's environment holds that view of
+them: the loaded view's, and a `module` file's exported view, whose provides its private part carries again for an
+importer that loads that part. -/
+private def Closure.providesIn? (c : Closure) (i : Nat) (v : View) : Option (Array Name × Array Name) :=
+  if v == c.loaded i then some (importedOwnProvides c.env (c.idx i))
+  else if v == .exported && c.loaded i == .private then importedExportedProvides? c.env (c.idx i)
+  else none
+
+/-- `resolve` of `n` through selector `s`: each declarer that serves `s` (R6) with its kinds in that view (the `io`
+flag names a declarer whose view the compile's environment lacks). -/
 private def Closure.resolveAnswer (c : Closure) (n : Name) (s : Selector) : Answered := Id.run do
   let mut rows := #[]
   let mut io := #[]
@@ -422,8 +430,7 @@ private def Closure.resolveAnswer (c : Closure) (n : Name) (s : Selector) : Answ
       continue
     -- as in `constAnswer`: an `ir` view holds no constants
     if v == .ir then continue
-    unless v == c.loaded i do io := io.push s!"no provides:{c.name i}:{v.label}"; continue
-    let (kernel, extra) := importedOwnProvides c.env (c.idx i)
+    let some (kernel, extra) := c.providesIn? i v | io := io.push s!"no provides:{c.name i}:{v.label}"; continue
     let k := kindsIn kernel extra n
     if k != 0 then rows := rows.push (c.name i, Answer.resolve (c.name i) k)
   return (Answer.first rows, io)

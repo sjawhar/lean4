@@ -297,16 +297,19 @@ private def EnvironmentHeader.moduleIdxRaw? (self : EnvironmentHeader) (mod : Na
 Direct and transitive imports, each at the position of its `ModuleIdx`, with their effective import modifiers. A read
 records the closure's module list (`noteModuleList`).
 -/
+@[noinline]
 def EnvironmentHeader.modules (self : EnvironmentHeader) : Array EffectiveImport :=
   -- usage selector: closure; class: wholeRead
   noteModuleList self.modulesRaw
 
 /-- The names of `modules`, at the same positions. A read records the closure's module list (`noteModuleList`). -/
+@[noinline]
 def EnvironmentHeader.moduleNames (self : EnvironmentHeader) : Array Name :=
   -- usage selector: closure; class: wholeRead
   noteModuleList self.moduleNamesRaw
 
 /-- The handles of `modules`, at the same positions. A read records the closure's module list (`noteModuleList`). -/
+@[noinline]
 def EnvironmentHeader.moduleIdxs (self : EnvironmentHeader) : Array ModuleIdx :=
   -- usage selector: closure; class: wholeRead
   noteModuleList self.moduleIdxsRaw
@@ -316,12 +319,14 @@ The modules of `modules` for which `importAll` is `true`, in their order; in a n
 records the `modules` question's `importAll` field (`noteImportAllModules`): its answer is this list, so a module joining
 or leaving without `importAll` does not change it.
 -/
+@[noinline]
 def EnvironmentHeader.importAllModules (self : EnvironmentHeader) : Array EffectiveImport :=
   -- usage selector: closure; class: wholeRead
   noteImportAllModules self.importAllModulesRaw
 
 /-- The effective import of module `idx`. A read records a `module` question for it (`noteModuleMember`), whose answer
 is the module's whole effective import in the closure. -/
+@[noinline]
 def EnvironmentHeader.importOf (self : EnvironmentHeader) (idx : ModuleIdx) : EffectiveImport :=
   -- usage selector: closure; class: exact
   noteModuleMember idx.module self.modulesRaw[idx.idx]!
@@ -329,6 +334,7 @@ def EnvironmentHeader.importOf (self : EnvironmentHeader) (idx : ModuleIdx) : Ef
 /-- Whether some module whose name has the prefix `pfx` (`Name.isPrefixOf`) has IR for the runtime phase
 (`irPhases != .comptime`). Records the `anyRuntimeIR` question about the modules under `pfx`
 (`noteModulesUnderAnyRuntimeIR`), so that modules under other prefixes joining or leaving change nothing. -/
+@[noinline]
 def EnvironmentHeader.anyRuntimeIRUnder (self : EnvironmentHeader) (pfx : Name) : Bool :=
   -- usage selector: closure; class: exact
   noteModulesUnderAnyRuntimeIR pfx <|
@@ -1714,6 +1720,7 @@ def dropImportedLookupCaches (env : Environment) : BaseIO Unit := do
 
 /-- The handle of the imported module `moduleName`, if the closure has it. Records a `module` question for it
 (`noteModuleMember`), whose answer is the module's whole effective import in the closure, or its absence. -/
+@[noinline]
 def getModuleIdx? (env : Environment) (moduleName : Name) : Option ModuleIdx :=
   -- usage selector: closure; class: exact
   noteModuleMember moduleName (env.header.moduleIdxRaw? moduleName)
@@ -2575,8 +2582,8 @@ readers, which `import all` this file, may call it: `TagAttribute.hasTag`, `Para
 `getReducibilityStatusCore`, `getStructureInfo?`, `isDeclMeta`, `declMetaEntriesRaw`, `IR.findInterpDecl` and
 `IR.findInterpDeclBoxed`, `Compiler.LCNF.findExtEntryByName?`, `Compiler.LCNF.Specialize.specCacheEntries`,
 `Environment.getModulePackageByIdxRaw?`, the init-attribute runner (`runInitAttrForMod`,
-`getRegularInitAttrModIdxsRaw`), the usage writers (`ModuleUsage.importedOwnProvides`, `.tableRecord?`,
-`.TableEntries.ofModule`), and `leanir`'s import of IR entries (`LeanIR.lean`).
+`getRegularInitAttrModIdxsRaw`), the usage writers (`ModuleUsage.importedOwnProvides`, `.importedExportedProvides?`,
+`.tableRecord?`, `.TableEntries.ofModule`), and `leanir`'s import of IR entries (`LeanIR.lean`).
 -/
 private def getModuleEntriesRaw {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) (level := OLeanLevel.exported) : Array α :=
@@ -2620,13 +2627,13 @@ def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtens
   ext.getModuleEntriesRaw env m level
 
 /-- The interpreter's entries of `ext` that imported module `m` exports (`getModuleIREntriesRaw`), recording a read of
-`m`'s array as `getModuleEntries` does. -/
+`m`'s IR array (`noteUsageModuleIR`). -/
 @[noinline]
 def getModuleIREntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) : Array α :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else
   -- usage selector: ir; class: exact
-  let env := if usageReadsEnabled () then noteUsageModule ext.name m.module env else env
+  let env := if usageReadsEnabled () then noteUsageModuleIR ext.name m.module env else env
   ext.getModuleIREntriesRaw env m
 
 /--
@@ -3216,12 +3223,15 @@ where
         -- Run `[init]` attributes now. We do this after `setState` so `runInitAttrs` can access
         -- `getModule(IR)Entries` but we should also do it before attempting to run user-defined
         -- extensions further down in `pExtDescrs` so they can access initialized declarations.
-        -- `runInitAttrs` picks the initializers to run from every imported module's entries of this extension, read
-        -- unrecorded, and what they do reaches every importer: so the module records a read of all those entries, as
-        -- of this extension's whole state (imported-read recording is on, `Elab.processHeaderCore`).
+        -- `runInitAttrs` picks the initializers to run from every imported module's entries of this extension, its
+        -- loaded and its IR arrays, read unrecorded, and what they do reaches every importer: so the module records a
+        -- read of all those entries, as of this extension's whole state through each kind of array
+        -- (imported-read recording is on, `Elab.processHeaderCore`).
         let initEnv := if usageReadsEnabled () then
-          -- usage selector: loaded, ir; class: wholeRead
-          noteUsageState extDescr.toEnvExtension.idx extDescr.name usageStateWrapper env else env
+          -- usage selector: loaded; class: wholeRead
+          noteUsageState extDescr.toEnvExtension.idx extDescr.name usageStateWrapper
+            -- usage selector: ir; class: wholeRead
+            (noteUsageStateIR extDescr.name env) else env
         runInitAttrs initEnv opts
       env ← ensureExtensionsArraySize env
       if (← persistentEnvExtensionsRef.get).size > prevSize || (← getNumBuiltinAttributes) > prevAttrSize then
