@@ -303,8 +303,14 @@ def noCoarse (r : Rec) : IO Unit := do
   let _ ← compile dir "Trivial" "import Lean\n"
   let trivial ← compile dir "B" "import Trivial\n"
   require (!trivial.asks .allConsts) "trivial importer allConsts"
-  for k in [QKind.entry, .header, .scope, .inst] do
+  for k in [QKind.header, .scope, .inst] do
     require (!trivial.asks k) s!"trivial importer asks {repr k}"
+  -- Its only `entry` questions are the indirect lookups (C1 row 4, field `providers`) that the extra module uses of the
+  -- elaborators it runs record (`recordExtraModUseFromDecl`): which imported modules give each a non-local attribute.
+  for (q, _) in trivial.trace.questions do
+    if q.kind == .entry then
+      require (q.names[0]! == `Lean.indirectModUseExt && q.field == .providers) s!"trivial importer asks {q}"
+  require (trivial.asks .entry #[] (some .providers)) "trivial importer: no indirect lookup of an elaborator it runs"
   -- Elaborating the end of input reads the command elaborator, macro and deprecated-syntax tables, and the linters
   -- it runs read the linter sets and the missing-docs table; loading the imports reads every module's `[init]` entries,
   -- which pick the initializers that run, and the imported entries of each extension whose import callback is not
