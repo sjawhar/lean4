@@ -932,7 +932,6 @@ terms or interpreted code name or run one (`evalConst` by name included) writes 
 public def toolchainOnlyPrimitives : Array (Name × Name × String) := #[
   (.anonymous, `IO.monoNanosNowUnobserved, "clock"),
   (.anonymous, `IO.getNumHeartbeatsUnobserved, "heartbeats"),
-  (`Lean.Elab.BuiltinTerm, `Lean.Elab.Term.currentDirUnobserved, "file"),
   (.anonymous, `IO.beginBoundaryExemption, "unsafe"),
   (.anonymous, `IO.withoutBoundaryObservation, "unsafe"),
   (.anonymous, `Lean.usageSetCommand, "unsafe"),
