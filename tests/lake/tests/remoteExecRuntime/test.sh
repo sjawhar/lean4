@@ -276,7 +276,13 @@ if want mixedbound; then (
   make_worker "$FAKE_WORKERS/w2" changed
   # Each probe on w1 and T.A's three pinned compiles on w2 (another runtime: 78 each), then T.A's unpinned compile on
   # w1, a worker that matches the last pin (so a mutant that records it is caught by the records alone), and B and C
-  FAKE_WORKER_SEQUENCE=w1,w2,w1,w2,w1,w2,w1 remote_build mb "$tree" T.C
+  FAKE_WORKER_SEQUENCE=w1,w2,w1,w2,w1,w2,w1 remote_build mb "$tree" T.C -o "$W/mb.outputs.jsonl"
+  # No `-o` entry of the unpinned compile: the mappings file has a header and one row each for T.B and T.C (review M9)
+  test_cmd "$PYTHON" - "$W/mb.outputs.jsonl" <<'PY'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1]).read().splitlines()[1:] if l.strip()]
+assert len(rows) == 2 and len({r[0] for r in rows}) == 2, rows
+PY
   # First: the unpinned compile happened, after the three refusals
   test_exp "$(runs_of mb T.A | tr '\n' ' ')" = "w2 78 w2 78 w2 78 w1 0 "
   test_exp "$(probes mb)" = 3
@@ -478,7 +484,7 @@ PY
 ); fi
 
 # I2b: a promotion refused on all three pinned attempts runs once unpinned, and records nothing; the build exits 0 (a
-# refusal may cost reuse, never a build). With w2 gone, the next build compiles T.A again
+# refusal may cost reuse, never a build). The next build reuses nothing of the unpinned promotion
 if want promobound; then (
   export LAKE_CACHE_DIR="$W/pb-cache" FAKE_CAS="$W/pb-cas" FAKE_WORKERS="$W/pb-pool"
   make_worker "$FAKE_WORKERS/w1"
