@@ -1612,12 +1612,12 @@ hashed from its file (the `.olean` with `oleanHash?`, if given).
 def Module.computeArtifacts
   (mod : Module) (isModule : Bool) (skipIR : Bool) (oleanHash? : Option Hash := none)
   (remote? : Option RemoteExec.Record := none) (hashes : Std.TreeMap String Hash := {})
-  (checked : Std.TreeMap String Hash := {})
+  (checked : Std.TreeMap String Hash := {}) (retainHash : String → Bool := fun _ => false)
 : FetchM ModuleOutputArtifacts :=
   return {
     isModule
     olean := ← match oleanHash? with
-      | some hash => computeArtifactOfHash mod.oleanFile hash "olean"
+      | some hash => computeArtifactOfHash mod.oleanFile hash "olean" (retainHash := retainHash "olean")
       | none => compute mod.oleanFile "olean"
     oleanServer? := ← computeIf isModule mod.oleanServerFile "olean.server"
     oleanPrivate? := ← computeIf isModule mod.oleanPrivateFile "olean.private"
@@ -1637,7 +1637,7 @@ where
         held? := remote?.bind (·.outputs.get? ext)
       }
     if let some hash := checked.get? ext then
-      return ← computeArtifactOfHash file hash ext
+      return ← computeArtifactOfHash file hash ext (retainHash := retainHash ext)
     -- Note: Lean produces LF-only line endings for `.c` and `.ilean`, so no normalization.
     computeArtifact file ext (text := false)
   computeIf c file ext := do
@@ -3536,6 +3536,72 @@ def inlineUsageInputs? (source? : Option InlineModuleSource) : BaseIO (Option Re
   | .inline _ inputs? => return inputs?
   | .byPath => return none
 
+def Module.ordinaryReplayOutputFiles (mod : Module) (presetup : ModulePreSetup) :
+    Array (String × FilePath) :=
+  mod.requiredOutputFiles presetup.isModule (presetup.isModule && presetup.postponeCompile)
+
+def Module.retainedServiceOutputs (mod : Module) (presetup : ModulePreSetup)
+    (savedTrace : SavedTrace) (record : RemoteExec.Record) : JobM (Array (String × FilePath × Hash)) := do
+  if (← mod.recordRejected (some record)) || (← mod.recordRejected savedTrace.remote?) then return #[]
+  withBuildSlot do
+    let mut retained := #[]
+    for (ext, file) in mod.ordinaryReplayOutputFiles presetup do
+      let some out := record.outputs.get? ext | continue
+      if let .ok (some (_, hash)) ← (residentServiceOutputBytes? file out).toBaseIO then
+        retained := retained.push (ext, file, hash)
+    return retained
+
+/-- Only a prior ordinary build can bind these bytes to the input trace before service timeout mixing. -/
+def Module.retainedOrdinaryHash (mod : Module) (presetup : ModulePreSetup) (savedTrace : SavedTrace)
+    (record : RemoteExec.Record) (retained : Array (String × FilePath × Hash))
+    (outputs : ModuleOutputDescrs) : Option Hash := do
+  let .ok data := savedTrace | none
+  let some prior := savedTrace.moduleOutputDescrs? | none
+  guard (!data.synthetic && !data.fromArchive && !data.fromRemoteCache && !data.invalidRemote && prior.keptFrom?.isNone)
+  let ordinary := presetup.trace.hash
+  match data.retainedOrdinaryHash? with
+  | none =>
+    let current := BuildMetadata.ofBuild presetup.trace Json.null {}
+    guard (data.remote?.isNone && data.localHash? == some presetup.localTrace.hash &&
+      data.depHash == ordinary && data.inputs == current.inputs)
+  | some hash => guard (hash == ordinary && data.remote?.any (fun r => !r.action.isEmpty))
+  for (ext, file) in mod.ordinaryReplayOutputFiles presetup do
+    let some (_, _, hash) := retained.find? (fun (e, p, _) => e == ext && p == file) | none
+    guard ((prior.find? ext).any (fun d => d.ext == ext && d.hash == hash) &&
+      (outputs.find? ext).any (fun d => d.ext == ext && d.hash == hash))
+    if let some previous := data.remote? then
+      let some old := previous.outputs.get? ext | none
+      guard ((record.outputs.get? ext).any (fun out => old.digest == out.digest && old.executable == out.executable))
+  return ordinary
+
+/-- Recheck the files before treating a lazy service trace as evidence for an ordinary replay. -/
+def Module.ordinaryReplayTrace (mod : Module) (presetup : ModulePreSetup) (savedTrace : SavedTrace)
+    (inputHash : Hash) : JobM SavedTrace := do
+  let .ok data := savedTrace | return savedTrace
+  if data.depHash == inputHash then return savedTrace
+  let some ordinary := data.retainedOrdinaryHash? | return savedTrace
+  unless (← getTrustHash) do return savedTrace
+  unless ordinary == inputHash && !data.synthetic && !data.fromArchive && !data.fromRemoteCache do
+    return savedTrace
+  let some descrs := savedTrace.moduleOutputDescrs? | return savedTrace
+  let some record := data.remote? | return savedTrace
+  if descrs.keptFrom?.isSome || record.action.isEmpty || (← mod.recordRejected (some record)) then return savedTrace
+  if (← mod.sourceChanged? presetup).isSome then return savedTrace
+  let verified ← withBuildSlot do
+    (mod.ordinaryReplayOutputFiles presetup).allM fun (ext, file) => do
+      let some out := record.outputs.get? ext | return false
+      let .ok (some (_, hash)) ← (residentServiceOutputBytes? file out).toBaseIO | return false
+      unless (descrs.find? ext).any (fun d => d.ext == ext && d.hash == hash) do return false
+      -- Ordinary replay can write a sidecar it cannot read, including through a link.
+      let hashFile := FilePath.mk (file.toString ++ ".hash")
+      let .ok metadata ← hashFile.symlinkMetadata.toBaseIO | return false
+      unless metadata.type == .file do return false
+      let some cached ← Hash.load? hashFile | return false
+      return cached == hash
+  -- This view is for the ordinary route only. The saved service trace keeps its own depHash and record.
+  unless verified do return savedTrace
+  return .ok {data with depHash := inputHash, remote? := none, retainedOrdinaryHash? := none}
+
 def Module.missingRemoteUsage? (mod : Module) (result : RemoteExec.RunResult) : Option String :=
   mod.remoteUsageFiles.findSome? fun (rel, _, _) =>
     if result.outputs.any (·.rel == rel) then none else some rel
@@ -3556,7 +3622,7 @@ record. -/
 def Module.finishRemoteArtifacts [MonadJobK m] (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (record : RemoteExec.Record) (usage : Bool) (inputs? : Option RemoteUsageInputs)
     (hashes : Std.TreeMap String Hash := {}) (verifyBlobs inPromotion := false)
-    (checkPresent : Array String := #[]) : m (ModuleOutputArtifacts × BuildTrace) := ofJobK do
+    (checkPresent checkResident : Array String := #[]) : m (ModuleOutputArtifacts × BuildTrace) := ofJobK do
   let files : Array (String × FilePath × RemoteExec.RecordOutput) :=
     (mod.remoteOutputFiles usage).toArray.filterMap fun (_, ext, file) =>
       (record.outputs.get? ext).map fun out => (ext, file, out)
@@ -3564,12 +3630,12 @@ def Module.finishRemoteArtifacts [MonadJobK m] (mod : Module) (presetup : Module
   let checks : Std.TreeMap String Hash × Std.TreeMap String ByteArray ← if files.isEmpty then pure ({}, {}) else
     checkServiceOutputs s mod.pkg mod.name.toString files
       (keep := fun ext => usage && (ext == "olean" || ext == "usage" || ext == "resolved"))
-      (inPromotion := inPromotion)
+      (inPromotion := inPromotion) (checkResident := checkResident.contains)
   let (checked, kept) := checks
   if !usage then
     let arts ← withBuildSlot do
       mod.computeArtifacts presetup.isModule presetup.postponeCompile (remote? := some record) (hashes := hashes)
-        (checked := checked)
+        (checked := checked) (retainHash := checkResident.contains)
     return (arts, ← mod.retrace presetup s)
   let matchesDigest (ext : String) (bytes : ByteArray) : Bool :=
     (record.outputs.get? ext).any fun (out : RemoteExec.RecordOutput) => out.matchesBytes bytes
@@ -3586,7 +3652,7 @@ def Module.finishRemoteArtifacts [MonadJobK m] (mod : Module) (presetup : Module
       | some hash => hash
       | none => Hash.ofByteArray olean
     let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile (some oleanHash) (some record) hashes
-      checked
+      checked (retainHash := checkResident.contains)
     let oleanDigest? := if inputs?.isSome then some (ModuleUsage.fileDigestOfBytes olean) else none
     return (arts, oleanDigest?)
   let (arts, oleanDigest?) := made
@@ -3845,7 +3911,16 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   let savedTrace ← readTraceFile mod.traceFile
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
   let mut hashes := {}
+  let mut retained := #[]
+  let expandedHit := s.cfg.lazy && result.cached && s.cfg.timeoutSecs != defaultRemoteTimeoutSecs
   if s.cfg.lazy then
+    if expandedHit then
+      let required := mod.requiredOutputFiles presetup.isModule presetup.postponeCompile
+      if let some (ext, _) := required.find? (fun (ext, _) => !record.outputs.contains ext) then
+        return .error (.failed (msg s!"the build service did not return .{ext}"))
+      if record.action.isEmpty || record.outputs.size != found.size then
+        return .error (.failed (msg "the build service returned an invalid output record"))
+      retained ← mod.retainedServiceOutputs presetup savedTrace record
     let trace ← if usage then
         match ← mod.retraceInputs presetup s with
         | .ok trace => pure trace
@@ -3855,8 +3930,8 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     match ← mod.heldOutputHashes s record usage trace.hash savedTrace (rerunLost := false) with
     | .error e => return .error e
     | .ok none => return .error (.unavailable epoch (msg "could not hash the held outputs"))
-    | .ok (some h) => hashes := h
-    mod.clearOutputArtifacts
+    | .ok (some h) => hashes := retained.foldl (fun h (ext, _, _) => h.erase ext) h
+    mod.clearOutputArtifacts (retained.map (·.2.1))
     if usage then
       unless ← mod.fetchRecordedOutputs? record #["olean", "usage", "resolved"]
           (rerunLost := false) (inPromotion := true) do
@@ -3875,11 +3950,15 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     removeFileIfExists mod.usekeyFile
   if usage && inputs?.isNone then removeFileIfExists mod.traceFile
   let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s record usage inputs? hashes
-    (verifyBlobs := s.cfg.lazy) (inPromotion := true)
+    (verifyBlobs := s.cfg.lazy) (inPromotion := true) (checkPresent := retained.map (·.1))
+    (checkResident := retained.map (·.1))
   checkPromotionCanceled
   let arts ← if arts.untraced then pure arts else do
+    let retainedOrdinaryHash? := if expandedHit && !usage && depTrace.hash != presetup.trace.hash then
+      mod.retainedOrdinaryHash presetup savedTrace record retained arts.descrs
+    else none
     writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) savedTrace.log
-      (localHash? := localHash?) (remote? := some record)
+      (localHash? := localHash?) (remote? := some record) (retainedOrdinaryHash? := retainedOrdinaryHash?)
     mod.cacheRemoteOutputs presetup depTrace.hash arts record usage (inPromotion := true)
   let arts ← mod.notePromoted depTrace arts
   mod.registerServiceReplay s record (pure presetup) (byPath := inputs?.isNone)
@@ -4415,6 +4494,7 @@ structure RemoteBuild where
   record : RemoteExec.Record
   outcome : RemoteOutcome
   depTrace : BuildTrace
+  retainedOrdinaryHash? : Option Hash
 
 instance : ToOutputJson RemoteBuild := ⟨(ToOutputJson.toOutputJson ·.arts)⟩
 
@@ -4464,9 +4544,10 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       withLogErrorPos <| logLeanOutput result.stdout result.stderr result.exitCode
         (relPathFrom mod.pkg.dir presetup.srcFile)
     let required := mod.requiredOutputFiles presetup.isModule presetup.postponeCompile
-    -- A matching cache hit can keep present outputs, but finalization must
-    -- still check their bytes and mode against the service record.
-    let retained ← if s.cfg.lazy && result.cached then do
+    let lazyHit := s.cfg.lazy && result.cached
+    let expandedHit := lazyHit && s.cfg.timeoutSecs != defaultRemoteTimeoutSecs
+    -- The default timeout can make the service trace current for ordinary replay.
+    let legacyRetained ← if lazyHit && !expandedHit then do
       match savedTrace.remote? with
       | some old =>
         if old.action == result.action && !(← mod.recordRejected (some old)) then
@@ -4481,23 +4562,35 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       | none => pure #[]
     else pure #[]
     let inputs? ← inlineUsageInputs? source?
-    if s.cfg.lazy || (usage && inputs?.isNone) then
-      removeFileIfExists mod.traceFile
-    mod.clearOutputArtifacts (retained.map (·.2.2.1))
-    outcome.set run
-    withLogErrorPos <| logLeanOutput result.stdout result.stderr result.exitCode
-      (relPathFrom mod.pkg.dir presetup.srcFile)
-    outcome.set (run.asError "materialize")
-    if usage then
-      if let some rel := mod.missingRemoteUsage? result then
-        error s!"the build service did not return output {rel} for {mod.name}"
-    let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
-    if let some (ext, _) := required.find? (fun (ext, _) => !record.outputs.contains ext) then
-      error s!"the build service did not return .{ext} for {mod.name}"
-    if record.action.isEmpty || record.outputs.size != found.size then
-      error s!"{mod.name}: the build service returned an invalid output record"
+    let clearOutputs (retain : Array FilePath) : IO PUnit := do
+      if s.cfg.lazy || (usage && inputs?.isNone) then
+        removeFileIfExists mod.traceFile
+      mod.clearOutputArtifacts retain
+    unless expandedHit do clearOutputs (legacyRetained.map (·.2.2.1))
+    let record ← try
+      outcome.set run
+      withLogErrorPos <| logLeanOutput result.stdout result.stderr result.exitCode
+        (relPathFrom mod.pkg.dir presetup.srcFile)
+      outcome.set (run.asError "materialize")
+      if usage then
+        if let some rel := mod.missingRemoteUsage? result then
+          error s!"the build service did not return output {rel} for {mod.name}"
+      let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
+      if let some (ext, _) := required.find? (fun (ext, _) => !record.outputs.contains ext) then
+        error s!"the build service did not return .{ext} for {mod.name}"
+      if record.action.isEmpty || record.outputs.size != found.size then
+        error s!"{mod.name}: the build service returned an invalid output record"
+      pure record
+    catch e =>
+      if expandedHit then clearOutputs #[]
+      throw e
+    let retained ← if expandedHit then
+      mod.retainedServiceOutputs presetup savedTrace record
+    else pure #[]
+    if expandedHit then clearOutputs (retained.map (·.2.1))
     mod.registerServiceReplay s record (pure presetup) (byPath := inputs?.isNone)
-    let retainedExts := retained.map (·.1)
+    let residentExts := retained.map (·.1)
+    let retainedExts := if expandedHit then residentExts else legacyRetained.map (·.1)
     let hashed? ← if s.cfg.lazy then do
       if usage then
         let needed := #["olean", "usage", "resolved"].filter (!retainedExts.contains ·)
@@ -4527,7 +4620,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     -- Unless `heldOutputHashes` gave the outputs' hashes, every output was fetched above, so each is checked as an eager
     -- one is.
     let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s record usage inputs? hashes
-      (verifyBlobs := hashed?.isSome) (checkPresent := retainedExts)
+      (verifyBlobs := hashed?.isSome) (checkPresent := retainedExts) (checkResident := residentExts)
     let arts ← if !(s.cfg.lazy && arts.untraced) then pure arts else do
       -- No saved trace will name the record, so a later command could not fetch the held outputs.
       unless (← mod.fetchRecordedOutputs? record (remoteModuleOutputs.map (·.ext)).toArray (some arts.descrs)
@@ -4545,7 +4638,10 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         (record.outputs.get? ext).map fun o => (rel, file, o)
       if let .ok (some _) ← hashHeldFiles s mod.name.toString files (skipCacheLookup := true) then
         removeFileIfExists (mod.rejectedRecordFile record)
-    return {arts, record, outcome := run, depTrace}
+    let retainedOrdinaryHash? := if expandedHit && !usage && depTrace.hash != presetup.trace.hash then
+      mod.retainedOrdinaryHash presetup savedTrace record retained arts.descrs
+    else none
+    return {arts, record, outcome := run, depTrace, retainedOrdinaryHash?}
   finally
     if (← attempt.why.get).isNone then recordRemoteModule result.cached
 
@@ -4717,7 +4813,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         Internal.buildActionK depTrace mod.traceFile
           (mod.buildRemote presetup s line.outcome attempt usage source? setup? savedTrace)
           (localHash? := localHash?) (remote? := (some ·.record)) (finalTrace := (·.depTrace))
-          (saveTrace := fun b => !b.arts.untraced)
+          (saveTrace := fun b => !b.arts.untraced) (retainedOrdinaryHash? := (·.retainedOrdinaryHash?))
       | do
         -- Do not let the abandoned service attempt mask a replay in the fallback.
         if usage then modify fun st => {st with action := prevAction}
@@ -5370,6 +5466,9 @@ where
     -- that it needs a build: neither `--old`'s modification-time check nor the cache restores it.
     if setAside && (← getNoBuild) then
       return .done (← mod.buildLean presetup)
+    let savedTrace ← if line?.isNone && !(← getIsOldMode) then
+      mod.ordinaryReplayTrace presetup savedTrace depTrace.hash
+    else pure savedTrace
     if (← mod.pkg.isArtifactCacheWritable) then
       let restore ← mod.pkg.restoreAllArtifacts
       if restore && !setAside then
