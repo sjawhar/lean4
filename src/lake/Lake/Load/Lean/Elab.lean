@@ -9,6 +9,8 @@ prelude
 public import Lake.Load.Config
 import Lean.Compiler.IR.CompilerM
 import Lean.Elab.Frontend
+import Lean.Elab.ParseImportsFast
+import Lean.Util.Path
 import Lake.DSL.Extensions
 import Lake.Util.JsonObject
 import Init.System.Platform
@@ -24,32 +26,143 @@ open System Lean
 
 namespace Lake
 
-/- Cache for the imported header environment of Lake configuration files. -/
 builtin_initialize importEnvCache :
   IO.Ref (Std.HashMap (Array Import) Environment) ← IO.mkRef {}
 
-/-- Like `importModules`, but fetch the resulting import state from the cache if possible. -/
+def importWarmupStopped (stop : IO.Ref Bool) : BaseIO Bool := do
+  if ← IO.checkCanceled then
+    stop.set true
+  stop.get
+
+def readImportWarmupSource (stop : IO.Ref Bool) (path : FilePath)
+    : IO (Option String) := do
+  if ← importWarmupStopped stop then
+    return none
+  IO.FS.withFile path .read fun handle => do
+    let mut data := ByteArray.empty
+    -- A header beyond this prefix only loses advisory discovery.
+    while data.size < 1048576 do
+      if ← importWarmupStopped stop then
+        return none
+      let bytes ← handle.read (min 65536 (1048576 - data.size)).toUSize
+      if bytes.isEmpty then
+        break
+      data := data ++ bytes
+    if ← importWarmupStopped stop then
+      return none
+    return String.fromUTF8? data
+
+def readImportWarmupArtifact (stop : IO.Ref Bool) (path : FilePath) : IO Unit := do
+  if ← importWarmupStopped stop then
+    return
+  IO.FS.withFile path .read fun handle => do
+    repeat
+      if ← importWarmupStopped stop then
+        break
+      let bytes ← handle.read 65536
+      if bytes.isEmpty then
+        break
+
+def importWarmupSlice (stop : IO.Ref Bool) (sourcePath : System.SearchPath)
+    (known : NameSet) (frontier : Array Name) (first last : Nat) : BaseIO (Array Name) := do
+  let mut discovered := known
+  let mut next := #[]
+  for index in [first:last] do
+    if ← importWarmupStopped stop then
+      break
+    let name := frontier[index]!
+    let header ← (do
+      let path ← findLean sourcePath name
+      let some input ← readImportWarmupSource stop path | return none
+      return some (← parseImports' input path.toString)).toBaseIO
+    if ← importWarmupStopped stop then
+      break
+    if let .ok (some header) := header then
+      for dependency in header.imports do
+        if ← importWarmupStopped stop then
+          break
+        if !discovered.contains dependency.module then
+          discovered := discovered.insert dependency.module
+          next := next.push dependency.module
+    if ← importWarmupStopped stop then
+      break
+    if let .ok olean ← (findOLean name).toBaseIO then
+      for path in #[olean, olean.addExtension "server", olean.addExtension "private",
+          olean.withExtension "ir.sig", olean.withExtension "ir"] do
+        if ← importWarmupStopped stop then
+          break
+        discard <| (readImportWarmupArtifact stop path).toBaseIO
+  return next
+
+def warmConfigImports (sourcePath : System.SearchPath) (imports : Array Import) : BaseIO Bool := do
+  let stop ← IO.mkRef false
+  let mut known : NameSet := {}
+  let mut frontier := #[]
+  for imp in imports do
+    if ← importWarmupStopped stop then
+      break
+    if !known.contains imp.module then
+      known := known.insert imp.module
+      frontier := frontier.push imp.module
+  while !frontier.isEmpty do
+    if ← importWarmupStopped stop then
+      break
+    let workers := min 8 frontier.size
+    let mut tasks : Array (Task (Array Name)) := #[]
+    for worker in [0:workers] do
+      if ← importWarmupStopped stop then
+        break
+      let first := frontier.size * worker / workers
+      let last := frontier.size * (worker + 1) / workers
+      let task ← BaseIO.asTask
+        (importWarmupSlice stop sourcePath known frontier first last) (prio := .dedicated)
+      tasks := tasks.push task
+    let mut next := #[]
+    for task in tasks do
+      -- A blocking `IO.wait` would hide the caller's cancellation from the read workers.
+      while !(← IO.hasFinished task) do
+        if ← importWarmupStopped stop then
+          for running in tasks do
+            IO.cancel running
+        IO.sleep 1
+      let names ← IO.wait task
+      for name in names do
+        if ← importWarmupStopped stop then
+          break
+        if !known.contains name then
+          known := known.insert name
+          next := next.push name
+    frontier := next
+  importWarmupStopped stop
+
+/--
+Only an empty cache permits bounded advisory reads; the normal importer remains authoritative.
+-/
 public def importModulesUsingCache
-  (imports : Array Import) (opts : Options) (trustLevel : UInt32)
+  (imports : Array Import) (sourcePath : System.SearchPath) (opts : Options) (trustLevel : UInt32)
 : IO Environment := do
-  if let some env := (← importEnvCache.get)[imports]? then
+  let cache ← importEnvCache.get
+  if let some env := cache[imports]? then
     return env
+  if cache.isEmpty then
+    if ← warmConfigImports sourcePath imports then
+      throw <| .interrupted "" 0 "configuration import canceled"
 
   unsafe enableInitializersExecution  -- needed for `loadExts`
   let env ← importModules (loadExts := true) imports opts trustLevel
   importEnvCache.modify (·.insert imports env)
   return env
 
-/-- Like `Lean.Elab.processHeader`, but using `importEnvCache`. -/
--- TODO: Update to incorporate the module system
 def processHeader
-  (header : TSyntax ``Parser.Module.header) (opts : Options)
+  (header : TSyntax ``Parser.Module.header) (sourcePath : System.SearchPath) (opts : Options)
   (inputCtx : Parser.InputContext) : StateT MessageLog IO Environment
 := do
   try
     let imports := Elab.headerToImports header
-    importModulesUsingCache imports opts 1024
+    importModulesUsingCache imports sourcePath opts 1024
   catch e =>
+    if ← IO.checkCanceled then
+      throw e
     let pos := inputCtx.fileMap.toPosition <| header.raw.getPos?.getD 0
     modify (·.add { fileName := inputCtx.fileName, data := toString e, pos })
     mkEmptyEnvironment
@@ -57,32 +170,27 @@ def processHeader
 /-- Main module `Name` of a Lake configuration file. -/
 public def configModuleName : Name := `lakefile
 
-/-- Elaborate `configFile` with the given package directory and options. -/
 def elabConfigFile
   (pkgIdx : Nat) (pkgName : Name) (pkgDir : FilePath) (lakeOpts : NameMap String)
+  (sourcePath : System.SearchPath)
   (leanOpts := Options.empty) (configFile := pkgDir / defaultLeanConfigFile)
 : LogIO Environment := do
 
-  -- Read file and initialize environment
   let input ← IO.FS.readFile configFile
   let inputCtx := Parser.mkInputContext input configFile.toString
   let (header, parserState, messages) ← Parser.parseHeader inputCtx
-  let (env, messages) ← StateT.run (processHeader header leanOpts inputCtx) messages
+  let (env, messages) ← StateT.run (processHeader header sourcePath leanOpts inputCtx) messages
   let env := env.setMainModule configModuleName
 
-  -- Configure extensions
   let env := nameExt.setState env ⟨pkgIdx, pkgName⟩
   let env := dirExt.setState env pkgDir
   let env := optsExt.setState env lakeOpts
 
-  -- Elaborate File
   let commandState := Elab.Command.mkState env messages leanOpts
   let s ← Elab.IO.processCommands inputCtx parserState commandState
 
-  -- Log messages
   s.commandState.messages.forM (logMessage ·)
 
-  -- Check result
   if s.commandState.messages.hasErrors then
     error s!"{configFile}: package configuration has errors"
   else
@@ -96,11 +204,8 @@ set_option compiler.ignoreBorrowAnnotation true in
 @[extern "lake_environment_add"]
 opaque addToEnv (env : Environment) (_ : ConstantInfo) : Environment
 
-/--
-Import a configuration `.olean` (e.g., `lakefile.olean`).
-Auxiliary definition for `importConfigFile`.
--/
-def importConfigFileCore (olean : FilePath) (leanOpts : Options) : IO Environment := do
+def importConfigFileCore (olean : FilePath) (sourcePath : System.SearchPath)
+    (leanOpts : Options) : IO Environment := do
   /-
   We could import the olean together with its imports using one
   `importModules` call, but that would mean we pay for a full
@@ -113,8 +218,7 @@ def importConfigFileCore (olean : FilePath) (leanOpts : Options) : IO Environmen
   `Environment` is very small.
   -/
   let (mod, _) ← readModuleData olean
-  let env ← importModulesUsingCache mod.imports leanOpts 1024
-  -- Apply constants (does not go through the kernel, so order is irrelevant)
+  let env ← importModulesUsingCache mod.imports sourcePath leanOpts 1024
   let env := mod.constants.foldl addToEnv env
   /-
   Below, we pass module environment extension entries to
@@ -251,8 +355,8 @@ public def importConfigFile (cfg : LoadConfig) : LogIO Environment := do
       -- mid-elaboration leaves a valid trace rather than a NUL-byte size placeholder.
       h.flush
       h.truncate
-      let env ← elabConfigFile
-        cfg.pkgIdx cfg.pkgName cfg.pkgDir lakeOpts cfg.leanOpts cfg.configFile
+      let env ← elabConfigFile cfg.pkgIdx cfg.pkgName cfg.pkgDir lakeOpts
+        (cfg.lakeEnv.leanSrcPath ++ [cfg.lakeEnv.lean.srcDir]) cfg.leanOpts cfg.configFile
       Lean.writeModule env olean
       h.unlock
       return env
@@ -274,7 +378,8 @@ public def importConfigFile (cfg : LoadConfig) : LogIO Environment := do
             trace.idx = cfg.pkgIdx ∧ trace.name = cfg.pkgName ∧  trace.configHash = configHash ∧
             trace.platform = System.Platform.target ∧  trace.leanHash = cfg.lakeEnv.leanGithash
           if upToDate then
-            let env ← importConfigFileCore olean cfg.leanOpts
+            let env ← importConfigFileCore olean
+              (cfg.lakeEnv.leanSrcPath ++ [cfg.lakeEnv.lean.srcDir]) cfg.leanOpts
             h.unlock
             return env
           else

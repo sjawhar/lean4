@@ -1,0 +1,170 @@
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <dirent.h>
+#include <unistd.h>
+
+enum { FILES = 6 };
+static const char *paths[FILES];
+static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static pthread_once_t resolved = PTHREAD_ONCE_INIT;
+static size_t (*real_fread)(void *, size_t, size_t, FILE *);
+static ssize_t (*real_read)(int, void *, size_t);
+static _Thread_local unsigned in_fread;
+static unsigned active[FILES], gate_open, armed;
+static struct {
+    uint64_t calls[FILES], bytes[FILES], before_import_bytes[FILES];
+    uint64_t max_request, peak, normal_reads, late_reads;
+    unsigned overlap, gate_timeout, normal_started, active_at_import;
+    unsigned extra_fds_at_import;
+} observed;
+
+__attribute__((constructor)) static void setup(void) {
+    static const char *names[FILES] = {
+        "STARTUP_PROBE_A", "STARTUP_PROBE_B", "STARTUP_PROBE_C",
+        "STARTUP_PROBE_D", "STARTUP_PROBE_E", "STARTUP_PROBE_FALLBACK"
+    };
+    for (unsigned i = 0; i < FILES; ++i) paths[i] = getenv(names[i]);
+    gate_open = !getenv("STARTUP_PROBE_GATE");
+    const char *expected = getenv("STARTUP_PROBE_EXE");
+    char executable[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", executable, sizeof(executable) - 1);
+    if (n >= 0) executable[n] = '\0';
+    armed = getenv("STARTUP_PROBE_LOG") && expected && n >= 0 && !strcmp(expected, executable);
+}
+
+static void resolve(void) {
+    real_fread = dlsym(RTLD_NEXT, "fread");
+    real_read = dlsym(RTLD_NEXT, "read");
+    if (!real_fread || !real_read) abort();
+}
+
+static int artifact(int fd) {
+    char link[64], path[PATH_MAX];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, path, sizeof(path) - 1);
+    if (n < 0) return -1;
+    path[n] = '\0';
+    for (unsigned i = 0; i < FILES; ++i)
+        if (paths[i] && !strcmp(path, paths[i])) return (int)i;
+    return -1;
+}
+
+static unsigned artifact_fds(int except) {
+    DIR *dir = opendir("/proc/self/fd");
+    if (!dir) abort();
+    unsigned count = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        char *end;
+        long fd = strtol(entry->d_name, &end, 10);
+        if (*entry->d_name && !*end && fd >= 0 && fd <= INT_MAX &&
+            fd != except && artifact((int)fd) >= 0) ++count;
+    }
+    closedir(dir);
+    return count;
+}
+
+size_t fread(void *ptr, size_t size, size_t count, FILE *stream) {
+    pthread_once(&resolved, resolve);
+    int saved_errno = errno;
+    int index = armed && size && count ? artifact(fileno(stream)) : -1;
+    if (index >= 0) {
+        pthread_mutex_lock(&mutex);
+        ++active[index];
+        ++observed.calls[index];
+        unsigned total = 0;
+        for (unsigned i = 0; i < FILES; ++i) total += active[i];
+        if (total > observed.peak) observed.peak = total;
+        uint64_t requested = count > UINT64_MAX / size ? UINT64_MAX : size * count;
+        if (requested > observed.max_request) observed.max_request = requested;
+        if (observed.normal_started) ++observed.late_reads;
+        if (active[0] && active[1]) {
+            observed.overlap = 1;
+            gate_open = 1;
+            pthread_cond_broadcast(&changed);
+        }
+        if (index < 2 && !gate_open) {
+            struct timespec deadline;
+            if (clock_gettime(CLOCK_REALTIME, &deadline)) abort();
+            deadline.tv_sec += 60;
+            while (!gate_open) {
+                int rc = pthread_cond_timedwait(&changed, &mutex, &deadline);
+                if (rc == ETIMEDOUT) {
+                    observed.gate_timeout = gate_open = 1;
+                    pthread_cond_broadcast(&changed);
+                } else if (rc) abort();
+            }
+        }
+        pthread_mutex_unlock(&mutex);
+    }
+    errno = saved_errno;
+    ++in_fread;
+    size_t result = real_fread(ptr, size, count, stream);
+    --in_fread;
+    saved_errno = errno;
+    if (index >= 0) {
+        pthread_mutex_lock(&mutex);
+        --active[index];
+        observed.bytes[index] += (uint64_t)result * size;
+        pthread_mutex_unlock(&mutex);
+    }
+    errno = saved_errno;
+    return result;
+}
+
+/* CompactedRegion.read uses read(2); Handle.read delegates to the real fread above. */
+ssize_t read(int fd, void *ptr, size_t count) {
+    pthread_once(&resolved, resolve);
+    int saved_errno = errno;
+    if (armed && !in_fread && count && artifact(fd) >= 0) {
+        pthread_mutex_lock(&mutex);
+        ++observed.normal_reads;
+        if (!observed.normal_started) {
+            observed.normal_started = 1;
+            for (unsigned i = 0; i < FILES; ++i) observed.active_at_import += active[i];
+            observed.extra_fds_at_import = artifact_fds(fd);
+            memcpy(observed.before_import_bytes, observed.bytes, sizeof(observed.bytes));
+        }
+        pthread_mutex_unlock(&mutex);
+    }
+    errno = saved_errno;
+    return real_read(fd, ptr, count);
+}
+
+__attribute__((destructor)) static void finish(void) {
+    if (!armed) return;
+    pthread_mutex_lock(&mutex);
+    int fd = open(getenv("STARTUP_PROBE_LOG"), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) abort();
+    dprintf(fd, "{\"calls\":[");
+    for (unsigned i = 0; i < FILES; ++i)
+        dprintf(fd, "%s%llu", i ? "," : "", (unsigned long long)observed.calls[i]);
+    dprintf(fd, "],\"bytes\":[");
+    for (unsigned i = 0; i < FILES; ++i)
+        dprintf(fd, "%s%llu", i ? "," : "", (unsigned long long)observed.bytes[i]);
+    dprintf(fd, "],\"before_import_bytes\":[");
+    for (unsigned i = 0; i < FILES; ++i)
+        dprintf(fd, "%s%llu", i ? "," : "", (unsigned long long)observed.before_import_bytes[i]);
+    unsigned total = 0;
+    for (unsigned i = 0; i < FILES; ++i) total += active[i];
+    dprintf(fd, "],\"max_request\":%llu,\"peak\":%llu,\"normal_reads\":%llu,"
+        "\"late_reads\":%llu,\"overlap\":%u,\"gate_timeout\":%u,"
+        "\"active_at_import\":%u,\"extra_fds_at_import\":%u,"
+        "\"active_at_exit\":%u,\"artifact_fds_at_exit\":%u}\n",
+        (unsigned long long)observed.max_request, (unsigned long long)observed.peak,
+        (unsigned long long)observed.normal_reads, (unsigned long long)observed.late_reads,
+        observed.overlap, observed.gate_timeout, observed.active_at_import,
+        observed.extra_fds_at_import, total, artifact_fds(-1));
+    if (close(fd)) abort();
+    pthread_mutex_unlock(&mutex);
+}
