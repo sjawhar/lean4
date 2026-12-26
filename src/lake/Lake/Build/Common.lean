@@ -87,6 +87,10 @@ public structure BuildMetadata where
   is kept out of `outputs?` too, and an archive does not keep it.
   -/
   remote? : Option RemoteExec.Record := none
+  /-- A malformed service record must not make a trace appear to be from an ordinary build. -/
+  invalidRemote : Bool := false
+  /-- The full ordinary input hash of the verified resident outputs of a lazy cache hit, when known. -/
+  retainedOrdinaryHash? : Option Hash := none
   /--
   The archive mark (`fromArchive`): `Module.unpackLtar` sets it on the trace that an unpack in service mode writes, and
   the restores and replays of marked outputs copy it (README, "The Archive Mark", lists them). A usage skip under
@@ -113,6 +117,7 @@ public protected def BuildMetadata.toJson (self : BuildMetadata) : Json :=
     |>.insert "synthetic" self.synthetic
     |>.insertSome "localHash" self.localHash?
     |>.insertSome "remote" self.remote?
+    |>.insertSome "retainedOrdinaryHash" self.retainedOrdinaryHash?
     |>.insertSome "fromArchive" (if self.fromArchive then some true else none)
     |>.insertSome "fromRemoteCache" (if self.fromRemoteCache then some true else none)
 
@@ -138,10 +143,25 @@ public def BuildMetadata.fromJsonObject? (obj : JsonObject) : Except String Buil
   let synthetic ← obj.getD "synthetic" false
   let localHash? ← obj.get? "localHash"
   -- A record that does not parse is no record: the trace still describes its outputs
-  let remote? : Option RemoteExec.Record := (obj.get? "remote").toOption.join
+  let remote := obj.getAs? RemoteExec.Record "remote"
+  let remote? := remote.toOption.join
+  let invalidRemote := !remote.isOk
+  let retainedOrdinaryHash? ← obj.getAs? Hash "retainedOrdinaryHash"
   let fromArchive ← obj.getD "fromArchive" false
   let fromRemoteCache ← obj.getD "fromRemoteCache" false
-  return {depHash, inputs, outputs?, log, synthetic, localHash?, remote?, fromArchive, fromRemoteCache}
+  return {
+    depHash := depHash
+    inputs
+    outputs?
+    log
+    synthetic
+    localHash?
+    remote?
+    invalidRemote
+    retainedOrdinaryHash?
+    fromArchive
+    fromRemoteCache
+  }
 
 public protected def BuildMetadata.fromJson? (json : Json) : Except String BuildMetadata := do
   match json with
@@ -383,7 +403,10 @@ public def writeFetchTrace
 @[inline] public def writeBuildTrace
   [ToJson α] (path : FilePath) (depTrace : BuildTrace) (outputs : α) (log : Log)
   (localHash? : Option Hash := none) (remote? : Option RemoteExec.Record := none)
-: IO Unit := BuildMetadata.writeFile path (.ofBuild depTrace outputs log localHash? remote?)
+  (retainedOrdinaryHash? : Option Hash := none)
+: IO Unit := do
+  let data := BuildMetadata.ofBuild depTrace outputs log localHash? remote?
+  BuildMetadata.writeFile path {data with retainedOrdinaryHash?}
 
 /-- Indicator of whether a build's output(s) are up-to-date. -/
 public inductive OutputStatus
@@ -524,6 +547,7 @@ log and the build time still span them.
   (remote? : α → Option RemoteExec.Record := fun _ => none)
   (finalTrace : α → BuildTrace := fun _ => depTrace)
   (saveTrace : α → Bool := fun _ => true)
+  (retainedOrdinaryHash? : α → Option Hash := fun _ => none)
 : m α := ofJobK do
   updateAction action
   let noBuildTraceFile := traceFile.addExtension "nobuild"
@@ -541,6 +565,7 @@ log and the build time still span them.
       if saveTrace a then
         let log := (← getLog).takeFrom iniPos
         writeBuildTrace traceFile (finalTrace a) (toOutputJson a) log localHash? (remote? a)
+          (retainedOrdinaryHash? a)
       removeFileIfExists noBuildTraceFile
       if action matches .build then
         modify ({· with built := true})
@@ -630,6 +655,14 @@ public def writeFileHash (file : FilePath) (hash : Hash) : IO Unit := do
   let hashFile := FilePath.mk <| file.toString ++ ".hash"
   createParentDirs hashFile
   IO.FS.writeFile hashFile hash.toString
+
+/-- A matching sidecar may be shared by hard links. Leave it alone when the hash is already correct. -/
+def writeVerifiedFileHash (file : FilePath) (hash : Hash) (replace := false) : IO Unit := do
+  let hashFile := FilePath.mk (file.toString ++ ".hash")
+  let regular := (← hashFile.symlinkMetadata.toBaseIO).toOption.any (·.type == .file)
+  let stored ← if regular then Hash.load? hashFile else pure none
+  unless stored == some hash do
+    if replace then writeFileAtomic hashFile hash.toString else writeFileHash file hash
 
 /--
 Computes the hash of a file and saves it to a `.hash` file.
@@ -1096,7 +1129,8 @@ public def Cache.saveArtifactIfMatches
   cacheIO do
     -- An entry that is the saved file itself got its mode in `insert`
     if entry? == some false then setAccessRightsIfChanged cacheFile ⟨r, r, r⟩
-    if writeHash then writeFileHash file descr.hash
+    if writeHash then
+      if expected?.isSome then writeVerifiedFileHash file descr.hash else writeFileHash file descr.hash
   let mtime ← cacheIO <| getMTime (if cached then cacheFile else file)
   let path := if useLocalFile || !cached then file else cacheFile
   return .ok {descr, name := file.toString, path, mtime, cacheSkipped := !cached}
@@ -1438,8 +1472,9 @@ public def computeArtifact (path : FilePath) (ext := "art") (text := false) : Jo
 `computeArtifact` for a file whose hash the caller computed from the bytes it just read: saves that hash to the
 file's `.hash` file, as `fetchFileHash` does.
 -/
-public def computeArtifactOfHash (path : FilePath) (hash : Hash) (ext := "art") : JobM Artifact := do
-  writeFileHash path hash
+public def computeArtifactOfHash (path : FilePath) (hash : Hash) (ext := "art") (retainHash := false) :
+    JobM Artifact := do
+  if retainHash then writeVerifiedFileHash path hash (replace := true) else writeFileHash path hash
   let mtime := (← getMTime path |>.toBaseIO).toOption.getD 0
   return {descr := artifactWithExt hash ext, name := path.toString, path, mtime}
 
@@ -1513,7 +1548,7 @@ public def restoreArtifact?
       | .error e =>
         logWarning s!"{art.path}: could not read the cache entry to link {file} to it; \
           keeping the file: {e}"
-      if writeHash then writeFileHash file art.hash
+      if writeHash then writeVerifiedFileHash file art.hash
       return some (art.useLocalFile file)
     logWarning s!"{file}: does not match the cache entry its trace names; restoring the entry\
       \n  cache entry: {art.path}"
