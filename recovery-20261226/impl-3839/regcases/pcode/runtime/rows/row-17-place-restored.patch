@@ -1,0 +1,105 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..af26899 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -122,6 +122,8 @@ public structure TokenView where
+   inputs : List Nat := []
+   inner : List Nat := []
+   snapshots : List SnapRef := []
++  /-- Mutation (row 17): the life of `record` that the token's task entered. -/
++  life : Nat := 0
+   deriving BEq, Repr, Inhabited
+ 
+ /--
+@@ -1870,10 +1872,18 @@ def closingSegment [Monad m] (R : Readers m κ σ) (j : Join κ) (stack : List 
+   if held.isEmpty then return .stack (← chainKey R j pinnedOwner closing).toList
+   return .hold (held.map fun (k?, r, h) => (k?.filter stack.contains, r, h))
+ 
+-/-- The place of a walk's node: a record node is its record in its present life, a token node is itself. -/
+-def placeOf [Monad m] (R : Readers m κ σ) (node : Node) : m WalkPlace := do
+-  if node.token?.isSome then return .node node
+-  return .life node.record (← R.life node.record)
++/--
++Mutation (row 17): comparison by place restored: a node that no hold step entered is its record in a life, the present
++one for a record node and the one that its task entered for a creation node; a hold-entered node is itself.
++-/
++def placeOf [Monad m] (R : Readers m κ σ) (node : Node) (held : Bool) : m WalkPlace := do
++  match node.token?, held with
++  | some _, true => return .node node
++  | some t, false =>
++    match ← R.token t with
++    | some view => return .life node.record view.life
++    | none => return .life node.record (← R.life node.record)
++  | none, _ => return .life node.record (← R.life node.record)
+ 
+ /--
+ The judged walk's cycle (`Verdict.walk`): the found walk's nodes, then `segment?` or `j`'s chain from the closing key
+@@ -1889,7 +1899,7 @@ def walkCycle [Monad m] (R : Readers m κ σ) (j : Join κ) (stack : List κ) (f
+   for (node, step) in found.walk.zip found.edges do
+     let held := into?.any (·.isHold)
+     let key? ← if held then pure none else R.key? node.record
+-    out := out.push {node, place := ← placeOf R node, key?, step := some step}
++    out := out.push {node, place := ← placeOf R node held, key?, step := some step}
+     into? := some step
+   let segment ← match segment? with
+     | some segment => pure segment
+diff --git a/src/lake/Lake/Build/Reservations.lean b/src/lake/Lake/Build/Reservations.lean
+index 09f1c64..05c8755 100644
+--- a/src/lake/Lake/Build/Reservations.lean
++++ b/src/lake/Lake/Build/Reservations.lean
+@@ -68,6 +68,8 @@ public structure TaskCell where
+   cell lives no longer than this build's registry.
+   -/
+   snaps : IO.Ref (List ReservationTable.SnapRef)
++  /-- Mutation (row 17): the life of `record` that the task entered. -/
++  life : Nat := 0
+ 
+ /-- The number of shards of the token registry, so that constructors that run at once seldom wait. -/
+ def registryShards : Nat := 64
+@@ -143,12 +145,13 @@ def TaskCell.countsBy (c : TaskCell) (registry : TaskRegistry) (dead : Std.HashS
+ public def TaskCell.live (c : TaskCell) (registry : TaskRegistry) : BaseIO Bool := do
+   return (← c.countsBy registry).1
+ 
+-/-- A fresh cell; a lease outside every record has record 0. -/
++/-- A fresh cell of `record`'s life `life`; a lease outside every record has record 0. -/
+ public def TaskCell.new (id record : Nat) (inputs : List TaskCell := [])
+-    (inner : Task (Option WorkToken) := .pure none) : BaseIO TaskCell := do
++    (inner : Task (Option WorkToken) := .pure none) (life := 0) : BaseIO TaskCell := do
+   return {
+     id, record, inputs, inner := ← IO.mkRef inner, done := ← IO.mkRef false, joins := ← IO.mkRef [],
+-    holders := ← IO.mkRef [], reachesJoin := ← IO.mkRef false, deadIn := ← IO.mkRef 0, snaps := ← IO.mkRef []}
++    holders := ← IO.mkRef [], reachesJoin := ← IO.mkRef false, deadIn := ← IO.mkRef 0, snaps := ← IO.mkRef [],
++    life}
+ 
+ /--
+ The innermost work of a context in a record: the creation, a task that a job constructor started,
+@@ -595,7 +598,7 @@ public def token (self : StoreReservations) (id : Nat) : BaseIO (Option Reservat
+   let some c ← self.lookup id | return none
+   return some {
+     record := c.record, live := ← c.live self.registry, inputs := c.inputs.map (·.id),
+-    inner := ← c.innerIds, snapshots := ← c.snaps.get}
++    inner := ← c.innerIds, snapshots := ← c.snaps.get, life := c.life}
+ 
+ /-- `StoreScope.live`'s `own` for `work`, which reads its job's `tokenClosure` at the first call only. -/
+ def ownReader (self : StoreReservations) (work : StoreWork) : BaseIO (BaseIO (Std.HashSet Nat)) := do
+@@ -1073,7 +1076,7 @@ public def withToken (self : StoreReservations) (inputs : List WorkToken)
+     BaseIO (StoreReservations × Option WorkToken × Option (List BuildKey)) := do
+   let some work := self.work? | return (self, none, none)
+   let held ← self.ownCells (WorkToken.tasksIds inputs)
+-  let cell ← TaskCell.new (← nextId) work.id held inner
++  let cell ← TaskCell.new (← nextId) work.id held inner (← work.life)
+   self.register cell.id cell
+   let links := held.map fun c => (c.id, c.record)
+   let cycle? ← if held.isEmpty then do
+@@ -1175,7 +1178,10 @@ Runs `act` with a lease on this context's record, so that a raw task's fetches s
+ lease outside every record still scopes the run's joins.
+ -/
+ public def lease (self : StoreReservations) (act : StoreReservations → BaseIO α) : BaseIO α := do
+-  let cell ← TaskCell.new (← nextId) (self.work?.map (·.id) |>.getD 0)
++  let id ← nextId
++  let cell ← match self.work? with
++    | some work => do TaskCell.new id work.id (life := ← work.life)
++    | none => TaskCell.new id 0
+   self.enterWork
+   let a ← act {self with scope := .lease cell}
+   self.releaseCell cell

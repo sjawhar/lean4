@@ -1,0 +1,144 @@
+From 262393163aa065aadfbd589587032e438b48e49d Mon Sep 17 00:00:00 2001
+From: "legion-implementer[bot]"
+ <343353655+legion-implementer[bot]@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:23:55 +0000
+Subject: [PATCH] l22-laketests: copy a listed run's log while it lasts
+ (LINUX-3839)
+
+With L22_LIVE_LOG_EVERY=S, every S seconds while a listed run lasts, a copy of its log so far goes to out/linux/<run>/live/<name>.<i>.log, so a long test's lines can be read before the gate stores its record. LINUX-3839's counted runs read their progress lines from it; it is not pushed.
+
+Omp-Session: 01a27165-e401-75d1-9146-605110249f07
+Legion-Role: implementer
+---
+ pool/gates/l22-laketests.sh | 24 +++++++++++++++++++++---
+ pool/test-l22-laketests.py  | 28 ++++++++++++++++++++++++++++
+ 2 files changed, 49 insertions(+), 3 deletions(-)
+
+diff --git a/pool/gates/l22-laketests.sh b/pool/gates/l22-laketests.sh
+index 375881e..9fcbced 100755
+--- a/pool/gates/l22-laketests.sh
++++ b/pool/gates/l22-laketests.sh
+@@ -48,6 +48,9 @@
+ #      L22_ENV_WRAPPER=1, l22-laketests/env is first on PATH as `env` for step 5: it appends each `lake build` that an
+ #      `env` call of a run launches (Lake's check sandbox runs `env -i bwrap ... -- lake build ...`) to
+ #      OUT/sandbox-launches.jsonl, with the run's path under tests/lake and its i, then runs /usr/bin/env.
++#      With L22_LIVE_LOG_EVERY=S (seconds, default 0: off), every S seconds while a listed run lasts, a copy of its
++#      log so far goes to out/linux/<run>/live/<name>.<i>.log, so that a long test's lines can be read before the
++#      gate stores its record. The record's tests/<name>.<i>.log stays the run's log.
+ # Record (OUT): summary.txt, results.tsv (a header line, then one line per run: name, i, exit code, seconds, count of
+ # lines starting SKIP: or SKIPPED:, the first such line or -, phase all|listed; with L22_ALL=cmake, every run's name,
+ # a listed run's too, is its path under tests/lake with each / as __ (examples__hello, tests__remoteExec,
+@@ -65,7 +68,7 @@ set -euo pipefail
+ . "$LBP/pool/lib.sh"
+ 
+ N=${L22_N:-1} TO=${L22_TEST_TIMEOUT:-1800} TO_SET=${L22_TEST_TIMEOUT:+1} ALL=${L22_ALL:-0} STRICT=${L22_STRICT:-0}
+-HOGS=${L22_HOGS_PER_CPU:-0} cmake_timeouts=''
++HOGS=${L22_HOGS_PER_CPU:-0} LIVE=${L22_LIVE_LOG_EVERY:-0} cmake_timeouts=''
+ RLOG=${L22_RESIDENT_LOG:-0} WRAP=${L22_ENV_WRAPPER:-0} G=$LBP/pool/gates/l22-laketests
+ SRC=$SCRATCH/l22/src T=$SCRATCH/l22/src/tests/lake/tests RES=$OUT/results.tsv BAD=$OUT/listed-bad.txt
+ src_how='' tc_dir='' tc_githash='' build_s='' build_rc='' lake_plugin='' runs=0 completed=0 hog_pids=()
+@@ -97,7 +100,7 @@ summarize() {
+     echo "lake plugin: ${lake_plugin:-not run}"
+     echo "kernel: $(uname -r)"
+     if cat /proc/locks > /dev/null 2>&1; then echo "/proc/locks: readable ($(wc -l < /proc/locks) lines)"; else echo "/proc/locks: not readable"; fi
+-    echo "settings: L22_ALL=$ALL L22_TESTS='${L22_TESTS:-}' L22_N=$N L22_TEST_TIMEOUT=$TO L22_STRICT=$STRICT L22_HOGS_PER_CPU=$HOGS L22_RESIDENT_LOG=$RLOG L22_ENV_WRAPPER=$WRAP"
++    echo "settings: L22_ALL=$ALL L22_TESTS='${L22_TESTS:-}' L22_N=$N L22_TEST_TIMEOUT=$TO L22_STRICT=$STRICT L22_HOGS_PER_CPU=$HOGS L22_RESIDENT_LOG=$RLOG L22_ENV_WRAPPER=$WRAP L22_LIVE_LOG_EVERY=$LIVE"
+     if [ -n "$TO_SET" ]; then
+       echo "test timeouts: L22_TEST_TIMEOUT=$TO s for every run"
+     else
+@@ -127,6 +130,7 @@ trap 'summarize $?' EXIT
+ [[ ${CUT_COMMIT:-} =~ ^[0-9a-f]{40}$ ]] || die "CUT_COMMIT is not a commit"
+ [[ $N =~ ^[1-9][0-9]*$ && $TO =~ ^[1-9][0-9]*$ ]] || die "L22_N and L22_TEST_TIMEOUT must be positive integers"
+ [[ $HOGS =~ ^[0-9]+$ ]] || die "L22_HOGS_PER_CPU must be a whole number"
++[[ $LIVE =~ ^[0-9]+$ ]] || die "L22_LIVE_LOG_EVERY must be a whole number of seconds"
+ [[ $ALL =~ ^(0|1|cmake)$ ]] || die "L22_ALL must be 0, 1 or cmake"
+ [[ $STRICT =~ ^[01]$ && $RLOG =~ ^[01]$ && $WRAP =~ ^[01]$ ]] ||
+   die "L22_STRICT, L22_RESIDENT_LOG and L22_ENV_WRAPPER must be 0 or 1"
+@@ -268,10 +272,22 @@ test_timeout() {
+   fi
+   echo "$to"
+ }
++# live_log LOG NAME: L22_LIVE_LOG_EVERY's copies of a listed run's LOG, until TERM. The copy is taken before the upload,
++# since the log grows meanwhile. TERM during an upload ends the loop once that upload is done, so two never overlap.
++live_log() {
++  local sp=''
++  trap 'kill "$sp" 2> /dev/null; exit 0' TERM
++  while :; do
++    sleep "$LIVE" & sp=$!
++    wait "$sp"
++    { cp "$1" "$SCRATCH/live.log" && pool_put "$SCRATCH/live.log" "out/linux/$RUN_ID/live/$2.log"; } ||
++      say "WARNING: the live copy of $2's log could not be stored"
++  done
++}
+ # run_one P PHASE: one run of the test directory tests/lake/P, recorded under its name as its next i. The name does not
+ # depend on the phase, so a directory that both phases run counts on.
+ run_one() {
+-  local p=$1 phase=$2 name i log rc=0 t0 s k first c to
++  local p=$1 phase=$2 name i log rc=0 t0 s k first c to live_pid=''
+   if [ "$ALL" = cmake ]; then name=${p//\//__}; else name=${p#tests/}; name=${name//\//__}; fi
+   i=$((${count[$name]:-0} + 1))
+   count[$name]=$i
+@@ -284,12 +300,14 @@ run_one() {
+   fi
+   to=$(test_timeout "$p")
+   t0=$(date +%s)
++  if [ "$phase" = listed ] && [ "$LIVE" != 0 ]; then live_log "$log" "$name.$i" & live_pid=$!; fi
+   (
+     cd "$SRC/tests/lake" || exit
+     [ "$RLOG" = 0 ] || export LAKE_RESIDENT_LOG=$OUT/resident/$name.$i.jsonl
+     [ "$WRAP" = 0 ] || export L22_LAUNCH_LOG=$OUT/sandbox-launches.jsonl L22_RUN_PATH=$p L22_RUN_I=$i
+     exec timeout -k 30 "$to" ./run_test.sh "$p"
+   ) < /dev/null >> "$log" 2>&1 || rc=$?
++  if [ -n "$live_pid" ]; then kill -TERM "$live_pid" 2> /dev/null || true; wait "$live_pid" 2> /dev/null || true; fi
+   s=$(($(date +%s) - t0))
+   k=$(grep -cE '^(SKIP|SKIPPED):' "$log" || true)
+   first=$(grep -m 1 -E '^(SKIP|SKIPPED):' "$log" | tr '\t' ' ' || true)
+diff --git a/pool/test-l22-laketests.py b/pool/test-l22-laketests.py
+index 0d3042f..6874bb4 100755
+--- a/pool/test-l22-laketests.py
++++ b/pool/test-l22-laketests.py
+@@ -130,6 +130,8 @@ endforeach(T)
+ '''
+ # A test that outlasts FIXTURE_TIMEOUTS' 1 s.
+ SLOW_TEST = "#!/bin/bash\nsleep 2\n"
++# A test whose log has one line during its first 3 s and a second line after them.
++LIVE_TEST = "#!/bin/bash\necho first\nsleep 3\necho second\nsleep 2\n"
+ 
+ 
+ def git(*args, cwd):
+@@ -439,6 +441,32 @@ class GateRun(unittest.TestCase):
+                 rows = [line.split("\t") for line in (out / "results.tsv").read_text().splitlines()[1:]]
+                 self.assertEqual({row[0]: row[2] for row in rows}, want)
+ 
++    def test_a_listed_run_s_log_is_copied_while_it_lasts_and_not_after(self):
++        puts = self.tmp / "puts"
++        puts.mkdir()
++        # pool_put copies each upload to PUTS, numbered in upload order, its object's slashes as colons.
++        lib = self.lbp / "pool/lib.sh"
++        lib.write_text(lib.read_text() + 'pool_put() { local n; n=$(ls "$PUTS" | wc -l); cp "$1" "$PUTS/$n ${2//\\//:}"; }\n')
++        src = self.tmp / "src"
++        self.write(src / "tests/lake/tests/foo/test.sh", LIVE_TEST)
++        git("add", "-A", cwd=src)
++        (self.inputs / "patch-01-live.patch").write_text(git("diff", "--cached", "--binary", cwd=src))
++        r, out = self.gate("1", "foo", L22_LIVE_LOG_EVERY="1", PUTS=str(puts))
++        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
++        copies = sorted(puts.iterdir(), key=lambda p: int(p.name.split(" ")[0]))
++        # Only the listed run (foo.2) is copied, not the whole suite's run of the same directory (foo.1).
++        self.assertEqual({p.name.split(" ", 1)[1] for p in copies}, {"out:linux:test-1:live:foo.2.log"})
++        texts = [p.read_text() for p in copies]
++        self.assertTrue(any("first" in t and "second" not in t for t in texts), texts)
++        self.assertIn("first\nsecond\n", (out / "tests/foo.2.log").read_text())
++        time.sleep(2)
++        self.assertEqual(len(list(puts.iterdir())), len(copies), "a copy was made after the run ended")
++
++    def test_a_live_log_period_that_is_not_seconds_is_refused(self):
++        r, _ = self.gate("0", "foo", L22_LIVE_LOG_EVERY="1m")
++        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
++        self.assertIn("L22_LIVE_LOG_EVERY must be a whole number of seconds", r.stdout + r.stderr)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.53.0
+

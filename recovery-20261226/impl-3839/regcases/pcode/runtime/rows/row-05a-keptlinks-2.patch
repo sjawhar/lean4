@@ -1,0 +1,57 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..83c2f7c 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -2297,9 +2297,9 @@ The searches from (f)'s chain steps of `j`, each a walk from the joined record t
+ the record and creation nodes of the keys inside it: the new steps' key pairs, and the first walk found, with the chain
+ that it closes along and the step's outer position on it.
+ -/
+-def searchChains [Monad m] (R old : Readers m κ σ) (blocked : Std.HashSet Nat) (j : Join κ) (life : JoinLife) :
++def searchChains [Monad m] (R _old N Nold : Readers m κ σ) (blocked : Std.HashSet Nat) (j : Join κ) (life : JoinLife) :
+     m (List (κ × κ) × Option (Found κ σ × Segment κ × Nat)) := do
+-  let steps ← chainElements R old j (life == .fallback)
++  let steps ← chainElements N Nold j (life == .fallback)
+   let pairs := steps.toList.filterMap fun (chain, _) => match chain.reverse with
+     | (outer, _, _) :: (inner, _, _) :: _ => some (outer, inner)
+     | _ => none
+@@ -2471,13 +2471,29 @@ partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ) (k
+   let old := match origin with
+     | .fresh f => R.without f
+     | _ => R
++  -- Mutation (the retired controls' row, extended): the held cells' kept links are dropped from N's two reads only,
++  -- and N's reads of the one holder walk do not walk up from a held cell's held task through such a link.
++  let heldCells : List Nat := match origin with
++    | .fresh f => (f.links ++ f.moved).map Prod.snd
++    | _ => []
++  let dropKept (Q : Readers m κ σ) : Readers m κ σ := {Q with
++    keptLinks := fun t => if heldCells.contains t then pure [] else Q.keptLinks t
++    holders := fun id => do
++      let up ← Q.holders id
++      let gone ← up.links.filterM fun (holder, _) => do
++        return heldCells.contains holder && (← Q.keptLinks holder).contains id
++      if gone.isEmpty then return up
++      return {
++        links := up.links.filter (!gone.contains ·)
++        members := gone.foldl (init := up.members) fun members link => members.erase link}}
+   let elements ← match origin with
+     | .edge source target => pure #[Element.edge source none target]
+-    | .fresh f => if f.job?.isSome then publishElements R old f else stepElements R old blocked f
++    | .fresh f =>
++      if f.job?.isSome then publishElements R old f else stepElements (dropKept R) (dropKept old) blocked f
+     | .all => pure #[]
+   if let .fresh f := origin then
+     if kind == .hold then
+-      unless ← ruleOne R old blocked f elements do return (p, none)
++      unless ← ruleOne (dropKept R) (dropKept old) blocked f elements do return (p, none)
+   let ids ← candidates R blocked origin
+   let ids := ids.filter fun id => start ≤ id && only?.all (·.contains id)
+   let mut missed : Std.HashMap (Nat × Bool) (Std.HashSet Node) := {}
+@@ -2499,7 +2515,7 @@ partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ) (k
+     else
+       let mut pairs : List (κ × κ) := []
+       if kind == .hold then
+-        let (newPairs, chainFound?) ← searchChains R old blocked j life
++        let (newPairs, chainFound?) ← searchChains R old (dropKept R) (dropKept old) blocked j life
+         pairs := newPairs
+         if let some (found, segment, checkedAt) := chainFound? then
+           judged? := some {found, segment? := some segment, checkedAt? := some checkedAt, pairs}

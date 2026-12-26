@@ -1,0 +1,581 @@
+diff -r review-v6/src/lake/Lake/Build/ReservationTable.lean review-v7/src/lake/Lake/Build/ReservationTable.lean
+--- review-v6/src/lake/Lake/Build/ReservationTable.lean	2026-12-25 10:13:13.329034144 +0000
++++ review-v7/src/lake/Lake/Build/ReservationTable.lean	2026-12-25 11:43:16.645895036 +0000
+@@ -1184,13 +1184,11 @@
+ /--
+ Whether `key` counts as a stack key of `j`: through its own entry in `stackLives`, the record and life that made its edge,
+ while that record is in that life and counts, so a later life or another attempt of the key does not bring the edge
+-back. A key with no entry, fetched inline with no record, does not count. A join without stamps counts a key of its
+-stack while one of the key's records counts. A root join's stack edges were made outside every record's work, so they
+-never count.
++back. A key with no entry, fetched inline with no record, does not count, so a join without stamps counts no stack key.
++A root join's stack edges were made outside every record's work, so they never count.
+ -/
+ def stackKeyCounts [Monad m] (R : Readers m κ σ) (j : Join κ) (key : κ) : m Bool := do
+   if j.owner?.isNone then return false
+-  if j.stackLives.isEmpty then return j.stack.contains key && (← (← R.live key).anyM (recordCounts R))
+   j.stackLives.anyM fun (k, r, life) => do
+     if k != key then return false
+     return (← R.life r) == life && (← recordCounts R r)
+@@ -1345,7 +1343,7 @@
+   kind : NameKind
+   /--
+   The keys of the node-simple cycle that erasure leaves, from the joined key when the cycle passes it, closed; a key
+-  repeats only where the cycle passes two of its records, or two lives of one.
++  repeats only where the cycle passes two nodes of it.
+   -/
+   name : List κ
+   deriving Repr
+@@ -1516,8 +1514,11 @@
+ 
+ /-- Where a search for an element's step stops: at a node that has the step. -/
+ inductive Goal (κ σ : Type) where
+-  /-- An edge of `source`'s into `target`, at a node of `source`, matched by that pair. -/
+-  | edge (source : RecId) (target : Target κ σ)
++  /--
++  An edge of `source`'s into `target`, matched by that pair: with `atRecord` only at the record node, where a (d) step
++  is; else at any node of `source` that reads the edge, as a fetch's edge is met.
++  -/
++  | edge (source : RecId) (target : Target κ σ) (atRecord : Bool)
+   /-- `holder`'s link to `held`: at the holder's record node with `atRecord`, at its token nodes with `atToken`. -/
+   | hold (holder held : Nat) (atRecord atToken : Bool)
+   /-- The node itself; the caller takes the step. -/
+@@ -1529,8 +1530,8 @@
+ def goalStep [Monad m] (R : Readers m κ σ) (blocked : Std.HashSet Nat) (allowSnapshots : Bool) (goal : Goal κ σ)
+     (node : Node) (es : List (Witness κ σ × Target κ σ)) : m (Option (Option (Witness κ σ × Option Node))) := do
+   match goal with
+-  | .edge source target =>
+-    if source != node.record then return none
++  | .edge source target atRecord =>
++    if source != node.record || (atRecord && node.token?.isSome) then return none
+     return (es.find? fun (_, t) => allowedTarget allowSnapshots t && sameTarget R.snapId t target).map
+       fun (witness, _) => some (witness, none)
+   | .hold holder held atRecord atToken =>
+@@ -1721,28 +1722,33 @@
+   let some joinedKey ← R.key? j.target | return (stack, none)
+   return (stack.filter (· != joinedKey), some {joined := joinedKey, owner, scope? := j.scope?})
+ 
+-/-- The keys from `token`'s holder down the holds that `holdChain` recorded: each counting holder's key and record. -/
+-partial def keysDown [Monad m] (R : Readers m κ σ) (below : Std.HashMap Nat (Nat × Option RecId))
+-    (token : Nat) : m (List (κ × RecId)) := do
+-  let some (held, record?) := below[token]? | return []
+-  let here ← record?.toList.filterMapM fun r => do return (← R.key? r).map (·, r)
+-  return here ++ (← keysDown R below held)
++/--
++A holder cell of a hold chain, as a judged walk passes it: the key that the chain lists there, none where the cell's link
++does not count and the walk goes on past it; the cell's record; and its token.
++-/
++public abbrev HoldCell (κ : Type) := Option κ × RecId × Nat
+ 
++/-- The holder cells from `token` down the holds that `holdChain` recorded. -/
++partial def keysDown [Monad m] (R : Readers m κ σ) (below : Std.HashMap Nat (Nat × RecId × Bool))
++    (token : Nat) : m (List (HoldCell κ)) := do
++  let some (held, record, counts) := below[token]? | return []
++  let key? ← if counts then R.key? record else pure none
++  return (key?, record, token) :: (← keysDown R below held)
++
+ /--
+ The holds from the nearest living holder whose key is `closing`, through a link that counts, down to the token that
+-`queue` starts with, as `holderChain` walks them: on past a living holder whose link does not count, leaving out its
+-key. Each is a counting holder's key and record. The search is breadth-first, so the chain is the shortest one and the
+-same on every run.
++`queue` starts with, as `holderChain` walks them: on past a living holder whose link does not count, which lists no key.
++The search is breadth-first, so the chain is the shortest one and the same on every run.
+ -/
+ partial def holdChain [Monad m] (R : Readers m κ σ) (closing : κ) (queue : Array Nat) (i : Nat)
+-    (below : Std.HashMap Nat (Nat × Option RecId)) : m (List (κ × RecId)) := do
++    (below : Std.HashMap Nat (Nat × RecId × Bool)) : m (List (HoldCell κ)) := do
+   let some held := queue[i]? | return []
+   let mut queue := queue
+   let mut below := below
+   for (holder, record) in (← R.holders held).links do
+     if queue.contains holder || (← liveToken R holder).isNone then continue
+     let counts ← holdCounts R holder held record
+-    below := below.insert holder (held, if counts then some record else none)
++    below := below.insert holder (held, record, counts)
+     queue := queue.push holder
+     if counts && (← R.key? record) == some closing then return ← keysDown R below holder
+   holdChain R closing queue (i + 1) below
+@@ -1787,10 +1793,20 @@
+     | none => joined
+   holdSteps R [(scope, joining)] {} steps
+ 
+-/-- A key of a join's chain, with the record and the life whose work waits there. -/
++/--
++A key of a join's stack chain, with the record and the life whose work waits there.
++-/
+ public abbrev ChainKey (κ : Type) := κ × RecId × Nat
+ 
+ /--
++A join's chain from a closing key inward, as a judged walk passes it: stack keys at their records and lives, or a hold
++chain's holder cells from its top holder down, after which the walk reaches the joining cell.
++-/
++public inductive Segment (κ : Type) where
++  | stack (keys : List (ChainKey κ))
++  | hold (cells : List (HoldCell κ))
++
++/--
+ The record and life through which `j`'s chain passes `k`: its stamp, else the owner that a fallback pins, else a record
+ of `k` that counts, else the owner of that key.
+ -/
+@@ -1805,15 +1821,22 @@
+     if (← R.key? owner) == some k then return some (k, owner, ← R.life owner)
+   return none
+ 
++/-- The owner's key, record and life while its stack edge counts or a fallback pins it (`cycleKeys`' `ownerOn`). -/
++def ownerOn [Monad m] (R : Readers m κ σ) (j : Join κ) (stack : List κ) (fallback : Bool) : m (Option (ChainKey κ)) := do
++  let some owner := j.owner? | return none
++  let some k ← R.key? owner | return none
++  unless stack.contains k && (fallback || (← stackKeyCounts R j k)) do return none
++  chainKey R j (fun k' => fallback && k' == k) k
++
+ /--
+ `j`'s chain from `closing` inward, as a cycle that closes there passes it: along the stack keys whose edges count, or
+ down the holds from a holder of `closing`'s key, keeping the keys in `stack`. Empty when the cycle closes at the joined
+ key, by the owner's own edge or at a root join's key.
+ -/
+ def closingSegment [Monad m] (R : Readers m κ σ) (j : Join κ) (stack : List κ) (closing : κ) (fallback : Bool) :
+-    m (List (ChainKey κ)) := do
++    m (Segment κ) := do
+   let joined? ← R.key? j.target
+-  if joined? == some closing then return []
++  if joined? == some closing then return .stack []
+   let ownerKey? ← match j.owner? with
+     | some r => R.key? r
+     | none => pure none
+@@ -1821,13 +1844,12 @@
+   let callers ← (j.stack.filter fun k => joined? != some k && stack.contains k).eraseDups.filterM fun k => do
+     return pinnedOwner k || (← stackKeyCounts R j k)
+   if callers.contains closing then
+-    return ← (closing :: (callers.takeWhile (· != closing)).reverse).filterMapM (chainKey R j pinnedOwner)
++    return .stack (← (closing :: (callers.takeWhile (· != closing)).reverse).filterMapM (chainKey R j pinnedOwner))
+   let held ← match j.scope? with
+     | some scope => holdChain R closing #[scope] 0 {}
+     | none => pure []
+-  match held.filter fun (k, _) => stack.contains k with
+-  | [] => return (← chainKey R j pinnedOwner closing).toList
+-  | chain => chain.mapM fun (k, r) => do return (k, r, ← R.life r)
++  if held.isEmpty then return .stack (← chainKey R j pinnedOwner closing).toList
++  return .hold (held.map fun (k?, r, h) => (k?.filter stack.contains, r, h))
+ 
+ /-- The place of a walk's node: a record node is its record in its present life, a token node is itself. -/
+ def placeOf [Monad m] (R : Readers m κ σ) (node : Node) : m WalkPlace := do
+@@ -1836,11 +1858,13 @@
+ 
+ /--
+ The judged walk's cycle (`Verdict.walk`): the found walk's nodes, then `segment?` or `j`'s chain from the closing key
+-inward (`closingSegment`), then the owner's key while its stack edge counts or a fallback pins it, unless the walk or
+-the chain already lists that key.
++inward (`closingSegment`). After stack keys or none, the owner's position at its record, while `ownerOn` holds and no
++position has its key yet. A hold chain waits at its top holder's record node, passes each holder cell below it at its
++token node and ends at the joining cell's token node, the owner's position there, with the owner's key under the same
++conditions and else none.
+ -/
+ def walkCycle [Monad m] (R : Readers m κ σ) (j : Join κ) (stack : List κ) (found : Found κ σ) (fallback : Bool)
+-    (segment? : Option (List (ChainKey κ))) : m (Array (WalkPos κ σ)) := do
++    (segment? : Option (Segment κ)) : m (Array (WalkPos κ σ)) := do
+   let mut out : Array (WalkPos κ σ) := #[]
+   let mut into? : Option (Witness κ σ) := none
+   for (node, step) in found.walk.zip found.edges do
+@@ -1851,17 +1875,28 @@
+   let segment ← match segment? with
+     | some segment => pure segment
+     | none => closingSegment R j stack found.closing fallback
+-  if segment.isEmpty then
+-    if let some last := out.back? then out := out.pop.push {last with joinStep := true}
+-  for (k, r, life) in segment do
+-    out := out.push {node := {record := r}, place := .life r life, key? := some k, step := none, joinStep := true}
+-  if let some owner := j.owner? then
+-    if let some k ← R.key? owner then
+-      if stack.contains k && (fallback || (← stackKeyCounts R j k)) then
+-        if let some (_, r, life) ← chainKey R j (fun k' => fallback && k' == k) k then
+-          unless out.any (·.key? == some k) do
+-            out := out.push
+-              {node := {record := r}, place := .life r life, key? := some k, step := none, joinStep := true}
++  let owner? ← ownerOn R j stack fallback
++  match segment with
++  | .stack keys =>
++    if keys.isEmpty then
++      if let some last := out.back? then out := out.pop.push {last with joinStep := true}
++    for (k, r, life) in keys do
++      out := out.push {node := {record := r}, place := .life r life, key? := some k, step := none, joinStep := true}
++    if let some (k, r, life) := owner? then
++      unless out.any (·.key? == some k) do
++        out := out.push {node := {record := r}, place := .life r life, key? := some k, step := none, joinStep := true}
++  | .hold cells =>
++    for ((key?, r, holder), i) in cells.zipIdx do
++      if i == 0 then
++        out := out.push {node := {record := r}, place := .life r (← R.life r), key?, step := none, joinStep := true}
++      else
++        let node : Node := {record := r, token? := some holder}
++        out := out.push {node, place := .node node, key?, step := none, joinStep := true}
++    if let some scope := j.scope? then
++      let record := ((← R.token scope).map (·.record)).getD (j.owner?.getD j.target)
++      let node : Node := {record, token? := some scope}
++      let key? := owner?.bind fun (k, _, _) => if out.any (·.key? == some k) then none else some k
++      out := out.push {node, place := .node node, key?, step := none, joinStep := true}
+   return out
+ 
+ /-- `walk` with `checked` set where `isChecked` holds of a position and the next one. -/
+@@ -1871,23 +1906,26 @@
+ 
+ /--
+ Erasure from position `s`: once round the cycle from `s`, a position at `s`'s place closes it, and one at a place already
+-kept cuts the kept list back to that place, which then leaves by this position's step. The kept positions' indices.
++kept cuts the kept list back to that entry, which keeps its first visit's position, whose key the name lists, and now
++leaves by this position's step. Each kept entry as (its position, the position whose step it leaves by).
+ -/
+-def eraseFrom (walk : Array (WalkPos κ σ)) (s : Nat) : Array Nat := Id.run do
++def eraseFrom (walk : Array (WalkPos κ σ)) (s : Nat) : Array (Nat × Nat) := Id.run do
+   let some first := walk[s]? | return #[]
+-  let mut kept : Array (WalkPlace × Nat) := #[(first.place, s)]
++  let mut kept : Array (WalkPlace × Nat × Nat) := #[(first.place, s, s)]
+   for d in (List.range walk.size).drop 1 do
+     let i := (s + d) % walk.size
+     let some pos := walk[i]? | continue
+     if pos.place == first.place then break
+     match kept.findIdx? (·.1 == pos.place) with
+-    | some k => kept := (kept.extract 0 k).push (pos.place, i)
+-    | none => kept := kept.push (pos.place, i)
++    | some k =>
++      let visit := (kept[k]?.map (·.2.1)).getD i
++      kept := (kept.extract 0 k).push (pos.place, visit, i)
++    | none => kept := kept.push (pos.place, i, i)
+   return kept.map (·.2)
+ 
+ /-- The kept positions' keys, from the first that is the joined key when there is one, closed. -/
+-def keysOf (walk : Array (WalkPos κ σ)) (kept : Array Nat) (joined? : Option κ) : List κ :=
+-  let keys := kept.toList.filterMap fun i => walk[i]?.bind (·.key?)
++def keysOf (walk : Array (WalkPos κ σ)) (kept : Array (Nat × Nat)) (joined? : Option κ) : List κ :=
++  let keys := kept.toList.filterMap fun (i, _) => walk[i]?.bind (·.key?)
+   let named := match joined?.bind (fun k => keys.findIdx? (· == k)) with
+     | some i => keys.drop i ++ keys.take i
+     | none => keys
+@@ -1901,9 +1939,9 @@
+   let joinStep (i : Nat) := (walk[i]?.map (·.joinStep)).getD false
+   let checked (i : Nat) := (walk[i]?.map (·.checked)).getD false
+   let first := eraseFrom walk checkedFrom
+-  if first.any joinStep then (.first, checkedFrom, keysOf walk first joined?) else
++  if first.any (joinStep ·.2) then (.first, checkedFrom, keysOf walk first joined?) else
+     let others := ((List.range walk.size).filter joinStep).map fun i => (i, eraseFrom walk i)
+-    match others.find? (fun (_, kept) => kept.any checked) <|> others.head? with
++    match others.find? (fun (_, kept) => kept.any (checked ·.2)) <|> others.head? with
+     | some (i, kept) => (.second, i, keysOf walk kept joined?)
+     | none => (.first, checkedFrom, keysOf walk first joined?)
+ 
+@@ -1922,7 +1960,7 @@
+   | snapshot (ref : SnapRef) (tokens : List Nat)
+ 
+ def Element.goal : Element κ σ → Goal κ σ
+-  | .edge source _ target => .edge source target
++  | .edge source token? target => .edge source target token?.isSome
+   | .hold holder held atRecord atToken => .hold holder held atRecord atToken
+   | .job record _ => .node {record}
+   | .snapshot ref _ => .snapshot ref.id
+@@ -1943,23 +1981,28 @@
+ 
+ /--
+ Whether a hold's or a published job's check checked the step from `pos` to `next?`: an element of N₀, a new step of the
+-join's hold chains (`pairs`), or any step of a join that the change made count (`forced`).
++join's hold chains (`pairs`) from `pos`'s key to `nextKey?`, the next key that the cycle lists, past holder cells that
++list none, or any step of a join that the change made count (`forced`).
+ -/
+ def heldChecked (snapId : σ → Nat) (elements : Array (Element κ σ)) (pairs : List (κ × κ)) (forced : Bool)
+-    (pos : WalkPos κ σ) (next? : Option (WalkPos κ σ)) : Bool :=
++    (pos : WalkPos κ σ) (next? : Option (WalkPos κ σ)) (nextKey? : Option κ) : Bool :=
+   match pos.step with
+   | some witness => (forced && pos.joinStep) || elements.any (·.has snapId pos.node witness (next?.map (·.node)))
+-  | none => forced || (match pos.key?, next?.bind (·.key?) with
++  | none => forced || (match pos.key?, nextKey? with
+     | some a, some b => pairs.contains (a, b)
+     | _, _ => false)
+ 
++/-- The key of the first position after `i`, round the cycle, that lists one. -/
++def nextKey (walk : Array (WalkPos κ σ)) (i : Nat) : Option κ :=
++  ((List.range walk.size).drop 1).findSome? fun d => walk[(i + d) % walk.size]?.bind (·.key?)
++
+ /--
+ What a check's search judged: the closed walk, the chain that it closes along when not `closingSegment`'s, the checked
+ position that the search started from when not the first counted join's step, and the join's new hold-chain steps.
+ -/
+ structure Judged (κ σ : Type) where
+   found : Found κ σ
+-  segment? : Option (List (ChainKey κ)) := none
++  segment? : Option (Segment κ) := none
+   checkedAt? : Option Nat := none
+   pairs : List (κ × κ) := []
+ 
+@@ -1972,7 +2015,7 @@
+   let walk := markChecked walk fun i pos next? => match kind with
+     | .fetch | .joinOwnEdge => found.checkedStep? == some i
+     | .join | .all => pos.joinStep
+-    | .hold | .publish => heldChecked R.snapId elements judged.pairs forced pos next?
++    | .hold | .publish => heldChecked R.snapId elements judged.pairs forced pos next? (nextKey walk i)
+   let firstJoin := ((List.range walk.size).find? fun i => (walk[i]?.map (·.joinStep)).getD false).getD 0
+   let checkedFrom := judged.checkedAt?.getD firstJoin
+   let (nameKind, start, name) := nameWalk walk checkedFrom (← R.key? j.target)
+@@ -2155,8 +2198,15 @@
+   for t in f.revived do
+     if f.liveEdges.contains t then continue
+     let some view ← liveToken R t | continue
++    -- At node grain the record node's step into a target is new only if that node took none before.
++    unless ← recordCounts R view.record do continue
++    let before ← old.edges view.record
+     for (target, token?) in ← R.edges view.record do
+-      if token? == some t then out := out.push (.edge view.record (some t) target)
++      if token? != some t || before.any (sameTarget R.snapId ·.1 target) then continue
++      let dup := out.any fun
++        | .edge r _ t' => r == view.record && sameTarget R.snapId t' target
++        | _ => false
++      unless dup do out := out.push (.edge view.record (some t) target)
+   let mut changed := f.revived
+   for (holder, held) in f.links do
+     if let some view ← R.token holder then
+@@ -2183,13 +2233,14 @@
+ 
+ /--
+ The steps of hold chains, as `holdSteps` walks them, each with its chain from the joined key out to its outer key and
+-the holder that gave that key.
++the holder cells from the holder that gave that key down to the joining cell, as `walkCycle` passes them.
+ -/
+-partial def holdTree [Monad m] (R : Readers m κ σ) (todo : List (Nat × List (ChainKey κ))) (seen : Std.HashSet Nat)
+-    (out : Array (List (ChainKey κ) × Nat)) : m (Array (List (ChainKey κ) × Nat)) := do
++partial def holdTree [Monad m] (R : Readers m κ σ) (todo : List (Nat × List (ChainKey κ) × List (HoldCell κ)))
++    (seen : Std.HashSet Nat) (out : Array (List (ChainKey κ) × List (HoldCell κ))) :
++    m (Array (List (ChainKey κ) × List (HoldCell κ))) := do
+   match todo with
+   | [] => return out
+-  | (held, chain) :: rest =>
++  | (held, chain, cells) :: rest =>
+     if seen.contains held then return ← holdTree R rest seen out
+     let mut next := rest
+     let mut out := out
+@@ -2197,23 +2248,24 @@
+       if (← liveToken R holder).isNone then continue
+       if ← holdCounts R holder held record then
+         let some key ← R.key? record | continue
+-        if chain.getLast?.map (·.1) == some key then next := (holder, chain) :: next
++        let cells := (some key, record, holder) :: cells
++        if chain.getLast?.map (·.1) == some key then next := (holder, chain, cells) :: next
+         else
+           let chain := chain ++ [(key, record, ← R.life record)]
+-          out := out.push (chain, holder)
+-          next := (holder, chain) :: next
+-      else next := (holder, chain) :: next
++          out := out.push (chain, cells)
++          next := (holder, chain, cells) :: next
++      else next := (holder, chain, (none, record, holder) :: cells) :: next
+     holdTree R next (seen.insert held) out
+ 
+ /--
+ (f): the steps of `j`'s hold chains that `R` has and `old` lacks, each with its chain from the joined key out to its
+-outer key and the holder that gave that key.
++outer key and the holder cells from the holder that gave that key down.
+ -/
+ def chainElements [Monad m] (R old : Readers m κ σ) (j : Join κ) (fallback : Bool) :
+-    m (Array (List (ChainKey κ) × Nat)) := do
++    m (Array (List (ChainKey κ) × List (HoldCell κ))) := do
+   let some scope := j.scope? | return #[]
+   let had ← chainSteps old j fallback
+-  let tree ← holdTree R [(scope, ← chainBase R j fallback)] {} #[]
++  let tree ← holdTree R [(scope, ← chainBase R j fallback, [])] {} #[]
+   return tree.filter fun (chain, _) => match chain.reverse with
+     | (outer, _, _) :: (inner, _, _) :: _ => !had.contains (outer, inner)
+     | _ => false
+@@ -2224,21 +2276,20 @@
+ that it closes along and the step's outer position on it.
+ -/
+ def searchChains [Monad m] (R old : Readers m κ σ) (blocked : Std.HashSet Nat) (j : Join κ) (life : JoinLife) :
+-    m (List (κ × κ) × Option (Found κ σ × List (ChainKey κ) × Nat)) := do
++    m (List (κ × κ) × Option (Found κ σ × Segment κ × Nat)) := do
+   let steps ← chainElements R old j (life == .fallback)
+   let pairs := steps.toList.filterMap fun (chain, _) => match chain.reverse with
+     | (outer, _, _) :: (inner, _, _) :: _ => some (outer, inner)
+     | _ => none
+-  for (chain, holder) in steps do
++  for (chain, cells) in steps do
+     let some (outer, _, _) := chain.getLast? | continue
++    let some (_, _, holder) := cells.head? | continue
+     let outside ← (← holderChain R [holder] {} #[]).toList.filterMapM R.key?
+     let inner := (chain.dropLast.drop 1).map (·.1)
+     let some found ← findFrom R blocked (outer :: outside) none (life == .live) inner [{record := j.target}]
+       | continue
+-    let down ← if found.closing == outer then pure [] else do
+-      let held ← holdChain R found.closing #[holder] 0 {}
+-      held.mapM fun (k, r) => do return (k, r, ← R.life r)
+-    return (pairs, some (found, down ++ (chain.drop 1).reverse, found.walk.length + down.length))
++    let down ← if found.closing == outer then pure [] else holdChain R found.closing #[holder] 0 {}
++    return (pairs, some (found, .hold (down ++ cells), found.walk.length + down.length))
+   return (pairs, none)
+ 
+ /-- An entry point of rule 1: a key, a live snapshot, or a counted join's joined record. -/
+diff -r review-v6/tests/lake/tests/storeOnceNames/Test.lean review-v7/tests/lake/tests/storeOnceNames/Test.lean
+--- review-v6/tests/lake/tests/storeOnceNames/Test.lean	2026-12-25 10:13:13.329034144 +0000
++++ review-v7/tests/lake/tests/storeOnceNames/Test.lean	2026-12-25 11:43:16.646895035 +0000
+@@ -8,9 +8,11 @@
+ LINUX-3839: checks the keys that the naming rule (`judgeFound`) names for a cycle error, on small join
+ tables built by hand: stack chains of up to three keys, hold chains of up to two holds, the root and
+ fallback forms, returned jobs and snapshot hits whose job another key's work made, and found walks
+-that close at each stack and holder key or that repeat one or two keys. Each key has one record, so
+-erasure over the table's nodes cuts where erasure over keys would. The model test never holds a task,
+-so it cannot reach the held tables.
++that close at each stack and holder key or that repeat one or two keys. Each key has one record, and
++a walk's nodes are those records, except in a hold chain: it waits at its top holder's record node,
++then passes each inner holder's token node and the joining task's, so a walk that also passes an
++inner holder's record node does not cut there, and its name repeats that key. The model test never
++holds a task, so it cannot reach the held tables.
+ 
+ Each table states its facts: the records' key edges, the caller's stack, the finished keys, the hold
+ links, the jobs and snapshots with their makers, and the fallback's kept owner key. The valid steps,
+@@ -71,17 +73,21 @@
+ 
+ def steps (l : List Nat) : List (Nat × Nat) := l.zip l.tail
+ 
+-def dropRepeats (l : List Nat) : List Nat :=
+-  l.foldr (fun k acc => if acc.head? == some k then acc else k :: acc) []
++/-- A node of a walk: a key's one record node (`none`), or the token node of a task that holds or joins for that key. -/
++abbrev NodeId := Nat × Option Nat
+ 
++/-- `l` with each run of nodes of one key cut to its first: a hold within one key makes no step. -/
++def dropRepeatKeys (l : List NodeId) : List NodeId :=
++  l.foldl (fun acc n => if acc.getLast?.map (·.1) == some n.1 then acc else acc ++ [n]) []
++
+ /--
+-Chronological loop erasure from the walk's first key: a repeated key cuts back to its first
+-occurrence, and the first return to the first key closes the cycle. Returns the cycle and the cuts.
++Chronological loop erasure from the walk's first element: a repeated element cuts back to its first
++occurrence, and the first return to the first element closes the cycle. Returns the cycle and the cuts.
+ -/
+-def loopErased (walk : List Nat) : Option (List Nat × List Nat) := do
++def loopErased {α : Type} [BEq α] (walk : List α) : Option (List α × List α) := do
+   let src :: rest := walk | none
+   let mut kept := [src]
+-  let mut cuts : List Nat := []
++  let mut cuts : List α := []
+   for k in rest do
+     if k == src then return (kept ++ [src], cuts)
+     match kept.findIdx? (· == k) with
+@@ -165,6 +171,7 @@
+   scope? := c.scope?
+   outlivesOwner := c.fallback || (!c.root && c.scope?.isSome)
+   ownerEnded := c.own?.any c.finished.contains
++  stackLives := c.callers.map fun k => (k, recOf k, 0)
+ 
+ def index (c : Case) : JoinIndex Nat :=
+   let one : Std.TreeSet JoinId := (∅ : Std.TreeSet JoinId).insert 0
+@@ -227,49 +234,71 @@
+ /-- The reserved key, then the caller's stack outward, without keys that have no live work. -/
+ def stackChain (c : Case) : List Nat := c.reserved :: c.callers.filter c.liveKey
+ 
+-/-- The keys from holder token `t` down its hold links to the joining task's key. -/
+-def holdKeys (c : Case) : Nat → Nat → Option (List Nat)
++/-- The nodes from holder token `t` down its hold links to the joining task's token node, each with its task's key. -/
++def holdNodes (c : Case) : Nat → Nat → Option (List NodeId)
+   | 0, _ => none
+   | fuel + 1, t =>
+-    if c.scope? == some t then some [c.scopeKey]
++    if c.scope? == some t then some [(c.scopeKey, some t)]
+     else do
+       let h ← c.holds.find? (·.holder == t)
+-      return h.holderKey :: (← holdKeys c fuel h.held)
++      return (h.holderKey, some t) :: (← holdNodes c fuel h.held)
+ 
+ /--
+-The hold chain from holder token `t` to the reserved key: keys with no live work drop out, and a
+-hold within one key makes no step.
++The hold chain from holder token `t` to the reserved key, as a cycle passes it: the top holder's record node, then the
++inner holders' and the joining task's token nodes. Keys with no live work drop out, and a hold within one key makes no
++step.
+ -/
+-def holdChain (c : Case) (t : Nat) : Option (List Nat) :=
+-  (c.holdKeys (c.holds.length + 1) t).map fun ks => dropRepeats ((ks ++ [c.reserved]).filter c.liveKey)
++def holdChainNodes (c : Case) (t : Nat) : Option (List NodeId) :=
++  (c.holdNodes (c.holds.length + 1) t).map fun ns =>
++    let ns := match ns with
++      | (k, _) :: rest => (k, none) :: rest
++      | [] => []
++    dropRepeatKeys (ns.filter (fun n => c.liveKey n.1 && n.1 != c.reserved) ++ [(c.reserved, none)])
+ 
++def holdChain (c : Case) (t : Nat) : Option (List Nat) := (c.holdChainNodes t).map (·.map (·.1))
++
+ /-- Stack steps go inward, toward the reserved key; hold steps go down the holds. -/
+ def linkSteps (c : Case) : List (Nat × Nat) :=
+   steps c.stackChain.reverse ++ c.holds.flatMap fun h => (c.holdChain h.holder).elim [] steps
+ 
+-def valid (c : Case) : List (Nat × Nat) := c.edges ++ c.makerSteps ++ c.linkSteps
+-
+-/-- A cycle that closes at a stack key goes on along the stack chain; at a holder key, along its hold chain. -/
+-def closingChain (c : Case) : Option (List Nat) :=
+-  if c.closing == c.reserved then some [c.reserved]
++/--
++A cycle that closes at a stack key goes on along the stack chain; at a holder key, along its hold chain, which passes
++the joining task's token node only while the found path has not passed that task's key, as the owner's position does.
++-/
++def closingNodes (c : Case) : Option (List NodeId) :=
++  if c.closing == c.reserved then some [(c.reserved, none)]
+   else match c.stackChain.findIdx? (· == c.closing) with
+-    | some i => some (c.stackChain.take (i + 1)).reverse
+-    | none => (c.holds.find? (·.holderKey == c.closing)).bind fun h => c.holdChain h.holder
++    | some i => some ((c.stackChain.take (i + 1)).reverse.map fun k => ((k, none) : NodeId))
++    | none => (c.holds.find? (·.holderKey == c.closing)).bind fun h => (c.holdChainNodes h.holder).map
++        (·.filter fun (k, t?) => !(t?.isSome && t? == c.scope? && c.path.contains k))
+ 
++def closingChain (c : Case) : Option (List Nat) := c.closingNodes.map (·.map (·.1))
++
++/-- The closed walk's nodes: the found path's records, then its closing chain's nodes. -/
++def walkNodes (c : Case) : Option (List NodeId) :=
++  c.closingNodes.map ((c.path.map fun k => ((k, none) : NodeId)) ++ ·)
++
++def valid (c : Case) : List (Nat × Nat) := c.edges ++ c.makerSteps ++ c.linkSteps ++ c.closingChain.elim [] steps
++
++/-- The table's nodes of key `k`: its record, and the token node of each task of `k` that holds or joins. -/
++def nodesOf (c : Case) (k : Nat) : Nat :=
++  1 + (c.holds.filter (·.holderKey == k)).length + (if c.scope?.isSome && c.scopeKey == k then 1 else 0)
++
+ def checkedStep (c : Case) : Option (Nat × Nat) :=
+   c.checked?.bind fun n => if n == 0 then none else (steps (c.path ++ [c.closing]))[n - 1]?
+ 
+ /--
+-The rules' name for the walk: erased from the checked element's source, where a join's own check
+-checks the walk's last step, into the reserved key; then started at the reserved key if the cycle
+-keeps it.
++The rules' name for the walk: erased over its nodes from the checked element's source, where a join's own check checks
++the walk's last step, into the reserved key; then started at the reserved key if the cycle keeps it.
+ -/
+ def reference (c : Case) : Option (List Nat × List Nat) := do
++  let nodes ← c.walkNodes
+   let i ← match c.checked? with
+     | some n => if n == 0 then none else some (n - 1)
+-    | none => some (c.walk.length - 2)
+-  let (cycle, cuts) ← loopErased (c.walk.drop i ++ (c.walk.take (i + 1)).drop 1)
+-  return (if cycle.contains c.reserved then rotateTo c.reserved cycle else cycle, cuts)
++    | none => some (nodes.length - 2)
++  let (cycle, cuts) ← loopErased (nodes.drop i ++ (nodes.take (i + 1)).drop 1)
++  let keys := cycle.map (·.1)
++  return (if keys.contains c.reserved then rotateTo c.reserved keys else keys, cuts.map (·.1))
+ 
+ /-- The naming rules that `name` breaks, judged from the table's facts. -/
+ def breaks (c : Case) (name : List Nat) : List String :=
+@@ -279,7 +308,7 @@
+   let intoK := (pairs.find? (·.2 == k)).map (·.1)
+   let rules := [
+     ("closed", name.length ≥ 2 && name.head? == name.getLast?),
+-    ("simple", body.eraseDups.length == body.length),
++    ("simple", body.all fun key => body.count key ≤ c.nodesOf key),
+     ("valid steps", pairs.all c.valid.contains),
+     ("a link", pairs.any c.linkSteps.contains || (c.root && name.contains k)),
+     ("through the checked element", match c.checkedStep with
+@@ -408,11 +437,10 @@
+     edges := [(0, 1)], path := [0], checked? := none, closing := 1, walk := [0, 1, 0], expected := [0, 1, 0] },
+   { name := "held-repeat-holder", reserved := 0, callers := [1, 2], keys := [0, 1, 2, 3, 4, 5],
+     scope? := some 201, holds := twoHolds, edges := [(0, 4), (4, 3), (3, 5)], path := [0, 4, 3],
+-    checked? := some 3, closing := 5, walk := [0, 4, 3, 5, 4, 1, 0], cuts := [4], expected := [3, 5, 4, 3] },
++    checked? := some 3, closing := 5, walk := [0, 4, 3, 5, 4, 1, 0], expected := [0, 4, 3, 5, 4, 1, 0] },
+   { name := "held-repeat-two", reserved := 0, callers := [1, 2], keys := [0, 1, 2, 4, 5, 6],
+     scope? := some 201, holds := twoHolds, edges := [(0, 1), (1, 4), (4, 6), (6, 5)], path := [0, 1, 4, 6],
+-    checked? := some 4, closing := 5, walk := [0, 1, 4, 6, 5, 4, 1, 0], cuts := [1, 4],
+-    expected := [6, 5, 4, 6] },
++    checked? := some 4, closing := 5, walk := [0, 1, 4, 6, 5, 4, 0], expected := [0, 1, 4, 6, 5, 4, 0] },
+   { name := "held-repeat-stack", reserved := 0, callers := [1, 2, 3], keys := [0, 1, 2, 3, 4, 6],
+     scope? := some 201, holds := [⟨304, 4, 201⟩], edges := [(0, 2), (2, 6), (6, 3)], path := [0, 2, 6],
+     checked? := some 3, closing := 3, walk := [0, 2, 6, 3, 2, 1, 0], cuts := [2], expected := [6, 3, 2, 6] },

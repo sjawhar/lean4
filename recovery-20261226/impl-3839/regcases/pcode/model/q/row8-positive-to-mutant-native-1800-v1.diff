@@ -1,0 +1,21 @@
+--- q-row8-positive-native-1800-v1.json
++++ q-row8-mutant-native-1800-v1.json
+@@ -1,6 +1,6 @@
+ [
+   {
+-    "id": "pmodel-row8-positive-native-1800-v1",
++    "id": "pmodel-row8-mutant-native-1800-v1",
+     "cut": "962f2b9574e95ec25ad0ef4ccc6fc2abb4454598",
+     "tc": "v4.36-machcsl-r24",
+     "inputs": [
+@@ -19,6 +19,10 @@
+       [
+         "patch-03-row8-source.patch",
+         "/legion/scratch/tmp/impl-3839/regcases/pcode/model/row8-source.bHEQRA/patch-03-row8-source-v1.patch"
++      ],
++      [
++        "patch-04-row08.patch",
++        "/legion/scratch/tmp/impl-3839/regcases/pcode/runtime/rows/row-08-early-stop-restored.patch"
+       ]
+     ],
+     "env": {

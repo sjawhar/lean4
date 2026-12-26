@@ -1,0 +1,25 @@
+diff --git a/tests/lake/tests/storeOnceModel/Test.lean b/tests/lake/tests/storeOnceModel/Test.lean
+index 4b3e3e6..44d61a6 100644
+--- a/tests/lake/tests/storeOnceModel/Test.lean
++++ b/tests/lake/tests/storeOnceModel/Test.lean
+@@ -1950,11 +1950,19 @@ def applyTable (impl : Impl) (s : State) (t : ModelTable) (debit : Nat) (newRequ
+     table := t
+     joins := joins}
+ 
++/-- Mutation: at its record's suspend, a continuation's join reads as dormant once the continuation ended, held or not. -/
++def heldJoinDormant (impl : Impl) (s : State) (id : Nat) : Id JoinLife :=
++  match s.joins[id]? with
++  | some j =>
++    let q := s.requests[j.request]!
++    if q.owner != 0 && q.kind == 2 && !contLive s.records[q.owner - 1]! then pure .dormant else modelJoinLife impl s id
++  | none => modelJoinLife impl s id
++
+ /-- The runtime's `suspendRecordJoins`, with its guard for a record that owns no join. -/
+ def suspendRecordJoins (impl : Impl) (s : State) (id : Nat) : State :=
+   let t := makeTable impl s
+   if t.index.through ≥ t.nextJoin && (t.index.byOwner.getD id {}).isEmpty then s else
+-    let (s, u, t) := s.apply "suspendDormant" t encodeUnit (suspendDormantM (viaId (modelJoinLife impl s)) id)
++    let (s, u, t) := s.apply "suspendDormant" t encodeUnit (suspendDormantM (viaId (heldJoinDormant impl s)) id)
+     applyTable impl s t u.endedJoins
+ 
+ /-- The runtime's `install` suspends the dormant joins of each record that the transition finished. -/

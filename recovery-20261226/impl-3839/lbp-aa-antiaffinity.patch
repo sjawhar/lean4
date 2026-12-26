@@ -1,0 +1,38 @@
+From ad8257090242eb56e48c4acece41ad66b67228ee Mon Sep 17 00:00:00 2001
+From: "legion-implementer[bot]"
+ <343353655+legion-implementer[bot]@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:19:21 +0000
+Subject: [PATCH] pool: no other Job's pod shares a gate's node (LINUX-3839)
+
+A required pod anti-affinity on batch.kubernetes.io/job-name, in every namespace, keeps each other Job's pod off the node, so a timed run's figures carry no neighbour's load. LINUX-3839's measuring and counted runs are submitted from this commit; it is not pushed.
+
+Omp-Session: 01a27165-e401-75d1-9146-605110249f07
+Legion-Role: implementer
+---
+ pool/job.yaml | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/pool/job.yaml b/pool/job.yaml
+index b3d7c29..59f75af 100644
+--- a/pool/job.yaml
++++ b/pool/job.yaml
+@@ -125,6 +125,16 @@ spec:
+       terminationGracePeriodSeconds: 120
+       nodeSelector:
+ @NODE_SELECTOR@
++      # No pod of another Job may share the node, so a timed run's figures carry no neighbour's load.
++      affinity:
++        podAntiAffinity:
++          requiredDuringSchedulingIgnoredDuringExecution:
++            - topologyKey: kubernetes.io/hostname
++              labelSelector:
++                matchExpressions:
++                  - key: batch.kubernetes.io/job-name
++                    operator: Exists
++              namespaceSelector: {}
+       securityContext:
+         fsGroup: 1000
+ @POD_SYSCTLS@
+-- 
+2.53.0
+

@@ -1,0 +1,85 @@
+diff --git a/tests/lake/tests/storeOnceModel/Test.lean b/tests/lake/tests/storeOnceModel/Test.lean
+index 56f5a16..eb421ba 100644
+--- a/tests/lake/tests/storeOnceModel/Test.lean
++++ b/tests/lake/tests/storeOnceModel/Test.lean
+@@ -2217,6 +2217,28 @@ def oracleHold (before after : State) : Bool × List (Nat × Nat) := Id.run do
+         if closers.contains q.key || oracleWalk after f.target closers (avoid := inner) then found := true
+   return (found && (newEdge || newJoinKey), steps.eraseDups)
+ 
++/--
++The oracle's verdict at a step that ends a record's work: whether a counted join lies on a cycle through a step of its
++chains that no chain of a join that counted before had, and those steps.
++-/
++def oracleChainShift (before after : State) : Bool × List (Nat × Nat) := Id.run do
++  let old := (before.facts.filter (factLive before)).toList.flatMap fun f =>
++    (joinChains before f.joiner).flatMap chainLinks
++  let recordsOf := fun k => (List.range after.records.size).filter (after.records[·]!.key == k)
++  let mut found := false
++  let mut steps : List (Nat × Nat) := []
++  for f in after.facts do
++    unless factLive after f do continue
++    let q := f.joiner
++    for chain in joinChains after q do
++      for ((a, b), i) in (chainLinks chain).zipIdx do
++        if old.contains (a, b) then continue
++        steps := steps ++ [(a, b)]
++        let closers := chain.drop (i + 1)
++        let inner := ((chain.take (i + 1)).drop 1).flatMap recordsOf
++        if closers.contains q.key || oracleWalk after f.target closers (avoid := inner) then found := true
++  return (found, steps.eraseDups)
++
+ /--
+ The named-key controls: a live key off the named cycle, added before the closing key or put in
+ place of the second key, keeps the list closed and free of duplicates.
+@@ -3236,10 +3258,41 @@ def continuationStep (sys : System) (impl : Impl) (s : State) (id : Nat) (detach
+     return good impl id kind .done (if share then markDue impl s id else s)
+   | _ => return none
+ 
++/-- A hold whose holder a later check failed: its links, holder lists and rows go, and an entered holder's share. -/
++def failHolder (impl : Impl) (s : State) (i : Nat) : State :=
++  let c := s.cells[i]!
++  if c.share then rejectEntered impl s i
++  else match cellToken? s i with
++    | some holder => rejectHold impl s i holder (heldCells c true) (holdLinks s (heldCells c true))
++    | none => s
++
++/--
++A record's job end (kind 4). When a task of the record is held and a join is scoped to it, the end can make a hold
++chain step join keys that it did not join before, since the joining work's key drops out of the chain. Such an end
++takes the lock and checks those joins, and a cycle fails the task's holders.
++-/
++def jobEnd (impl : Impl) (s : State) (id : Nat) : Except Violation (Option Move) := do
++  let r := s.records[id]!
++  unless r.hasJob && !r.jobEnded && (r.cont == .absent || r.cont == .done) do return none
++  let held := (List.range s.cells.size).filter fun i =>
++    let c := s.cells[i]!
++    c.key == r.key && c.slot >= 2 && !c.holders.isEmpty
++  let joins := held.flatMap (cellJoins s)
++  if joins.isEmpty then return good impl id 4 .read (setRecord s id {r with jobEnded := true})
++  if s.lock != 0 || s.admitted != 0 then return none
++  let s := closeGate impl s
++  invariantI impl s "a held task's job end"
++  let after := setRecord s id {s.records[id]! with jobEnded := true}
++  let (expected, steps) := oracleChainShift s after
++  let fresh : Fresh := {joins, holds := true}
++  let (checked, keys?) := if after.counter != 0 then searchJoins impl after (some fresh) else (after, none)
++  checkVerdict impl after (.hold steps) expected keys?
++  let failed := if keys?.isNone then checked else
++    held.foldl (init := checked) fun s j => s.cells[j]!.holders.foldl (failHolder impl) s
++  return good impl id 4 .read (reopen impl failed)
++
+ def backgroundStep (impl : Impl) (s : State) (id : Nat) : Option Move := Id.run do
+   let r := s.records[id]!
+-  if r.hasJob && !r.jobEnded && (r.cont == .absent || r.cont == .done) then
+-    return good impl id 4 .read (setRecord s id {r with jobEnded := true})
+   if r.hasJob && r.creationLeft && r.jobEnded && !r.jobDone then
+     let s := setRecord s id {r with jobDone := true}
+     return good impl id 5 .read (if impl.lostRetire then s else markDue impl s id)
+@@ -3450,6 +3503,7 @@ def movesOf (sys : System) (impl : Impl) (s : State) : Except Violation (Array M
+     if let some move ← recordStep sys impl s id then moves := moves.push move
+     if let some move ← continuationStep sys impl s id false then moves := moves.push move
+     if let some move ← continuationStep sys impl s id true then moves := moves.push move
++    if let some move ← jobEnd impl s id then moves := moves.push move
+     if let some move := backgroundStep impl s id then moves := moves.push move
+     if let some move := settleSteps impl s id then moves := moves.push move
+     if let some move ← settleStep impl s id then moves := moves.push move

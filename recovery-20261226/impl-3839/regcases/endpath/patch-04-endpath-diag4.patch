@@ -1,0 +1,370 @@
+diff --git a/tests/lake/tests/storeOnceModel/Test.lean b/tests/lake/tests/storeOnceModel/Test.lean
+index e7b0057..1f7ef97 100644
+--- a/tests/lake/tests/storeOnceModel/Test.lean
++++ b/tests/lake/tests/storeOnceModel/Test.lean
+@@ -6274,10 +6274,365 @@ def failReplays (mismatches : List String) : IO Unit := do
+   unless mismatches.isEmpty do
+     throw <| IO.userError s!"replays that did not end as recorded: {String.intercalate "; " mismatches}"
+ 
++def epStep (st : Step) : String := s!"({st.actor}, {st.kind}, {reprStr st.pc})"
++def kdValue (a : Applied) : List Nat := a.outcome.drop (2 + a.outcome.getD 1 0)
++
++def kdChecks (s : State) : List (String × List Nat) :=
++  s.log.toList.filterMap fun a =>
++    if a.name == "checkFetch" || a.name == "checkJoins" || a.name == "join" then some (a.name, kdValue a) else none
++
++
++/-- The oracle's live join cycle, whatever covers it. -/
++def epCycle (s : State) : Bool :=
++  s.facts.any fun f => factLive s f && (selfCycle s f.joiner || oracleWalk s f.target (joinClosers s f.joiner))
++
++/-- The pair reading: a cycle is covered when one of its key pairs is the pair of a due check's own edge. -/
++def epPairs (s : State) : List (Nat × Nat) :=
++  (s.trail.filter (dueEdge s)).toList.map fun e => (s.records[e.source]!.key, e.key)
++
++def epUncoveredPairs (s : State) : Bool :=
++  let pairs := epPairs s
++  s.facts.any fun f => factLive s f &&
++    (selfCycle s f.joiner && (joinChains s f.joiner).any (fun c => (chainLinks c).all (!pairs.contains ·)) ||
++      oracleWalk s f.target (closersAvoiding s f.joiner pairs) (skip := pairs))
++
++def epReqs (s : State) : List String :=
++  (List.range s.requests.size).filterMap fun i =>
++    let q := s.requests[i]!
++    if q.pc == .done then none else some s!"{i}:{reprStr q.pc}"
++
++def epSummary (s : State) : String :=
++  let trail := s.trail.toList.map fun e =>
++    s!"{s.records[e.source]!.key}->{e.key}(rec{e.source} kind{e.kind}{if dueEdge s e then " due" else ""})"
++  let edges := s.edges.toList.map fun e => s!"{e.source}->{e.key}m{e.mark}"
++  let facts := s.facts.toList.filterMap fun f =>
++    if factLive s f then some s!"join req {f.request} key {f.key} chains={joinChains s f.joiner}" else none
++  let recs := s.records.toList.map fun r =>
++    s!"k{r.key}(live={actualLive s r} stage={reprStr r.stage} cont={reprStr r.cont} hasJob={r.hasJob} jobEnded={r.jobEnded} workEnded={workEnded r})"
++  let live := oracleCellLive s
++  let cells := (List.range s.cells.size).map fun i => s!"c{i}(phase={s.cells[i]!.phase} live={live[i]!})"
++  s!"reqs={epReqs s} recs={recs} trail={trail} edges={edges} live-joins={facts} cells={cells} holdRows={s.holdRows} counter={s.counter}"
++
++def epFlags (s : State) : String :=
++  s!"cycle={epCycle s} element-uncovered={uncoveredCycle s} pair-uncovered={epUncoveredPairs s} due-pairs={epPairs s}"
++
++/-- Takes `steps` from the initial state under `impl`, with the oracle's cycle and both readings at each state. -/
++def epTrace (label : String) (sys : System) (impl : Impl) (steps : List Step) : IO (Option State) := do
++  let mut s := initial sys
++  let mut i := 0
++  let mut seenE := false
++  let mut seenP := false
++  IO.println s!"endpath {label} step 0: {epFlags s}"
++  for step in steps do
++    let s0 := {s with log := #[]}
++    let .ok moves := movesOf sys impl s0 | do
++      IO.println s!"endpath {label} step {i + 1} {epStep step}: movesOf raised"
++      return none
++    let some (_, next) := moves.find? (·.1 == step) | do
++      IO.println s!"endpath {label} step {i + 1} {epStep step}: not enabled"
++      return none
++    s := next
++    i := i + 1
++    IO.println s!"endpath {label} step {i} {epStep step}: {epFlags s}"
++    if !seenE && uncoveredCycle s then
++      seenE := true
++      IO.println s!"endpath {label} first element-uncovered state, after step {i}: {epSummary s}"
++    if !seenP && epUncoveredPairs s then
++      seenP := true
++      IO.println s!"endpath {label} first pair-uncovered state, after step {i}: {epSummary s}"
++  IO.println s!"endpath {label} state after {i} steps: {epSummary s}"
++  return some s
++
++/-- End paths: all of them, those with an element-uncovered state on the way, those with a pair-uncovered one. -/
++abbrev EpCounts := Nat × Nat × Nat
++
++partial def epDfs (sys : System) (impl : Impl) (s : State) (e p : Bool)
++    (memo : IO.Ref (Std.HashMap (UInt64 × Bool × Bool) EpCounts))
++    (ends : IO.Ref (Std.HashMap UInt64 State)) : IO EpCounts := do
++  let e := e || uncoveredCycle s
++  let p := p || epUncoveredPairs s
++  if let some r := (← memo.get).get? (s.fingerprint, e, p) then return r
++  let s := {s with log := #[]}
++  let moves ← match movesOf sys impl s with
++    | .ok moves => pure moves
++    | .error v => do
++      IO.println s!"endpath dfs: movesOf raised property {v.property}: {v.message}"
++      pure #[]
++  let mut result : EpCounts := (0, 0, 0)
++  if moves.isEmpty then
++    result := (1, if e then 1 else 0, if p then 1 else 0)
++    ends.modify (·.insert s.fingerprint s)
++  for (_, next) in moves do
++    let (a, b, c) ← epDfs sys impl next e p memo ends
++    result := (result.1 + a, result.2.1 + b, result.2.2 + c)
++  memo.modify (·.insert (s.fingerprint, e, p) result)
++  return result
++
++def epExplore (label : String) (sys : System) (impl : Impl) (s : State) : IO Unit := do
++  let memo ← IO.mkRef ({} : Std.HashMap (UInt64 × Bool × Bool) EpCounts)
++  let ends ← IO.mkRef ({} : Std.HashMap UInt64 State)
++  let (n, e, p) ← epDfs sys impl s false false memo ends
++  IO.println s!"endpath {label} dfs: end paths {n}, with an element-uncovered state {e}, with a pair-uncovered state {p}; memo entries {(← memo.get).size}"
++  let states := (← ends.get).toList.map (·.2)
++  let incomplete := states.filter (!isComplete ·)
++  IO.println s!"endpath {label} distinct end states {states.length}, incomplete {incomplete.length}"
++  for s in states do
++    let unreturned := (List.range s.requests.size).filter fun i => s.requests[i]!.pc != .done
++    let unended := (List.range s.records.size).filter fun r => !workEnded s.records[r]!
++    IO.println s!"endpath {label} end state: complete={isComplete s} unreturned-requests={unreturned} unended-work-records={unended} cells-ended={cellsEnded s} cycle={epCycle s} {epSummary s}"
++
++/--
++From `start`, the shortest path of moves other than the cells' and request 10's check to a state with no live join
++cycle, then request 10's check, with each state's flags.
++-/
++def epDissolve (sys : System) (impl : Impl) (start : State) (taken : List Step) (exclude : Step → Bool := fun _ => false) :
++    IO Unit := do
++  let check : Step := {actor := 10, kind := 0, pc := .check}
++  let mut queue : Array (State × List Step) := #[(start, [])]
++  let mut seen : Std.HashSet UInt64 := ({} : Std.HashSet UInt64).insert start.fingerprint
++  let mut i := 0
++  let mut found : Option (List Step) := none
++  while i < queue.size do
++    let (s, path) := queue[i]!
++    i := i + 1
++    if !epCycle s then
++      found := some path
++      break
++    match movesOf sys impl {s with log := #[]} with
++    | .error _ => pure ()
++    | .ok moves =>
++      for (step, next) in moves do
++        unless step.kind >= 11 || step == check || exclude step || seen.contains next.fingerprint do
++          seen := seen.insert next.fingerprint
++          queue := queue.push (next, path ++ [step])
++  IO.println s!"endpath dissolve: {i} states searched"
++  let some path := found | IO.println "endpath dissolve: no path dissolves the cycle"
++  let mut s := start
++  IO.println s!"endpath dissolve start: {epFlags s}"
++  for step in path ++ [check] do
++    let .ok moves := movesOf sys impl {s with log := #[]} | do
++      IO.println s!"endpath dissolve {epStep step}: movesOf raised"
++      return
++    let some (_, next) := moves.find? (·.1 == step) | do
++      IO.println s!"endpath dissolve {epStep step}: not enabled"
++      return
++    s := next
++    IO.println s!"endpath dissolve {epStep step}: checks={kdChecks s} {epFlags s}"
++  IO.println s!"endpath dissolve end: {epSummary s}"
++  let whole := taken ++ path ++ [check]
++  IO.println s!"endpath dissolve under repaired: {(← replaySchedule sys repaired whole).describe whole.length}"
++
++/-- `steps` from the initial state under `impl`, without checks of its own. -/
++def epReplay (sys : System) (impl : Impl) (steps : List Step) : Option State := Id.run do
++  let mut s := initial sys
++  for step in steps do
++    let .ok moves := movesOf sys impl {s with log := #[]} | return none
++    let some (_, next) := moves.find? (·.1 == step) | return none
++    s := next
++  return some s
++
++/--
++Each uncovered live join cycle as its key pairs, one for each live fact: the trail edges of a shortest walk over the
++edges that no due check covers, then the chain's steps from the closer it reaches inward to the joined key.
++-/
++def epUncoveredSteps (s : State) : List (List (Nat × Nat)) :=
++  let v := {s with trail := s.trail.filter (!dueEdge s ·)}
++  let live := if v.family then oracleCellLive v else #[]
++  v.facts.toList.filterMap fun f => Id.run do
++    unless factLive v f do return none
++    let q := f.joiner
++    let chains := joinChains v q
++    let inward := fun (k : Nat) => (chains.findSome? fun c =>
++      (c.tail.findIdx? (· == k)).map fun i => (chainLinks c).take (i + 1))
++    if selfCycle v q then return inward q.key
++    let closers := joinClosers v q
++    let mut queue : Array (Nat × List (Nat × Nat)) := #[(f.target, [])]
++    let mut seen : List Nat := []
++    let mut i := 0
++    while i < queue.size do
++      let (source, path) := queue[i]!
++      i := i + 1
++      if seen.contains source || !actualLive v v.records[source]! then continue
++      seen := source :: seen
++      let key := v.records[source]!.key
++      let held := if v.family then heldTasks v live key else []
++      for e in v.trail do
++        unless (e.source == source && trailOwnLive v e) || held.contains (e.source, e.kind) do continue
++        let path := path ++ [(key, e.key)]
++        if closers.contains e.key then return (inward e.key).map (path ++ ·)
++        for id in [0:v.records.size] do
++          if v.records[id]!.key == e.key && actualLive v v.records[id]! then queue := queue.push (id, path)
++    return none
++
++abbrev EpClasses := Nat × Nat × Nat × Nat
++
++/--
++End paths from a state with the cycles `flagged`, by class: each flagged cycle named by a check through one of its
++steps with every property passing; one left unnamed with every property passing; then the same two with a property
++failing on the way, read under `quiet` with every property checked. The moves are `quiet`'s, so no check stops the search.
++-/
++partial def epForward (sys : System) (quiet : Impl) (flagged : List (List (Nat × Nat))) (s : State) (named : Nat)
++    (bad : Bool) (path : List String) (memo : IO.Ref (Std.HashMap (UInt64 × Nat × Bool) EpClasses))
++    (messages : IO.Ref (Std.HashSet String)) (samples : IO.Ref (Array (Option (List String × State)))) :
++    IO EpClasses := do
++  if let some r := (← memo.get).get? (s.fingerprint, named, bad) then return r
++  let s := {s with log := #[]}
++  let mut bad := bad
++  if let .error v := movesOf sys {quiet with propertyOnly := none} s then
++    messages.modify (·.insert s!"property {v.property}: {v.message}")
++    bad := true
++  let moves ← match movesOf sys quiet s with
++    | .ok moves => pure moves
++    | .error v => do
++      IO.println s!"endpath forward: movesOf raised property {v.property}: {v.message}"
++      pure #[]
++  let mut result : EpClasses := (0, 0, 0, 0)
++  if moves.isEmpty then
++    if !isComplete s && !allowedUnfinished s || s.admitted != 0 || admittedSteps s != 0 then
++      messages.modify (·.insert "property 2 at the end")
++      bad := true
++    if (unendedLife s).isSome then
++      messages.modify (·.insert "property 6 at the end")
++      bad := true
++    let all := named == 2 ^ flagged.length - 1
++    let c := if bad then (if all then 2 else 3) else (if all then 0 else 1)
++    result := match c with | 0 => (1, 0, 0, 0) | 1 => (0, 1, 0, 0) | 2 => (0, 0, 1, 0) | _ => (0, 0, 0, 1)
++    if (← samples.get)[c]!.isNone then samples.modify (·.set! c (some (path.reverse, s)))
++  for (step, next) in moves do
++    let checks := kdChecks next
++    let mut named' := named
++    for (_, value) in checks do
++      if let 1 :: keys := value then
++        let pairs := keys.zip keys.tail
++        for (cycle, j) in flagged.zipIdx do
++          if cycle.any pairs.contains && named' / 2 ^ j % 2 == 0 then named' := named' + 2 ^ j
++    let label := epStep step ++ (if checks.isEmpty then "" else s!" {checks}")
++    let r ← epForward sys quiet flagged next named' bad (label :: path) memo messages samples
++    result := (result.1 + r.1, result.2.1 + r.2.1, result.2.2.1 + r.2.2.1, result.2.2.2 + r.2.2.2)
++  memo.modify (·.insert (s.fingerprint, named, bad) result)
++  return result
++
++def epForwardRun (label : String) (sys : System) (quiet : Impl) (s : State) : IO Unit := do
++  let flagged := epUncoveredSteps s
++  IO.println s!"endpath forward {label}: element-uncovered={uncoveredCycle s} flagged cycles (key pairs)={flagged}"
++  let memo ← IO.mkRef ({} : Std.HashMap (UInt64 × Nat × Bool) EpClasses)
++  let messages ← IO.mkRef ({} : Std.HashSet String)
++  let samples ← IO.mkRef (Array.replicate 4 (none : Option (List String × State)))
++  let (a, b, c, d) ← epForward sys quiet flagged s 0 false [] memo messages samples
++  IO.println s!"endpath forward {label}: end paths named with every property passing {a}, unnamed with every property passing {b}, named with a property failing {c}, unnamed with a property failing {d}; memo entries {(← memo.get).size}"
++  IO.println s!"endpath forward {label}: properties failing on the way: {(← messages.get).toList}"
++  let names := #["named", "unnamed", "named-failing", "unnamed-failing"]
++  for k in [0:4] do
++    if let some (path, last) := (← samples.get)[k]! then
++      IO.println s!"endpath forward {label} {names[k]!} path: {path}"
++      IO.println s!"endpath forward {label} {names[k]!} end state: complete={isComplete last} {epSummary last}"
++
++def endPathDiagKey2 : IO Unit := do
++  let some sys := fixed.find? (·.name == "holdOwnEdgeKey2") | throw <| IO.userError "endpath: no holdOwnEdgeKey2"
++  let raw : List (Nat × Nat × PC) := [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss), (2, 0, .read),
++    (0, 1, .creating), (4, 0, .read), (4, 0, .miss), (4, 0, .edge), (4, 0, .counter), (4, 0, .mark), (1, 1, .creating),
++    (1, 1, .creating), (1, 1, .creating), (7, 0, .read), (7, 0, .miss), (7, 0, .drain), (7, 0, .joinCons),
++    (7, 0, .joinScan), (2, 0, .miss), (2, 0, .drain), (9, 0, .read), (9, 0, .edge), (2, 0, .joinScan),
++    (9, 0, .counter), (0, 1, .creating), (7, 0, .promise), (0, 1, .creating), (1, 11, .read), (1, 12, .read),
++    (1, 14, .read)]
++  let steps := raw.map fun (actor, kind, pc) => ({actor, kind, pc} : Step)
++  let quiet : Impl := {repaired with name := "diag", propertyOnly := some 99}
++  IO.println s!"endpath holdOwnEdgeKey2 under repaired: {(← replaySchedule sys repaired steps).describe steps.length}"
++  discard <| epTrace "holdOwnEdgeKey2" sys quiet steps
++  match (List.range (steps.length + 1)).find? (fun n => (epReplay sys quiet (steps.take n)).any uncoveredCycle) with
++  | none => IO.println "endpath forward holdOwnEdgeKey2: no prefix fails the invariant"
++  | some n =>
++    if let some s := epReplay sys quiet (steps.take n) then
++      epForwardRun s!"holdOwnEdgeKey2 at its first failing state, after {n} steps" sys quiet s
++
++/-- The forward search from the first state of `raw` that fails the invariant, under `impl` with its checks off. -/
++def epCase (name implName : String) (raw : List (Nat × Nat × PC)) : IO Unit := do
++  let some sys := fixed.find? (·.name == name) | IO.println s!"endpath case {name}: no such system"
++  let impl? := if implName == "repaired" then some repaired else
++    ((controls.find? (·.1.name == implName)).map (·.1)).orElse fun _ => (contextControls.find? (·.1.name == implName)).map (·.1)
++  let some impl := impl? | IO.println s!"endpath case {name}: no impl {implName}"
++  let quiet : Impl := {impl with propertyOnly := some 99}
++  let steps := raw.map fun (actor, kind, pc) => ({actor, kind, pc} : Step)
++  let label := s!"{name} under {implName}"
++  IO.println s!"endpath case {label}: {(← replaySchedule sys {impl with propertyOnly := none} steps).describe steps.length}"
++  match (List.range (steps.length + 1)).find? (fun n => (epReplay sys quiet (steps.take n)).any uncoveredCycle) with
++  | none => IO.println s!"endpath forward {label}: no prefix fails the invariant"
++  | some n =>
++    if let some s := epReplay sys quiet (steps.take n) then
++      IO.println s!"endpath case {label} first failing state, after {n} steps: {epSummary s}"
++      epForwardRun s!"{label} at its first failing state, after {n} steps" sys quiet s
++
++def endPathDiagCases : IO Unit := do
++  epCase "holdMark" "repaired" [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss), (0, 1, .creating),
++    (0, 1, .creating), (0, 1, .creating), (3, 0, .read), (3, 0, .miss), (3, 0, .drain), (3, 0, .joinCons),
++    (3, 0, .joinScan), (1, 1, .creating), (1, 1, .creating), (3, 0, .promise), (1, 1, .creating), (6, 0, .read),
++    (6, 0, .edge), (6, 0, .counter), (1, 11, .read), (1, 15, .read), (1, 12, .read), (1, 14, .read)]
++  epCase "holdCloseKeyEdge" "repaired" [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss), (2, 0, .read),
++    (2, 0, .miss), (0, 1, .creating), (4, 0, .read), (4, 0, .miss), (4, 0, .drain), (4, 0, .joinCons),
++    (4, 0, .joinScan), (1, 1, .creating), (1, 1, .creating), (1, 1, .creating), (7, 0, .read), (7, 0, .miss),
++    (7, 0, .drain), (7, 0, .joinCons), (7, 0, .joinScan), (0, 1, .creating), (7, 0, .promise), (0, 1, .creating),
++    (2, 1, .creating), (2, 1, .creating), (4, 0, .promise), (0, 2, .read), (0, 2, .done), (2, 1, .creating),
++    (10, 0, .read), (10, 0, .edge), (10, 0, .counter), (1, 11, .read), (1, 12, .read), (1, 14, .read)]
++  epCase "holdMark" "publishAfterLeave" [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss), (0, 1, .creating),
++    (0, 1, .creating), (0, 1, .creating), (3, 0, .read), (3, 0, .miss), (3, 0, .drain), (3, 0, .joinCons),
++    (3, 0, .joinScan), (1, 1, .creating), (1, 1, .creating), (3, 0, .promise), (1, 1, .creating), (6, 0, .read),
++    (6, 0, .edge), (6, 0, .counter), (1, 11, .read), (1, 15, .read), (1, 12, .read), (1, 14, .read)]
++  epCase "shape4" "joins-end-with-reserved-creation" [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss),
++    (2, 0, .read), (2, 0, .miss), (2, 0, .drain), (2, 0, .joinScan), (0, 1, .creating), (0, 1, .creating),
++    (2, 0, .promise), (2, 0, .endJoin), (0, 1, .creating), (4, 0, .read), (4, 0, .miss), (4, 0, .drain),
++    (4, 0, .joinCons), (4, 0, .joinScan), (1, 1, .creating), (1, 1, .creating), (4, 0, .promise), (1, 1, .creating),
++    (7, 0, .read), (7, 0, .edge), (7, 0, .counter)]
++  epCase "boundWork" "release-before-inner-await" [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss),
++    (0, 1, .creating), (0, 1, .creating), (0, 1, .creating), (0, 1, .creating), (4, 0, .read), (4, 0, .miss),
++    (4, 0, .drain), (4, 0, .joinCons), (4, 0, .joinScan), (0, 4, .read), (0, 5, .read), (1, 1, .creating),
++    (1, 1, .creating), (1, 1, .creating), (4, 0, .promise), (4, 0, .earlyRelease), (0, 6, .read), (0, 8, .read),
++    (1, 1, .creating), (6, 0, .read), (6, 0, .edge), (6, 0, .counter)]
++  epCase "shape4" "debitAtScan" [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss), (2, 0, .read),
++    (2, 0, .miss), (2, 0, .drain), (2, 0, .joinScan), (0, 1, .creating), (0, 1, .creating), (2, 0, .promise),
++    (2, 0, .endJoin), (0, 1, .creating), (4, 0, .read), (4, 0, .miss), (4, 0, .drain), (4, 0, .joinCons),
++    (4, 0, .joinScan), (1, 1, .creating), (1, 1, .creating), (4, 0, .promise), (1, 1, .creating), (7, 0, .read),
++    (7, 0, .edge), (7, 0, .counter)]
++
++def endPathDiag : IO Unit := do
++  let some sys := fixed.find? (·.name == "holdCloseKeyEdge") | throw <| IO.userError "endpath: no holdCloseKeyEdge"
++  let raw : List (Nat × Nat × PC) := [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss), (2, 0, .read),
++    (2, 0, .miss), (0, 1, .creating), (4, 0, .read), (1, 1, .creating), (1, 1, .creating), (1, 1, .creating),
++    (7, 0, .read), (2, 1, .creating), (2, 1, .creating), (4, 0, .miss), (4, 0, .edge), (4, 0, .counter),
++    (7, 0, .miss), (7, 0, .drain), (7, 0, .joinCons), (7, 0, .joinScan), (0, 1, .creating), (7, 0, .promise),
++    (0, 1, .creating), (2, 1, .creating), (10, 0, .read), (10, 0, .edge), (10, 0, .counter), (1, 11, .read),
++    (1, 12, .read), (1, 14, .read), (1, 2, .read), (1, 2, .done), (1, 4, .read)]
++  let schedule := raw.map fun (actor, kind, pc) => ({actor, kind, pc} : Step)
++  let early := schedule.take 17 ++ [({actor := 4, kind := 0, pc := .mark} : Step)] ++ schedule.drop 17
++  let quiet : Impl := {repaired with name := "diag", propertyOnly := some 99}
++  IO.println s!"endpath variant1 under repaired: {(← replaySchedule sys repaired schedule).describe schedule.length}"
++  IO.println s!"endpath variant2 under repaired: {(← replaySchedule sys repaired early).describe early.length}"
++  let v1 ← epTrace "variant1" sys quiet schedule
++  let v2 ← epTrace "variant2" sys quiet early
++  let s28 ← epTrace "short28" sys quiet (schedule.take 28)
++  if let some s := s28 then
++    epDissolve sys quiet s (schedule.take 28)
++    -- The same with D's own steps left out, so that key 0's work ends first.
++    epDissolve sys quiet s (schedule.take 28) (exclude := fun st => st.actor == 1 && st.kind == 2)
++  for (label, steps) in [("variant1", schedule), ("variant2", early)] do
++    match (List.range (steps.length + 1)).find? (fun n => (epReplay sys quiet (steps.take n)).any uncoveredCycle) with
++    | none => IO.println s!"endpath forward {label}: no prefix fails the invariant"
++    | some n =>
++      if let some s := epReplay sys quiet (steps.take n) then epForwardRun s!"{label} at its first failing state, after {n} steps" sys quiet s
++    if let some s := epReplay sys quiet steps then epForwardRun s!"{label} after all {steps.length} steps" sys quiet s
++  if let some s := v2 then epExplore "variant2" sys quiet s
++  if let some s := v1 then epExplore "variant1" sys quiet s
++  let result ← runSystem sys repaired
++  match result.counterexample? with
++  | some e =>
++    IO.println s!"endpath search holdCloseKeyEdge: property {e.violation.property}: {e.violation.message} after {e.trace.length} steps: {e.trace.map epStep}"
++    IO.println s!"endpath search holdCloseKeyEdge state: {epFlags e.state} {epSummary e.state}"
++  | none => IO.println s!"endpath search holdCloseKeyEdge: no violation in {result.stats.states} states"
++
+ def main : IO Unit := do
+   let start ← IO.monoMsNow
+   let (tasks, source) ← taskCount
+   let replayMismatches ← runReplays
++  endPathDiagCases
+   if (← IO.getEnv "STORE_ONCE_MODEL_REPLAY") == some "1" then
+     failReplays replayMismatches
+     return

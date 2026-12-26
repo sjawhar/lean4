@@ -1,0 +1,14 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..5ca5e38 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -1198,6 +1198,9 @@ A root join's stack edges were made outside every record's work, so they never c
+ -/
+ def stackKeyCounts [Monad m] (R : Readers m κ σ) (j : Join κ) (key : κ) : m Bool := do
+   if j.owner?.isNone then return false
++  -- Mutation (row 26): R7 reverted in the empty-stamp branch: a join without stamps counts a key of its stack while one
++  -- of the key's records counts.
++  if j.stackLives.isEmpty then return j.stack.contains key && (← (← R.live key).anyM (recordCounts R))
+   j.stackLives.anyM fun (k, r, life) => do
+     if k != key then return false
+     return (← R.life r) == life && (← recordCounts R r)

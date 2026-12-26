@@ -1,0 +1,56 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..02cdea7 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -2206,34 +2206,13 @@ def stepElements [Monad m] (R old : Readers m κ σ) (blocked : Std.HashSet Nat)
+   for (holder, held) in f.links ++ f.moved do
+     if (← liveToken R holder).isSome && (← liveToken R held).isSome && !holds.contains (holder, held) then
+       holds := holds.push (holder, held)
+-  for t in f.revived do
+-    let some view ← liveToken R t | continue
+-    for (holder, _) in (← R.holders t).links do
+-      if (← liveToken R holder).isSome && !holds.contains (holder, t) then holds := holds.push (holder, t)
+-    let mine := ((← R.links view.record).filter (·.1 == t)).map (·.2) ++ (← R.keptLinks t)
+-    for held in mine do
+-      if (← liveToken R held).isSome && !holds.contains (t, held) then holds := holds.push (t, held)
++  -- Mutation (row 5): N restricted to the hold's own links, part (a); no (c), (d) or (e*) here, and no (f).
++  let _ := blocked
+   let mut out : Array (Element κ σ) := #[]
+   for (holder, held) in holds do
+     let (atRecord, atToken) ← newHoldSteps R old holder held
+     if atRecord || atToken then out := out.push (.hold holder held atRecord atToken)
+-  for t in f.revived do
+-    if f.liveEdges.contains t then continue
+-    let some view ← liveToken R t | continue
+-    -- At node grain the record node's step into a target is new unless it took that step before through a settled edge.
+-    unless ← recordCounts R view.record do continue
+-    let before ← old.settledEdges view.record
+-    for (target, token?) in ← R.edges view.record do
+-      if token? != some t || before.any (sameTarget R.snapId ·.1 target) then continue
+-      let dup := out.any fun
+-        | .edge r _ t' => r == view.record && sameTarget R.snapId t' target
+-        | _ => false
+-      unless dup do out := out.push (.edge view.record (some t) target)
+-  let mut changed := f.revived
+-  for (holder, held) in f.links do
+-    if let some view ← R.token holder then
+-      if view.inner.contains held then changed := held :: changed
+-  return out ++ (← closureElements R old blocked changed)
++  return out
+ 
+ /-- A published job's check's elements: the job steps from its record's node into the tokens newly in its closure. -/
+ def publishElements [Monad m] (R old : Readers m κ σ) (f : Fresh) : m (Array (Element κ σ)) := do
+@@ -2497,12 +2476,7 @@ partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ) (k
+       if let some found ← findFrom R blocked closeAt own? live [] [{record := j.target}] then
+         judged? := some {found}
+     else
+-      let mut pairs : List (κ × κ) := []
+-      if kind == .hold then
+-        let (newPairs, chainFound?) ← searchChains R old blocked j life
+-        pairs := newPairs
+-        if let some (found, segment, checkedAt) := chainFound? then
+-          judged? := some {found, segment? := some segment, checkedAt? := some checkedAt, pairs}
++      let pairs : List (κ × κ) := []
+       if judged?.isNone then
+         for (e, i) in elements.toList.zipIdx do
+           match ← searchElement R blocked j stack life e (missed.getD (i, live) {}) with

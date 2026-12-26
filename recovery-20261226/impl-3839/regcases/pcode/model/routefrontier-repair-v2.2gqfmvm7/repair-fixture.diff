@@ -1,0 +1,31 @@
+--- v1/fixture.lean
++++ v2/fixture.lean
+@@ -66,7 +66,7 @@
+ private def observeRuntime (outcome : List Nat) (writes : Array Nat)
+     (cells : CellTable Nat Nat Unit) : BaseIO RuntimeObservation := do
+   return {outcome, writes, table := tableObservation (← cells.toTable),
+-    keyBuckets := ← bucketNames cells.keys.buckets, tokenBuckets := ← bucketNames cells.tokens.buckets}
++          keyBuckets := ← bucketNames cells.keys.buckets, tokenBuckets := ← bucketNames cells.tokens.buckets}
+ 
+ structure AppliedObservation where
+   name : String
+@@ -82,7 +82,7 @@
+   let table ← cells.toTable
+   require s!"applied-{a.name}-pure-runtime-differential" (divergence a.outcome a.after outcome table).isNone
+   return {name := a.name, before := tableObservation a.before, after := tableObservation a.after,
+-    outcome := a.outcome, runtime := ← observeRuntime outcome writes cells}
++          outcome := a.outcome, runtime := ← observeRuntime outcome writes cells}
+ 
+ private def compareTables (label : String) (a b : State) : IO Unit := do
+   require s!"{label}-full-key-bytes" (a.memoKey.bytes == b.memoKey.bytes)
+@@ -145,8 +145,8 @@
+     let (moves, checked) ← match ← checkState sys impl false true s s.memoKey stats none with
+       | .error (v, step?) => throw <| IO.userError s!"fixed schedule stopped before {reprStr step}: {reprStr v} {reprStr step?}"
+       | .ok result => pure result
+-    let matches := moves.filter (·.1 == step)
+-    unless matches.size == 1 do throw <| IO.userError s!"fixed Step is not uniquely enabled: {reprStr step}"
++    let enabled := moves.filter (·.1 == step)
++    unless enabled.size == 1 do throw <| IO.userError s!"fixed Step is not uniquely enabled: {reprStr step}"
+     let some i := moves.findIdx? (·.1 == step) | throw <| IO.userError "fixed Step index missing"
+     unless i < 18446744073709551616 do throw <| IO.userError "fixed move index exceeds route encoding"
+     route := pushIndex route i

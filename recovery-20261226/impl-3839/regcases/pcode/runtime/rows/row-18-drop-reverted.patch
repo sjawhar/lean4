@@ -1,0 +1,26 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..df9ff80 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -2182,17 +2182,12 @@ Where `holder`'s link to `held` makes a hold step count that did not count just
+ record node unless, with `old`, that node already stepped into `held`'s node through another link; at the holder's token
+ nodes unless, with `old`, they already listed the link, as a move's kept link.
+ -/
+-def newHoldSteps [Monad m] (R old : Readers m κ σ) (holder held : Nat) : m (Bool × Bool) := do
++def newHoldSteps [Monad m] (R _old : Readers m κ σ) (holder held : Nat) : m (Bool × Bool) := do
++  -- Mutation: steps that already counted through another link, or as a kept link, are not dropped.
+   let some view ← liveToken R holder | return (false, false)
+-  let heldBefore := (← liveToken old held).isSome
+   let links ← R.links view.record
+-  let oldLinks ← old.links view.record
+-  let atRecord ← if !links.contains (holder, held) then pure false
+-    else if !heldBefore then pure true
+-    else oldLinks.allM fun (h, d) => do return d != held || (← liveToken old h).isNone
+-  let listed := ((links.filter (·.1 == holder)).map (·.2) ++ (← R.keptLinks holder)).contains held
+-  let listedBefore := ((oldLinks.filter (·.1 == holder)).map (·.2) ++ (← old.keptLinks holder)).contains held
+-  let atToken := listed && !(heldBefore && (← liveToken old holder).isSome && listedBefore)
++  let atRecord := links.contains (holder, held)
++  let atToken := ((links.filter (·.1 == holder)).map (·.2) ++ (← R.keptLinks holder)).contains held
+   return (atRecord, atToken)
+ 
+ /--

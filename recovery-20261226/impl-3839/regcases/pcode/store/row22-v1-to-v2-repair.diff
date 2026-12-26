@@ -1,0 +1,16 @@
+diff --git a/row22-source.n5c9oe/tests/lake/tests/storeOnceLifeApi/lakefile.lean b/row22-source-v2.JR86cF/tests/lake/tests/storeOnceLifeApi/lakefile.lean
+index a61743b..a6a6c95 100644
+--- a/row22-source.n5c9oe/tests/lake/tests/storeOnceLifeApi/lakefile.lean
++++ b/row22-source-v2.JR86cF/tests/lake/tests/storeOnceLifeApi/lakefile.lean
+@@ -1470,7 +1470,10 @@ def row22KeptOwn (tally : IO.Ref (Nat × Nat)) : IO Unit := do
+     | _ => false
+   let (cDone, cMarked, cHolders) ← match resC.scope with
+     | .task cell => do
+-      return (← cell.done.get, ← cell.reachesJoin.get, ← cell.holders.get)
++      let done ← cell.done.get
++      let marked ← cell.reachesJoin.get
++      let holders ← cell.holders.get
++      pure (done, marked, holders)
+     | _ => pure (false, false, [])
+   let cCounts := ((← res.token (taskId tokC)).map (·.live)).getD false
+   let offLiveList ← liveRecords res key0

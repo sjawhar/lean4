@@ -1,0 +1,42 @@
+--- a/route-loop-source.hwzuQZox/main.lean
++++ b/route-loop-source-v2.Cv5inR9E/main.lean
+@@ -2,6 +2,24 @@
+   IO.println s!"routeloop-terminal reason={reason} complete=false scope=single-case-candidate-loop-qualification whole-issue-pass=false"
+   (← IO.getStdout).flush
+   throw <| IO.userError message
++
++private def routeLoopPrintTable (label : String) (table : ModelTable) : IO Unit := do
++  IO.println s!"{label} nextRecord={table.nextRecord} nextJoin={table.nextJoin}"
++  IO.println s!"{label} encoded={reprStr (encodeTable table)} rest={reprStr (encodeRest table)}"
++  IO.println s!"{label} reservations={reprStr table.reservations.toArray}"
++  IO.println s!"{label} records={reprStr table.records.toList}"
++  IO.println s!"{label} live={reprStr table.live.toArray}"
++  IO.println s!"{label} joins={reprStr table.joins.toList}"
++  IO.println s!"{label} kept={reprStr table.kept.toList} keptLinks={reprStr table.keptLinks.toList}"
++  IO.println s!"{label} holders={reprStr (table.holders.toList.map fun (id, hs) => (id, hs.links, hs.members.toList))}"
++  IO.println s!"{label} keyHolders={reprStr (table.keyHolders.toArray.map fun (key, ids) => (key, ids.toList))}"
++  IO.println s!"{label} jobRecords={reprStr table.jobRecords.toList}"
++  IO.println s!"{label} index.through={table.index.through}"
++  IO.println s!"{label} index.byKey={reprStr (table.index.byKey.toArray.map fun (key, ids) => (key, ids.toList))}"
++  IO.println s!"{label} index.byTarget={reprStr (table.index.byTarget.toArray.map fun (id, ids) => (id, ids.toList))}"
++  IO.println s!"{label} index.byScope={reprStr (table.index.byScope.toArray.map fun (id, ids) => (id, ids.toList))}"
++  IO.println s!"{label} index.byOwner={reprStr (table.index.byOwner.toArray.map fun (id, ids) => (id, ids.toList))}"
++  IO.println s!"{label} index.untasked={reprStr table.index.untasked.toList}"
+ 
+ def main : IO Unit := do
+   let executableStart ← IO.monoMsNow
+@@ -93,6 +111,14 @@
+   | .error e =>
+     printCounterexample s!"routeloop {item.impl.name} search=route-layered" item.sys e
+     IO.println s!"routeloop-counterexample-impl {reprStr item.impl}"
++    IO.println s!"routeloop-counterexample-state fingerprint={e.state.fingerprint} prune={e.state.prune} secondNames={e.state.secondNames}"
++    IO.println s!"routeloop-counterexample-state tableData={reprStr e.state.tableData}"
++    routeLoopPrintTable "routeloop-counterexample-state.table" e.state.table
++    IO.println s!"routeloop-counterexample-state logEntries={e.state.log.size}"
++    for (applied, i) in e.state.log.toList.zipIdx do
++      IO.println s!"routeloop-counterexample-state.log entry={i} name={reprStr applied.name} outcome={reprStr applied.outcome} runtime=opaque-not-invoked"
++      routeLoopPrintTable s!"routeloop-counterexample-state.log[{i}].before" applied.before
++      routeLoopPrintTable s!"routeloop-counterexample-state.log[{i}].after" applied.after
+     IO.println s!"routeloop-counterexample-stats availability=not-returned pulse=detection-prefix-only prefix={reprStr (← pulse.get)}"
+     let .error (detected, optionalStep) ← checkState item.sys item.impl false true e.state e.state.memoKey {} none |
+       routeLoopRefuse "counterexample-endpoint-passed" "the returned counterexample state no longer violates a property"

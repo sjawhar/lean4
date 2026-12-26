@@ -1,0 +1,14 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..f307908 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -2222,7 +2222,8 @@ def stepElements [Monad m] (R old : Readers m κ σ) (blocked : Std.HashSet Nat)
+     let some view ← liveToken R t | continue
+     -- At node grain the record node's step into a target is new unless it took that step before through a settled edge.
+     unless ← recordCounts R view.record do continue
+-    let before ← old.settledEdges view.record
++    -- Mutation (row 27): the pair counts before through any edge, pending ones included, as at v7.
++    let before ← old.edges view.record
+     for (target, token?) in ← R.edges view.record do
+       if token? != some t || before.any (sameTarget R.snapId ·.1 target) then continue
+       let dup := out.any fun

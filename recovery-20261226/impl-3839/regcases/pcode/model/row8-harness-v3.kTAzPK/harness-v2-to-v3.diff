@@ -1,0 +1,24 @@
+--- a/tests/lake/tests/storeOnceModel/row8/test.sh
++++ b/tests/lake/tests/storeOnceModel/row8/test.sh
+@@ -13,9 +13,18 @@
+ date -u '+row8 fixture lean before %Y-%m-%dT%H:%M:%S.%3NZ'
+ test_cmd lean -o work/FetchKeptIntermediate.olean -c work/FetchKeptIntermediate.c FetchKeptIntermediate.lean
+ date -u '+row8 fixture lean after %Y-%m-%dT%H:%M:%S.%3NZ'
+-date -u '+row8 leanc before %Y-%m-%dT%H:%M:%S.%3NZ'
+-test_cmd leanc -v -O0 -o work/fetch-kept-intermediate work/FetchKeptIntermediate.c work/ReservationTable.c
+-date -u '+row8 leanc after %Y-%m-%dT%H:%M:%S.%3NZ'
++stat -c '%s %n' work/FetchKeptIntermediate.c work/ReservationTable.c
++date -u '+row8 fixture C before %Y-%m-%dT%H:%M:%S.%3NZ'
++test_cmd leanc -v -O0 -c -o work/FetchKeptIntermediate.o work/FetchKeptIntermediate.c
++date -u '+row8 fixture C after %Y-%m-%dT%H:%M:%S.%3NZ'
++stat -c '%s %n' work/FetchKeptIntermediate.o
++date -u '+row8 ReservationTable C before %Y-%m-%dT%H:%M:%S.%3NZ'
++test_cmd leanc -v -O0 -c -o work/ReservationTable.o work/ReservationTable.c
++date -u '+row8 ReservationTable C after %Y-%m-%dT%H:%M:%S.%3NZ'
++stat -c '%s %n' work/ReservationTable.o
++date -u '+row8 native link before %Y-%m-%dT%H:%M:%S.%3NZ'
++test_cmd leanc -v -O0 -o work/fetch-kept-intermediate work/FetchKeptIntermediate.o work/ReservationTable.o
++date -u '+row8 native link after %Y-%m-%dT%H:%M:%S.%3NZ'
+ date -u '+row8 executable before %Y-%m-%dT%H:%M:%S.%3NZ'
+ test_cmd_out 'fetchKeptIntermediate: passed' work/fetch-kept-intermediate
+ date -u '+row8 executable after %Y-%m-%dT%H:%M:%S.%3NZ'

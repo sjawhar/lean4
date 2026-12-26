@@ -1,0 +1,16 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..08a27eb 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -1549,8 +1549,9 @@ inductive Goal (κ σ : Type) where
+ def goalStep [Monad m] (R : Readers m κ σ) (blocked : Std.HashSet Nat) (allowSnapshots : Bool) (goal : Goal κ σ)
+     (node : Node) (es : List (Witness κ σ × Target κ σ)) : m (Option (Option (Witness κ σ × Option Node))) := do
+   match goal with
+-  | .edge source target atRecord =>
+-    if source != node.record || (atRecord && node.token?.isSome) then return none
++  | .edge source target _ =>
++    -- Mutation (row 25): an edge element's goal met at any node of its record again.
++    if source != node.record then return none
+     return (es.find? fun (_, t) => allowedTarget allowSnapshots t && sameTarget R.snapId t target).map
+       fun (witness, _) => some (witness, none)
+   | .hold holder held atRecord atToken =>

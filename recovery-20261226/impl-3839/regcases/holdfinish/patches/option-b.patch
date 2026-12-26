@@ -1,0 +1,127 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index be11b60..0877b94 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -360,6 +360,8 @@ public structure Outcome (α : Type) where
+   value : α
+   endedJoins : Nat := 0
+   finished : List RecId := []
++  /-- The edges, as source and token, of the cycles that a hold's check found and left to their edges' checks. -/
++  left : List (RecId × Option Nat) := []
+ 
+ /--
+ The table's state, field by field: one read and one write per field. `none` is a missing entry. A
+@@ -1184,6 +1186,10 @@ def Witness.isHold : Witness κ σ → Bool
+   | .hold .. => true
+   | _ => false
+ 
++def Witness.edgeSource? : Witness κ σ → Option (RecId × Option Nat)
++  | .edge source token? _ => some (source, token?)
++  | _ => none
++
+ /-- The edge that a non-root join's owner made into the joined key from the joining work. -/
+ structure OwnEdge (κ : Type) where
+   joined : κ
+@@ -1211,10 +1217,11 @@ structure Found (κ σ : Type) where
+ structure Progress where
+   debit : Nat := 0
+   finished : List RecId := []
++  left : List (RecId × Option Nat) := []
+   deriving Inhabited
+ 
+ def Progress.apply (p : Progress) (u : Outcome α) : Progress :=
+-  {debit := p.debit + u.endedJoins, finished := u.finished ++ p.finished}
++  {p with debit := p.debit + u.endedJoins, finished := u.finished ++ p.finished}
+ 
+ def sameTarget (snapId : σ → Nat) : Target κ σ → Target κ σ → Bool
+   | .key a, .key b => a == b
+@@ -1947,19 +1954,20 @@ each of its cycles is the check's, and its name is not tested.
+ -/
+ def holdCycle [Monad m] (R : Readers m κ σ) (blocked : Std.HashSet Nat) (origin : Origin κ σ) (id : JoinId)
+     (j : Join κ) (stack pinned : List κ) (life : JoinLife) (found : Found κ σ) :
+-    m (Option (Found κ σ × Option (List κ))) := do
+-  let .fresh f := origin | return some (found, none)
+-  if (f.links.isEmpty && f.moved.isEmpty) || origin.forces id then return some (found, none)
+-  let some closing := found.closing? | return some (found, none)
+-  unless ← linksCountNew R f do return none
++    m (Except (List (RecId × Option Nat)) (Found κ σ × Option (List κ))) := do
++  let .fresh f := origin | return .ok (found, none)
++  if (f.links.isEmpty && f.moved.isEmpty) || origin.forces id then return .ok (found, none)
++  let some closing := found.closing? | return .ok (found, none)
++  unless ← linksCountNew R f do return .error []
+   let mut chain : List (κ × κ) := []
+   for (other, j') in ← R.joins do
+     if !j'.counted || f.joins.contains other then continue
+     let life' ← R.joinLife other
+     if life' == .dormant || life' == .ended then continue
+     chain := chain ++ (← chainSteps (R.without f) j' (life' == .fallback))
+-  if let some keys ← ownCycle R blocked f j stack life chain found closing then return some (found, some keys)
+-  return (← findOwnCycle R blocked f j stack pinned life chain).map fun (found, keys) => (found, some keys)
++  if let some keys ← ownCycle R blocked f j stack life chain found closing then return .ok (found, some keys)
++  if let some (found, keys) ← findOwnCycle R blocked f j stack pinned life chain then return .ok (found, some keys)
++  return .error (found.edges.filterMap Witness.edgeSource?)
+ 
+ /-- The joins that a check verifies, oldest first. -/
+ def candidates [Monad m] (R : Readers m κ σ) (blocked : Std.HashSet Nat) :
+@@ -1981,7 +1989,7 @@ nodes to the later joins' searches, since none of them meets the same goal eithe
+ partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ)
+     (only? : Option (List JoinId)) (p : Progress) (blocked : Std.HashSet Nat) (start : JoinId := 0) :
+     m (Progress × Option (List κ)) := do
+-  let p ← pruneJoins R p
++  let mut p ← pruneJoins R p
+   let ids ← candidates R blocked origin
+   let ids := ids.filter fun id => start ≤ id && only?.all (·.contains id)
+   let (records, tokens) := origin.named
+@@ -2006,7 +2014,11 @@ partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ)
+         continue
+     let (stack, pinned) ← joinStack R j (life == .fallback)
+     let some found ← findCycle R blocked j stack life origin.newEdge? | continue
+-    let some (found, tested?) ← holdCycle R blocked origin id j stack pinned life found | continue
++    let held ← holdCycle R blocked origin id j stack pinned life found
++    if let .error left := held then
++      p := {p with left := p.left ++ left}
++      continue
++    let .ok (found, tested?) := held | continue
+     let some closing := found.closing? | continue
+     let (retiredProgress, retired) ← retireEnded R p (found.path ++ (← closingRecords R pinned closing))
+     if retired then return ← checkLoop R origin only? retiredProgress blocked id
+@@ -2036,7 +2048,7 @@ public def checkFetchM
+   unless ← activeM source do return {value := none}
+   let R := checkReaders edges ended jobEnded snapEnded snapId snapTokens joinLife token holdersByLife
+   let (p, cycle?) ← (checkLoop R (.edge source target) none {} {}).run' {}
+-  return {value := cycle?, endedJoins := p.debit, finished := p.finished}
++  return {value := cycle?, endedJoins := p.debit, finished := p.finished, left := p.left}
+ 
+ /--
+ A hold, a revival, an inner job or a published job can make more work count from a key. With
+@@ -2052,7 +2064,7 @@ public def checkJoinsM
+   let R := checkReaders edges ended jobEnded snapEnded snapId snapTokens joinLife token holdersByLife
+   let origin : Origin κ σ := match fresh? with | some f => .fresh f | none => .all
+   let (p, cycle?) ← (checkLoop R origin only? {} {}).run' {}
+-  return {value := cycle?, endedJoins := p.debit, finished := p.finished}
++  return {value := cycle?, endedJoins := p.debit, finished := p.finished, left := p.left}
+ 
+ /--
+ The record and life that made each stack key's edge below the joined key: the owner in its present life, then each
+diff --git a/tests/lake/tests/storeOnceModel/Test.lean b/tests/lake/tests/storeOnceModel/Test.lean
+index 56f5a16..aac44c0 100644
+--- a/tests/lake/tests/storeOnceModel/Test.lean
++++ b/tests/lake/tests/storeOnceModel/Test.lean
+@@ -2403,10 +2403,16 @@ def settleSteps (impl : Impl) (s : State) (id : Nat) : Option Move := Id.run do
+   if !r.settle && r.fast == 3 then return good impl id 10 .read (queueFinish (setRecord s id {r with fast := 0}) id)
+   return none
+ 
+-/-- A locked check through what `fresh?` names, or through every counted join, and the cycle that it found. -/
++/--
++A locked check through what `fresh?` names, or through every counted join, and the cycle that it found. Each pending
++edge on a cycle that a hold's check left is flagged (1 → 2), as a fetch check flags those it skips, so that its owner
++runs the edge's own check.
++-/
+ def searchJoins (impl : Impl) (s : State) (fresh? : Option Fresh) (skipPending := false) : State × Option (List Nat) :=
+   let (s, u, t) := s.apply "checkJoins" s.table encodeCycle
+     ((modelReaders impl s (fetch := skipPending)).checkJoins (fresh? := fresh?))
++  let s := {s with edges := s.edges.map fun e =>
++    if e.mark == 1 && u.left.contains (e.source, taskToken e.source e.kind) then {e with mark := 2} else e}
+   (installFinished impl (claimRetired (applyTable impl s t u.endedJoins) u.finished) u.finished, u.value)
+ 
+ /-- `markLoop`: marks the cells in `todo` and every cell that holds one of them, through chains of holds. -/

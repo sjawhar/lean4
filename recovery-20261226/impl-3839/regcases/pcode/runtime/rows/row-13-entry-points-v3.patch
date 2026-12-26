@@ -1,0 +1,24 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..fd50722 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -2413,14 +2413,12 @@ def ruleOne [Monad m] (R old : Readers m κ σ) (blocked : Std.HashSet Nat) (f :
+       if atToken then tokens := holder :: tokens
+       if atRecord then
+         if let some view ← liveToken R holder then records := records.push view.record
+-    | .edge source _ _ | .job source _ => records := records.push source
++    -- Mutation (row 13): (R1-e) walks up from hold steps, closure steps and revived nodes only, as v3 computed it, so
++    -- a revived task's edge (d) at its record's node gives no entry point of its own.
++    | .edge .. => pure ()
++    | .job source _ => records := records.push source
+     | .snapshot ref _ => entries := entries.push (.snapshot ref)
+-  -- An edge that (d) drops for a settled cover is still new by identity, and its record may be no other element's.
+-  for t in f.revived do
+-    if f.liveEdges.contains t then continue
+-    let some view ← liveToken R t | continue
+-    if (← R.edges view.record).any (·.2 == some t) then records := records.push view.record
+-  let (jobs, links, snaps) ← above R tokens {} #[] #[] #[]
++  let (jobs, links, snaps) ← above R (f.revived ++ tokens) {} #[] #[] #[]
+   for r in records ++ jobs ++ links do
+     unless ← recordCounts R r do continue
+     if let some k ← R.key? r then

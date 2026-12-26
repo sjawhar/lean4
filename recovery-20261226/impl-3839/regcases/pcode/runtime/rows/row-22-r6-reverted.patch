@@ -1,0 +1,73 @@
+diff --git a/src/lake/Lake/Build/Reservations.lean b/src/lake/Lake/Build/Reservations.lean
+index 09f1c64..c1c9b3f 100644
+--- a/src/lake/Lake/Build/Reservations.lean
++++ b/src/lake/Lake/Build/Reservations.lean
+@@ -914,6 +914,15 @@ def suspendDeadLocked (self : StoreReservations) (dead : Array TaskCell) :
+   for c in dead do
+     unless (← c.joins.get).isEmpty do self.suspendRecordJoins c.record
+ 
++/-- Mutation (row 22): the stack's walk for the hold's pre-check. -/
++partial def holderRecords (self : StoreReservations) (seen : Std.HashSet Nat) (out : Array Nat) :
++    List TaskCell → BaseIO (Array Nat)
++  | [] => return out
++  | c :: rest => do
++    if seen.contains c.id then return ← self.holderRecords seen out rest
++    let out := if out.contains c.record then out else out.push c.record
++    self.holderRecords (seen.insert c.id) out ((← self.ownCells (← c.holders.get)) ++ rest)
++
+ /--
+ Takes the holds of `holder`, a task of `work`, on the `.task` tokens `held`, recorded in the table as
+ links; `links` pairs each held id with its record. A held token that did not count revives with the
+@@ -923,7 +932,7 @@ that the links count with (`holdLife?`). Callers hold the table's lock.
+ -/
+ def takeHolds (self : StoreReservations) (work : StoreWork) (holder : TaskCell)
+     (held : List TaskCell) (links : List (Nat × ReservationTable.RecId)) :
+-    Std.AtomicT StoreReservationState BaseIO (ReservationTable.Fresh × Option Nat) := do
++    Std.AtomicT StoreReservationState BaseIO (Bool × ReservationTable.Fresh × Option Nat) := do
+   let mut marked : List TaskCell := []
+   for c in held do
+     if ← c.reachesJoin.get then marked := c :: marked
+@@ -944,6 +953,13 @@ def takeHolds (self : StoreReservations) (work : StoreWork) (holder : TaskCell)
+     for c in dead do
+       if c.record != r then continue
+       if ← (StoreScope.task c).live w own self.registry then liveEdges := c.id :: liveEdges
++  -- Mutation (row 22): the hold's pre-check in `takeHolds` restored, as at the stack.
++  let changed : Std.HashSet Nat :=
++    if revived.isEmpty && dead.isEmpty then {} else (revived ++ dead).foldl (·.insert ·.id) {}
++  let above ← self.holderRecords {} #[] [holder]
++  let check := held.any fun c => above.any (· != c.record) || changed.contains c.id
++  let check ← if check then pure true else held.anyM fun c => do
++    return !((← onTable (ReservationTable.TableStore.keptLinks? c.id)).getD []).isEmpty
+   let holdLife? ← work.holdLife?
+   let r ← self.install (← onTable
+     (ReservationTable.holdM holder.id holder.record links joins (keep := holdLife?.isNone)))
+@@ -953,7 +969,7 @@ def takeHolds (self : StoreReservations) (work : StoreWork) (holder : TaskCell)
+   -- After the links, so that the walks above, which read the cells without them, go stale.
+   unless held.isEmpty do holdEpoch.modify (· + 1)
+   unless marked.isEmpty do self.markLoop [holder]
+-  return ({
++  return (check, {
+     tokens := held.map (·.id) ++ dead.toList.map (·.id)
+     joins
+     links := held.map fun c => (holder.id, c.id)
+@@ -1092,9 +1108,9 @@ public def withToken (self : StoreReservations) (inputs : List WorkToken)
+       | none =>
+         self.locked do
+           self.close
+-          let (made, holdLife?) ← self.takeHolds work cell held links
++          let (check, made, holdLife?) ← self.takeHolds work cell held links
+           -- With no join counting, no cycle through a join can close; a join made later searches itself.
+-          let cycle? ← if (← self.liveJoins.get) != 0 then self.searchFresh made else pure none
++          let cycle? ← if check && (← self.liveJoins.get) != 0 then self.searchFresh made else pure none
+           if cycle?.isSome then
+             self.rejectHold cell held
+             return cycle?
+@@ -1161,7 +1177,7 @@ public def resolveInner (self : StoreReservations) (inner? : Option WorkToken) :
+   if (← self.holdAdmitted work holder fresh links (holder.inner.set published)).isSome then return none
+   self.locked do
+     self.close
+-    let (made, _) ← self.takeHolds work holder fresh links
++    let (_, made, _) ← self.takeHolds work holder fresh links
+     holder.inner.set published
+     let cycle? ← if (← self.liveJoins.get) != 0 then self.searchFresh made else pure none
+     if cycle?.isSome then

@@ -1,0 +1,33 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..d9adcfd 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -1766,7 +1766,9 @@ partial def holdChain [Monad m] (R : Readers m κ σ) (closing : κ) (queue : Ar
+   let mut below := below
+   for (holder, record) in (← R.holders held).links do
+     if queue.contains holder || (← liveToken R holder).isNone then continue
+-    let counts ← holdCounts R holder held record
++    -- Mutation (row 8): the early stop restored; a living holder whose link does not count ends the walk there.
++    unless ← holdCounts R holder held record do continue
++    let counts := true
+     below := below.insert holder (held, record, counts)
+     queue := queue.push holder
+     if counts && (← R.key? record) == some closing then return ← keysDown R below holder
+@@ -1790,7 +1792,7 @@ partial def holdSteps [Monad m] (R : Readers m κ σ) (todo : List (Nat × κ))
+         let some key ← R.key? record | continue
+         if key != below then out := (key, below) :: out
+         next := (holder, key) :: next
+-      else next := (holder, below) :: next
++      else pure ()
+     holdSteps R next (seen.insert held) out
+ 
+ /--
+@@ -2276,7 +2278,7 @@ partial def holdTree [Monad m] (R : Readers m κ σ) (todo : List (Nat × List (
+           let chain := chain ++ [(key, record, ← R.life record)]
+           out := out.push (chain, cells)
+           next := (holder, chain, cells) :: next
+-      else next := (holder, chain, (none, record, holder) :: cells) :: next
++      else pure ()
+     holdTree R next (seen.insert held) out
+ 
+ /--

@@ -1,0 +1,21 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..53fbf8f 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -1955,14 +1955,8 @@ The naming rule: the cycle that erasure gives from the checked position when it
+ first that erasure gives from a counted join's step, in walk order, that keeps a checked step, else the first of those.
+ -/
+ def nameWalk (walk : Array (WalkPos κ σ)) (checkedFrom : Nat) (joined? : Option κ) : NameKind × Nat × List κ :=
+-  let joinStep (i : Nat) := (walk[i]?.map (·.joinStep)).getD false
+-  let checked (i : Nat) := (walk[i]?.map (·.checked)).getD false
+-  let first := eraseFrom walk checkedFrom
+-  if first.any (joinStep ·.2) then (.first, checkedFrom, keysOf walk first joined?) else
+-    let others := ((List.range walk.size).filter joinStep).map fun i => (i, eraseFrom walk i)
+-    match others.find? (fun (_, kept) => kept.any (checked ·.2)) <|> others.head? with
+-    | some (i, kept) => (.second, i, keysOf walk kept joined?)
+-    | none => (.first, checkedFrom, keysOf walk first joined?)
++  -- Mutation (row 9): the name is always the cycle that erasure gives from the checked position.
++  (.first, checkedFrom, keysOf walk (eraseFrom walk checkedFrom) joined?)
+ 
+ /-- An element of N₀, or a fetch's edge, that a check searches from: a step at a node. -/
+ inductive Element (κ σ : Type) where

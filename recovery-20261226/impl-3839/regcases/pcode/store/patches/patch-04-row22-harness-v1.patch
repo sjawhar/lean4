@@ -1,0 +1,11 @@
+diff --git a/tests/lake/tests/storeOnceLifeApi/row22/test.sh b/tests/lake/tests/storeOnceLifeApi/row22/test.sh
+new file mode 100755
+--- /dev/null
++++ b/tests/lake/tests/storeOnceLifeApi/row22/test.sh
+@@ -0,0 +1,6 @@
++#!/usr/bin/env bash
++source ../../common.sh
++export LEAN_ABORT_ON_PANIC=1 LAKE_RESIDENT=0
++
++test_out "store life API (row22KeptOwn): 7 checks, 0 failed" -d .. script run lifeApiRow22
++no_match_text "FAIL" produced.out

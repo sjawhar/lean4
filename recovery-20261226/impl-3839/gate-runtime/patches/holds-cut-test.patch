@@ -1,0 +1,20 @@
+diff --git a/tests/lake/tests/storeOnceHoldsCut/clean.sh b/tests/lake/tests/storeOnceHoldsCut/clean.sh
+new file mode 100755
+index 0000000000..4b335a57a4
+--- /dev/null
++++ b/tests/lake/tests/storeOnceHoldsCut/clean.sh
+@@ -0,0 +1,2 @@
++#!/usr/bin/env bash
++cd ../storeOnceHolds && exec ./clean.sh
+diff --git a/tests/lake/tests/storeOnceHoldsCut/test.sh b/tests/lake/tests/storeOnceHoldsCut/test.sh
+new file mode 100755
+index 0000000000..9d8d89c3c2
+--- /dev/null
++++ b/tests/lake/tests/storeOnceHoldsCut/test.sh
+@@ -0,0 +1,6 @@
++#!/usr/bin/env bash
++# LINUX-3839: `storeOnceHolds` timed with the toolchain's own Lake, the cut's, so that one Job times the Lake under
++# test (`storeOnceHolds`) and the cut's Lake on the same node.
++LAKE="$(lean --print-prefix)/bin/lake"
++export LAKE
++cd ../storeOnceHolds && exec ./test.sh

@@ -1,0 +1,303 @@
+/-
+Copyright (c) 2021 Mac Malone. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+Authors: Mac Malone
+-/
+module
+
+prelude
+public import Lake.Util.Log
+public import Lake.Util.Task
+public import Lake.Util.Opaque
+public import Lake.Build.Trace
+public import Lake.Build.Data
+
+/-! # Job Primitives
+
+This module contains the basic definitions of a Lake `Job`. In particular,
+it defines `OpaqueJob`, which is needed for `BuildContext`. More complex
+utilities are defined in `Lake.Build.Job.Monad`, which depends on `BuildContext`.
+-/
+
+open System Lean
+
+namespace Lake
+
+/-! ## JobAction -/
+
+/-- Information on what this job did. -/
+public inductive JobAction
+/-- No information about this job's action is available. -/
+| unknown
+/-- Tried to reuse a cached build (e.g., can be set by `replayCachedIfUpToDate`). -/
+| reuse
+/-- Tried to replay a completed build action (e.g., can be set by `replayIfUpToDate`). -/
+| replay
+/-- Tried to unpack a build from an archive (e.g., unpacking a module `ltar`). -/
+| unpack
+/--
+Tried to fetch a build from a remote store (e.g., set when downloading an artifact
+on-demand from a cache service in `buildArtifactUnlessUpToDate`).
+-/
+| fetch
+/--
+Kept a module's existing outputs after a kept-module checker accepted them for the module's
+current imports (see `BuildContext.keptChecker?`).
+-/
+| check
+/-- Tried to perform a build action (e.g., set by `buildAction`). -/
+| build
+deriving Inhabited, Repr, DecidableEq, Ord
+
+namespace JobAction
+
+public instance : LT JobAction := ltOfOrd
+public instance : LE JobAction := leOfOrd
+public instance : Min JobAction := minOfLe
+public instance : Max JobAction := maxOfLe
+
+public def merge (a b : JobAction) : JobAction :=
+  max a b -- inlines `max`
+
+public def verb (failed : Bool) : (self : JobAction) → String
+| .unknown => if failed then "Running" else "Ran"
+| .reuse => if failed then "Reusing" else "Reused"
+| .replay => if failed then "Replaying" else "Replayed"
+| .unpack => if failed then "Unpacking" else "Unpacked"
+| .fetch => if failed then "Fetching" else "Fetched"
+| .check => if failed then "Checking" else "Checked"
+| .build => if failed then "Building" else "Built"
+
+end JobAction
+
+/-! ## JobState -/
+
+/-- Mutable state of a Lake job. -/
+public structure JobState where
+  /-- The job's log. -/
+  log : Log := {}
+  /-- Tracks whether this job performed any significant build action. -/
+  action : JobAction := .unknown
+  /-- Whether this job failed due to a request to rebuild for `--no-build`. -/
+  wantsRebuild : Bool := false
+  /-- Whether this job was cut short by the build's cancellation token (see `BuildConfig.failFast`). -/
+  canceled : Bool := false
+  /-- Current trace of a build job. -/
+  trace : BuildTrace := .nil
+  /--
+  How long the job spent building (in milliseconds), not counting the time it waited for a build
+  slot through `withJobBuildSlot` (`slotWait`).
+  -/
+  buildTime : Nat := 0
+  /--
+  The priority at which the job's module compile asks for a build slot (`withJobBuildSlot`): the
+  priority the job was scheduled with (`Job.mapM`, `Job.bindM`, `Job.async`).
+  -/
+  slotPrio : Task.Priority := .max
+  /-- How long the job's commands waited for a build slot (in milliseconds; `withJobBuildSlot`). -/
+  slotWait : Nat := 0
+  /--
+  Whether a build action of this job (see `buildAction`) completed: this process ran the compiler
+  or linker. It is merged from the jobs this job continues, so read it only through `trackBuilds`,
+  which clears it first.
+  -/
+  built : Bool := false
+  deriving Inhabited
+
+public def JobState.merge (a b : JobState) : JobState where
+  log := a.log ++ b.log
+  action := a.action.merge b.action
+  wantsRebuild := a.wantsRebuild || b.wantsRebuild
+  canceled := a.canceled || b.canceled
+  trace := mixTrace a.trace b.trace
+  buildTime := a.buildTime + b.buildTime
+  slotPrio := max a.slotPrio b.slotPrio
+  slotWait := a.slotWait + b.slotWait
+  built := a.built || b.built
+
+@[inline] public def JobState.modifyLog (f : Log → Log) (s : JobState) : JobState :=
+  {s with log := f s.log}
+
+@[inline] public def JobState.logEntry (e : LogEntry) (s : JobState) :=
+  s.modifyLog (·.push e)
+
+/-! ## JobTask -/
+
+/-- The result of a Lake job. -/
+public abbrev JobResult α := EResult Log.Pos JobState α
+
+/-- Add log entries to the beginning of the job's log. -/
+public def JobResult.prependLog (log : Log) (self : JobResult α) : JobResult α :=
+  match self with
+  | .ok a s => .ok a <| s.modifyLog (log ++ ·)
+  | .error e s => .error ⟨log.size + e.val⟩ <| s.modifyLog (log ++ ·)
+
+/--
+Whether this result was cut short by cancellation rather than by a failure
+of its own. A result that carries a genuine failure in its log is a failure,
+even if it was also canceled; use `JobResult.isCanceled` only after checking
+for failure (as the monitor does).
+-/
+@[inline] public def JobResult.isCanceled : JobResult α → Bool
+  | .error _ s => s.canceled
+  | .ok .. => false
+
+/--
+Whether a fetch (`FetchM`) that failed with `log` was canceled: whether it failed without an error
+entry once the build was canceled (`cancelTk?`, the build's cancellation token, is set; see
+`BuildConfig.failFast`). A fetch has no job state, so this is how the job that its failure makes
+(`ensureJob`, `JobM.runFetchM`) keeps the cancellation of a job that it awaited (see `Job.await`):
+a canceled job logs at most a trace entry, and Lake logs a failure as an error.
+
+A fetch that fails without an error entry for another reason once the build was canceled is taken
+as canceled too. Most often it awaited a registered job that failed: registration gives the jobs
+that depend on a job its result without its log (`registerJob`). Such a job is then labeled
+canceled, a fair label for a job that the build stopped after its first failure, but it is so
+only if the monitor has set the token by then, which can differ from run to run. Only the label
+changes: the job that failed is reported as failed, and the monitor still reports this one as a
+failure if it logged an entry at the failure level (`failLv`).
+-/
+public def isCanceledFetch (cancelTk? : Option IO.CancelToken) (log : Log) : BaseIO Bool := do
+  if log.maxLv ≥ .error then
+    return false
+  match cancelTk? with
+  | some tk => tk.isSet
+  | none => return false
+
+/-- The `Task` of a Lake job. -/
+public abbrev JobTask α := BaseIOTask (JobResult α)
+
+/-! ## Job -/
+
+/--
+The work that made a job's task, for the reservations of memoized keys: a snapshot hit of the job
+reaches the fetches that this work and its inputs made, and a task holds the work of its inputs.
+-/
+public inductive WorkToken where
+  /--
+  A task that a job constructor made in memoized work. `id` is unique in the process: a closed token
+  term could be shared, so identity is not by pointer. The task's record, the tokens it holds and
+  its live state are in the build's own registry, so a job kept past its build keeps none of them,
+  and a later build, whose registry lacks the id, takes no tracking from it.
+  -/
+  | task (id : Nat)
+  /-- A combinator's job, which runs no work of its own: it passes on the work of its inputs. -/
+  | combine (inputs : List WorkToken)
+
+/-- The token of a combinator's job over jobs with these tokens, where one of them has one. -/
+public def WorkToken.combine? (tokens : List (Option WorkToken)) : Option WorkToken :=
+  match tokens.filterMap id with
+  | [] => none
+  | inputs => some (.combine inputs)
+
+/-- A Lake job. -/
+public structure Job (α : Type u) where
+  /-- The Lean `Task` object for the job. -/
+  task : JobTask α
+   /-- The kind of data this job produces. -/
+  [kind : OptDataKind α]
+  /--
+  A caption for the job in Lake's build monitor.
+  Will be formatted like `✔ [3/5] Ran <caption>`.
+  -/
+  caption : String
+  /-- Whether this job failing should cause the build to fail. -/
+  optional : Bool := false
+  /-- The work that made the task, if a job constructor made it in memoized work. -/
+  token? : Option WorkToken := none
+
+public instance : Inhabited (Job α) := ⟨{task := default, caption := default, kind := .anonymous}⟩
+
+namespace Job
+
+set_option backward.whnf.reducibleClassField false in
+public protected def cast (self : Job α) (h : ¬ self.kind.isAnonymous) : Job (DataType self.kind) :=
+  let h := by
+    match kind_eq:self.kind with
+    | ⟨_, wf⟩ =>
+      simp only
+      simp only [OptDataKind.isAnonymous_iff_name_isAnonymous, kind_eq] at h
+      rw [wf h]
+  cast h self
+
+@[inline] public def ofTask [OptDataKind α] (task : JobTask α) (caption := "") : Job α :=
+  {task, caption}
+
+@[inline] public protected def error [OptDataKind α] (log : Log := {}) (caption := "") : Job α :=
+  .ofTask (Task.pure (.error 0 {log})) caption
+
+@[inline] public protected def pure [kind : OptDataKind α] (a : α) (log : Log := {}) (caption := "") : Job α :=
+  .ofTask (Task.pure (.ok a {log})) caption
+
+public instance : Pure Job := ⟨Job.pure⟩
+
+/-- **For internal use.** -/
+@[inline] public def traceRoot (a : α) (caption := "<root>")  : Job α :=
+  .ofTask <| .pure <| .ok a {trace := .nil caption}
+
+@[inline] public def nop (log : Log := {}) (caption := "") : Job Unit :=
+  .pure () log caption
+
+@[inline] public def nil (traceCaption := "<nil>") : Job Unit :=
+  .traceRoot () traceCaption
+
+/--
+Waits for the job and returns it trace.
+Useful if the job is already known to be completed.
+-/
+@[inline] public def getTrace (job : Job α) : BuildTrace :=
+  job.task.get.state.trace
+
+/-- Sets the job's caption. -/
+@[inline] public def setCaption (caption : String) (job : Job α) : Job α :=
+  {job with caption}
+
+/-- Sets the job's caption if the job's current caption is empty. -/
+@[inline] public def setCaption? (caption : String) (job : Job α) : Job α :=
+  if job.caption.isEmpty then {job with caption} else job
+
+@[inline] public def mapResult
+  [OptDataKind β] (f : JobResult α → JobResult β) (self : Job α)
+  (prio := Task.Priority.max) (sync := false)
+: Job β := {self with task := self.task.map f prio sync, kind := inferInstance}
+
+@[inline] public def mapOk
+  [OptDataKind β] (f : α → JobState → JobResult β) (self : Job α)
+  (prio := Task.Priority.max) (sync := false)
+: Job β :=
+  self.mapResult (prio := prio) (sync := sync) fun
+    | .ok a s => f a s
+    | .error e s => .error e s
+
+@[inline] public protected def map
+  [OptDataKind β] (f : α → β) (self : Job α)
+  (prio := Task.Priority.max) (sync := false)
+: Job β := self.mapResult (·.map f) prio sync
+
+public instance : Functor Job where map := Job.map
+
+end Job
+
+/-! ## OpaqueJob -/
+
+/-- A Lake job task with an opaque value in `Type`. -/
+public abbrev OpaqueJobTask := JobTask Opaque
+
+@[inline] unsafe def JobTask.toOpaqueImpl (self : JobTask α) : OpaqueJobTask :=
+  unsafeCast self
+
+/-- Forget the value of a job task. Implemented as a no-op cast. -/
+@[implemented_by toOpaqueImpl]
+public def JobTask.toOpaque (self : JobTask α) : OpaqueJobTask :=
+  self.map (·.map Opaque.mk)
+
+public instance : CoeOut (JobTask α) OpaqueJobTask := ⟨.toOpaque⟩
+
+/-- A Lake job with an opaque value in `Type`. -/
+public abbrev OpaqueJob := Job Opaque
+
+/-- Forget the value of a job. Implemented as a no-op cast on the task. -/
+public def Job.toOpaque (job : Job α) : OpaqueJob :=
+  {job with task := job.task.toOpaque, kind := .anonymous}
+
+public instance : CoeOut (Job α) OpaqueJob := ⟨.toOpaque⟩

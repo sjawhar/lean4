@@ -1,0 +1,13 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..86cd994 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -2215,6 +2215,8 @@ def stepElements [Monad m] (R old : Readers m κ σ) (blocked : Std.HashSet Nat)
+       if (← liveToken R held).isSome && !holds.contains (t, held) then holds := holds.push (t, held)
+   let mut out : Array (Element κ σ) := #[]
+   for (holder, held) in holds do
++    -- Mutation (row 2): N without the hold's own links, in (a) and in (c).
++    if f.links.contains (holder, held) then continue
+     let (atRecord, atToken) ← newHoldSteps R old holder held
+     if atRecord || atToken then out := out.push (.hold holder held atRecord atToken)
+   for t in f.revived do

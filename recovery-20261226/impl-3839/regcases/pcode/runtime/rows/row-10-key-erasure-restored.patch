@@ -1,0 +1,31 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..7ea2bdc 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -1930,16 +1930,20 @@ leaves by this position's step. Each kept entry as (its position, the position w
+ -/
+ def eraseFrom (walk : Array (WalkPos κ σ)) (s : Nat) : Array (Nat × Nat) := Id.run do
+   let some first := walk[s]? | return #[]
+-  let mut kept : Array (WalkPlace × Nat × Nat) := #[(first.place, s, s)]
++  -- Mutation (row 10): key-level erasure restored; positions are compared by key, and keyless ones are never cut back to.
++  let mut kept : Array (Option κ × Nat × Nat) := #[(first.key?, s, s)]
+   for d in (List.range walk.size).drop 1 do
+     let i := (s + d) % walk.size
+     let some pos := walk[i]? | continue
+-    if pos.place == first.place then break
+-    match kept.findIdx? (·.1 == pos.place) with
++    match pos.key? with
++    | none => kept := kept.push (none, i, i)
+     | some k =>
+-      let visit := (kept[k]?.map (·.2.1)).getD i
+-      kept := (kept.extract 0 k).push (pos.place, visit, i)
+-    | none => kept := kept.push (pos.place, i, i)
++      if first.key? == some k then break
++      match kept.findIdx? (·.1 == some k) with
++      | some j =>
++        let visit := (kept[j]?.map (·.2.1)).getD i
++        kept := (kept.extract 0 j).push (some k, visit, i)
++      | none => kept := kept.push (some k, i, i)
+   return kept.map (·.2)
+ 
+ /-- The kept positions' keys, from the first that is the joined key when there is one, closed. -/

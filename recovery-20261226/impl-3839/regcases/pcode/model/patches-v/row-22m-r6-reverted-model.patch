@@ -1,0 +1,37 @@
+diff --git a/tests/lake/tests/storeOnceModel/Test.lean b/tests/lake/tests/storeOnceModel/Test.lean
+index 1c6bdec..be29ac0 100644
+--- a/tests/lake/tests/storeOnceModel/Test.lean
++++ b/tests/lake/tests/storeOnceModel/Test.lean
+@@ -3043,6 +3043,22 @@ def holdLocked (impl : Impl) (s : State) (i : Nat) (start : Bool) : Except Viola
+   let s := if deferApply then s else applyQueued impl s
+   invariantI impl s "a locked hold"
+   let dead := if s.counter != 0 then deadCells s (cellCounts s) true [] #[] held else #[]
++  let changed := revived ++ dead
++  let aboveRecords := Id.run do
++    let mut seen : List Nat := []
++    let mut todo := [i]
++    for _ in [0:s.cells.size * s.cells.size + 1] do
++      match todo with
++      | [] => break
++      | j :: rest =>
++        todo := rest
++        if !seen.contains j then
++          seen := j :: seen
++          todo := s.cells[j]!.holders ++ todo
++    return seen.filterMap fun j => recordOf? s s.cells[j]!.key
++  let check := held.any fun j =>
++    aboveRecords.any (some · != recordOf? s s.cells[j]!.key) || changed.contains j ||
++      (cellToken? s j).any fun t => !(s.table.keptLinks.getD t []).isEmpty
+   let links := holdLinks s held
+   let keep := holdKeeps impl s holderRecord
+   let s := if start then setCell s i {s.cells[i]! with holdLife := holdLifeNow s holderRecord} else s
+@@ -3057,7 +3073,8 @@ def holdLocked (impl : Impl) (s : State) (i : Nat) (start : Bool) : Except Viola
+   let s := if start then s else setCell s i {s.cells[i]! with published := true}
+   let view := s
+   let judged := oracleHold {view with holdRows := rows} view
+-  let (s, claim?) := if s.counter != 0 then searchHolds impl s holder links dead joins else (s, none)
++  let (s, claim?) := if (check || !start) && s.counter != 0 then searchHolds impl s holder links dead joins
++    else (s, none)
+   let second ← checkVerdict impl view (.hold judged) (fun _ => judged.expected) claim? (fun _ => judged.allowed)
+   let s := noteSecond (setCell s i {s.cells[i]! with hold := 0}) second
+   if claim?.isSome then return good impl i 14 .read (reopen impl (rejectHold impl s i holder held links))

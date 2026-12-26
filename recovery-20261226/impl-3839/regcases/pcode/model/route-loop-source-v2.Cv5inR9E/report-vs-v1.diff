@@ -1,0 +1,41 @@
+--- a/route-loop-source.hwzuQZox/source-report.md
++++ b/route-loop-source-v2.Cv5inR9E/source-report.md
+@@ -2,7 +2,7 @@
+ 
+ UNCOMPILED / UNEXECUTED / FIT UNASSESSED. This root prepares the separate `storeOnceModel/routeloop` copied Test and native harness under the [architect's source-only decision](dispatch://LINUX-3839/comment/3185c31d-f078-4633-b16f-548b58317752). It is not an execution result or authority to integrate, render or submit anything.
+ 
+-Root: `/legion/scratch/tmp/impl-3839/regcases/pcode/model/route-loop-source.hwzuQZox`. Every file written by this assignment is inside this one fresh `mktemp -d` root. The workspace and prior artifacts are read-only inputs. No subagent, repository write, commit or push was used. Main owns integration, independent source review, the bounded proposal and any execution decision.
++Root: `/legion/scratch/tmp/impl-3839/regcases/pcode/model/route-loop-source-v2.Cv5inR9E`. This correction writes only inside this fresh `mktemp -d` root. The earlier root `/legion/scratch/tmp/impl-3839/regcases/pcode/model/route-loop-source.hwzuQZox` is preserved unchanged as v1. The workspace and prior artifacts are read-only inputs. No subagent, repository write, commit or push was used. Main owns integration, independent source review, the bounded proposal and any execution decision.
+ 
+ ## Files and byte boundary
+ 
+@@ -10,7 +10,7 @@
+ 
+ - `base/tests/lake/tests/storeOnceModel/Test.lean`: immutable mode0444 copy of B, 411255 bytes, SHA256 `a3b3a5382fe9da200b7b58fb55e4489c755e7eb3790718262655ddff63fd7497`, Git blob `1c6bdec31a955a42cc7b2fa7e079f1b4369521e3`.
+ - `candidate.lean`: exact mode0444 V2 candidate bytes, SHA256 `eab59d7cfaf6041d34c77a142894a4d62bd4db9ab97db96c30683d1b0b571195`. Main corrected the brief's earlier transcribed pin before construction. The candidate is not edited.
+-- `main.lean`: new entry and one refusal-reporting helper. It invokes no fixed-route fixture, reference search, global battery or replay battery.
++- `main.lean`: new entry, refusal-reporting helper and concrete-table reporting helper. It invokes no fixed-route fixture, reference search, global battery or replay battery.
+ - `suffix.lean`: exact candidate bytes, one newline, then `main.lean` bytes. No fixture is appended.
+ - `overlay/tests/lake/tests/storeOnceModel/routeloop/Test.lean`: B's first401882 bytes followed by `suffix.lean`. The preserved prefix SHA256 is `cf13416df43ba9d52d7136d6d8555e3230775ec795ece40c67d79aad74b98cf6`.
+ - `overlay/tests/lake/tests/storeOnceModel/routeloop/test.sh` and `clean.sh`: native harness, mode0755. The combined overlay has no permanent test registration.
+@@ -19,6 +19,7 @@
+ - `main-only.diff`, `entry-vs-v2-routequal.diff`, `source-vs-v2-routequal.diff`, `harness-vs-v2-routequal.diff`, `entry-vs-old-layerqual.diff`, `source-vs-old-layerqual.diff`, `harness-vs-old-layerqual.diff`: exact readable deltas. The full-source V2 delta includes removal of the fixed-route fixture; the old-layerqual delta includes addition of the exact candidate.
+ - `construct.py`: source/data constructor. It uses byte concatenation, hash and mode assertions, unified diffs and saved archive extraction. It invokes no Lean, compiler, linker, shell syntax checker, patch operation or model evaluator.
+ - `requirements-brief.md` and `reference/`: frozen requirements and saved reference evidence, described below.
++- `entry-vs-v1.diff`, `source-vs-v1.diff`, `report-vs-v1.diff`, `constructor-vs-v1.diff`, `v1-preservation.tsv`: the reporting correction and source/data regeneration delta, with original v1 modes and hashes checked unchanged.
+ 
+ The original model, runtime, System/Impl definitions, roots, schedules, transitions, properties, oracle, differential checks, Nat arithmetic, ranks and search definitions all lie in the byte-identical prefix or immutable external inputs. The appended candidate is also byte-identical. This construction changes only the separate entry and native script labels/selection forwarding.
+ 
+@@ -61,7 +62,11 @@
+ 
+ Candidate lines93–95 can return `.error e` only after `IO.ofExcept` accepts `RouteFrontier.replayViolation`. That unchanged helper reconstructs the selected route from `initial sys` with trace building enabled, rechecks the endpoint through unchanged strict-rank `checkState`, and requires its property, exact message and optional Step to equal the loop's detection. It appends that optional failing Step to the reconstructed prefix. Reconstruction failures, a passing replay endpoint or any mismatch throw rather than return a Counterexample.
+ 
+-The entry prints each actual returned error through unchanged `printCounterexample`: full System, every Step and full State. It also prints the full selected Impl. Since Counterexample has no optional-Step field, the entry calls unchanged `checkState false true` on the returned endpoint solely to observe the actual optional Step and to compare the observed property/message with `e.violation`. A successful exact-replay notice is reached only after the candidate's guarded replay returns, the endpoint observation matches, the designated property is3 and the full trace is nonempty. Its output includes the actual property/message/optionalStep and identifies `RouteFrontier.replayViolation` as validator. There is no new replay algorithm, saved witness, fixed expected message, trace length or hardcoded optional Step.
++The entry uses unchanged `printCounterexample` for the actual property/message, full System, every Step and the State fields that B's custom Repr includes. That Repr omits fingerprint, tableData, concrete table, log, secondNames and prune; the new entry prints each omitted field explicitly. It prints the entire `Array Nat` tableData, not a digest or truncated prefix. The concrete-table report uses existing field projections, `toArray`/`toList`, `encodeTable` and `encodeRest`. It prints nextRecord, nextJoin, reservations, complete record values, live, complete joins, kept, keptLinks, both holders lists, keyHolders, jobRecords and every JoinIndex field. These are table contents and iteration observations, not internal trie/tree memory addresses or a new table representation.
++
++The log report prints its actual entry count and, for each entry, name, outcome, complete before/after table contents and an explicit `runtime=opaque-not-invoked` label for its function-valued runtime action. No runtime closure is executed merely to print it. From source, the unchanged candidate constructs every returned Counterexample state through reconstruct, which starts with an empty initial log and clears every successor log; no Applied entry or runtime closure can be retained on that return path. The entry prints the actual log count; it does not replace the count with an assumed zero. Full selected Impl reporting remains.
++
++Since Counterexample has no optional-Step field, the entry calls unchanged `checkState false true` on the returned endpoint solely to observe the actual optional Step and to compare the observed property/message with `e.violation`. A successful exact-replay notice is reached only after the candidate's guarded replay returns, the endpoint observation matches, the designated property is3 and the full trace is nonempty. Its output includes the actual property/message/optionalStep and identifies `RouteFrontier.replayViolation` as validator. There is no new replay algorithm, saved witness, fixed expected message, trace length or hardcoded optional Step.
+ 
+ A wrong control property, empty trace, endpoint mismatch or control `.ok` completion is rejected. A repaired Counterexample is rejected after its full error is printed. Error Stats are unavailable because the candidate returns `Except Counterexample Stats`; only a clearly labeled detection-prefix pulse is printed, never final zero totals. Control success is explicitly `complete=false exhaustive-system-pass=false`. All entry and harness terminal lines declare `scope=single-case-candidate-loop-qualification whole-issue-pass=false`.
+ 

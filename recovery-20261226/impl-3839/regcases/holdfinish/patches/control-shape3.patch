@@ -1,0 +1,39 @@
+diff --git a/tests/lake/tests/storeOnceModel/Test.lean b/tests/lake/tests/storeOnceModel/Test.lean
+index 56f5a16..56250a5 100644
+--- a/tests/lake/tests/storeOnceModel/Test.lean
++++ b/tests/lake/tests/storeOnceModel/Test.lean
+@@ -1248,7 +1248,7 @@ structure Impl where
+   noLifeEndTrigger : Bool := false
+   /--
+   A fetch's check also skips the edges of other fetches whose own verdicts have come, as if `pendingPairs` left out
+-  their pairs whatever the other fetch's verdict.
++  their pairs whatever the other fetch's verdict. It still reads its own edge.
+   -/
+   fetchSkipsSettled : Bool := false
+   /-- The runtime table's rehash of its key cells loses a bucket (`keyWrite`). -/
+@@ -1326,7 +1326,7 @@ def controls : Array (Impl × String × List Nat) := #[
+   ({name := "holdSkipsPending", holdSkipsPending := true}, "holdKey", [3]),
+   ({name := "noKeptTrigger", noKeptTrigger := true}, "keptLinkHold2", [3]),
+   ({name := "noLifeEndTrigger", noLifeEndTrigger := true}, "keptLinkHold2", [3]),
+-  ({name := "fetchSkipsSettled", fetchSkipsSettled := true}, "shape1", [3]),
++  ({name := "fetchSkipsSettled", fetchSkipsSettled := true}, "shape3", [3]),
+   ({name := "rehashLosesKey", rehashLosesKey := true}, "differentKeys", [5]),
+   ({name := "noSecondRead", noSecondRead := true}, "joinerEndsSplit", [3]),
+   ({name := "epochBeforeHolderLists", epochFirst := true}, "epochHold", [7, 3])]
+@@ -1690,9 +1690,15 @@ def restoreTable (impl : Impl) (s : State) (t : ModelTable) : ModelTable := Id.r
+ /-- A continuation's task token, which the runtime's `.task` scope gives its edges and its joins. -/
+ def taskToken (source kind : Nat) : Option Nat := if kind >= 2 then some (2 * source + kind) else none
+ 
++/-- A fetch's own edge while its check runs: the edge of a request at `check` that added it. -/
++def checkingEdge (s : State) (e : EdgeRow) : Bool :=
++  s.requests.any fun r => r.pc == .check && r.edgeAdded && e.source + 1 == r.owner && e.key == r.key &&
++    e.target == r.target && e.kind == r.kind
++
+ def modelEdges (impl : Impl) (s : State) (fetch : Bool) (source : Nat) : Id (List (Target Nat Nat × Option Nat)) :=
+   pure <| s.edges.foldl (fun es e =>
+-    if e.source == source && algorithmEdgeLive impl s e && !(fetch && (e.mark != 0 || impl.fetchSkipsSettled)) then
++    if e.source == source && algorithmEdgeLive impl s e &&
++        !(fetch && (e.mark != 0 || impl.fetchSkipsSettled && !checkingEdge s e)) then
+       let target : Target Nat Nat := .key (if impl.attemptsAsKeys then e.target else e.key)
+       (target, taskToken source e.kind) :: es
+     else es) []

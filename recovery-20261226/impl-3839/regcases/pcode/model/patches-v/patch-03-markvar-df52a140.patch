@@ -1,0 +1,13 @@
+diff --git a/tests/lake/tests/storeOnceModel/Test.lean b/tests/lake/tests/storeOnceModel/Test.lean
+index 7fad99e..01b165c 100644
+--- a/tests/lake/tests/storeOnceModel/Test.lean
++++ b/tests/lake/tests/storeOnceModel/Test.lean
+@@ -2189,7 +2189,7 @@ def OGraph.counts (g : OGraph) : OStep → Bool
+ /-- Whether trail edge `e` has its own fetch's check due: a request that recorded it waits at `counter`, `mark` or
+ `check`. -/
+ def trailPending (s : State) (e : TrailEdge) : Bool :=
+-  s.requests.any fun r => (r.pc == .counter || r.pc == .mark || r.pc == .check) && recordedBy s r e
++  s.edges.any fun r => r.source == e.source && r.kind == e.kind && r.key == e.key && r.target == e.target && r.mark != 0
+ 
+ /--
+ Whether the step's (source node, target) step counts: by the same edge, or by another of the node's edges into the same

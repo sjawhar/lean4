@@ -1,0 +1,34 @@
+diff --git a/tests/lake/tests/storeOnceModel/Test.lean b/tests/lake/tests/storeOnceModel/Test.lean
+index 56f5a16..e39a06d 100644
+--- a/tests/lake/tests/storeOnceModel/Test.lean
++++ b/tests/lake/tests/storeOnceModel/Test.lean
+@@ -4663,6 +4663,19 @@ def fixed : Array System := #[
+     continuations := #[#[.fetch 2], #[.fetch 0], #[], #[]], roots := #[0, 1, 2, 3],
+     cells := #[{key := 1, slot := 2}, {key := 3, inputs := [0]}, {key := 2, inputs := [1]}, {key := 2, inputs := [0]}],
+     prune := false},
++  {name := "shortcutInner", programs := #[#[], #[], #[], #[]],
++    continuations := #[#[.fetch 2], #[.fetch 0], #[], #[]], roots := #[0, 1, 2, 3],
++    cells := #[{key := 1, slot := 2}, {key := 3, inputs := [0]}, {key := 2, inputs := [1], inner := [0]}],
++    prune := false},
++  {name := "shortcutInnerMarked", programs := #[#[], #[], #[], #[]],
++    continuations := #[#[.fetch 2], #[.fetch 0], #[], #[]], roots := #[0, 1, 2, 3],
++    cells := #[{key := 1, slot := 2, marked := true}, {key := 3, inputs := [0]}, {key := 2, inputs := [1], inner := [0]}],
++    prune := false},
++  {name := "shortcutMarked", programs := #[#[], #[], #[], #[]],
++    continuations := #[#[.fetch 2], #[.fetch 0], #[], #[]], roots := #[0, 1, 2, 3],
++    cells := #[{key := 1, slot := 2, marked := true}, {key := 3, inputs := [0]}, {key := 2, inputs := [1]},
++      {key := 2, inputs := [0]}],
++    prune := false},
+   -- `epochHold`: key 1's detached task D fetches key 0, which it creates, and ends, and G, a task of key 1, holds D
+   -- through the gate. D is in no job's closure, so once key 1's creation published, D's edge counts only while D runs
+   -- or G holds it. Key 2's creation fetches key 1 while the second root request's join on key 1 counts, so its check
+@@ -5809,7 +5822,8 @@ Fixed systems that no tier searches: they run alone, named by `STORE_ONCE_MODEL_
+ `reNoRoot2` takes 210 bytes per state. `tworepeat` is here for its schedule in `replayCases`; its search was
+ never measured. `holdOwnEdgeKey2Full` is here for its schedule too: its search outgrows the hold tier.
+ -/
+-def namedOnly : List String := ["reentry", "tworepeat", "holdOwnEdgeKey2Full"]
++def namedOnly : List String := ["reentry", "tworepeat", "holdOwnEdgeKey2Full", "shortcutInner", "shortcutInnerMarked",
++  "shortcutMarked"]
+ 
+ def fullOnlyHere (shardI shardN : Nat) (name : String) : Bool :=
+   (fullOnly.findIdx? (· == name)).any fun i => i % shardN + 1 == shardI

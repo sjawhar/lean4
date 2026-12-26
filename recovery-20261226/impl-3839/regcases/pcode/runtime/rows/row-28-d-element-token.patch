@@ -1,0 +1,16 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..444aa5c 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -1993,8 +1993,9 @@ def Element.has (snapId : σ → Nat) (e : Element κ σ) (node : Node) (witness
+   match e, witness with
+   | .hold holder held atRecord atToken, .hold holder' held' =>
+     holder == holder' && held == held' && (if node.token?.isNone then atRecord else atToken)
+-  | .edge source _ target, .edge source' _ target' =>
+-    node == ({record := source} : Node) && source == source' && sameTarget snapId target target'
++  -- Mutation (row 28): a (d) element is met only by its own revived task's edge, as at v7.
++  | .edge source token? target, .edge source' token?' target' =>
++    node == ({record := source} : Node) && source == source' && token? == token?' && sameTarget snapId target target'
+   | .job record tokens, .job record' token =>
+     node == ({record} : Node) && record == record' && tokens.contains token
+   | .snapshot ref tokens, .edge _ _ (Target.snapshot snap) =>

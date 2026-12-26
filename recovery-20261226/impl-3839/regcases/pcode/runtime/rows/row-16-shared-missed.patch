@@ -1,0 +1,17 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..c7b4be9 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -2504,9 +2504,9 @@ partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ) (k
+         if let some (found, segment, checkedAt) := chainFound? then
+           judged? := some {found, segment? := some segment, checkedAt? := some checkedAt, pairs}
+       if judged?.isNone then
+-        for (e, i) in elements.toList.zipIdx do
+-          match ← searchElement R blocked j stack life e (missed.getD (i, live) {}) with
+-          | .error seen => missed := missed.insert (i, live) seen
++        for e in elements do
++          match ← searchElement R blocked j stack life e (missed.getD (0, live) {}) with
++          | .error seen => missed := missed.insert (0, live) seen
+           | .ok none => pure ()
+           | .ok (some found) =>
+             judged? := some {found, checkedAt? := found.checkedStep?, pairs}

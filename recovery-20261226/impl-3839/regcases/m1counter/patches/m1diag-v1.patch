@@ -1,0 +1,115 @@
+diff --git a/tests/lake/tests/storeOnceModel/Test.lean b/tests/lake/tests/storeOnceModel/Test.lean
+index 4b3e3e6..3838bb1 100644
+--- a/tests/lake/tests/storeOnceModel/Test.lean
++++ b/tests/lake/tests/storeOnceModel/Test.lean
+@@ -6297,10 +6297,110 @@ def failReplays (mismatches : List String) : IO Unit := do
+   unless mismatches.isEmpty do
+     throw <| IO.userError s!"replays that did not end as recorded: {String.intercalate "; " mismatches}"
+ 
++def m1Pc : PC → String
++  | .read => ".read" | .miss => ".miss" | .counter => ".counter" | .check => ".check" | .creating => ".creating"
++  | .joinCons => ".joinCons" | .joinScan => ".joinScan" | .promise => ".promise" | .endJoin => ".endJoin"
++  | .waiting => ".waiting" | .earlyRelease => ".earlyRelease" | .done => ".done" | .edge => ".edge"
++  | .mark => ".mark" | .drain => ".drain"
++
++def m1Lit (st : Step) : String := s!"({st.actor}, {st.kind}, {m1Pc st.pc})"
++
++def m1Checks (s : State) : List (String × List Nat) :=
++  s.log.toList.filterMap fun a =>
++    if a.name == "checkJoins" || a.name == "checkFetch" || a.name == "join" || a.name == "unlink" then
++      some (a.name, a.outcome.drop (2 + a.outcome.getD 1 0))
++    else none
++
++def m1Summary (s : State) : String :=
++  let live := oracleCellLive s
++  let counts := cellCounts s
++  let recs := s.records.toList.map fun r =>
++    s!"k{r.key}(live={actualLive s r} fin={r.finished} stage={reprStr r.stage} cont={reprStr r.cont} jobEnded={r.jobEnded} count={r.count} lives={r.lives})"
++  let cells := (List.range s.cells.size).map fun i =>
++    let c := s.cells[i]!
++    s!"c{i}(phase={c.phase} hold={c.hold} live={live[i]!} counts={counts[i]!} holders={c.holders} mark={c.mark})"
++  let facts := s.facts.toList.map fun f =>
++    s!"join req {f.request} key {f.key} live={factLive s f} chains={joinChains s f.joiner}"
++  let trail := s.trail.toList.map fun e => (e.source, e.kind, e.key)
++  let links := s.table.records.toList.map fun (id, r) => (id, r.key, r.links, r.finished)
++  let joins := s.table.joins.toList.map fun (id, j) => (id, j.counted, j.stack, j.target, j.scope?)
++  let kept := s.table.keptLinks.toList
++  s!"recs={recs} cells={cells} rows={s.holdRows} trail={trail} counter={s.counter} closed={s.closed} facts={facts} links={links} kept={kept} joins={joins}"
++
++/-- The oracle's verdict at cell `f`'s locked start hold from `s`, with the rows and `holdLife` that `holdLocked` gives. -/
++def m1Oracle (s : State) (f : Nat) : Bool × List (Nat × Nat) :=
++  let s := closeGate repaired s
++  let c := s.cells[f]!
++  let held := heldCells c true
++  let s := match recordOf? s c.key with
++    | some r => setCell s f {c with holdLife := holdLifeNow s r}
++    | none => s
++  let after := recordHolds (consHolder s f held) f held
++  oracleHold {after with holdRows := s.holdRows} after
++
++/-- The steps that wait in the walk to F's hold: F's and key 0's continuation's until G is done, key 2's publish. -/
++def m1Frozen (s : State) (f g : Nat) (step : Step) : Bool :=
++  let gDone := cellDone s s.cells[g]!
++  let contOfKey0 := step.kind == 0 && (s.requests[step.actor]?.any fun q =>
++    q.owner != 0 && q.kind == 2 && (s.records[q.owner - 1]?.any (·.key == 0)))
++  let publishKey2 := step.kind == 1 && (s.records[step.actor]?.any fun r => r.key == 2 && r.stage == .inserted)
++  (step.kind ≥ 11 && step.actor == f && !gDone) || (contOfKey0 && !gDone) || publishKey2
++
++partial def m1Find (sys : System) (impl : Impl) (f g : Nat) (s : State) (path : List Step)
++    (seen : IO.Ref (Std.HashSet UInt64)) : IO (Option (List Step × State)) := do
++  let s := {s with log := #[]}
++  let .ok moves := movesOf sys impl s | return none
++  for (step, next) in moves do
++    if m1Frozen s f g step then continue
++    if step.kind == 14 && step.actor == f && cellDone s s.cells[g]! && s.facts.any (factLive s) then
++      return some ((step :: path).reverse, s)
++    if (← seen.get).contains next.fingerprint then continue
++    seen.modify (·.insert next.fingerprint)
++    if let some found ← m1Find sys impl f g next (step :: path) seen then return some found
++  return none
++
++partial def m1Census (sys : System) (impl : Impl) (f g : Nat) (s : State) (seen : IO.Ref (Std.HashSet UInt64))
++    (classes : IO.Ref (Std.HashMap String Nat)) : IO Unit := do
++  let s := {s with log := #[]}
++  let .ok moves := movesOf sys impl s | return
++  for (step, next) in moves do
++    if step.kind == 14 && step.actor == f && cellDone s s.cells[g]! && s.facts.any (factLive s) then
++      let (expected, steps) := m1Oracle s f
++      let label := s!"checks={m1Checks next} expected={expected} steps={steps}"
++      classes.modify fun m => m.insert label (m.getD label 0 + 1)
++    if (← seen.get).contains next.fingerprint then continue
++    seen.modify (·.insert next.fingerprint)
++    m1Census sys impl f g next seen classes
++
++def m1Diag : IO Unit := do
++  let some sys := fixed.find? (·.name == "holdCloseHeldHolder") | throw <| IO.userError "m1diag: no holdCloseHeldHolder"
++  let quiet : Impl := {repaired with name := "diag", propertyOnly := some 99}
++  let seen ← IO.mkRef ({} : Std.HashSet UInt64)
++  match ← m1Find sys quiet 2 1 (initial sys) [] seen with
++  | none => IO.println s!"m1diag: no locked hold of F with G done and a join counting, in {(← seen.get).size} states"
++  | some (path, s) =>
++    IO.println s!"m1diag schedule ({path.length} steps, {(← seen.get).size} states walked): [{String.intercalate ", " (path.map m1Lit)}]"
++    IO.println s!"m1diag before F's hold: {m1Summary s}"
++    let (expected, steps) := m1Oracle s 2
++    IO.println s!"m1diag oracle at F's hold: expected={expected} steps={steps}"
++    match ← replaySchedule sys repaired path with
++    | .passed final =>
++      IO.println s!"m1diag under repaired: passed {path.length} steps; F's hold: {m1Checks final}"
++      IO.println s!"m1diag after F's hold: {m1Summary final}"
++    | e => IO.println s!"m1diag under repaired: {e.describe path.length}"
++  (← IO.getStdout).flush
++  let seen ← IO.mkRef ({} : Std.HashSet UInt64)
++  let classes ← IO.mkRef ({} : Std.HashMap String Nat)
++  m1Census sys quiet 2 1 (initial sys) seen classes
++  IO.println s!"m1diag census: {(← seen.get).size} states"
++  for (label, n) in (← classes.get).toList do IO.println s!"m1diag census {n}: {label}"
++  (← IO.getStdout).flush
++
+ def main : IO Unit := do
+   let start ← IO.monoMsNow
+   let (tasks, source) ← taskCount
+   let replayMismatches ← runReplays
++  m1Diag
+   if (← IO.getEnv "STORE_ONCE_MODEL_REPLAY") == some "1" then
+     failReplays replayMismatches
+     return

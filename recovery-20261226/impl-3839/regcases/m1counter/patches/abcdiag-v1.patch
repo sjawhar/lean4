@@ -1,0 +1,30 @@
+diff --git a/tests/lake/tests/storeOnceModel/Test.lean b/tests/lake/tests/storeOnceModel/Test.lean
+index c094582..80e5286 100644
+--- a/tests/lake/tests/storeOnceModel/Test.lean
++++ b/tests/lake/tests/storeOnceModel/Test.lean
+@@ -6366,10 +6366,25 @@ def failReplays (mismatches : List String) : IO Unit := do
+   unless mismatches.isEmpty do
+     throw <| IO.userError s!"replays that did not end as recorded: {String.intercalate "; " mismatches}"
+ 
++def abcDiag : IO Unit := do
++  IO.println s!"abcdiag heldCounter false: {heldCounter false}; true: {heldCounter true}"
++  IO.println s!"abcdiag holdDeadBelow: {holdDeadBelow}"
++  IO.println s!"abcdiag holdKeptHolder dRuns=false: {holdKeptHolder false}; dRuns=true: {holdKeptHolder true}"
++  (← IO.getStdout).flush
++  let some sys := fixed.find? (·.name == "holdCloseLiveBelow") | throw <| IO.userError "abcdiag: no holdCloseLiveBelow"
++  let start ← IO.monoMsNow
++  let result ← runSystem sys {repaired with name := "property-3-only", propertyOnly := some 3}
++  match result.counterexample? with
++  | some e => printCounterexample "abcdiag holdCloseLiveBelow under property 3 alone" sys e
++  | none => IO.println s!"abcdiag holdCloseLiveBelow under property 3 alone: no violation in {result.stats.states} states"
++  IO.println s!"abcdiag holdCloseLiveBelow elapsedMs={(← IO.monoMsNow) - start}"
++  (← IO.getStdout).flush
++
+ def main : IO Unit := do
+   let start ← IO.monoMsNow
+   let (tasks, source) ← taskCount
+   let replayMismatches ← runReplays
++  abcDiag
+   if (← IO.getEnv "STORE_ONCE_MODEL_REPLAY") == some "1" then
+     failReplays replayMismatches
+     return

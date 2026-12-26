@@ -1,0 +1,70 @@
+--- a/route-loop-source.hwzuQZox/construct.py
++++ b/route-loop-source-v2.Cv5inR9E/construct.py
+@@ -14,6 +14,7 @@
+ workspace = Path('/legion/workspaces/sjawhar/lean4/linux-3839')
+ v2 = model / 'routefrontier-repair-v2.2gqfmvm7'
+ old = model / 'layerqual-entry-source.lFFh3a'
++v1 = model / 'route-loop-source.hwzuQZox'
+ source = 'tests/lake/tests/storeOnceModel/Test.lean'
+ target = 'tests/lake/tests/storeOnceModel/routeloop/Test.lean'
+ base_path = model / 'livebelow-entry-source.XnVf49/base' / source
+@@ -27,6 +28,8 @@
+     v2 / 'overlay/tests/lake/tests/storeOnceModel/routequal/test.sh': '8fdc504fa428470497f69b57babef4e3d1c5bf815a3bd5065e3076d457c01578',
+     v2 / 'overlay/tests/lake/tests/storeOnceModel/routequal/clean.sh': '3e8a4ee55d8b3c8f7fd246e3cacfd8249741ea78c4bd49848b8df7f69f2b014e',
+     old / 'main.lean': '02ab8e83c3641c66343764c6e41042ec4cb8ad983a976b427b5f0cd21b2aa3b1',
++    v1 / 'SHA256SUMS': 'e9e52b9b5414d896ac6ae07816ee397ad696bf50285a1cc6294418a10ff3bd76',
++    v1 / 'artifact-manifest.tsv': '17a890315db832b5b377491f5d2df65148d7c7d2a87535f2dd831812c6f8a146',
+     archive: 'e59d43644311ec836a659cba08c0c58b919a6f3c7b562c993443bc8cf98c204a',
+ }
+ read_only = [pcode / 'brief-route-loop-source.md', model / 'route-loop-reference-evidence.json',
+@@ -35,6 +38,8 @@
+              v2 / 'source-report.md', old / 'construct.py', old / 'source-report.md',
+              old / 'overlay/tests/lake/tests/storeOnceModel/layerqual/test.sh',
+              old / 'overlay/tests/lake/tests/storeOnceModel/layerqual/clean.sh']
++v1_before = {path.relative_to(v1): (sha256(path.read_bytes()).hexdigest(), S_IMODE(path.stat().st_mode))
++             for path in v1.rglob('*') if path.is_file()}
+ log = []
+ 
+ 
+@@ -101,6 +106,14 @@
+     assert forbidden not in main_text, forbidden
+ assert 'pulse.set {}\n    progress.modify (·.add stats)' in main_text
+ assert 'catch' not in main_text
++for field in ['fingerprint', 'tableData', 'table', 'log', 'secondNames', 'prune']:
++    assert 'e.state.' + field in main_text, field
++for field in ['nextRecord', 'nextJoin', 'reservations', 'records', 'live', 'joins', 'kept',
++              'keptLinks', 'holders', 'keyHolders', 'jobRecords', 'index']:
++    assert 'table.' + field in main_text, field
++for field in ['through', 'byKey', 'byTarget', 'byScope', 'byOwner', 'untasked']:
++    assert 'table.index.' + field in main_text, field
++emit('source-only omitted State fields explicitly reported; complete table field/iteration projections and encodeTable/encodeRest present; Applied runtime actions not invoked for printing')
+ emit(f'baseline bytes={len(base)} sha256={digest(base)} gitblob={blob(base)} mode=0444')
+ emit(f'prefix-byte-equality true bytes={boundary} sha256={digest(prefix)} original-main-line=7008')
+ emit(f'candidate-byte-equality-to-V2 true bytes={len(candidate)} sha256={digest(candidate)} candidate-first-line=7008')
+@@ -195,6 +208,26 @@
+ emit('modes baseline/candidate/reference/patches=0444 full-Test=0644 native-test/clean=0755')
+ emit('harness V2 package-less runtime/Test olean+C, work/lean first, same-order leanc -O3 once, phase statuses/signals/exit propagation and inherited TMPDIR/df preserved; selector default removed')
+ emit('six exact entry/full-source/harness deltas emitted against V2 routequal and old layerqual; clean byte-identical to both')
++entry_v1_delta = delta((v1 / 'main.lean').read_text(), main_text,
++                       'a/' + v1.name + '/main.lean', 'b/' + root.name + '/main.lean')
++assert not [line for line in entry_v1_delta.splitlines() if line.startswith('-') and not line.startswith('---')]
++create('entry-vs-v1.diff', entry_v1_delta)
++create('source-vs-v1.diff', delta((v1 / 'overlay' / target).read_text(), full.decode(),
++       'a/' + v1.name + '/' + target, 'b/' + root.name + '/' + target))
++for name, artifact in [('source-report.md', 'report-vs-v1.diff'), ('construct.py', 'constructor-vs-v1.diff')]:
++    create(artifact, delta((v1 / name).read_text(), (root / name).read_text(),
++           'a/' + v1.name + '/' + name, 'b/' + root.name + '/' + name))
++for relative in ['candidate.lean', 'base/' + source, 'reference/storeOnceModel__layerqual.1.log',
++                 'patch-05-routeloop-harness.patch', 'overlay/tests/lake/tests/storeOnceModel/routeloop/test.sh',
++                 'overlay/tests/lake/tests/storeOnceModel/routeloop/clean.sh']:
++    assert (root / relative).read_bytes() == (v1 / relative).read_bytes(), relative
++v1_after = {path.relative_to(v1): (digest(path.read_bytes()), S_IMODE(path.stat().st_mode))
++            for path in v1.rglob('*') if path.is_file()}
++assert v1_before == v1_after
++create('v1-preservation.tsv', 'mode\tsha256\tpath\n' + ''.join(
++    f'{mode:04o}\t{hashed}\t{path}\n' for path, (hashed, mode) in sorted(v1_after.items())))
++emit(f'v1-preserved files={len(v1_after)} all-bytes-and-modes-unchanged=true root={v1}')
++emit('v1-entry-delta additions-only=true; candidate/prefix/native-harness/reference unchanged; reporting correction only')
+ for path, wanted in inputs.items():
+     assert digest(path.read_bytes()) == wanted, str(path)
+ emit('all-read-input-hashes-rechecked-unchanged true')

@@ -1,0 +1,259 @@
+diff --git a/tests/lake/tests/storeOnceModel/Test.lean b/tests/lake/tests/storeOnceModel/layerqual/Test.lean
+copy from tests/lake/tests/storeOnceModel/Test.lean
+copy to tests/lake/tests/storeOnceModel/layerqual/Test.lean
+index 1c6bdec31a955a42cc7b2fa7e079f1b4369521e3..e804cfb30682c0dd2f8040ca6f353cd46df0d96d 100644
+--- a/tests/lake/tests/storeOnceModel/Test.lean
++++ b/tests/lake/tests/storeOnceModel/layerqual/Test.lean
+@@ -7006,144 +7006,114 @@
+     throw <| IO.userError s!"replays that did not end as recorded: {String.intercalate "; " mismatches}"
+ 
+ def main : IO Unit := do
+-  let start ← IO.monoMsNow
+-  let (tasks, source) ← taskCount
+-  let replayMismatches ← runReplays
+-  if (← IO.getEnv "STORE_ONCE_MODEL_REPLAY") == some "1" then
+-    failReplays replayMismatches
+-    return
+-  checkMemoEquality
+-  checkPeakKiB
+-  checkAPI
+-  checkSnapshots
+-  checkHolds
+-  checkJoinEdge
+-  checkOldestJoin
+-  checkHeldOwnKey
+-  checkHoldWalks
+-  checkNaming
+-  checkOracleSettled
+-  checkSnapshotLinks
+-  checkKeptLinks
+-  checkHeldKeys
+-  checkSweepNames
+-  checkModelSystems
+-  let holdWrites ← checkHoldSequences
+-  let full := (← IO.getEnv "STORE_ONCE_MODEL_FULL") == some "1"
+-  let twoBoundEnv ← IO.getEnv "STORE_ONCE_MODEL_TWO_BOUND"
+-  let twoBound := min 6 (twoBoundEnv.bind String.toNat? |>.getD (if full then 6 else defaultTwoKeyBound))
+-  let bound ← positive "STORE_ONCE_MODEL_BOUND" defaultStepBound
+-  let traceSystems := (← IO.getEnv "STORE_ONCE_MODEL_TRACE_SYSTEMS") == some "1"
+-  let parallelSearch := (← IO.getEnv "STORE_ONCE_MODEL_SEARCH") == some "parallel"
+-  let shard := ((← IO.getEnv "STORE_ONCE_MODEL_SHARD").getD "1/1").splitOn "/"
+-  let some shardI := shard[0]?.bind String.toNat? | throw <| IO.userError "STORE_ONCE_MODEL_SHARD must be i/n"
+-  let some shardN := shard[1]?.bind String.toNat? | throw <| IO.userError "STORE_ONCE_MODEL_SHARD must be i/n"
+-  unless shard.length == 2 && shardI > 0 && shardI <= shardN do
+-    throw <| IO.userError "STORE_ONCE_MODEL_SHARD must satisfy 1 <= i <= n"
+-  unless (programs 2).size == 36 && (options 2).size == 180 &&
+-      (programs 3).size == 64 && (options 3).size == 448 &&
+-      universeSize 2 6 == 64800 && universeSize 3 9 == 149880640 do
+-    throw <| IO.userError "finite-universe count disagrees with the plan"
+-  let selection? := (← IO.getEnv "STORE_ONCE_MODEL_SYSTEMS").map fun s => (s.splitOn ",").filter (· != "")
+-  for name in selection?.getD (fullOnly ++ namedOnly ++ modelSystems.map (·.1)) do
+-    unless (fixed.filter (·.name == name)).size == 1 do
+-      throw <| IO.userError s!"{name} names no single fixed system"
+-  let universeOf := fun (keys : Nat) =>
+-    if keys == 2 then some (universeSize 2 twoBound) else if keys == 3 && full then some (universeSize 3 (min 9 bound)) else none
+-  let setAside ← IO.ofExcept <|
+-    parseSweepNames "STORE_ONCE_MODEL_SET_ASIDE" ((← IO.getEnv "STORE_ONCE_MODEL_SET_ASIDE").getD "") universeOf
+-  let run ← IO.ofExcept <| parseSweepNames "STORE_ONCE_MODEL_RUN" ((← IO.getEnv "STORE_ONCE_MODEL_RUN").getD "") universeOf
++  let executableStart ← IO.monoMsNow
++  let systemName := "holdReadMark"
++  IO.println s!"layerqual-entry system={systemName} executableStartMonoMs={executableStart} scope=single-case-qualification"
++  IO.println "required-input-pins source-cut=962f2b9574e95ec25ad0ef4ccc6fc2abb4454598 stack-sha256=09c60f5df6ae60209202383c36c31029669d119f6840e62614c7a5fb952014d2 runtime-v8-patch-sha256=f3fc4d8258cc5fdc896a4f26523a631ccc02e112b39b3b171e3ca2e5ddf58817 model-v8-patch-sha256=55b189bfd6abdf1f2044bf6c5bb259b9bb327633a962f6f1b62503336ab792bb model-gitblob=1c6bdec31a955a42cc7b2fa7e079f1b4369521e3"
++  let some qualification := (← IO.getEnv "STORE_ONCE_MODEL_QUALIFY") | do
++    IO.println "layerqual-terminal reason=rejected-configuration setting=STORE_ONCE_MODEL_QUALIFY complete=false"
++    (← IO.getStdout).flush
++    throw <| IO.userError "STORE_ONCE_MODEL_QUALIFY must be exactly repaired or markReadBeforeAdmit"
++  unless qualification == "repaired" || qualification == "markReadBeforeAdmit" do
++    IO.println "layerqual-terminal reason=rejected-configuration setting=STORE_ONCE_MODEL_QUALIFY complete=false"
++    (← IO.getStdout).flush
++    throw <| IO.userError "STORE_ONCE_MODEL_QUALIFY must be exactly repaired or markReadBeforeAdmit"
++  unless (← IO.getEnv "STORE_ONCE_MODEL_SEARCH") == some "layered" do
++    IO.println "layerqual-terminal reason=rejected-configuration setting=STORE_ONCE_MODEL_SEARCH complete=false"
++    (← IO.getStdout).flush
++    throw <| IO.userError "STORE_ONCE_MODEL_SEARCH must be exactly layered"
++  for name in ["STORE_ONCE_MODEL_FULL", "STORE_ONCE_MODEL_TWO_BOUND", "STORE_ONCE_MODEL_BOUND",
++      "STORE_ONCE_MODEL_SHARD", "STORE_ONCE_MODEL_SET_ASIDE", "STORE_ONCE_MODEL_RUN",
++      "STORE_ONCE_MODEL_REPLAY", "STORE_ONCE_MODEL_COUNT_LIMBS", "STORE_ONCE_MODEL_TRACE_SYSTEMS",
++      "STORE_ONCE_MODEL_DECODE_CHECK", "STORE_ONCE_MODEL_RANK_CHECK"] ++ loweringSettings do
++    if (← IO.getEnv name).isSome then
++      IO.println s!"layerqual-terminal reason=rejected-configuration setting={name} complete=false"
++      (← IO.getStdout).flush
++      throw <| IO.userError s!"{name} must be unset for the isolated serial layered qualification entry point"
++  if let some tasks ← IO.getEnv "STORE_ONCE_MODEL_TASKS" then
++    unless tasks == "1" do
++      IO.println "layerqual-terminal reason=rejected-configuration setting=STORE_ONCE_MODEL_TASKS complete=false"
++      (← IO.getStdout).flush
++      throw <| IO.userError "STORE_ONCE_MODEL_TASKS must be unset or exactly 1"
++  if let some selected ← IO.getEnv "STORE_ONCE_MODEL_SYSTEMS" then
++    unless selected == systemName do
++      IO.println "layerqual-terminal reason=rejected-configuration setting=STORE_ONCE_MODEL_SYSTEMS complete=false"
++      (← IO.getStdout).flush
++      throw <| IO.userError s!"STORE_ONCE_MODEL_SYSTEMS must be unset or exactly {systemName}"
++  unless (fixed.filter (·.name == systemName)).size == 1 do
++    throw <| IO.userError s!"{systemName} names no single fixed system"
++  let designated := controls.filter fun (impl, name, _) =>
++    impl.name == "markReadBeforeAdmit" && name == systemName
++  unless designated.size == 1 do
++    throw <| IO.userError s!"markReadBeforeAdmit names no single control designated for {systemName}"
++  let some (_, _, properties) := designated[0]? |
++    throw <| IO.userError "the designated markReadBeforeAdmit control is absent"
++  unless properties == [3] do
++    throw <| IO.userError "the designated markReadBeforeAdmit control must list exactly property 3"
++  let candidates := (fixedItems (·.name == systemName)).filter (·.impl.name == qualification)
++  unless candidates.size == 1 do
++    throw <| IO.userError s!"{qualification} names no single fixed item for {systemName}"
++  let some item := candidates[0]? | throw <| IO.userError s!"{qualification} is absent"
++  unless !item.context && !item.sys.prune do
++    throw <| IO.userError "layered qualification requires the existing non-context prune=false item"
++  if qualification == "repaired" then
++    unless item.property.isNone && item.impl.propertyOnly.isNone do
++      throw <| IO.userError "the repaired item must check every property"
++  if qualification == "markReadBeforeAdmit" then
++    unless item.property == some 3 && item.impl.propertyOnly == some 3 do
++      throw <| IO.userError "the control item must retain fixedItems' propertyOnly=some 3"
++  IO.println s!"layerqual-selection qualification={qualification} designated-control-count={designated.size} selected-item-count={candidates.size} property={reprStr item.property}"
++  IO.println s!"layerqual-system {reprStr item.sys}"
++  IO.println s!"layerqual-impl {reprStr item.impl}"
++  IO.println "layerqual-options search=layered search-threads=1 decodeCheck=false rankCheck=true decode-setting=unset rank-setting=unset bound=none"
++  let progress ← IO.mkRef ({} : Totals)
++  let pulse ← IO.mkRef ({} : Stats)
++  let refs := #[progress]
++  let pulses := #[pulse]
+   let charge ← IO.mkRef ((0, 0) : Nat × Nat)
+-  let bound? ← if run.any (fun (keys, index) => boundedForm twoBound keys index) then some <$> boundOf charge else do
+-    for name in loweringSettings do
+-      if (← IO.getEnv name).isSome then
+-        throw <| IO.userError s!"{name} lowers a threshold of the bounded search, which only the named Job of a three-root form in modelSystems runs"
+-    pure none
+-  IO.ofExcept <| checkRun setAside run
+-  unless run.isEmpty do
+-    if (← IO.getEnv "STORE_ONCE_MODEL_SHARD").isSome || selection?.isSome then
+-      throw <| IO.userError "STORE_ONCE_MODEL_RUN takes neither STORE_ONCE_MODEL_SHARD nor STORE_ONCE_MODEL_SYSTEMS: a named Job runs only its named sweep systems after the fixed phase"
+-  let asideSet := setAside.foldl (·.insert ·) ({} : Std.HashSet (Nat × Nat))
+-  IO.ofExcept <| checkSetAside asideSet shardN
+-    ((if full then [(3, universeSize 3 (min 9 bound))] else []) ++ [(2, universeSize 2 twoBound)])
+-  let outlier := fun (sys : System) => selection?.isNone && run.isEmpty && full && fullOnlyHere shardI shardN sys.name
+-  let searched := fun (sys : System) => match selection? with
+-    | some names => names.contains sys.name
+-    | none => !fullOnly.contains sys.name && !namedOnly.contains sys.name && !sys.splitCheck &&
+-      !modelSystems.any (·.1 == sys.name) || modelSystems.any fun (name, index) => name == sys.name && run.contains (2, index)
+-  let fixedCount := (fixed.filter fun sys => outlier sys || searched sys).size
+-  let initialFixedCount := (fixed.filter searched).size
+-  let sweepSystems := if !run.isEmpty then run.size else
+-    stridedCount asideSet shardI shardN 2 (universeSize 2 twoBound) +
+-      (if full then stridedCount asideSet shardI shardN 3 (universeSize 3 (min 9 bound)) else 0)
+-  let selects : Nat → Nat → Bool :=
+-    if run.isEmpty then stridedHas asideSet shardI shardN else fun keys index => run.contains (keys, index)
+-  let expected := if selection?.isSome then fixedCount else fixedCount + sweepSystems
+-  IO.println s!"universe-counts two-key-by-size={universeCounts 2} two-key=64800 three-key-by-size={universeCounts 3} selected-systems={expected}"
+-  IO.println s!"tasks={tasks} source={source} full={full} two-key-bound={twoBound} step-bound={bound} shard={shardI}/{shardN} jobs-limit=8 deadline-limit=84600"
+-  let estimates := String.intercalate "; " <| stepBoundEstimates.map fun (b, average, makespan) =>
+-    s!"bound {b} average {average} s makespan bound {makespan} s"
+-  IO.println s!"step-bound-estimates per Job of 8 Jobs of 8 tasks, limit 84600 s: {estimates}"
++  let done ← IO.mkRef false
++  let searchStart ← IO.monoMsNow
++  IO.println s!"layerqual-search-start system={systemName} qualification={qualification} setupElapsedMs={searchStart - executableStart} searchStartMonoMs={searchStart}"
+   (← IO.getStdout).flush
+-  let inputs ← (Array.range tasks).mapM fun worker => do
+-    let progress ← IO.mkRef ({} : Totals)
+-    let pulse ← IO.mkRef ({} : Stats)
+-    return (worker, progress, pulse)
+-  let refs := inputs.map (fun (_, progress, _) => progress)
+-  let pulses := inputs.map (fun (_, _, pulse) => pulse)
+-  let done ← IO.mkRef false
+-  let reporter ← IO.asTask (prio := .dedicated) <| monitor start tasks expected source refs pulses charge done start
+-  try
+-    let all := fixedItems searched
+-    let isModel := fun (item : FixedItem) => modelSystems.any (·.1 == item.sys.name)
+-    let items := all.filter (!isModel ·)
+-    let next ← IO.mkRef 0
+-    let failures ← IO.mkRef ([] : List String)
+-    let fixedWorkers ← inputs.mapM fun (_, progress, pulse) =>
+-      IO.asTask (prio := .dedicated) <| fixedWorker items next progress pulse failures
+-    for worker in fixedWorkers do IO.ofExcept (← IO.wait worker)
+-    -- One task is too slow for a model system's full search, so it runs after the others across all of them; with one
+-    -- task it runs depth-first, the search that the parallel one must agree with.
+-    if let some (_, progress, pulse) := inputs[0]? then
+-      for item in all.filter isModel do
+-        match ← runFixedItem item pulse (if pulses.size > 1 then pulses else #[]) with
+-        | .ok stats => progress.modify (·.add stats)
+-        | .error message => failures.modify (message :: ·)
+-    let failed ← failures.get
+-    unless failed.isEmpty do throw <| IO.userError (String.intercalate "; " failed)
+-    IO.println s!"fixed phase: {initialFixedCount} systems and {all.size - initialFixedCount} control runs done elapsedMs={(← IO.monoMsNow) - start}"
++  let reporter ← IO.asTask (prio := .dedicated) <|
++    monitor searchStart 1 1 "layerqual-serial-entry" refs pulses charge done searchStart
++  let (result, searchElapsedMs) ← do
++    try
++      let result ← runSystem item.sys item.impl (some pulse)
++      pure (result, (← IO.monoMsNow) - searchStart)
++    finally
++      done.set true
++      IO.ofExcept (← IO.wait reporter)
++  IO.println s!"layerqual-result system={systemName} qualification={qualification} search={result.search} searchElapsedMs={searchElapsedMs}"
++  match result.counterexample? with
++  | some e =>
++    printCounterexample s!"layerqual {item.impl.name} search={result.search}" item.sys e
++    IO.println "layerqual-counterexample-stats availability=not-returned runSystem-returns-empty-stats=true"
++    let some property := item.property | do
++      IO.println s!"layerqual-terminal system={systemName} qualification={qualification} search={result.search} reason=unexpected-counterexample complete=false searchElapsedMs={searchElapsedMs} whole-issue-pass=false"
++      (← IO.getStdout).flush
++      throw <| IO.userError s!"the repaired reservation model violates its contract on {systemName}"
++    unless e.violation.property == property do
++      IO.println s!"layerqual-terminal system={systemName} qualification={qualification} search={result.search} reason=wrong-control-property property={e.violation.property} designatedProperty={property} complete=false whole-issue-pass=false"
++      (← IO.getStdout).flush
++      throw <| IO.userError s!"control {item.impl.name} failed property {e.violation.property}, not {property}, on {systemName}"
++    if e.trace.isEmpty then
++      IO.println s!"layerqual-terminal system={systemName} qualification={qualification} search={result.search} reason=missing-control-replay-trace property={property} complete=false whole-issue-pass=false"
++      (← IO.getStdout).flush
++      throw <| IO.userError "the designated control returned no replay trace"
++    IO.println s!"layerqual-terminal system={systemName} qualification={qualification} search={result.search} reason=designated-control-counterexample property={e.violation.property} traceSteps={e.trace.length} controlMatched=true complete=false exhaustive-system-pass=false external-qualification=requires-replay-review searchElapsedMs={searchElapsedMs} executableElapsedMs={(← IO.monoMsNow) - executableStart} whole-issue-pass=false"
+     (← IO.getStdout).flush
+-    if selection?.isNone then
+-      let claim ← IO.mkRef 0
+-      let outliers := fixedItems outlier
+-      next.set 0
+-      -- Several systems keep the tasks busier one to a task than one at a time across all of them; the named
+-      -- systems are set aside because one task is too slow for each of them.
+-      if !run.isEmpty || (parallelSearch && outliers.isEmpty && sweepSystems == 1) then
+-        if let some (worker, progress, pulse) := inputs[0]? then
+-          runSweep full twoBound bound selects worker traceSystems claim progress pulse pulses bound?
+-      else
+-        let workers ← inputs.mapM fun (worker, progress, pulse) => IO.asTask (prio := .dedicated) do
+-          fixedWorker outliers next progress pulse failures
+-          runSweep full twoBound bound selects worker traceSystems claim progress pulse
+-        for worker in workers do discard <| IO.ofExcept (← IO.wait worker)
+-    let failed ← failures.get
+-    unless failed.isEmpty do throw <| IO.userError (String.intercalate "; " failed)
+-    let totals ← refs.foldlM (fun t ref => do return mergeTotals t (← ref.get)) ({} : Totals)
+-    -- A tier that matched no system, or fewer than it counted, would otherwise print PASS.
+-    unless totals.systems == expected && expected != 0 do
+-      throw <| IO.userError s!"checked {totals.systems} systems, selected {expected}"
+-    reportProgress start tasks expected source refs pulses
+-    let writes := addWrites holdWrites totals.writes
+-    let counts := (List.range setters.size).map fun i =>
+-      s!"{setters[i]!}={holdWrites.getD i 0}+{totals.writes.getD i 0}"
+-    IO.println s!"differential: writes per setter (hold sequences+model): {String.intercalate " " counts}"
+-    if let some i := (List.range setters.size).find? (writes.getD · 0 == 0) then
+-      throw <| IO.userError s!"differential: no sequence calls {setters[i]!}, so its cells are never compared"
+-    let summary := s!"properties=1,2,3,4,5,6,7 systems={totals.systems} states={totals.states} transitions={totals.transitions} interleavings={totals.paths} elapsedMs={(← IO.monoMsNow) - start} peakKiB={← peakKiB} tasks={tasks} differential={totals.compared} differentialMs={totals.comparedNs / 1000000} secondNames={totals.secondNames}" ++
+-      (if totals.bounded.isEmpty then "" else s!" bounded: {String.intercalate "; " totals.bounded.toList}")
+-    IO.println (if replayMismatches.isEmpty then s!"PASS {summary}" else s!"FAIL replays={replayMismatches.length} {summary}")
+-    failReplays replayMismatches
+-  finally
+-    done.set true
+-    IO.ofExcept (← IO.wait reporter)
++  | none =>
++    if let some property := item.property then
++      IO.println s!"layerqual-terminal system={systemName} qualification={qualification} search={result.search} reason=missing-control-counterexample designatedProperty={property} complete=false whole-issue-pass=false"
++      (← IO.getStdout).flush
++      throw <| IO.userError s!"control {item.impl.name} did not fail property {property} on {systemName}"
++    let stats := result.stats
++    progress.modify (·.add stats)
++    reportProgress searchStart 1 1 "layerqual-serial-entry" refs pulses
++    IO.println s!"layerqual-final-stats search={result.search} stats={reprStr stats}"
++    let counts := (List.range setters.size).map fun i => s!"{setters[i]!}={stats.writes.getD i 0}"
++    IO.println s!"layerqual-differential writes-per-setter={String.intercalate " " counts}"
++    let (observedChargeHigh, observedLimit) ← charge.get
++    IO.println s!"layerqual-terminal system={systemName} qualification={qualification} search={result.search} reason=exhaustive-no-counterexample complete=true scope=single-case-qualification systems=1 states={stats.states} transitions={stats.transitions} paths={stats.paths} interleavings={stats.paths} completeEnds={stats.completeEnds} stuckEnds={stats.stuckEnds} differential={stats.compared} differentialNs={stats.comparedNs} differentialMs={stats.comparedNs / 1000000} secondNames={stats.secondNames} writes={reprStr stats.writes} searchElapsedMs={searchElapsedMs} executableElapsedMs={(← IO.monoMsNow) - executableStart} observedChargeHighBytes={observedChargeHigh} observedLimitBytes={observedLimit} omitted-global-checks=not-run whole-issue-pass=false"
++    (← IO.getStdout).flush

@@ -1,0 +1,100 @@
+diff --git a/tests/lake/tests/storeOnceLifeApi/lakefile.lean b/tests/lake/tests/storeOnceLifeApi/lakefile.lean
+index fa991a5..a61743b 100644
+--- a/tests/lake/tests/storeOnceLifeApi/lakefile.lean
++++ b/tests/lake/tests/storeOnceLifeApi/lakefile.lean
+@@ -66,6 +66,9 @@ so their holds never find the record's work ended) and on routes that the store'
+   through whichever revived task's edge the node lists first, and the name prefers the cycle that passes it.
+ * `droppedEntry`: rule 1 also walks up from the record of a revived task's edge whose (d) step a settled edge of the
+   same record and target covers, so a hold whose other new steps are new from no entry point still runs its check.
++
++The separate script `lifeApiRow22` checks a same-record hold in a later life whose task already counts through another
++holder and has a kept edge but no kept links.
+ -/
+ 
+ open Lake DSL
+@@ -1425,3 +1428,85 @@ script lifeApi do
+   let (passed, failed) ← tally.get
+   IO.println s!"store life API: {passed + failed} checks, {failed} failed"
+   return if failed == 0 then 0 else 1
++
++/--
++C joins K1 in K0's first life. F, a task of K2, keeps C counting after C and K0's job end, so C's own edge into K1 is
++kept. K1's task hits stored K0 while K0 has no live record. E enters K0's second life, then H holds C from that life:
++K0 becomes a new holder closer of C's still-counted join of K1. The cycle starts at its joined key, K1.
++-/
++def row22KeptOwn (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  let label := "row22KeptOwn"
++  let res ← StoreReservations.new
++  let w0 ← reserve res key0
++  let w1 ← reserve res key1
++  let w2 ← reserve res key2
++  let (resC, tokC, _) ← (withWork res w0).withToken [] (enter := true)
++  let (resT, tokT, _) ← (withWork res w1).withToken [] (enter := true)
++  let j ← join resC key1 [key1, key0]
++  expect tally label "C's join of reserved K1 is accepted" (j matches .ok _)
++  let (_, tokF, atF) ← (withWork res w2).withToken tokC.toList (enter := true)
++  expect tally label "F's hold of C closes nothing" atF.isNone
++  let store ← IO.mkRef ({} : BuildStore)
++  let done1 : IO.Promise (JobResult (BuildData key1)) ← IO.Promise.new
++  let job1 : Job (BuildData key1) := {
++    task := done1.result?.map (·.getD (.error 0 {})), caption := "", kind := .anonymous, token? := tokT}
++  let .ok promise1? ← res.publishJob key1 w1 job1 store
++    | throw <| IO.userError "row22KeptOwn: K1's publication was refused"
++  if let some promise := promise1? then promise.resolve (.ok job1)
++  res.leavePublished w1 job1.task
++  resC.finishWork
++  let job : Job (BuildData key0) :=
++    {task := Task.pure (.error 0 {}), caption := "", kind := .anonymous}
++  let .ok promise? ← res.publishJob key0 w0 job store
++    | throw <| IO.userError "row22KeptOwn: K0's publication was refused"
++  if let some promise := promise? then promise.resolve (.ok job)
++  res.leavePublished w0 job.task
++  let (links0, keptLinksC, oldLife) ← tableView res w0.id (taskId tokC)
++  let kept ← res.locked do
++    res.close
++    StoreReservations.onTable do return (← ReservationTable.TableStore.kept? (taskId tokC)).getD []
++  let keptIs1 := match kept with
++    | [.key k] => k.key == key1
++    | _ => false
++  let (cDone, cMarked, cHolders) ← match resC.scope with
++    | .task cell => do
++      return (← cell.done.get, ← cell.reachesJoin.get, ← cell.holders.get)
++    | _ => pure (false, false, [])
++  let cCounts := ((← res.token (taskId tokC)).map (·.live)).getD false
++  let offLiveList ← liveRecords res key0
++  expect tally label "K0's life 0 ended; C counts through F with its own edge kept and no kept links"
++    (oldLife == some 0 && (← w0.life) == 1 && (← shares w0) == 0 && offLiveList.isEmpty &&
++      (← w0.edges.get).isEmpty && links0.isEmpty && keptLinksC.isNone && keptIs1 &&
++      cDone && cMarked && cCounts && cHolders == [taskId tokF])
++  let stored0 := ((← store.get).getHashed? (StoreKey.of key0).hash key0).isSome
++  let atT ← hit res resT w1 key0
++  expect tally label "T's hit of stored K0 closes nothing while K0 has no live record" (stored0 && atT.isNone)
++  let (_, _, atE) ← (withWork res w0).withToken [] (enter := true)
++  let (links1, _, life1) ← tableView res w0.id (taskId tokC)
++  let joinCounts ← match j with
++    | .ok id => res.locked do
++      let s ← get
++      let life ← StoreReservations.joinLife s id
++      let joins ← StoreReservations.onTable ReservationTable.TableStore.joins
++      return (joins[id]?).any fun joined =>
++        joined.counted && joined.target == w1.id && joined.owner? == some w0.id &&
++          joined.scope? == some (taskId tokC) && life == .live
++    | .error _ => pure false
++  expect tally label "E keeps K0's life 1 running; C's join of K1 still counts and the gate is closed"
++    (atE.isNone && life1 == some 1 && (← w0.life) == 1 && (← shares w0) == 1 &&
++      !(← workEnded res w0) && links1.isEmpty && (← w0.edges.get).isEmpty &&
++      joinCounts && (← res.liveJoins.get) == 1 && (← res.gate.get) % 2 == 1)
++  let (_, tokH, cycle?) ← (withWork res w0).withToken tokC.toList (enter := true)
++  IO.println s!"     {label}: cycle {cycle?}"
++  expect tally label "H's hold is refused, naming [K1, K0, K1]" (cycle? == some [key1, key0, key1])
++  let (linksAfter, keptH, _) ← tableView res w0.id (taskId tokH)
++  expect tally label "H took no share and its refused link is gone"
++    ((← shares w0) == 1 && linksAfter.isEmpty && keptH.isNone)
++  done1.resolve (.error 0 {})
++
++script lifeApiRow22 do
++  let tally ← IO.mkRef (0, 0)
++  row22KeptOwn tally
++  let (passed, failed) ← tally.get
++  IO.println s!"store life API (row22KeptOwn): {passed + failed} checks, {failed} failed"
++  return if failed == 0 then 0 else 1

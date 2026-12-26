@@ -1,0 +1,31 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..497aa8f 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -1905,17 +1905,15 @@ def walkCycle [Monad m] (R : Readers m κ σ) (j : Join κ) (stack : List κ) (f
+       unless out.any (·.key? == some k) do
+         out := out.push {node := {record := r}, place := .life r life, key? := some k, step := none, joinStep := true}
+   | .hold cells =>
+-    for ((key?, r, holder), i) in cells.zipIdx do
+-      if i == 0 then
+-        out := out.push {node := {record := r}, place := .life r (← R.life r), key?, step := none, joinStep := true}
+-      else
+-        let node : Node := {record := r, token? := some holder}
+-        out := out.push {node, place := .node node, key?, step := none, joinStep := true}
+-    if let some scope := j.scope? then
+-      let record := ((← R.token scope).map (·.record)).getD (j.owner?.getD j.target)
+-      let node : Node := {record, token? := some scope}
+-      let key? := owner?.bind fun (k, _, _) => if out.any (·.key? == some k) then none else some k
+-      out := out.push {node, place := .node node, key?, step := none, joinStep := true}
++    -- Mutation (row 23): inner holder positions compared by record place again, as at v6: each listed holder key at its
++    -- holder's record, no position for a holder that lists none, and the owner at its record under `ownerOn` and the
++    -- filter, with no joining cell's position.
++    for (key?, r, _) in cells do
++      if let some k := key? then
++        out := out.push {node := {record := r}, place := .life r (← R.life r), key? := some k, step := none, joinStep := true}
++    if let some (k, r, life) := owner? then
++      unless out.any (·.key? == some k) do
++        out := out.push {node := {record := r}, place := .life r life, key? := some k, step := none, joinStep := true}
+   return out
+ 
+ /-- `walk` with `checked` set where `isChecked` holds of a position and the next one. -/

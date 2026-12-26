@@ -1,0 +1,201 @@
+diff --git a/src/lake/Lake/Build/Fetch.lean b/src/lake/Lake/Build/Fetch.lean
+index 4b01a6f662..be6ba06c58 100644
+--- a/src/lake/Lake/Build/Fetch.lean
++++ b/src/lake/Lake/Build/Fetch.lean
+@@ -142,7 +142,7 @@ public def recordSnapshotHit (job : Job α) : FetchM Unit := do
+ 
+ inductive Reserve (key : BuildKey)
+   | stored (job : Job (BuildData key))
+-  | reserved (work : StoreWork) (promise : IO.Promise (StoreCreationOutcome key))
++  | reserved (work : StoreWork)
+   | joined (join : ReservationTable.JoinId) (promise : IO.Promise (StoreCreationOutcome key))
+   | cycle (keys : List BuildKey)
+   deriving Inhabited
+@@ -159,9 +159,8 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
+   if let some job := (← store.get).getHashed? storeKey.hash key then
+     return ← run do recordFetch key; return job
+   let owner? := res.work?
+-  -- Made before the lock; a request that joins or finds the job stored drops them.
+-  let promise : IO.Promise (StoreCreationOutcome key) ← IO.Promise.new
+-  let fresh ← StoreWork.new 0 key promise
++  -- Made before the lock; a request that joins or finds the job stored drops it.
++  let fresh ← StoreWork.new 0 key
+   let decision : Reserve key ← res.locked do
+     let stored? := (← store.get).getHashed? storeKey.hash key
+     let s ← get
+@@ -177,18 +176,18 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
+       cells.counts.modify fun (made, accepted) => (made + 1, accepted)
+       -- Each write copies the shared state, so the reservation, its record and its key's cells go in one.
+       set {s with table, works := s.works.insert id work}
+-      return .reserved work promise
++      return .reserved work
+     | none, .mustJoin target =>
+       StoreReservations.keepTable s table
+       -- A join's marks, counter rise and search must see what admitted operations queued.
+       res.close
+       let some joined ← (← get).inLife? target
+         | return panic! "a reserved key has no record"
+-      let some promise := joined.promiseOf? key
+-        | return panic! "a reserved key has no promise"
+       match ← res.joinRecord key joined stack with
+       | .error cycle => return .cycle cycle
+       | .ok id =>
++        let some promise ← joined.joinPromise? key
++          | return panic! "a reserved key's record is of another key"
+         (← StoreReservations.onTable (ReservationTable.CellTable.keyCells storeKey)).counts.modify
+           fun (made, accepted) => (made, accepted + 1)
+         return .joined id promise
+@@ -206,30 +205,34 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
+     match outcome with
+     | .ok job => return .ok job log
+     | .error (pos, clog) => return .error ⟨log.size + pos.val⟩ (log ++ clog)
+-  | .reserved work promise =>
++  | .reserved work =>
+     let start := log.endPos
+     let result ← match ← (owner?.mapM (res.recordEdge · (.key key res.scope))) with
+       | some (some cycle) => run (throwJoinCycle cycle)
+       | _ =>
+         let ctx := {ctx with storeReservations := {res with work? := some work, scope := .creation}}
+         create.toFnInline fetch pkg? stack store ctx log
+-    let result ← match result with
+-      | .error .. => pure result
++    let (result, promise?) ← match result with
++      | .error .. => pure (result, none)
+       | .ok job log =>
+         match ← res.publishJob key work job store with
+-        | none => pure result
+-        | some cycle => (throwJoinCycle cycle).toFnInline fetch pkg? stack store ctx log
++        | .ok promise? => pure (result, promise?)
++        | .error cycle =>
++          let result ← (throwJoinCycle cycle).toFnInline fetch pkg? stack store ctx log
++          pure (result, none)
+     match result with
+     | .ok job log =>
+       -- Resolving runs the promise's sync continuations on this thread, and one may take the lock.
+-      promise.resolve (.ok job)
++      if let some promise := promise? then promise.resolve (.ok job)
+       res.leavePublished work job.task
+       return .ok job log
+     | .error e log =>
+-      res.locked do
++      let promise? ← res.locked do
+         work.creating.set false
+         res.install (← StoreReservations.onTable (ReservationTable.failM storeKey work.id))
+-      promise.resolve (.error (⟨e.val - start.val⟩, log.takeFrom start))
++        work.takePromise? key
++      if let some promise := promise? then
++        promise.resolve (.error (⟨e.val - start.val⟩, log.takeFrom start))
+       res.leave work
+       return .error e log
+ 
+diff --git a/src/lake/Lake/Build/Reservations.lean b/src/lake/Lake/Build/Reservations.lean
+index 34eb347773..85e75cb179 100644
+--- a/src/lake/Lake/Build/Reservations.lean
++++ b/src/lake/Lake/Build/Reservations.lean
+@@ -203,8 +203,13 @@ job constructors start in its work, and one for each `toFn` lease; the created j
+ public structure StoreWork where
+   id : ReservationTable.RecId
+   key : BuildKey
+-  /-- Resolved when the creation ends; every request that joins the record waits on it. -/
+-  promise : IO.Promise (StoreCreationOutcome key)
++  /--
++  The promise that the creation resolves when it ends, which every request that joins the record waits
++  on. The first such request makes it, and the creation takes it in the section that publishes the job
++  or records the failure, both under the table's lock; it is made only for a join, since each resolve
++  takes the task manager's lock and most creations have no joiner.
++  -/
++  promise? : IO.Ref (Option (IO.Promise (StoreCreationOutcome key)))
+   edges : IO.Ref (List StoreEdge)
+   /--
+   The `kept?` of `edges`' rows, newest first, so that a life's end takes them without walking every
+@@ -251,21 +256,39 @@ def retireDue (w : Nat) : Bool :=
+   sharesOf w == 0 && has w bLive && !(has w bPublished && !has w bDone)
+ 
+ /-- The new record holds its creation's share. -/
+-public def new (id : ReservationTable.RecId) (key : BuildKey)
+-    (promise : IO.Promise (StoreCreationOutcome key)) : BaseIO StoreWork := do
++public def new (id : ReservationTable.RecId) (key : BuildKey) : BaseIO StoreWork := do
+   return {
+-    id, key, promise, edges := ← IO.mkRef [], keptEdges := ← IO.mkRef [], job? := ← IO.mkRef none,
+-    state := ← IO.mkRef (shareUnit + bLive + bJoinable), creating := ← IO.mkRef true}
++    id, key, promise? := ← IO.mkRef none, edges := ← IO.mkRef [], keptEdges := ← IO.mkRef [],
++    job? := ← IO.mkRef none, state := ← IO.mkRef (shareUnit + bLive + bJoinable),
++    creating := ← IO.mkRef true}
+ 
+ /-- The lives of the record that have ended, which numbers its present or next life. -/
+ public def life (work : StoreWork) : BaseIO Nat :=
+   return (← work.state.get) / lifeUnit
+ 
+-/-- The creation's promise, as a creation of `key`. -/
+-public def promiseOf? (work : StoreWork) (key : BuildKey) : Option (IO.Promise (StoreCreationOutcome key)) :=
++/-- The creation's promise as a creation of `key`, made now if none was; callers hold the table's lock. -/
++public def joinPromise? (work : StoreWork) (key : BuildKey) :
++    BaseIO (Option (IO.Promise (StoreCreationOutcome key))) := do
++  if h : work.key = key then
++    let promise ← match ← work.promise?.get with
++      | some promise => pure promise
++      | none => do
++        let promise ← IO.Promise.new
++        work.promise?.set (some promise)
++        pure promise
++    return some (cast (congrArg (fun k => IO.Promise (StoreCreationOutcome k)) h) promise)
++  else return none
++
++/--
++Takes the creation's promise as a creation of `key`, if a request that joined made it; callers hold
++the table's lock in the section that ends the key's reservation, after which a request finds the job
++stored or, after a failure, reserves a record of its own, and never joins this one.
++-/
++public def takePromise? (work : StoreWork) (key : BuildKey) :
++    BaseIO (Option (IO.Promise (StoreCreationOutcome key))) := do
+   if h : work.key = key then
+-    some (cast (congrArg (fun k => IO.Promise (StoreCreationOutcome k)) h) work.promise)
+-  else none
++    return (← work.promise?.swap none).map (cast (congrArg (fun k => IO.Promise (StoreCreationOutcome k)) h))
++  else return none
+ 
+ /--
+ The job's finish map can run after continuations attached later, so the job's own end counts. The
+@@ -986,10 +1009,13 @@ def moveLinks (self : StoreReservations) (work : StoreWork) (holder : TaskCell)
+ 
+ /--
+ The returned job can come from another key without a fetch. Check its new token path before a
+-store hit or reservation waiter can observe a successful creation.
++store hit or reservation waiter can observe a successful creation. Returns the cycle that the check
++found, or else the promise that joiners wait on, if one was made, which the caller resolves after the
++lock is released, since the promise's sync continuations may take the lock.
+ -/
+ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreWork)
+-    (job : Job (BuildData key)) (store : IO.Ref BuildStore) : BaseIO (Option (List BuildKey)) := do
++    (job : Job (BuildData key)) (store : IO.Ref BuildStore) :
++    BaseIO (Except (List BuildKey) (Option (IO.Promise (StoreCreationOutcome key)))) := do
+   -- The job's token names only cells registered before it existed, so this reads the same here.
+   let jobIds ← self.ownIds job.token?
+   let opaqueJob := job.toOpaque
+@@ -1003,7 +1029,7 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
+         | return panic! "a reserved key has no record"
+       onTable (ReservationTable.completeM storeKey work.id jobIds)
+       checked ← onTable (self.searchJoins s {tokens := jobIds})
+-      if checked.value.isSome then
++      if let some cycle := checked.value then
+         -- Failure keeps its reservation until the normal error path publishes its outcome.
+         onTable do
+           ReservationTable.TableStore.setFinished work.id original.finished
+@@ -1011,7 +1037,7 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
+           ReservationTable.TableStore.setLinks work.id original.links
+           ReservationTable.TableStore.setReservation storeKey (some work.id)
+         discard <| self.install checked
+-        return checked.value
++        return .error cycle
+     else
+       onTable (ReservationTable.completeM storeKey work.id jobIds)
+     work.job?.set (some opaqueJob)
+@@ -1019,7 +1045,7 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
+     store.modify (·.insertHashed storeKey.hash key job)
+     work.creating.set false
+     discard <| self.install checked
+-    return none
++    return .ok (← work.takePromise? key)
+ 
+ /--
+ The context for the body of a task that a job constructor makes, which holds `inputs` while it lives.

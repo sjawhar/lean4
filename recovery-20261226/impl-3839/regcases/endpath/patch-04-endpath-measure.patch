@@ -1,0 +1,42 @@
+diff --git a/tests/lake/tests/storeOnceModel/Test.lean b/tests/lake/tests/storeOnceModel/Test.lean
+index e7b0057..d97aea5 100644
+--- a/tests/lake/tests/storeOnceModel/Test.lean
++++ b/tests/lake/tests/storeOnceModel/Test.lean
+@@ -3357,6 +3357,7 @@ structure Stats where
+   comparedNs : Nat := 0
+   writes : Array Nat := Array.replicate setters.size 0
+   layered? : Option LayeredFigures := none
++  uncovered : Nat := 0
+   deriving Repr, Inhabited
+ 
+ structure Counterexample where
+@@ -3536,9 +3537,8 @@ def checkState (sys : System) (impl : Impl) (decodeCheck rankCheck : Bool) (s :
+   if decodeCheck && key.decode != some s.keyFields then
+     return .error ({property := 0, message := "memo key decode check: the key does not decode to this state's compared fields"}, none)
+   let s := {s with log := #[]}
+-  if checking impl 3 && uncoveredCycle s then
+-    return .error ({property := 3, message := "a live join cycle passes no due check's own edge"}, none)
+-  let mut stats := {stats with states := stats.states + 1}
++  let mut stats := {stats with
++    states := stats.states + 1, uncovered := stats.uncovered + if checking impl 3 && uncoveredCycle s then 1 else 0}
+   if stats.states % 4096 == 0 then
+     if let some pulse := pulse? then pulse.set stats
+   let moves ← match movesOf sys impl s with
+@@ -4219,7 +4219,7 @@ def mergerCount (tasks : Nat) : Nat := max 1 ((tasks + 3) / 5)
+ def addStats (a b : Stats) : Stats :=
+   {a with
+     states := a.states + b.states, transitions := a.transitions + b.transitions,
+-    completeEnds := a.completeEnds + b.completeEnds, stuckEnds := a.stuckEnds + b.stuckEnds,
++    completeEnds := a.completeEnds + b.completeEnds, stuckEnds := a.stuckEnds + b.stuckEnds, uncovered := a.uncovered + b.uncovered,
+     compared := a.compared + b.compared, comparedNs := a.comparedNs + b.comparedNs, writes := addWrites a.writes b.writes}
+ 
+ /-- The steps of the route in `blob` from `pos` on, taken from `s`, and the state that they reach. -/
+@@ -5876,7 +5876,7 @@ def runFixedItem (item : FixedItem) (pulse : IO.Ref Stats) (parallel : Array (IO
+       return .error s!"reservation model violates its contract on {item.sys.name}"
+     let figures := if parallel.isEmpty then "" else
+       (result.stats.layered?.map fun f => s!" search={result.search} ranks={f.ranksDone} peak-open-states={f.peakOpenStates}").getD ""
+-    IO.println s!"fixed {item.sys.name}: states={result.stats.states} transitions={result.stats.transitions} interleavings={result.stats.paths} elapsedMs={(← IO.monoMsNow) - start} differential={result.stats.compared} differentialMs={result.stats.comparedNs / 1000000}{figures}"
++    IO.println s!"fixed {item.sys.name}: states={result.stats.states} transitions={result.stats.transitions} interleavings={result.stats.paths} elapsedMs={(← IO.monoMsNow) - start} differential={result.stats.compared} differentialMs={result.stats.comparedNs / 1000000}{figures} uncovered-states={result.stats.uncovered}"
+     (← IO.getStdout).flush
+     return .ok result.stats
+   match result.counterexample? with

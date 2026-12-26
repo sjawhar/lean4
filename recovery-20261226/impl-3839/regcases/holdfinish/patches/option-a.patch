@@ -1,0 +1,68 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index be11b60..d2edfe3 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -700,6 +700,11 @@ public structure Fresh where
+   while the job runs and holds them.
+   -/
+   liveEdges : List Nat := []
++  /--
++  Other fetches' pending edges, as source and token: for a hold's check they count, but they make no step of a name
++  count without the hold.
++  -/
++  pending : List (RecId × Option Nat) := []
+ 
+ section Transitions
+ variable {n : Type → Type} [Monad n] [TableStore κ σ n]
+@@ -1015,7 +1020,7 @@ has no edge, unless its record's work keeps its edges counting (`Fresh.liveEdges
+ def Readers.without [Monad m] (R : Readers m κ σ) (f : Fresh) : Readers m κ σ := {R with
+   edges := fun r => do
+     return (← R.edges r).filter fun (_, token?) =>
+-      !token?.any fun t => f.revived.contains t && !f.liveEdges.contains t
++      !(token?.any fun t => f.revived.contains t && !f.liveEdges.contains t) && !f.pending.contains (r, token?)
+   links := fun r => do return (← R.links r).filter fun link => !f.links.contains link && !f.moved.contains link
+   keptLinks := fun token => do
+     let kept := (← R.keptLinks token).filter fun held => !f.links.contains (token, held)
+diff --git a/tests/lake/tests/storeOnceModel/Test.lean b/tests/lake/tests/storeOnceModel/Test.lean
+index 56f5a16..c398ae8 100644
+--- a/tests/lake/tests/storeOnceModel/Test.lean
++++ b/tests/lake/tests/storeOnceModel/Test.lean
+@@ -2173,6 +2173,11 @@ def edgeFrom (s : State) (key : Nat) (e : TrailEdge) : Bool :=
+ 
+ def chainLinks (chain : List Nat) : List (Nat × Nat) := chain.tail.zip chain
+ 
++/-- The trail without the edges of fetches whose own verdicts, at `counter`, `mark` or `check`, are still to come. -/
++def settledTrail (s : State) : State :=
++  {s with trail := s.trail.filter fun e => !(s.requests.any fun r =>
++    (r.pc == .counter || r.pc == .mark || r.pc == .check) && recordedBy s r e)}
++
+ /--
+ The oracle's verdict at a hold whose rows `after` adds to those of `before`: whether a counted join lies on a simple
+ cycle with a step whose key pair counts only through what the rows made count, and those steps, which the named keys
+@@ -2187,9 +2192,9 @@ def oracleHold (before after : State) : Bool × List (Nat × Nat) := Id.run do
+   let keys := List.range after.store.size
+   let old := (before.facts.filter (factLive before)).toList.flatMap fun f =>
+     (joinChains before f.joiner).flatMap chainLinks
+-  let countedBefore := fun (a b : Nat) => oracleFetchEdge before a b || old.contains (a, b)
++  let countedBefore := fun (a b : Nat) => oracleFetchEdge (settledTrail before) a b || old.contains (a, b)
+   let edges := keys.flatMap fun a =>
+-    (keys.filter fun b => oracleFetchEdge after a b && !countedBefore a b).map (a, ·)
++    (keys.filter fun b => oracleFetchEdge (settledTrail after) a b && !countedBefore a b).map (a, ·)
+   let recordsOf := fun k => (List.range after.records.size).filter (after.records[·]!.key == k)
+   let newEdge := keys.any fun a => after.trail.any fun e => edgeFrom after a e && !edgeFrom before a e
+   let newJoinKey := after.facts.any fun f => factLive after f &&
+@@ -2403,8 +2408,13 @@ def settleSteps (impl : Impl) (s : State) (id : Nat) : Option Move := Id.run do
+   if !r.settle && r.fast == 3 then return good impl id 10 .read (queueFinish (setRecord s id {r with fast := 0}) id)
+   return none
+ 
+-/-- A locked check through what `fresh?` names, or through every counted join, and the cycle that it found. -/
++/--
++A locked check through what `fresh?` names, or through every counted join, and the cycle that it found. A hold's check
++gets the other fetches' pending edges, which make no step count without the hold.
++-/
+ def searchJoins (impl : Impl) (s : State) (fresh? : Option Fresh) (skipPending := false) : State × Option (List Nat) :=
++  let pending := (s.edges.filter (·.mark != 0)).toList.map fun e => (e.source, taskToken e.source e.kind)
++  let fresh? := fresh?.map fun f => {f with pending}
+   let (s, u, t) := s.apply "checkJoins" s.table encodeCycle
+     ((modelReaders impl s (fetch := skipPending)).checkJoins (fresh? := fresh?))
+   (installFinished impl (claimRetired (applyTable impl s t u.endedJoins) u.finished) u.finished, u.value)

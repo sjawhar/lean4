@@ -1,0 +1,12 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..282208e 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -849,7 +849,6 @@ public def finishRecordM (r : RecId) : n (Outcome Unit) := do
+     TableStore.setKeptLinks holder (some (held :: ((← TableStore.keptLinks? holder).getD [])))
+   TableStore.setFinished r true
+   TableStore.setLinks r []
+-  setJobM r []
+   TableStore.setLive record.key (some (((← TableStore.live? record.key).getD []).filter (· != r)))
+   TableStore.setJoins joins
+   TableStore.setIndex {index with untasked}

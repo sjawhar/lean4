@@ -1,0 +1,15 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..49025e2 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -2492,7 +2492,9 @@ partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ) (k
+     let (stack, pinned) ← joinStack R j fallback
+     let forced := origin.forces id
+     let mut judged? : Option (Judged κ σ) := none
+-    if forced then
++    -- Mutation (row 12): publishJob's check unchanged from the stack: each candidate's first walk, no search from the
++    -- job steps.
++    if forced || kind == .publish then
+       let (closeAt, own?) ← closers R j stack
+       if let some found ← findFrom R blocked closeAt own? live [] [{record := j.target}] then
+         judged? := some {found}

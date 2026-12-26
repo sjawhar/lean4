@@ -1,0 +1,27 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..c94b441 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -2471,13 +2471,20 @@ partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ) (k
+   let old := match origin with
+     | .fresh f => R.without f
+     | _ => R
++  -- Mutation (the retired controls' row): the held cells' kept links are dropped from N's two reads only.
++  let heldCells : List Nat := match origin with
++    | .fresh f => (f.links ++ f.moved).map Prod.snd
++    | _ => []
++  let dropKept (Q : Readers m κ σ) : Readers m κ σ :=
++    {Q with keptLinks := fun t => if heldCells.contains t then pure [] else Q.keptLinks t}
+   let elements ← match origin with
+     | .edge source target => pure #[Element.edge source none target]
+-    | .fresh f => if f.job?.isSome then publishElements R old f else stepElements R old blocked f
++    | .fresh f =>
++      if f.job?.isSome then publishElements R old f else stepElements (dropKept R) (dropKept old) blocked f
+     | .all => pure #[]
+   if let .fresh f := origin then
+     if kind == .hold then
+-      unless ← ruleOne R old blocked f elements do return (p, none)
++      unless ← ruleOne (dropKept R) (dropKept old) blocked f elements do return (p, none)
+   let ids ← candidates R blocked origin
+   let ids := ids.filter fun id => start ≤ id && only?.all (·.contains id)
+   let mut missed : Std.HashMap (Nat × Bool) (Std.HashSet Node) := {}

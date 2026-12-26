@@ -1,0 +1,93 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..ea09e01 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -1020,8 +1020,9 @@ again, because lock-free work changes them.
+ structure Readers (m : Type → Type) (κ σ : Type) [BEq κ] [Hashable κ] where
+   edges : RecId → m (List (Target κ σ × Option Nat))
+   /--
+-  The edges whose own fetch check is not due any more. A pending edge can be an old cycle's only due check, which drops
+-  only that edge when it refuses, so a (d) step's pair counts before only through a settled edge.
++  The edges through which a (d) step's pair counts before. A pending edge can be an old cycle's only due check, which
++  drops only that edge when it refuses, so a caller whose edges can be pending and whose check reaches the (d) test
++  gives only the settled ones; every other caller keeps the default, the edges that `edges` reads.
+   -/
+   settledEdges : RecId → m (List (Target κ σ × Option Nat))
+   ended : RecId → m Bool
+@@ -1328,8 +1329,8 @@ public structure WalkPos (κ σ : Type) where
+   place : WalkPlace
+   /--
+   The key that the name lists here. `none` at a walk's token node that a hold step entered, which is credited to its
+-  holder; at a hold chain's cell whose link does not count, which the walk goes on past; and at the joining cell unless
+-  `ownerOn` gives the owner's key and no other position lists it.
++  holder; at a hold chain's cell whose link does not count, which the walk goes on past, or whose key is not in the
++  join's stack list; and at the joining cell unless `ownerOn` gives the owner's key and no other position lists it.
+   -/
+   key? : Option κ
+   /--
+diff --git a/tests/lake/tests/storeOnceNames/Test.lean b/tests/lake/tests/storeOnceNames/Test.lean
+index c6e71e1..9fc034a 100644
+--- a/tests/lake/tests/storeOnceNames/Test.lean
++++ b/tests/lake/tests/storeOnceNames/Test.lean
+@@ -75,7 +75,8 @@ def steps (l : List Nat) : List (Nat × Nat) := l.zip l.tail
+ 
+ /--
+ A position of a walk: the key that the name lists there, and the task token of a token node (`none` at a key's one
+-record node). Each token has one node in a walk, so positions compare as nodes.
++record node). Each token has one node in a walk, and a walk passes at most one record node that lists no key (a hold
++chain's top holder whose link does not count), so positions compare as nodes.
+ -/
+ abbrev NodeId := Option Nat × Option Nat
+ 
+@@ -231,6 +232,9 @@ def named (c : Case) : List Nat := Id.run do
+ def liveKey (c : Case) (k : Nat) : Bool :=
+   k == c.reserved || (c.keys.contains k && !c.finished.contains k) || (c.fallback && c.own? == some k)
+ 
++/-- Whether a link of a holder of key `k` counts, as `holdCounts` reads it: while `k`'s record counts. -/
++def holderCounts (c : Case) (k : Nat) : Bool := c.keys.contains k && !c.finished.contains k
++
+ /-- The reserved key, then the caller's stack outward, without keys that have no live work. -/
+ def stackChain (c : Case) : List Nat := c.reserved :: c.callers.filter c.liveKey
+ 
+@@ -245,17 +249,18 @@ def holdNodes (c : Case) : Nat → Nat → Option (List (Nat × Nat))
+ 
+ /--
+ The hold chain from holder token `t` to the reserved key, as a cycle passes it: the top holder's record node and the
+-inner holders' token nodes, where keys with no live work drop out, then the joining task's token node, which lists the
+-owner's key only while that key has live work and neither `listed` nor the chain has it, as the owner's position does.
++inner holders' token nodes, each listing its key only while its link counts, then the joining task's token node, which
++lists the owner's key only while that key has live work and neither `listed` nor the chain has it, as the owner's
++position does.
+ -/
+ def holdChainNodes (c : Case) (t : Nat) (listed : List Nat := []) : Option (List NodeId) := do
+   let (top, _) :: rest ← c.holdNodes (c.holds.length + 1) t | none
+-  let cells := ((top, none) :: rest.dropLast.map fun (k, h) => (k, some h)).filter fun (k, _) =>
+-    c.liveKey k && k != c.reserved
+-  let keys := listed ++ cells.map (·.1)
++  let cells := ((top, none) :: rest.dropLast.map fun (k, h) => (k, some h)).map fun (k, h?) =>
++    ((if c.holderCounts k then some k else none), h?)
++  let keys := listed ++ cells.filterMap (·.1)
+   let joining := rest.getLast?.toList.map fun (_, h) =>
+     ((c.own?.filter fun k => c.liveKey k && !keys.contains k), some h)
+-  return cells.map (fun (k, h?) => (some k, h?)) ++ joining ++ [(some c.reserved, none)]
++  return cells ++ joining ++ [(some c.reserved, none)]
+ 
+ def holdChain (c : Case) (t : Nat) : Option (List Nat) := (c.holdChainNodes t).map (·.filterMap (·.1))
+ 
+@@ -281,10 +286,14 @@ def walkNodes (c : Case) : Option (List NodeId) :=
+ 
+ def valid (c : Case) : List (Nat × Nat) := c.edges ++ c.makerSteps ++ c.linkSteps ++ c.closingChain.elim [] steps
+ 
+-/-- The table's nodes of key `k`: its record, and the token node of each task of `k` that holds or joins. -/
++/--
++The table's nodes of key `k`: its record node, the token node of each task of `k` that holds or joins, and the creation
++node of each job token that `k`'s work made.
++-/
+ def nodesOf (c : Case) (k : Nat) : Nat :=
+   let tokens := (c.holds.filter (·.holderKey == k)).map (·.holder) ++ (if c.scopeKey == k then c.scope?.toList else [])
+-  1 + tokens.eraseDups.length
++  let made := (c.jobTokens.filter (·.maker == k)).map (·.token)
++  1 + tokens.eraseDups.length + made.eraseDups.length
+ 
+ def checkedStep (c : Case) : Option (Nat × Nat) :=
+   c.checked?.bind fun n => if n == 0 then none else (steps (c.path ++ [c.closing]))[n - 1]?

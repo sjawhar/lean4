@@ -1,0 +1,22 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..1156f72 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -2524,10 +2524,13 @@ partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ) (k
+     let (currentStack, _) ← joinStack R j (currentLife == .fallback)
+     if !currentStack.contains found.closing then return ← checkLoop R origin kind only? p blocked id
+     let verdict ← judgeFound R kind elements j (some id) currentStack (currentLife == .fallback) judged forced
+-    -- A hold's check reports only the name of the walk it judged; a stack or life that changed since judges it again.
+-    if kind == .hold then
+-      let judgedName := (← judgeFound R kind elements j (some id) stack fallback judged forced).name
+-      if judgedName != verdict.name then return ← checkLoop R origin kind only? p blocked id
++    -- Mutation (row 3): the class fix reverted: a hold's check judges its walk but reports the name of another, the
++    -- join's first walk from its joined record, as the stack's `findCycle` found it.
++    if kind == .hold && !forced then
++      let (closeAt, own?) ← closers R j currentStack
++      if let some first ← findFrom R blocked closeAt own? live [] [{record := j.target}] then
++        let other ← judgeFound R kind elements j (some id) currentStack (currentLife == .fallback) {found := first} forced
++        return (p, some {verdict with name := other.name})
+     return (p, some verdict)
+   return (p, none)
+ 

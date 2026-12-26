@@ -1,0 +1,19 @@
+--- q-row8-positive-diagnostic-v3.json
++++ q-row8-positive-native-1800-v1.json
+@@ -1,6 +1,6 @@
+ [
+   {
+-    "id": "pmodel-row8-positive-diagnostic-v3",
++    "id": "pmodel-row8-positive-native-1800-v1",
+     "cut": "962f2b9574e95ec25ad0ef4ccc6fc2abb4454598",
+     "tc": "v4.36-machcsl-r24",
+     "inputs": [
+@@ -27,7 +27,7 @@
+       "L22_N": "1",
+       "L22_STRICT": "1",
+       "LEAN_ABORT_ON_PANIC": "1",
+-      "L22_TEST_TIMEOUT": "120"
++      "L22_TEST_TIMEOUT": "1800"
+     },
+     "options": [
+       "--shape",

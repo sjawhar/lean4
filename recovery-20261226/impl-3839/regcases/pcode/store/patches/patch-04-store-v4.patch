@@ -1,0 +1,938 @@
+diff --git a/tests/lake/tests/storeOnceInline/check.py b/tests/lake/tests/storeOnceInline/check.py
+new file mode 100644
+index 0000000..b090596
+--- /dev/null
++++ b/tests/lake/tests/storeOnceInline/check.py
+@@ -0,0 +1,50 @@
++import pathlib
++import re
++import sys
++
++status, log_path = sys.argv[1:]
++status = int(status)
++text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", pathlib.Path(log_path).read_text())
++cycle_lists = set()
++for block in text.split("build cycle detected:")[1:]:
++    named = []
++    for line in block.splitlines():
++        if not line.strip():
++            continue
++        if not line.startswith("  "):
++            break
++        named.append(line.strip())
++    cycle_lists.add(tuple(named))
++errors = []
++
++
++def require(condition, message):
++    if not condition:
++        errors.append(message)
++
++
++def key(k):
++    return f"@storeOnceInline:{k}"
++
++
++def before(first, second):
++    i, j = text.find(first), text.find(second)
++    return 0 <= i < j
++
++
++made = sorted(re.findall(r"^creation (\w+)$", text, re.MULTILINE))
++require(made == ["inlA", "inlC", "inlP", "inlQ"], f"wrong creation events: {made}")
++require(status == 0, f"build exited {status}")
++require(not cycle_lists, f"unexpected cycle error: {sorted(cycle_lists)}")
++joined = f"counts {key('inlC')} reservations=1 joins=1"
++ended = f"no live record {key('inlP')}"
++require(before(ended, "C hit inlP") or before(ended, "fetch raised inlP"),
++        "inlP's life did not end before inlC's creation fetched it")
++require(joined in text, "inlA's task did not join inlC")
++require("inlineStamp: success" in text, "case did not finish")
++require("PANIC" not in text, "unexpected runtime panic")
++verdict = "timeout" if status == 124 else "fail" if errors else "pass"
++print(f"case lakeInline: {verdict} cycles={sorted(cycle_lists) or '-'}")
++for message in errors:
++    print(f"  {message}")
++sys.exit(0 if verdict == "pass" else 1)
+diff --git a/tests/lake/tests/storeOnceInline/clean.sh b/tests/lake/tests/storeOnceInline/clean.sh
+new file mode 100755
+index 0000000..4702fd3
+--- /dev/null
++++ b/tests/lake/tests/storeOnceInline/clean.sh
+@@ -0,0 +1,2 @@
++#!/usr/bin/env bash
++rm -rf .lake lake-manifest.json work produced.*
+diff --git a/tests/lake/tests/storeOnceInline/lakefile.lean b/tests/lake/tests/storeOnceInline/lakefile.lean
+new file mode 100644
+index 0000000..2f78f61
+--- /dev/null
++++ b/tests/lake/tests/storeOnceInline/lakefile.lean
+@@ -0,0 +1,237 @@
++import Lake
++
++/-!
++LINUX-3839: a join's stack stamps when the call stack holds an inline key, the key of a facet that is not memoized,
++which has no record. Each stack key counts through its own record, in the life that made its edge, so the key after
++an inline one stands for its own record, not for the next record of the owner's ancestry.
++* `inlineStamp` (the script `inlineApi`), through the store's API: Q reserves P, whose creation's inline fetch of N
++  reserves A; A's task joins C with the stack `[C, A, N, P, Q]`; P's life ends while Q's work runs; C's creation then
++  hits P, which no work on the stack waits on any more.
++* `lake build run`, the same shape through Lake's job constructors: `inlN` is not memoized, and `inlA`'s job is a
++  task that joins `inlC` after `inlP`'s creation returned, whose job drops `inlA`'s, so `inlP`'s life has ended.
++-/
++
++open System Lake DSL
++
++package storeOnceInline
++
++/-! ## `inlineStamp`, through the store's API -/
++
++def keyA : BuildKey := .module `A
++def keyC : BuildKey := .module `C
++def keyN : BuildKey := .module `N
++def keyP : BuildKey := .module `P
++def keyQ : BuildKey := .module `Q
++
++/-- Prints one check of the case `label` and counts it in `tally` (passed, failed). -/
++def expect (tally : IO.Ref (Nat × Nat)) (label name : String) (ok : Bool) : IO Unit := do
++  tally.modify fun (passed, failed) => if ok then (passed + 1, failed) else (passed, failed + 1)
++  IO.println s!"{if ok then "ok  " else "FAIL"} {label}: {name}"
++
++/-- A reservation of `key` from `parent?`'s work, as `fetchOrReserve` makes it. -/
++def reserve (res : StoreReservations) (key : BuildKey) (parent? : Option StoreWork := none) :
++    IO StoreWork := do
++  let fresh ← StoreWork.new 0 key
++  let id? ← res.locked do
++    let u ← StoreReservations.onTable (ReservationTable.reserveM (.of key) false (parent?.map (·.id)))
++    let .reserved id := u.value | return none
++    (← get).table.setWork id {fresh with id}
++    return some id
++  let some id := id? | throw <| IO.userError s!"{key} is already reserved"
++  return {fresh with id}
++
++/-- A request from `res`'s context for `key`, which another request reserved, as `fetchOrReserve` joins it. -/
++def join (res : StoreReservations) (key : BuildKey) (stack : List BuildKey) :
++    IO (Except (List BuildKey) Nat) := do
++  let r? ← res.locked do
++    let u ← StoreReservations.onTable (ReservationTable.reserveM (.of key) false (res.work?.map (·.id)))
++    let .mustJoin reserved := u.value | return none
++    res.close
++    let some joined ← (← get).inLife? reserved | return none
++    some <$> res.joinRecord key joined stack
++  let some r := r? | throw <| IO.userError s!"{key} has no reservation to join"
++  return r
++
++def withWork (res : StoreReservations) (w : StoreWork) : StoreReservations :=
++  {res with work? := some w}
++
++/-- A store hit of `key` from the context `ctx`, whose work is `source`, as `recordFetch` records it. -/
++def hit (res ctx : StoreReservations) (source : StoreWork) (key : BuildKey) :
++    IO (Option (List BuildKey)) :=
++  res.recordEdge source fun mark => .key key ctx.scope mark
++
++/-- The end of `w`'s creation with no job, its reservation released as a publish releases it. -/
++def completeCreation (res : StoreReservations) (w : StoreWork) (key : BuildKey) : IO Unit := do
++  res.locked do
++    StoreReservations.onTable (ReservationTable.completeM (.of key) w.id)
++    w.creating.set false
++  res.leave w
++
++/-- The records of `key` in a life, read after a section that closes. -/
++def liveRecords (res : StoreReservations) (key : BuildKey) : IO (List Nat) :=
++  res.locked do
++    res.close
++    StoreReservations.onTable do return (← ReservationTable.TableStore.live? (.of key)).getD []
++
++def workEnded (res : StoreReservations) (w : StoreWork) : IO Bool :=
++  res.locked do StoreReservations.jobEnded (← get) w.id
++
++/--
++Q's creation reserves P, and P's creation's inline fetch of N reserves A, each reservation with the edge that Lake's
++fetch records; A's task joins C, reserved by a root creation, with the stack `[C, A, N, P, Q]`. P's creation ends with
++P's life while Q's creation runs, and then C's creation hits P.
++-/
++def inlineStamp (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  let label := "inlineStamp"
++  let res ← StoreReservations.new
++  let wC ← reserve res keyC
++  let wQ ← reserve res keyQ
++  let wP ← reserve res keyP (parent? := some wQ)
++  let atQ ← hit res (withWork res wQ) wQ keyP
++  let wA ← reserve res keyA (parent? := some wP)
++  let atP ← hit res (withWork res wP) wP keyA
++  let (resTA, _, _) ← (withWork res wA).withToken [] (enter := true)
++  let j ← join resTA keyC [keyC, keyA, keyN, keyP, keyQ]
++  completeCreation res wP keyP
++  let liveP ← liveRecords res keyP
++  let qRuns := !(← workEnded res wQ)
++  expect tally label "A's task joins C, and P's life ended while Q's work runs"
++    (atQ.isNone && atP.isNone && (j matches .ok _) && liveP.isEmpty && qRuns)
++  let cycle? ← hit res (withWork res wC) wC keyP
++  IO.println s!"     {label}: cycle {cycle?}"
++  expect tally label "C's hit of P is accepted: P's stack key stands for P's life, which ended" cycle?.isNone
++
++script inlineApi do
++  let tally ← IO.mkRef (0, 0)
++  inlineStamp tally
++  let (passed, failed) ← tally.get
++  IO.println s!"store inline API: {passed + failed} checks, {failed} failed"
++  return if failed == 0 then 0 else 1
++
++/-! ## The same shape through Lake's job constructors -/
++
++def gateFile (name : String) : IO FilePath := do
++  let some dir ← IO.getEnv "STORE_ONCE_GATE_DIR"
++    | throw <| IO.userError "STORE_ONCE_GATE_DIR is not set"
++  return FilePath.mk dir / name
++
++def signal (name : String) : IO Unit := do
++  IO.FS.writeFile (← gateFile name) ""
++
++def event (line : String) : IO Unit := do
++  IO.FS.withFile (← gateFile "events.log") .append (·.putStrLn line)
++
++-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager start another; so
++-- each latch polls on a dedicated thread and its caller waits for it. The `FetchM` form runs inline (`toFnInline`): the
++-- caller holds its record while it waits, and `toFn` would lease a new cell.
++def onDedicated (loop : IO α) : IO α := do
++  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
++  | .ok a => return a
++  | .error e => throw e
++
++def onDedicatedFetch (loop : FetchM α) : FetchM α :=
++  .ofFn fun fetch pkg? stack store ctx log => do
++    IO.wait (← BaseIO.asTask (prio := .dedicated) (loop.toFnInline fetch pkg? stack store ctx log))
++
++def waitFor (name : String) : IO Unit := onDedicated do
++  let path ← gateFile name
++  let start ← IO.monoMsNow
++  while !(← path.pathExists) do
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      throw <| IO.userError s!"gate timed out: {name}"
++    IO.sleep 10
++
++def recordingRaise (name : String) (act : FetchM α) : FetchM α := do
++  try act catch pos =>
++    signal s!"raised-{name}"
++    event s!"fetch raised {name}"
++    throw pos
++
++def waitCounts (pkg : Package) (name : Lean.Name) (made joined : Nat) : FetchM Bool := onDedicatedFetch do
++  let key := (pkg.facet name).key
++  let raised ← gateFile s!"raised-{name}"
++  let start ← IO.monoMsNow
++  while true do
++    let (gotMade, gotJoined, _) ← reservationCounts key
++    if gotMade ≥ made && gotJoined ≥ joined then
++      event s!"counts {key} reservations={gotMade} joins={gotJoined}"
++      return true
++    if ← raised.pathExists then return false
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      error s!"counts latch timed out: {key}, reservations={gotMade}, joins={gotJoined}"
++    IO.sleep 10
++  return false
++
++def waitNoLive (key : BuildKey) : FetchM Unit := onDedicatedFetch do
++  let start ← IO.monoMsNow
++  while true do
++    let (_, _, live) ← reservationCounts key
++    if live == 0 then
++      event s!"no live record {key}"
++      return
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      error s!"record latch timed out: {key}, live={live}"
++    IO.sleep 10
++
++def rootRequest (act : FetchM Unit) : FetchM (Job Unit) :=
++  Job.async (prio := .dedicated) do act
++
++package_data inlQ : Unit
++package_data inlP : Unit
++package_data inlN : Unit
++package_data inlA : Unit
++package_data inlC : Unit
++
++@[«package_facet»] def inlQFacet : PackageFacetDecl :=
++  ⟨`package.inlQ, mkFacetJobConfig fun pkg => do
++    event "creation inlQ"
++    discard <| (pkg.facet `inlP).fetch
++    signal "q-fetched-p"
++    waitFor "q-return"
++    return .pure ()⟩
++
++-- `inlP`'s job drops the job that its inline fetch returned, so its life ends while `inlA`'s task runs.
++@[«package_facet»] def inlPFacet : PackageFacetDecl :=
++  ⟨`package.inlP, mkFacetJobConfig fun pkg => do
++    event "creation inlP"
++    discard <| (pkg.facet `inlN).fetch
++    return .pure ()⟩
++
++@[«package_facet»] def inlNFacet : PackageFacetDecl :=
++  ⟨`package.inlN, mkFacetJobConfig (memoize := false) fun pkg => (pkg.facet `inlA).fetch⟩
++
++@[«package_facet»] def inlAFacet : PackageFacetDecl :=
++  ⟨`package.inlA, mkFacetJobConfig fun pkg => do
++    event "creation inlA"
++    Job.async (prio := .dedicated) do
++      waitFor "a-go"
++      discard <| (← recordingRaise "inlC" (pkg.facet `inlC).fetch).await⟩
++
++@[«package_facet»] def inlCFacet : PackageFacetDecl :=
++  ⟨`package.inlC, mkFacetJobConfig fun pkg => do
++    event "creation inlC"
++    signal "created-inlC"
++    discard <| waitCounts pkg `inlC 1 1
++    waitNoLive (pkg.facet `inlP).key
++    try
++      discard <| recordingRaise "inlP" (pkg.facet `inlP).fetch
++      event "C hit inlP"
++    finally
++      signal "c-probed"
++    return .pure ()⟩
++
++target run pkg : Unit := do
++  let c ← rootRequest do discard <| (← (pkg.facet `inlC).fetch).await
++  waitFor "created-inlC"
++  let q ← rootRequest do discard <| (← (pkg.facet `inlQ).fetch).await
++  try
++    waitFor "q-fetched-p"
++    waitNoLive (pkg.facet `inlP).key
++    signal "a-go"
++    waitFor "c-probed"
++  finally
++    for gate in ["a-go", "q-return", "c-probed"] do signal gate
++  discard c.await
++  discard q.await
++  event "inlineStamp: success"
++  return .nil
+diff --git a/tests/lake/tests/storeOnceInline/test.sh b/tests/lake/tests/storeOnceInline/test.sh
+new file mode 100755
+index 0000000..8dfa86d
+--- /dev/null
++++ b/tests/lake/tests/storeOnceInline/test.sh
+@@ -0,0 +1,26 @@
++#!/usr/bin/env bash
++source ../common.sh
++export LEAN_ABORT_ON_PANIC=1 LAKE_RESIDENT=0
++set +e
++
++./clean.sh
++failed=0
++# The script drives the store's runtime inside the Lake under test (see `lakefile.lean`); the exact
++# count keeps a dropped check from passing unseen.
++"$LAKE" script run inlineApi >produced.api.log 2>&1
++rc=$?
++cat produced.api.log
++if [ "$rc" != 0 ] || ! grep -qF "store inline API: 2 checks, 0 failed" produced.api.log; then
++  echo "case inlineStamp: fail rc=$rc"
++  failed=1
++fi
++export STORE_ONCE_GATE_DIR="$PWD/work/lake"
++mkdir -p "$STORE_ONCE_GATE_DIR"
++timeout 120 "$LAKE" build run >produced.lake.log 2>&1
++rc=$?
++if [ -f "$STORE_ONCE_GATE_DIR/events.log" ]; then
++  cat "$STORE_ONCE_GATE_DIR/events.log" >>produced.lake.log
++fi
++cat produced.lake.log
++if ! python3 check.py "$rc" produced.lake.log; then failed=1; fi
++exit "$failed"
+diff --git a/tests/lake/tests/storeOnceLifeApi/lakefile.lean b/tests/lake/tests/storeOnceLifeApi/lakefile.lean
+index d5d13b5..f44f3c9 100644
+--- a/tests/lake/tests/storeOnceLifeApi/lakefile.lean
++++ b/tests/lake/tests/storeOnceLifeApi/lakefile.lean
+@@ -34,6 +34,23 @@ so their holds never find the record's work ended) and on routes that the store'
+   for its settle.
+ * `manyKeys`: reserves past a rehash of the table's key cells and past its first chunk of record
+   cells; every key still finds its own record, with its work, and no two records share an id.
++* `scheduleB`: a revival does not bring back the record's job closure of the life that set it.
++* `rootStackKey`: a root join's stack keys other than its joined key count through no record's work.
++* `startRecord`, `s8Closure`, `s8Inner`, `s8Snapshot`, `newSnapRace`, `faKept`: a hold's check runs where
++  the hold makes an edge count from a key (also through a record's job closure), from a live snapshot or
++  from a join's joined record that it did not count from, and refuses through what the hold made count;
++  `newSnapRace` takes the three orders of a snapshot hit and a hold that the API can force.
++* `creationSplice`, `joinScanSplice`, `joinSecondSplice`, `publishFirstWalk`: the fetch's check, a join's
++  own scan, joinM's second check and publishJob's check name the node-simple cycle of the walk that they
++  judged, through what they checked; a key repeats where that cycle passes two nodes of it.
++* `chainTokenNode`: the search for a new step of a join's chain passes a task's node that a hold entered,
++  though that task's record's key is inside the step.
++* `missedPerElement`: the search for one element that a hold made count does not skip the nodes where
++  another element's search met nothing.
++* `sameLifeSplice`: a fetch's check names the cycle of the table's nodes that it judged when that cycle passes a
++  task's creation node and its record's node in one life.
++* `r3aRevert`: an inner job's hold makes a key a new closer of a join through a holder above the bind task, so its
++  check runs and refuses, though every edge below already counted from that key.
+ -/
+ 
+ open Lake DSL
+@@ -52,6 +69,18 @@ def keyR : BuildKey := .module `R
+ def keyW : BuildKey := .module `W
+ def keyX : BuildKey := .module `X
+ def keyZ : BuildKey := .module `Z
++def keyF : BuildKey := .module `F
++def keyH : BuildKey := .module `H
++def keyI : BuildKey := .module `I
++def keyM : BuildKey := .module `M
++def keyO : BuildKey := .module `O
++def keyQ : BuildKey := .module `Q
++def keyT : BuildKey := .module `T
++def key0 : BuildKey := .module `K0
++def key1 : BuildKey := .module `K1
++def key2 : BuildKey := .module `K2
++def key3 : BuildKey := .module `K3
++def key4 : BuildKey := .module `K4
+ 
+ /-- Prints one check of the case `label` and counts it in `tally` (passed, failed). -/
+ def expect (tally : IO.Ref (Nat × Nat)) (label name : String) (ok : Bool) : IO Unit := do
+@@ -546,11 +575,539 @@ def manyKeys (tally : IO.Ref (Nat × Nat)) : IO Unit := do
+   expect tally label "the key cells rehashed and the record cells began a second chunk" grown
+   expect tally label "every key finds its own record, which has its key and its work" found
+ 
++/-- `w`'s creation conses an edge into `key` whose own check has not run, as a store hit conses it before its counter
++read. -/
++def pendingEdge (w : StoreWork) (key : BuildKey) : IO Unit := do
++  w.addEdge (.key key .creation (← IO.mkRef (1 : UInt8)))
++
++/-- A job of the tasks that `token?` names, whose task runs until `done` resolves. -/
++def runningJob (token? : Option WorkToken) (done : IO.Promise (JobResult Unit)) : Job Unit :=
++  {Job.ofTask (done.result?.map (·.getD (Job.pure ()).task.get)) with token? := token?}
++
++/--
++The end of `w`'s creation, which published a job of `token?` that runs until `done` resolves, as `publishJob` and the
++creation's leave make it while no join counts: the table's job lists the job's tasks, and the job keeps the life on.
++-/
++def publishRunning (res : StoreReservations) (w : StoreWork) (key : BuildKey) (token? : Option WorkToken)
++    (done : IO.Promise (JobResult Unit)) : IO Unit := do
++  let ids ← res.ownIds token?
++  res.locked do
++    StoreReservations.onTable (ReservationTable.completeM (.of key) w.id ids)
++    w.job?.set (some (runningJob token? done).toOpaque)
++    w.state.modify (· ||| 4)
++    w.creating.set false
++  res.leave w
++
++/-- Runs `act` in a lease on `w`'s record, as a raw task runs `toFn`: the lease's entry revives an ended life. -/
++def inLease (res : StoreReservations) (w : StoreWork) (act : StoreReservations → IO α) : IO α := do
++  match ← (withWork res w).lease fun resL => EIO.toBaseIO (act resL) with
++  | .ok a => return a
++  | .error e => throw e
++
++/-- The cycle that a join was refused with. -/
++def refusal : Except (List BuildKey) Nat → Option (List BuildKey)
++  | .error cycle => some cycle
++  | .ok _ => none
++
++/--
++t, a task of K2 and K2's job, hits K3, whose task xj runs; t ends with K2's life, and a task of K4
++holds it. K0's creation hits K2, K1's creation joins K0, and xj joins K1. A lease's entry revives K2, whose new life
++does not reach the job of the life that set it, so K0's second hit of K2 closes nothing.
++-/
++def scheduleB (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  let label := "scheduleB"
++  let res ← StoreReservations.new
++  let w3 ← reserve res key3
++  let (resXj, _, _) ← (withWork res w3).withToken [] (enter := true)
++  completeCreation res w3 key3
++  let w2 ← reserve res key2
++  let (resT, tokT, _) ← (withWork res w2).withToken [] (enter := true)
++  let atT ← hit res resT w2 key3
++  res.locked do
++    StoreReservations.onTable (ReservationTable.completeM (.of key2) w2.id [taskId tokT])
++    w2.creating.set false
++  res.leave w2
++  resT.finishWork
++  let w4 ← reserve res key4
++  let (_, _, atU) ← (withWork res w4).withToken tokT.toList (enter := true)
++  let w0 ← reserve res key0
++  let at0 ← hit res (withWork res w0) w0 key2
++  let w1 ← reserve res key1
++  let j1 ← join (withWork res w1) key0 [key0, key1]
++  let jX ← join resXj key1 [key1, key3]
++  expect tally label "the hits and the hold close nothing, and both joins are accepted"
++    (atT.isNone && atU.isNone && at0.isNone && (j1 matches .ok _) && (jX matches .ok _))
++  let ended ← liveRecords res key2
++  (withWork res w2).enterWork
++  let (_, _, life) ← tableView res w2.id 0
++  expect tally label "K2's life ended, and a lease's entry revived it into life 1" (ended.isEmpty && life == some 1)
++  let cycle? ← hit res (withWork res w0) w0 key2
++  IO.println s!"     {label}: cycle {cycle?}"
++  expect tally label "K0's second hit of K2 closes nothing: life 1 does not reach life 0's job" cycle?.isNone
++
++/--
++Through the test's `join`, the only way to give a root join a stack key besides its joined key: (i) K's creation
++hits X, and a root join of K has the stack `[K, X]`; (ii) X's life ends, the root join is accepted, an entrant revives
++X, and K's creation hits X. No record's work made X's edge on that stack.
++-/
++def rootStackKey (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  let label := "rootStackKey"
++  let res ← StoreReservations.new
++  let wK ← reserve res keyK
++  discard <| reserve res keyX
++  let atK ← hit res (withWork res wK) wK keyX
++  let j ← join res keyK [keyK, keyX]
++  if let some cycle := refusal j then IO.println s!"     {label}: (i) cycle {cycle}"
++  expect tally label "(i) the root join of K with the stack [K, X] is accepted" (atK.isNone && (j matches .ok _))
++  let res ← StoreReservations.new
++  let wK ← reserve res keyK
++  let wX ← reserve res keyX
++  completeCreation res wX keyX
++  let j ← join res keyK [keyK, keyX]
++  (withWork res wX).enterWork
++  let (_, _, life) ← tableView res wX.id 0
++  expect tally label "(ii) the root join [K, X] is accepted after X's life ended, and an entrant revived X"
++    ((j matches .ok _) && life == some 1)
++  let cycle? ← hit res (withWork res wK) wK keyX
++  IO.println s!"     {label}: (ii) cycle {cycle?}"
++  expect tally label "(ii) K's hit of X is accepted" cycle?.isNone
++
++/--
++K's failed attempt stays in a life while its task T′ holds D, whose task hits C. C's creation joins K's new record
++with the stack `[K, C]`, and then H, a task of the new record, holds D: D's edge counted from key K through T′, but
++newly counts from the join's joined record, where the join's cycles start.
++-/
++def startRecord (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  let label := "startRecord"
++  let res ← StoreReservations.new
++  let wC ← reserve res keyC
++  let wD ← reserve res keyD
++  let (resD, tokD, _) ← (withWork res wD).withToken [] (enter := true)
++  let atD ← hit res resD wD keyC
++  let wOld ← reserve res keyK
++  let (_, _, atOld) ← (withWork res wOld).withToken tokD.toList (enter := true)
++  failCreation res wOld keyK
++  let wK ← reserve res keyK
++  let live ← liveRecords res keyK
++  let j ← join (withWork res wC) keyK [keyK, keyC]
++  expect tally label "the failed attempt stays in a life beside K's new record, which C's creation joins"
++    (atD.isNone && atOld.isNone && live.contains wOld.id && live.contains wK.id && (j matches .ok _))
++  let (_, _, cycle?) ← (withWork res wK).withToken tokD.toList (enter := true)
++  IO.println s!"     {label}: cycle {cycle?}"
++  expect tally label "H's hold of D reports [K, C, K] through its link at the joined record"
++    (cycle? == some [keyK, keyC, keyK])
++
++/--
++D's task hits Y and ends with D's life, so its edge into Y is kept; F′, a task of F, and G and G′, tasks of
++G, hold D; G ends unheld. X's job is G's token. K0's creation hits X, and Y's task joins K0. F, a task of F, then holds
++G: through X's job closure, D's kept edge newly counts from key X, and from no other key.
++-/
++def s8Closure (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  let label := "s8Closure"
++  let res ← StoreReservations.new
++  let w0 ← reserve res key0
++  let wY ← reserve res keyY
++  let (resYt, _, _) ← (withWork res wY).withToken [] (enter := true)
++  let wD ← reserve res keyD
++  let (resD, tokD, _) ← (withWork res wD).withToken [] (enter := true)
++  let atD ← hit res resD wD keyY
++  let wF ← reserve res keyF
++  discard <| (withWork res wF).withToken tokD.toList (enter := true)
++  let wG ← reserve res keyG
++  let (resG, tokG, _) ← (withWork res wG).withToken tokD.toList (enter := true)
++  discard <| (withWork res wG).withToken tokD.toList (enter := true)
++  resD.finishWork
++  completeCreation res wD keyD
++  resG.finishWork
++  let wX ← reserve res keyX
++  let done : IO.Promise (JobResult Unit) ← IO.Promise.new
++  publishRunning res wX keyX tokG done
++  let at0 ← hit res (withWork res w0) w0 keyX
++  let j ← join resYt key0 [key0, keyY]
++  expect tally label "the hits close nothing, and Y's task's join of K0 is accepted"
++    (atD.isNone && at0.isNone && (j matches .ok _))
++  let (_, _, cycle?) ← (withWork res wF).withToken tokG.toList (enter := true)
++  IO.println s!"     {label}: cycle {cycle?}"
++  expect tally label "F's hold of G reports a cycle through X's job closure"
++    (cycle? == some [key0, keyX, keyD, keyY, key0] || cycle? == some [key0, keyX, keyG, keyY, key0])
++  done.resolve (Job.pure ()).task.get
++
++/--
++I, a task of I, hits Y and is held by B2, a task of B; X's job is the token of B, a bind task of B. K0's
++creation hits X, and Y's task joins K0. B's callback then returns I as its inner job: through X's job closure, I's edge
++newly counts from key X.
++-/
++def s8Inner (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  let label := "s8Inner"
++  let res ← StoreReservations.new
++  let w0 ← reserve res key0
++  let wY ← reserve res keyY
++  let (resYt, _, _) ← (withWork res wY).withToken [] (enter := true)
++  let wI ← reserve res keyI
++  let (resI, tokI, _) ← (withWork res wI).withToken [] (enter := true)
++  let atI ← hit res resI wI keyY
++  let wB ← reserve res keyB
++  discard <| (withWork res wB).withToken tokI.toList (enter := true)
++  let (resB, tokB, _) ← (withWork res wB).withToken [] (enter := true)
++  let wX ← reserve res keyX
++  let done : IO.Promise (JobResult Unit) ← IO.Promise.new
++  publishRunning res wX keyX tokB done
++  let at0 ← hit res (withWork res w0) w0 keyX
++  let j ← join resYt key0 [key0, keyY]
++  expect tally label "the hits close nothing, and Y's task's join of K0 is accepted"
++    (atI.isNone && at0.isNone && (j matches .ok _))
++  let cycle? ← resB.resolveInner tokI
++  IO.println s!"     {label}: cycle {cycle?}"
++  expect tally label "B's inner job reports a cycle through X's job closure"
++    (cycle? == some [key0, keyX, keyI, keyY, key0] || cycle? == some [key0, keyX, keyB, keyY, key0])
++  done.resolve (Job.pure ()).task.get
++
++/--
++The records of `s8Snapshot`: Y's creation joins K0; D's task hits Y, and a task of F holds D; t, a task of T with input D,
++ends with T's life, so its link to D is kept and t is dead. Returns K0's and F's works, t's token, and whether the
++setup closed nothing.
++-/
++def snapRecords (res : StoreReservations) : IO (StoreWork × StoreWork × Option WorkToken × Bool) := do
++  let w0 ← reserve res key0
++  let wY ← reserve res keyY
++  let j ← join (withWork res wY) key0 [key0, keyY]
++  let wD ← reserve res keyD
++  let (resD, tokD, _) ← (withWork res wD).withToken [] (enter := true)
++  let atD ← hit res resD wD keyY
++  let wF ← reserve res keyF
++  let (_, _, atF) ← (withWork res wF).withToken tokD.toList (enter := true)
++  let wT ← reserve res keyT
++  let (resT, tokT, atT) ← (withWork res wT).withToken tokD.toList (enter := true)
++  completeCreation res wT keyT
++  resT.finishWork
++  return (w0, wF, tokT, (j matches .ok _) && atD.isNone && atF.isNone && atT.isNone)
++
++def snapHit (res : StoreReservations) (w0 : StoreWork) (snap : StoreSnap) : IO (Option (List BuildKey)) :=
++  res.recordEdge w0 fun mark => .snapshot snap .creation mark
++
++/--
++`newSnapRace`'s order (C): K0's creation's snapshot hit of t's job is checked and settles while
++t is dead, then F, a task of F, holds t. D's edge then newly counts from the snapshot, and from no key.
++-/
++def s8Snapshot (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  let label := "s8Snapshot"
++  let res ← StoreReservations.new
++  let (w0, wF, tokT, quiet) ← snapRecords res
++  let done : IO.Promise (JobResult Unit) ← IO.Promise.new
++  let snap ← res.newSnap (runningJob tokT done).toOpaque
++  let atSnap ← snapHit res w0 snap
++  expect tally label "the setup and the snapshot hit, while t is dead, close nothing" (quiet && atSnap.isNone)
++  let (_, _, cycle?) ← (withWork res wF).withToken tokT.toList (enter := true)
++  IO.println s!"     {label}: cycle {cycle?}"
++  expect tally label "F's hold of t reports a cycle through the snapshot"
++    (cycle? == some [key0, keyT, keyY, key0] || cycle? == some [key0, keyD, keyY, key0])
++  done.resolve (Job.pure ()).task.get
++
++/--
++`newSnapRace`'s orders (A), `newSnap`, then F's hold of t, then the snapshot edge's `recordEdge`, and (B), F's hold,
++then `newSnap` and `recordEdge`, on `s8Snapshot`'s records: the hold meets no snapshot edge, and the snapshot edge's own
++check reports the cycle.
++-/
++def newSnapRace (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  for snapFirst in [true, false] do
++    let label := if snapFirst then "newSnapRace (A)" else "newSnapRace (B)"
++    let res ← StoreReservations.new
++    let (w0, wF, tokT, quiet) ← snapRecords res
++    let done : IO.Promise (JobResult Unit) ← IO.Promise.new
++    let job := (runningJob tokT done).toOpaque
++    let early ← if snapFirst then do pure (some (← res.newSnap job)) else pure none
++    let (_, _, atF) ← (withWork res wF).withToken tokT.toList (enter := true)
++    let snap ← match early with
++      | some snap => pure snap
++      | none => res.newSnap job
++    let cycle? ← snapHit res w0 snap
++    IO.println s!"     {label}: cycle {cycle?}"
++    expect tally label "F's hold of t closes nothing" (quiet && atF.isNone)
++    expect tally label "the snapshot edge's own check reports the cycle"
++      (cycle? == some [key0, keyD, keyY, key0] || cycle? == some [key0, keyT, keyY, key0])
++    done.resolve (Job.pure ()).task.get
++
++/--
++K1's job task pt joins K0; G, a task of G, hits K1 and ends unheld after G's creation, while G2
++keeps G's life; K3's task hits K1; K0's creation hits G, then conses an edge into K3 whose check has not run. F, a task
++of a record whose work has ended, so that its links wait as kept links, holds G: G's edge newly counts at G's record,
++which K0 reaches, though no record that K0 reaches lists F's link.
++-/
++def faKept (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  let label := "faKept"
++  let res ← StoreReservations.new
++  let w1 ← reserve res key1
++  let (resPt, _, _) ← (withWork res w1).withToken [] (enter := true)
++  completeCreation res w1 key1
++  let wG ← reserve res keyG
++  let (resG, tokG, _) ← (withWork res wG).withToken [] (enter := true)
++  discard <| (withWork res wG).withToken [] (enter := true)
++  let atG ← hit res resG wG key1
++  completeCreation res wG keyG
++  resG.finishWork
++  let w3 ← reserve res key3
++  let (resT3, _, _) ← (withWork res w3).withToken [] (enter := true)
++  let at3 ← hit res resT3 w3 key1
++  let w0 ← reserve res key0
++  let at0 ← hit res (withWork res w0) w0 keyG
++  let j ← join resPt key0 [key0, key1]
++  expect tally label "the hits close nothing, and pt's join of K0 is accepted"
++    (atG.isNone && at3.isNone && at0.isNone && (j matches .ok _))
++  pendingEdge w0 key3
++  let wF ← reserve res keyF
++  endWork wF
++  let (_, _, cycle?) ← (withWork res wF).withToken tokG.toList (enter := true)
++  IO.println s!"     {label}: cycle {cycle?}"
++  expect tally label "F's hold of G reports [K0, G, K1, K0] through G's edge at G's record"
++    (cycle? == some [key0, keyG, key1, key0])
++
++/--
++The splice's records: K's task t hits `into` and ends with K's life, so t keeps that edge; M, a task of X, holds t, and
++X's job lists M; K0's creation hits K. Returns K0's and K's works and the promise that ends X's job.
++-/
++def spliceRecords (res : StoreReservations) (into : BuildKey) :
++    IO (StoreWork × StoreWork × IO.Promise (JobResult Unit)) := do
++  let w0 ← reserve res key0
++  let wK ← reserve res keyK
++  let (resT, tokT, _) ← (withWork res wK).withToken [] (enter := true)
++  discard <| hit res resT wK into
++  let wX ← reserve res keyX
++  let (_, tokM, _) ← (withWork res wX).withToken tokT.toList (enter := true)
++  resT.finishWork
++  completeCreation res wK keyK
++  let done : IO.Promise (JobResult Unit) ← IO.Promise.new
++  publishRunning res wX keyX tokM done
++  discard <| hit res (withWork res w0) w0 keyK
++  return (w0, wK, done)
++
++/--
++The splice, for a fetch's check: C's task Tc joins K0 while K's life has ended. A lease's entry revives K into
++life 1, and the lease hits X: the walk goes K0 → K's record in life 1 → X → t's creation node, of K's life 0, through
++X's job → t's kept edge into C. The cycle passes K at two nodes of two lives.
++-/
++def creationSplice (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  let label := "creationSplice"
++  let res ← StoreReservations.new
++  let wC ← reserve res keyC
++  let (resTc, _, _) ← (withWork res wC).withToken [] (enter := true)
++  completeCreation res wC keyC
++  let (_, wK, done) ← spliceRecords res keyC
++  let j ← join resTc key0 [key0, keyC]
++  expect tally label "Tc's join of K0 is accepted" (j matches .ok _)
++  let cycle? ← inLease res wK fun resL => hit res resL wK keyX
++  IO.println s!"     {label}: cycle {cycle?}"
++  expect tally label "the lease's hit of X reports [K0, K, X, K, C, K0]"
++    (cycle? == some [key0, keyK, keyX, keyK, keyC, key0])
++  done.resolve (Job.pure ()).task.get
++
++/--
++The splice, for a join's own scan: `creationSplice`'s records, and Y's creation hits X. A lease's entry revives
++K into life 1, and the lease joins Y with the stack `[Y, K]`: the scan goes Y → X → t's creation node → C → K0 → K's
++record in life 1, a closer of the join.
++-/
++def joinScanSplice (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  let label := "joinScanSplice"
++  let res ← StoreReservations.new
++  let wC ← reserve res keyC
++  let (resTc, _, _) ← (withWork res wC).withToken [] (enter := true)
++  completeCreation res wC keyC
++  let (_, wK, done) ← spliceRecords res keyC
++  let wY ← reserve res keyY
++  let atY ← hit res (withWork res wY) wY keyX
++  let j ← join resTc key0 [key0, keyC]
++  expect tally label "Y's hit of X closes nothing, and Tc's join of K0 is accepted" (atY.isNone && (j matches .ok _))
++  let j2 ← inLease res wK fun resL => join resL keyY [keyY, keyK]
++  IO.println s!"     {label}: cycle {refusal j2}"
++  expect tally label "the lease's join of Y reports [Y, X, K, C, K0, K, Y]"
++    (refusal j2 == some [keyY, keyX, keyK, keyC, key0, keyK, keyY])
++  done.resolve (Job.pure ()).task.get
++
++/--
++The splice, for joinM's second check: t's kept edge goes into O. A lease of O joins K0 with the stack `[K0, O]`;
++the lease ends while K0's life goes on, so the join counts by its fallback, which keeps O a closer, and O's life ends.
++Y's creation hits X. A lease of K then joins Y with the stack `[Y, K]`: its own scan stops at O, which has no record in
++a life, and the check of its own edge into Y goes K0 → K's record in life 1 → Y → X → t's creation node → O.
++-/
++def joinSecondSplice (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  let label := "joinSecondSplice"
++  let res ← StoreReservations.new
++  let wO ← reserve res keyO
++  let (_, wK, done) ← spliceRecords res keyO
++  let wY ← reserve res keyY
++  let atY ← hit res (withWork res wY) wY keyX
++  let j ← inLease res wO fun resL => join resL key0 [key0, keyO]
++  completeCreation res wO keyO
++  let life ← match j with
++    | .ok id => res.locked do StoreReservations.joinLife (← get) id
++    | .error _ => pure ReservationTable.JoinLife.ended
++  let liveO ← liveRecords res keyO
++  expect tally label "O's lease's join of K0 counts by its fallback after O's life ended"
++    (atY.isNone && life == .fallback && liveO.isEmpty)
++  let j2 ← inLease res wK fun resL => join resL keyY [keyY, keyK]
++  IO.println s!"     {label}: cycle {refusal j2}"
++  expect tally label "the lease's join of Y reports [K0, K, Y, X, K, O, K0]"
++    (refusal j2 == some [key0, keyK, keyY, keyX, keyK, keyO, key0])
++  done.resolve (Job.pure ()).task.get
++
++/--
++publishJob's check: C's task Tc joins K0; K0's creation hits X, and X's creation conses an edge into C whose check has
++not run; T, a task of Z, which no edge reaches, hits C. K0's creation then publishes a job whose token is T.
++-/
++def publishFirstWalk (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  let label := "publishFirstWalk"
++  let res ← StoreReservations.new
++  let w0 ← reserve res key0
++  let wC ← reserve res keyC
++  let (resTc, _, _) ← (withWork res wC).withToken [] (enter := true)
++  completeCreation res wC keyC
++  let wX ← reserve res keyX
++  let wZ ← reserve res keyZ
++  let (resT, tokT, _) ← (withWork res wZ).withToken [] (enter := true)
++  let atT ← hit res resT wZ keyC
++  let at0 ← hit res (withWork res w0) w0 keyX
++  let j ← join resTc key0 [key0, keyC]
++  expect tally label "the hits close nothing, and Tc's join of K0 is accepted"
++    (atT.isNone && at0.isNone && (j matches .ok _))
++  pendingEdge wX keyC
++  let store ← IO.mkRef ({} : BuildStore)
++  let job : Job (BuildData key0) :=
++    {task := Task.pure (.error 0 {}), caption := "", kind := .anonymous, token? := tokT}
++  let cycle? := match ← res.publishJob key0 w0 job store with
++    | .error cycle => some cycle
++    | .ok _ => none
++  IO.println s!"     {label}: cycle {cycle?}"
++  expect tally label "the check of K0's job reports [K0, Z, C, K0] through its job step"
++    (cycle? == some [key0, keyZ, keyC, key0])
++
++/--
++D's task joins K0, and X, a task of X, holds D. T, another task of X, hits H and is held by Q, a task of Q, and K0's
++creation hits Q. H, a task of H, then holds X, so H is a new closer of D's join through the step from H to X: the only
++walk from K0 to an edge into H passes T's node, which Q's hold entered, though T's record's key X is inside that step.
++-/
++def chainTokenNode (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  let label := "chainTokenNode"
++  let res ← StoreReservations.new
++  let w0 ← reserve res key0
++  let wX ← reserve res keyX
++  let wH ← reserve res keyH
++  let (resT, tokT, _) ← (withWork res wX).withToken [] (enter := true)
++  let atT ← hit res resT wX keyH
++  let wQ ← reserve res keyQ
++  let (_, _, atQ) ← (withWork res wQ).withToken tokT.toList (enter := true)
++  let at0 ← hit res (withWork res w0) w0 keyQ
++  let wD ← reserve res keyD
++  let (resD, tokD, _) ← (withWork res wD).withToken [] (enter := true)
++  let j ← join resD key0 [key0, keyD]
++  let (_, tokX, atX) ← (withWork res wX).withToken tokD.toList (enter := true)
++  expect tally label "the hits and the holds close nothing, and D's join of K0 is accepted"
++    (atT.isNone && atQ.isNone && at0.isNone && (j matches .ok _) && atX.isNone)
++  let (_, _, cycle?) ← (withWork res wH).withToken tokX.toList (enter := true)
++  IO.println s!"     {label}: cycle {cycle?}"
++  expect tally label "H's hold of X reports [K0, Q, H, X, D, K0] through the new step of D's join's chain"
++    (cycle? == some [key0, keyQ, keyH, keyX, keyD, key0])
++
++/--
++Two joins of K0, by tasks of K1 and then of K2. G, a task of G, hits K2 and ends unheld after G's creation, while G2
++keeps G's life; K0's creation hits G. F, a task of F, which K0 does not reach, holds G: the search for F's link meets
++nothing from K0, and the search for G's edge at G's record still starts from K0 for the younger join, whose closer K2
++that edge enters.
++-/
++def missedPerElement (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  let label := "missedPerElement"
++  let res ← StoreReservations.new
++  let w1 ← reserve res key1
++  let (resP1, _, _) ← (withWork res w1).withToken [] (enter := true)
++  let w2 ← reserve res key2
++  let (resP2, _, _) ← (withWork res w2).withToken [] (enter := true)
++  let wG ← reserve res keyG
++  let (resG, tokG, _) ← (withWork res wG).withToken [] (enter := true)
++  discard <| (withWork res wG).withToken [] (enter := true)
++  let atG ← hit res resG wG key2
++  completeCreation res wG keyG
++  resG.finishWork
++  let w0 ← reserve res key0
++  let at0 ← hit res (withWork res w0) w0 keyG
++  let j1 ← join resP1 key0 [key0, key1]
++  let j2 ← join resP2 key0 [key0, key2]
++  expect tally label "the hits close nothing, and both joins of K0 are accepted"
++    (atG.isNone && at0.isNone && (j1 matches .ok _) && (j2 matches .ok _))
++  let wF ← reserve res keyF
++  let (_, _, cycle?) ← (withWork res wF).withToken tokG.toList (enter := true)
++  IO.println s!"     {label}: cycle {cycle?}"
++  expect tally label "F's hold of G reports [K0, G, K2, K0] for the younger join"
++    (cycle? == some [key0, keyG, key2, key0])
++
++/--
++C's task Tc joins K0. In R's present life, its task t hits Y and its task t2 hits C; K0's
++creation takes a snapshot hit of a job whose token is t, and has no edge into R. Y's job task then hits R: the walk
++goes K0 → t's creation node → Y → R's record, which reads t2's edge into C, which t's creation node does not.
++-/
++def sameLifeSplice (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  let label := "sameLifeSplice"
++  let res ← StoreReservations.new
++  let w0 ← reserve res key0
++  let wC ← reserve res keyC
++  let (resTc, _, _) ← (withWork res wC).withToken [] (enter := true)
++  completeCreation res wC keyC
++  let wR ← reserve res keyR
++  let (resT, tokT, _) ← (withWork res wR).withToken [] (enter := true)
++  let (resT2, _, _) ← (withWork res wR).withToken [] (enter := true)
++  completeCreation res wR keyR
++  let wY ← reserve res keyY
++  let (resYj, _, _) ← (withWork res wY).withToken [] (enter := true)
++  completeCreation res wY keyY
++  let atT ← hit res resT wR keyY
++  let atT2 ← hit res resT2 wR keyC
++  let done : IO.Promise (JobResult Unit) ← IO.Promise.new
++  let snap ← res.newSnap (runningJob tokT done).toOpaque
++  let atSnap ← snapHit res w0 snap
++  let j ← join resTc key0 [key0, keyC]
++  expect tally label "the hits close nothing, and Tc's join of K0 is accepted"
++    (atT.isNone && atT2.isNone && atSnap.isNone && (j matches .ok _))
++  let cycle? ← hit res resYj wY keyR
++  IO.println s!"     {label}: cycle {cycle?}"
++  expect tally label "Y's job task's hit of R reports [K0, R, Y, R, C, K0]"
++    (cycle? == some [key0, keyR, keyY, keyR, keyC, key0])
++  done.resolve (Job.pure ()).task.get
++
++/--
++T's task joins K0 with the stack `[K0, T]`; T1, a task of K1, and I, a task of I, hold T. X's
++job lists T1, and X, a task of X, holds B, a bind task of X; K0's creation conses an edge into X whose check has not
++run. B's callback returns I as its inner job: X becomes a new closer of T's join through B's new link to I, while T's
++own edge already counted from X through X's job and T1.
++-/
++def r3aRevert (tally : IO.Ref (Nat × Nat)) : IO Unit := do
++  let label := "r3aRevert"
++  let res ← StoreReservations.new
++  let w0 ← reserve res key0
++  let wT ← reserve res keyT
++  let (resT, tokT, _) ← (withWork res wT).withToken [] (enter := true)
++  let j ← join resT key0 [key0, keyT]
++  let w1 ← reserve res key1
++  let (_, tokT1, at1) ← (withWork res w1).withToken tokT.toList (enter := true)
++  let wI ← reserve res keyI
++  let (_, tokI, atI) ← (withWork res wI).withToken tokT.toList (enter := true)
++  let wX ← reserve res keyX
++  let (resB, tokB, _) ← (withWork res wX).withToken [] (enter := true)
++  let (_, _, atX) ← (withWork res wX).withToken tokB.toList (enter := true)
++  let done : IO.Promise (JobResult Unit) ← IO.Promise.new
++  publishRunning res wX keyX tokT1 done
++  expect tally label "T's join of K0 is accepted, and the holds close nothing"
++    ((j matches .ok _) && at1.isNone && atI.isNone && atX.isNone)
++  pendingEdge w0 keyX
++  let cycle? ← resB.resolveInner tokI
++  IO.println s!"     {label}: cycle {cycle?}"
++  expect tally label "B's inner job is refused: X is a new closer of T's join" cycle?.isSome
++  done.resolve (Job.pure ()).task.get
++
+ script lifeApi do
+   let tally ← IO.mkRef (0, 0)
+   for run in [presentWork, holdWhileWorkRuns, keptThenMoved, cycleBeforeEntry, cycleAfterMove,
+       stackSameLife, stackLaterLife, wrongInputs, snapshotThroughBind, keptLinkHold, olderAttempt,
+-      admittedHoldEpoch, holdForeignCycle, holdThroughPending, holdOwnEdge, entrantOnlyRecord, manyKeys] do
++      admittedHoldEpoch, holdForeignCycle, holdThroughPending, holdOwnEdge, entrantOnlyRecord, manyKeys,
++      scheduleB, rootStackKey, startRecord, s8Closure, s8Inner, s8Snapshot, newSnapRace, faKept,
++      creationSplice, joinScanSplice, joinSecondSplice, publishFirstWalk, chainTokenNode, missedPerElement,
++      sameLifeSplice, r3aRevert] do
+     run tally
+   let (passed, failed) ← tally.get
+   IO.println s!"store life API: {passed + failed} checks, {failed} failed"
+diff --git a/tests/lake/tests/storeOnceLifeApi/test.sh b/tests/lake/tests/storeOnceLifeApi/test.sh
+index b02cd0c..d451fed 100755
+--- a/tests/lake/tests/storeOnceLifeApi/test.sh
++++ b/tests/lake/tests/storeOnceLifeApi/test.sh
+@@ -5,5 +5,5 @@ export LEAN_ABORT_ON_PANIC=1 LAKE_RESIDENT=0
+ ./clean.sh
+ # The script drives the store's runtime inside the Lake under test (see `lakefile.lean`); the exact
+ # count keeps a dropped check from passing unseen.
+-test_out "store life API: 63 checks, 0 failed" script run lifeApi
++test_out "store life API: 99 checks, 0 failed" script run lifeApi
+ no_match_text "FAIL" produced.out

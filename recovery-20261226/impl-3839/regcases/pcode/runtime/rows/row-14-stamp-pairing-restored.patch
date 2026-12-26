@@ -1,0 +1,24 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..67a2cb9 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -1198,8 +1198,8 @@ A root join's stack edges were made outside every record's work, so they never c
+ -/
+ def stackKeyCounts [Monad m] (R : Readers m κ σ) (j : Join κ) (key : κ) : m Bool := do
+   if j.owner?.isNone then return false
+-  j.stackLives.anyM fun (k, r, life) => do
+-    if k != key then return false
++  -- Mutation (row 14): the old stamp pairing restored, by position.
++  ((j.stack.drop 1).zip j.stackLives |>.filter (·.1 == key)).anyM fun (_, _, r, life) => do
+     return (← R.life r) == life && (← recordCounts R r)
+ 
+ /--
+@@ -2577,7 +2577,7 @@ def stackLivesM (owner? : Option RecId) (stack : List κ) : n (List (κ × RecId
+   let mut life := ((← TableStore.record? owner).map (·.life)).getD 0
+   for _ in keys do
+     let some record ← TableStore.record? r | break
+-    if keys.contains record.key then out := out.push (record.key, r, life)
++    out := out.push (record.key, r, life)
+     let some parent := record.parent? | break
+     life := record.parentLife
+     r := parent

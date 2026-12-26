@@ -1,0 +1,54 @@
+diff --git a/tests/lake/tests/storeOnceModel/Test.lean b/tests/lake/tests/storeOnceModel/Test.lean
+index 1b2368b..0e33f43 100644
+--- a/tests/lake/tests/storeOnceModel/Test.lean
++++ b/tests/lake/tests/storeOnceModel/Test.lean
+@@ -5886,6 +5886,10 @@ def checkNaming : IO Unit := do
+   IO.println "API checks: a check names the cycle from what it checked when that keeps a join's step, else a join's cycle, passed"
+ 
+ def checkHoldWalks : IO Unit := do
++  IO.println s!"DIAG holdWalks false {holdWalks false} true {holdWalks true}; holdCloser true {holdCloser true} false {holdCloser false}"
++  IO.println s!"DIAG holdNamedSteps ft {holdNamedSteps false true} tt {holdNamedSteps true true} ff {holdNamedSteps false false}; holdDeepChain t {holdDeepChain true} f {holdDeepChain false}"
++  IO.println s!"DIAG holdShortcut {holdShortcut}; holdOtherChain {holdOtherChain}; holdKeptBelow {holdKeptBelow}; heldCounter f {heldCounter false} t {heldCounter true}"
++  IO.println s!"DIAG holdDeadBelow {holdDeadBelow}; holdKeptHolder f {holdKeptHolder false} t {holdKeptHolder true}"
+   let (atHold, atFetch) := holdWalks false
+   unless atHold == some [1, 0, 2, 1] && atFetch == some [1, 0, 2, 1] do
+     throw <| IO.userError s!"holdWalks: the walk through g's link to the join shares records 0 and 2, so erasure from the link keeps no join step and the hold's check names the join's cycle [1, 0, 2, 1], as d's fetch does: hold {atHold}, fetch {atFetch}"
+@@ -6935,21 +6939,23 @@ def main : IO Unit := do
+   if (← IO.getEnv "STORE_ONCE_MODEL_REPLAY") == some "1" then
+     failReplays replayMismatches
+     return
+-  checkMemoEquality
+-  checkPeakKiB
+-  checkAPI
+-  checkSnapshots
+-  checkHolds
+-  checkJoinEdge
+-  checkOldestJoin
+-  checkHeldOwnKey
+-  checkHoldWalks
+-  checkNaming
+-  checkSnapshotLinks
+-  checkKeptLinks
+-  checkHeldKeys
+-  checkSweepNames
+-  checkModelSystems
++  let diag := fun (name : String) (check : IO Unit) => do
++    try check catch e => IO.println s!"DIAG {name} FAILED: {e}"
++  diag "checkMemoEquality" checkMemoEquality
++  diag "checkPeakKiB" checkPeakKiB
++  diag "checkAPI" checkAPI
++  diag "checkSnapshots" checkSnapshots
++  diag "checkHolds" checkHolds
++  diag "checkJoinEdge" checkJoinEdge
++  diag "checkOldestJoin" checkOldestJoin
++  diag "checkHeldOwnKey" checkHeldOwnKey
++  diag "checkHoldWalks" checkHoldWalks
++  diag "checkNaming" checkNaming
++  diag "checkSnapshotLinks" checkSnapshotLinks
++  diag "checkKeptLinks" checkKeptLinks
++  diag "checkHeldKeys" checkHeldKeys
++  diag "checkSweepNames" checkSweepNames
++  diag "checkModelSystems" checkModelSystems
+   let holdWrites ← checkHoldSequences
+   let full := (← IO.getEnv "STORE_ONCE_MODEL_FULL") == some "1"
+   let twoBoundEnv ← IO.getEnv "STORE_ONCE_MODEL_TWO_BOUND"

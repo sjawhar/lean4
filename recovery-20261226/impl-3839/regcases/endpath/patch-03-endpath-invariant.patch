@@ -1,0 +1,50 @@
+diff --git a/tests/lake/tests/storeOnceModel/Test.lean b/tests/lake/tests/storeOnceModel/Test.lean
+index 56250a5..e7b0057 100644
+--- a/tests/lake/tests/storeOnceModel/Test.lean
++++ b/tests/lake/tests/storeOnceModel/Test.lean
+@@ -44,6 +44,10 @@ at zero holds the lock without closing the gate, so an admitted hold's commit ta
+ raise (`holdFirst`), and that check can run between them. Property 7 checks the marks' assumption at every state: no
+ holder that counts lists a marked cell, outside an admitted hold's commit.
+ 
++Property 3 judges each check's verdict, and also every state: each live join cycle that the oracle finds must pass the
++own edge of a check still to come (`uncoveredCycle`), since a fetch never waits for its job and so every cycle dissolves
++in time, named or not.
++
+ The default size bound keeps the CI test below five minutes; `STORE_ONCE_MODEL_FULL=1` preserves
+ the whole two-key universe and adds the bounded three-key universe and larger fixed cases.
+ `STORE_ONCE_MODEL_TRACE_SYSTEMS=1` records system indices and elapsed times so a timed-out sample's
+@@ -3504,6 +3508,25 @@ def State.rank (s : State) : Nat :=
+       flag r.jobDone 1 + r.lives)) 0 +
+     s.cells.foldl (fun n c => n + 32 * phaseRank c.phase + holdRank c.hold + flag c.published 8 + flag c.mark 1) 0
+ 
++/--
++Whether a due check covers trail edge `e`: it is the own edge of a fetch whose check is still to come, at `counter` or
++`check`, or at `mark` with its edge flagged; an unflagged `mark` clears without a check.
++-/
++def dueEdge (s : State) (e : TrailEdge) : Bool :=
++  s.requests.any fun q => sameEdge q e &&
++    -- A join's `joinCons` and `joinScan` are one locked section split into two steps, and the scan checks its own edge.
++    (q.pc == .counter || q.pc == .check || q.pc == .joinScan ||
++      q.pc == .mark && s.edges.any fun x => ownsEdge q x && x.mark == 2)
++
++/--
++Whether a counted join lies on a live cycle that passes no due check's own edge (`dueEdge`): `oracleJoin`'s walk from
++each live fact over the other trail edges. Such a cycle has no element left whose check could name it.
++-/
++def uncoveredCycle (s : State) : Bool :=
++  if !s.facts.any (factLive s) then false else
++  let v := {s with trail := s.trail.filter (!dueEdge s ·)}
++  v.facts.any fun f => factLive v f && (selfCycle v f.joiner || oracleWalk v f.target (joinClosers v f.joiner))
++
+ /--
+ What the search checks at a state it meets for the first time, and the moves it found there. A violation
+ comes with the move it names: the one whose transitions diverged, or the one that did not raise the rank.
+@@ -3513,6 +3536,8 @@ def checkState (sys : System) (impl : Impl) (decodeCheck rankCheck : Bool) (s :
+   if decodeCheck && key.decode != some s.keyFields then
+     return .error ({property := 0, message := "memo key decode check: the key does not decode to this state's compared fields"}, none)
+   let s := {s with log := #[]}
++  if checking impl 3 && uncoveredCycle s then
++    return .error ({property := 3, message := "a live join cycle passes no due check's own edge"}, none)
+   let mut stats := {stats with states := stats.states + 1}
+   if stats.states % 4096 == 0 then
+     if let some pulse := pulse? then pulse.set stats

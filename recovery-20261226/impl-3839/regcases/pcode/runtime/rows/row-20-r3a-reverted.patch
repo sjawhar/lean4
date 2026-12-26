@@ -1,0 +1,27 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..b48d663 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -1075,22 +1075,6 @@ def Readers.without [Monad m] (R : Readers m κ σ) (f : Fresh) : Readers m κ 
+   token := fun id => do
+     if f.revived.contains id then return none
+     return (← R.token id).map fun view => {view with inner := view.inner.filter fun t => !f.links.contains (id, t)}
+-  holders := fun id => do
+-    let up ← R.holders id
+-    let made := up.links.filter fun (holder, _) => f.links.contains (holder, id)
+-    if made.isEmpty then return up
+-    return {
+-      links := up.links.filter fun (holder, _) => !f.links.contains (holder, id)
+-      members := made.foldl (init := up.members) fun members link => members.erase link}
+-  joins := do
+-    return f.joins.foldl (init := ← R.joins) fun joins id =>
+-      match joins[id]? with
+-      | some j => joins.insert id {j with counted := false}
+-      | none => joins
+-  joinLife := fun id => do
+-    if let some j := (← R.joins)[id]? then
+-      if j.scope?.any f.revived.contains then return .dormant
+-    R.joinLife id
+   job := fun r => match f.job? with
+     | some (published, before) => if r == published then pure before else R.job r
+     | none => R.job r}

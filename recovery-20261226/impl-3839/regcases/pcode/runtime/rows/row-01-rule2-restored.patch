@@ -1,0 +1,72 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..35d134e 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -2456,6 +2456,50 @@ def candidates [Monad m] (R : Readers m κ σ) (blocked : Std.HashSet Nat) :
+     let reached ← reach R blocked (f.tokens.map Reach.token) {}
+     return ((← reachedJoins R reached).insertMany f.joins).toList
+ 
++/--
++Mutation (row 1): the stack's `stepReaches`: whether a walk from `queue` reaches `target` in one step of a cycle's name,
++by an edge into it, or by a closure to a token of one of its records, passing only tasks that the nodes' tokens hold.
++-/
++partial def stepReaches [Monad m] (R : Readers m κ σ) (blocked : Std.HashSet Nat) (allowSnapshots : Bool)
++    (target : κ) (queue : Array Node) (i : Nat) (seen : Std.HashSet Node) : m Bool := do
++  let some node := queue[i]? | return false
++  let closes (tokens : List Nat) : m Bool := do
++    (← closure R tokens {} #[]).anyM fun (_, view) => do return (← R.key? view.record) == some target
++  for (_, t) in ← nodeEdges R node do
++    match t with
++    | .key k => if k == target then return true
++    | .snapshot snapshot =>
++      if allowSnapshots && !blocked.contains (R.snapId snapshot) && !(← R.snapEnded snapshot) then
++        if ← closes (R.snapTokens snapshot) then return true
++  if node.token?.isNone then
++    if ← closes (← R.job node.record) then return true
++  let mut queue := queue
++  let mut seen := seen
++  for (holder, held) in ← nodeLinks R node do
++    if (← liveToken R holder).isSome then
++      if let some view ← liveToken R held then
++        let next : Node := {record := view.record, token? := some held}
++        unless seen.contains next do
++          queue := queue.push next
++          seen := seen.insert next
++  stepReaches R blocked allowSnapshots target queue (i + 1) seen
++
++/--
++Mutation (row 1): the stack's rule 2 (`ownName`): a name is the check's to report only when one of its key pairs counts
++only through the check's change, so under `R`, the readers without it, it is neither a step of `chain` nor reached in
++one step from a counting record of its first key.
++-/
++def ownName [Monad m] (R : Readers m κ σ) (blocked : Std.HashSet Nat) (allowSnapshots : Bool)
++    (chain : List (κ × κ)) (keys : List κ) : m Bool :=
++  (keys.zip keys.tail).anyM fun (a, b) => do
++    if chain.contains (a, b) then return false
++    for r in ← R.live a do
++      if ← recordCounts R r then
++        let node : Node := {record := r}
++        if ← stepReaches R blocked allowSnapshots b #[node] 0 (({} : Std.HashSet Node).insert node) then
++          return false
++    return true
++
+ /--
+ A check: for each candidate join, oldest first, a search from each element that the check checked, as a fetch's check
+ searches from its edge, or of the whole join when the change made it count; the first walk found is judged and named.
+@@ -2528,6 +2572,16 @@ partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ) (k
+     if kind == .hold then
+       let judgedName := (← judgeFound R kind elements j (some id) stack fallback judged forced).name
+       if judgedName != verdict.name then return ← checkLoop R origin kind only? p blocked id
++    -- Mutation (row 1): rule 2 restored: a hold's check refuses only a name that `ownName` tests as its own, against
++    -- the chains of the joins that count without the hold.
++    if kind == .hold && !forced then
++      let mut chain : List (κ × κ) := []
++      for (other, j') in ← old.joins do
++        if !j'.counted then continue
++        let life' ← old.joinLife other
++        if life' == .dormant || life' == .ended then continue
++        chain := chain ++ (← chainSteps old j' (life' == .fallback))
++      unless ← ownName old blocked live chain verdict.name do continue
+     return (p, some verdict)
+   return (p, none)
+ 

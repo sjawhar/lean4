@@ -1,0 +1,38 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..eb9d145 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -2481,6 +2481,11 @@ partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ) (k
+   let ids ← candidates R blocked origin
+   let ids := ids.filter fun id => start ≤ id && only?.all (·.contains id)
+   let mut missed : Std.HashMap (Nat × Bool) (Std.HashSet Node) := {}
++  -- Mutation (row 6): the search from the first found walk only, as the stack's `findCycle` then `findOwnCycle`: the
++  -- join's first walk when it passes an element, else (f)'s search, else the searches from the hold's own links only.
++  let ownLinks := match origin with
++    | .fresh f => f.links ++ f.moved
++    | _ => []
+   for id in ids do
+     let some j := (← R.joins)[id]? | continue
+     if !j.counted then continue
+@@ -2501,10 +2506,19 @@ partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ) (k
+       if kind == .hold then
+         let (newPairs, chainFound?) ← searchChains R old blocked j life
+         pairs := newPairs
+-        if let some (found, segment, checkedAt) := chainFound? then
+-          judged? := some {found, segment? := some segment, checkedAt? := some checkedAt, pairs}
++        let (closeAt, own?) ← closers R j stack
++        if let some found ← findFrom R blocked closeAt own? live [] [{record := j.target}] then
++          let first ← judgeFound R kind elements j (some id) stack fallback {found, pairs} false
++          if first.walk.any (·.checked) then judged? := some {found, pairs}
++        if judged?.isNone then
++          if let some (found, segment, checkedAt) := chainFound? then
++            judged? := some {found, segment? := some segment, checkedAt? := some checkedAt, pairs}
+       if judged?.isNone then
+         for (e, i) in elements.toList.zipIdx do
++          if kind == .hold then
++            match e with
++            | .hold holder held _ _ => unless ownLinks.contains (holder, held) do continue
++            | _ => continue
+           match ← searchElement R blocked j stack life e (missed.getD (i, live) {}) with
+           | .error seen => missed := missed.insert (i, live) seen
+           | .ok none => pure ()

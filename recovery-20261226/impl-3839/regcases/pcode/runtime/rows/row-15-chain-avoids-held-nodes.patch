@@ -1,0 +1,15 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..644e078 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -1503,7 +1503,9 @@ def expand [Monad m] (R : Readers m κ σ) (blocked : Std.HashSet Nat)
+   for (holder, held) in ← nodeLinks R node do
+     if (← liveToken R holder).isSome then
+       if let some view ← liveToken R held then
+-        state := enqueue state node {record := view.record, token? := some held} (.hold holder held)
++        -- Mutation (row 15): the chain-element search avoids hold-entered token nodes of the inner keys again.
++        unless ← avoided view.record do
++          state := enqueue state node {record := view.record, token? := some held} (.hold holder held)
+   return .ok state
+ 
+ /-- A breadth-first search from `queue` for an edge that closes at a key of `stack` or by `own?`. -/

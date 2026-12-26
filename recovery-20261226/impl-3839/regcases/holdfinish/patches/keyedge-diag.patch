@@ -1,0 +1,149 @@
+diff --git a/tests/lake/tests/storeOnceModel/Test.lean b/tests/lake/tests/storeOnceModel/Test.lean
+index 56f5a16..3c657f4 100644
+--- a/tests/lake/tests/storeOnceModel/Test.lean
++++ b/tests/lake/tests/storeOnceModel/Test.lean
+@@ -6243,10 +6243,144 @@ def failReplays (mismatches : List String) : IO Unit := do
+   unless mismatches.isEmpty do
+     throw <| IO.userError s!"replays that did not end as recorded: {String.intercalate "; " mismatches}"
+ 
++def kdValue (a : Applied) : List Nat := a.outcome.drop (2 + a.outcome.getD 1 0)
++
++def kdChecks (s : State) : List (String × List Nat) :=
++  s.log.toList.filterMap fun a =>
++    if a.name == "checkFetch" || a.name == "checkJoins" || a.name == "join" then some (a.name, kdValue a) else none
++
++def kdNamed (s : State) : Bool := (kdChecks s).any fun (_, v) => v.head? == some 1
++
++def kdStep (st : Step) : String := s!"({st.actor}, {st.kind}, {reprStr st.pc})"
++
++def kdOracle (s : State) (id : Nat) : String :=
++  let q := s.requests[id]!
++  let base := if q.pc == .mark then lockFreeView s else s
++  let v := fetchView base q
++  let skip := pendingPairs base q
++  s!"req{id} pc={reprStr q.pc} skip={skip} found={oracleFetch v q skip} allowed={oracleFetch v q} goals={fetchGoals v q}"
++
++def kdFacts (s : State) : String :=
++  String.intercalate "; " <| s.facts.toList.map fun f =>
++    s!"join req {f.request} key {f.key} live={factLive s f} chains={joinChains s f.joiner} closers={joinClosers s f.joiner}"
++
++def kdReqs (s : State) : List String :=
++  (List.range s.requests.size).filterMap fun i =>
++    let q := s.requests[i]!
++    if q.pc == .done then none else some s!"{i}:{reprStr q.pc}"
++
++def kdSummary (s : State) : String :=
++  let recs := s.records.toList.map fun r =>
++    s!"k{r.key}(live={actualLive s r} fin={r.finished} cont={reprStr r.cont} err={r.contError} jobEnded={r.jobEnded} count={r.count})"
++  let edges := s.edges.toList.map fun e => s!"{e.source}->{e.key}m{e.mark}"
++  let live := oracleCellLive s
++  let counts := cellCounts s
++  let cells := (List.range s.cells.size).map fun i =>
++    s!"c{i}(phase={s.cells[i]!.phase} live={live[i]!} counts={counts[i]!})"
++  let trail := s.trail.toList.map fun e => (e.source, e.key)
++  s!"reqs={kdReqs s} recs={recs} edges={edges} trail={trail} cells={cells} counter={s.counter} facts=[{kdFacts s}]"
++
++def kdVerdict (s : State) (st : Step) : Bool :=
++  st.kind == 0 && s.requests[st.actor]?.any (fun q => q.pc == .mark || q.pc == .check)
++
++partial def kdDfs (sys : System) (impl : Impl) (s : State) (named : Bool) (path : List String)
++    (memo : IO.Ref (Std.HashMap (UInt64 × Bool) (Nat × Nat))) (sample : IO.Ref (Option (List String × State)))
++    (events : IO.Ref (Std.HashSet String)) : IO (Nat × Nat) := do
++  if let some r := (← memo.get).get? (s.fingerprint, named) then return r
++  let s := {s with log := #[]}
++  let moves ← match movesOf sys impl s with
++    | .ok moves => pure moves
++    | .error v => do
++      IO.println s!"keyedgediag dfs: movesOf raised property {v.property}: {v.message}"
++      pure #[]
++  let mut result : Nat × Nat := if moves.isEmpty then (if named then (0, 1) else (1, 0)) else (0, 0)
++  if moves.isEmpty && !named && (← sample.get).isNone then sample.set (some (path.reverse, s))
++  for (step, next) in moves do
++    let checks := kdChecks next
++    let oracle := if kdVerdict s step then " " ++ kdOracle s step.actor else ""
++    let label := kdStep step ++ (if checks.isEmpty then "" else s!" {checks}")
++    unless checks.isEmpty && oracle.isEmpty do
++      events.modify (·.insert s!"{label}{oracle} at reqs={kdReqs s} named-before={named}")
++    let (u, n) ← kdDfs sys impl next (named || kdNamed next) (label :: path) memo sample events
++    result := (result.1 + u, result.2 + n)
++  memo.modify (·.insert (s.fingerprint, named) result)
++  return result
++
++def kdTake (sys : System) (impl : Impl) (s : State) (steps : List Step) : IO Unit := do
++  let mut s := s
++  for step in steps do
++    let s0 := {s with log := #[]}
++    let .ok moves := movesOf sys impl s0 | do
++      IO.println s!"keyedgediag take {kdStep step}: movesOf raised"
++      return
++    let some (_, next) := moves.find? (·.1 == step) | do
++      IO.println s!"keyedgediag take {kdStep step}: not enabled"
++      return
++    let oracle := if kdVerdict s0 step then kdOracle s0 step.actor else ""
++    IO.println s!"keyedgediag take {kdStep step}: checks={kdChecks next} {oracle}"
++    s := next
++  IO.println s!"keyedgediag after: {kdSummary s}"
++
++def keyEdgeDiag : IO Unit := do
++  let some sys := fixed.find? (·.name == "holdCloseKeyEdge") | throw <| IO.userError "keyedgediag: no holdCloseKeyEdge"
++  let raw : List (Nat × Nat × PC) := [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss), (2, 0, .read),
++    (2, 0, .miss), (0, 1, .creating), (4, 0, .read), (1, 1, .creating), (1, 1, .creating), (1, 1, .creating),
++    (7, 0, .read), (2, 1, .creating), (2, 1, .creating), (4, 0, .miss), (4, 0, .edge), (4, 0, .counter),
++    (7, 0, .miss), (7, 0, .drain), (7, 0, .joinCons), (7, 0, .joinScan), (0, 1, .creating), (7, 0, .promise),
++    (0, 1, .creating), (2, 1, .creating), (10, 0, .read), (10, 0, .edge), (10, 0, .counter), (1, 11, .read),
++    (1, 12, .read), (1, 14, .read), (1, 2, .read), (1, 2, .done), (1, 4, .read)]
++  let schedule := raw.map fun (actor, kind, pc) => ({actor, kind, pc} : Step)
++  IO.println s!"keyedgediag repaired prefix: {(← replaySchedule sys repaired schedule).describe schedule.length}"
++  let quiet : Impl := {repaired with name := "diag", propertyOnly := some 99}
++  for cut in [31, 32, 33] do
++    match ← replaySchedule sys quiet (schedule.take cut) with
++    | .passed s =>
++      IO.println s!"keyedgediag after {cut} steps: {kdSummary s}"
++      IO.println s!"keyedgediag after {cut} steps: {kdOracle s 4}; {kdOracle s 10}"
++    | e => IO.println s!"keyedgediag after {cut} steps: {e.describe cut}"
++  let ended ← replaySchedule sys quiet schedule
++  let .passed s := ended | IO.println s!"keyedgediag quiet prefix: {ended.describe schedule.length}"
++  IO.println s!"keyedgediag state: {kdSummary s}"
++  IO.println s!"keyedgediag oracle: {kdOracle s 4}; {kdOracle s 10}"
++  for id in [0:s.requests.size] do
++    match requestStep sys repaired s id with
++    | .error v => IO.println s!"keyedgediag request {id} ({reprStr s.requests[id]!.pc}) raises property {v.property}: {v.message}"
++    | .ok (some _) => IO.println s!"keyedgediag request {id} ({reprStr s.requests[id]!.pc}) passes"
++    | .ok none => pure ()
++  for id in [0:s.records.size] do
++    for (label, result) in [("record", recordStep sys repaired s id), ("cont", continuationStep sys repaired s id false),
++        ("settle", settleStep repaired s id)] do
++      match result with
++      | .error v => IO.println s!"keyedgediag {label} {id} raises property {v.property}: {v.message}"
++      | .ok (some (step, _)) => IO.println s!"keyedgediag {label} {id} {kdStep step} passes"
++      | .ok none => pure ()
++  for i in [0:s.cells.size] do
++    match cellSteps repaired s i with
++    | .error v => IO.println s!"keyedgediag cell {i} raises property {v.property}: {v.message}"
++    | .ok (some (step, _)) => IO.println s!"keyedgediag cell {i} {kdStep step} passes"
++    | .ok none => pure ()
++  let orders : List (List (Nat × Nat × PC)) := [[(4, 0, .mark), (10, 0, .check)],
++    [(10, 0, .check), (4, 0, .mark), (4, 0, .check)]]
++  for order in orders do
++    let steps := order.map fun (actor, kind, pc) => ({actor, kind, pc} : Step)
++    IO.println s!"keyedgediag order {steps.map kdStep}"
++    kdTake sys quiet s steps
++    IO.println s!"keyedgediag order {steps.map kdStep} under repaired: {(← replaySchedule sys repaired (schedule ++ steps)).describe (schedule.length + steps.length)}"
++  let memo ← IO.mkRef ({} : Std.HashMap (UInt64 × Bool) (Nat × Nat))
++  let sample ← IO.mkRef (none : Option (List String × State))
++  let events ← IO.mkRef ({} : Std.HashSet String)
++  let (unnamed, named) ← kdDfs sys quiet s false [] memo sample events
++  IO.println s!"keyedgediag dfs from the state: end paths with no cycle error {unnamed}, with one {named}, memo entries {(← memo.get).size}"
++  for e in (← events.get).toList do IO.println s!"keyedgediag event {e}"
++  let some (path, last) ← sample.get | IO.println "keyedgediag every end path names a cycle"
++  IO.println s!"keyedgediag unnamed end path: {path}"
++  IO.println s!"keyedgediag unnamed end state: {kdSummary last} complete={isComplete last}"
++
+ def main : IO Unit := do
+   let start ← IO.monoMsNow
+   let (tasks, source) ← taskCount
+   let replayMismatches ← runReplays
++  keyEdgeDiag
+   if (← IO.getEnv "STORE_ONCE_MODEL_REPLAY") == some "1" then
+     failReplays replayMismatches
+     return

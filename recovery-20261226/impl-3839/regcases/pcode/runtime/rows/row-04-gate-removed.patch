@@ -1,0 +1,14 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..be52144 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -2475,9 +2475,6 @@ partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ) (k
+     | .edge source target => pure #[Element.edge source none target]
+     | .fresh f => if f.job?.isSome then publishElements R old f else stepElements R old blocked f
+     | .all => pure #[]
+-  if let .fresh f := origin then
+-    if kind == .hold then
+-      unless ← ruleOne R old blocked f elements do return (p, none)
+   let ids ← candidates R blocked origin
+   let ids := ids.filter fun id => start ≤ id && only?.all (·.contains id)
+   let mut missed : Std.HashMap (Nat × Bool) (Std.HashSet Node) := {}

@@ -1,0 +1,4503 @@
+diff --git a/tests/lake/tests/storeOnce/check.py b/tests/lake/tests/storeOnce/check.py
+new file mode 100644
+index 0000000000..a8ca6eade6
+--- /dev/null
++++ b/tests/lake/tests/storeOnce/check.py
+@@ -0,0 +1,33 @@
++import os
++import pathlib
++import re
++import subprocess
++import sys
++
++name, status, log_path = sys.argv[1:]
++text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", pathlib.Path(log_path).read_text())
++jobs = re.findall(r"\[\d+/\d+\] (?:\(Optional\) )?(\S+) T\.A:dynlib(?:\s|$)", text)
++creations = text.count("heldLibrary creation")
++if name == "consumer":
++    print(f"consumer jobs: T.A:dynlib={len(jobs)} verbs={','.join(jobs) or '-'} heldLibrary={creations} exit={status}")
++assert int(status) == 0, f"{name}: lake exited {status}"
++assert "PANIC" not in text, text
++if name == "consumer":
++    libraries = list(pathlib.Path("consumer/.lake/build").rglob("*T_A.so"))
++    assert len(libraries) == 1, libraries
++    library = libraries[0]
++    header = subprocess.check_output(["readelf", "-h", str(library)], text=True)
++    print(header, end="")
++    assert re.search(r"Type:\s+DYN", header), header
++    symbols = subprocess.check_output(["readelf", "--dyn-syms", "--wide", str(library)], text=True)
++    assert re.search(r"\binitialize_storeOnceConsumer_T_A\b", symbols), symbols
++    print("consumer initializer: initialize_storeOnceConsumer_T_A")
++    assert jobs == ["Built"], "expected one built T.A:dynlib job"
++    assert creations == 1, "expected one configured target creation"
++else:
++    actual = "\n".join(line for line in text.splitlines() if line.startswith("export ")) + "\n"
++    expected = pathlib.Path(f"{name}.expected").read_text()
++    created = (pathlib.Path(os.environ["STORE_ONCE_GATE_DIR"]) / "input-created").exists()
++    assert created == name.endswith("-a"), "unexpected input creation"
++    print(actual, end="")
++    assert actual == expected, f"expected:\n{expected}\nactual:\n{actual}"
+diff --git a/tests/lake/tests/storeOnce/clean.sh b/tests/lake/tests/storeOnce/clean.sh
+new file mode 100755
+index 0000000000..4869dac0c8
+--- /dev/null
++++ b/tests/lake/tests/storeOnce/clean.sh
+@@ -0,0 +1,2 @@
++#!/usr/bin/env bash
++rm -rf consumer/.lake failure/.lake consumer/lake-manifest.json failure/lake-manifest.json work produced.*
+diff --git a/tests/lake/tests/storeOnce/consumer/T.lean b/tests/lake/tests/storeOnce/consumer/T.lean
+new file mode 100644
+index 0000000000..de8bb2abdd
+--- /dev/null
++++ b/tests/lake/tests/storeOnce/consumer/T.lean
+@@ -0,0 +1,7 @@
++module
++
++public import T.A
++
++/-! The importer whose dynlib fetch requests T.A's dynlib in LINUX-3839. -/
++
++public def storeOnceTop : Nat := storeOnceBase + 1
+diff --git a/tests/lake/tests/storeOnce/consumer/T/A.lean b/tests/lake/tests/storeOnce/consumer/T/A.lean
+new file mode 100644
+index 0000000000..18eeef0d0f
+--- /dev/null
++++ b/tests/lake/tests/storeOnce/consumer/T/A.lean
+@@ -0,0 +1,5 @@
++module
++
++/-! The module whose dynlib must be linked once in LINUX-3839. -/
++
++public def storeOnceBase : Nat := 1
+diff --git a/tests/lake/tests/storeOnce/consumer/delay.c b/tests/lake/tests/storeOnce/consumer/delay.c
+new file mode 100644
+index 0000000000..86a98c79c4
+--- /dev/null
++++ b/tests/lake/tests/storeOnce/consumer/delay.c
+@@ -0,0 +1 @@
++int store_once_delay(void) { return 1; }
+diff --git a/tests/lake/tests/storeOnce/consumer/lakefile.lean b/tests/lake/tests/storeOnce/consumer/lakefile.lean
+new file mode 100644
+index 0000000000..9cbb47ce1a
+--- /dev/null
++++ b/tests/lake/tests/storeOnce/consumer/lakefile.lean
+@@ -0,0 +1,53 @@
++import Lake
++
++/-! LINUX-3839: overlap built-in module dynlib creations and a configured link-library target. -/
++
++open System Lake DSL
++
++package storeOnceConsumer
++
++def gateFile (name : String) : IO FilePath := do
++  let some dir ← IO.getEnv "STORE_ONCE_GATE_DIR"
++    | throw <| IO.userError "STORE_ONCE_GATE_DIR is not set"
++  return FilePath.mk dir / name
++
++def signal (name : String) : IO Unit := do
++  IO.FS.writeFile (← gateFile name) ""
++
++-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
++-- start another; so each latch polls on a dedicated thread and its caller waits for it.
++def onDedicated (loop : IO α) : IO α := do
++  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
++  | .ok a => return a
++  | .error e => throw e
++
++def waitFor (name : String) : IO Unit := onDedicated do
++  let file ← gateFile name
++  let start ← IO.monoMsNow
++  while !(← file.pathExists) do
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      throw <| IO.userError s!"gate timed out: {name}"
++    IO.sleep 10
++
++target heldLibrary pkg : Dynlib := do
++  IO.println "heldLibrary creation"
++  signal "held"
++  IO.sleep 3000
++  let src ← inputFile (pkg.dir / "delay.c") false
++  let obj ← buildO (pkg.buildDir / "delay.o") src #[] #["-fPIC"]
++  buildSharedLib "store_once_delay" (pkg.sharedLibDir / nameToSharedLib "store_once_delay") #[obj] #[]
++
++lean_lib T where
++  moreLinkLibs := #[heldLibrary]
++
++target race pkg : Unit := do
++  let a := PartialBuildKey.mk (.facet (.module `T.A) `dynlib)
++  let t := PartialBuildKey.mk (.facet (.module `T) `dynlib)
++  let ja ← a.fetchIn pkg
++  let jt ← (Job.pure ()).bindM (prio := .dedicated) fun _ => do
++    waitFor "held"
++    t.fetchIn pkg
++  let jl ← (Job.pure ()).bindM (prio := .dedicated) fun _ => do
++    waitFor "held"
++    heldLibrary.fetch
++  return (Job.collectArray #[ja, jt, jl.toOpaque]).map fun _ => ()
+diff --git a/tests/lake/tests/storeOnce/exportInfoFailure-a.expected b/tests/lake/tests/storeOnce/exportInfoFailure-a.expected
+new file mode 100644
+index 0000000000..56a198d49d
+--- /dev/null
++++ b/tests/lake/tests/storeOnce/exportInfoFailure-a.expected
+@@ -0,0 +1,3 @@
++export fetch: returned job
++export job: failure position=0
++export log: error: input creation failed
+diff --git a/tests/lake/tests/storeOnce/exportInfoFailure-b.expected b/tests/lake/tests/storeOnce/exportInfoFailure-b.expected
+new file mode 100644
+index 0000000000..e9dd113ddc
+--- /dev/null
++++ b/tests/lake/tests/storeOnce/exportInfoFailure-b.expected
+@@ -0,0 +1,3 @@
++export fetch: returned job
++export job: failure position=0
++export log: error: elabArts failed
+diff --git a/tests/lake/tests/storeOnce/failure/T.lean b/tests/lake/tests/storeOnce/failure/T.lean
+new file mode 100644
+index 0000000000..4a23737e8c
+--- /dev/null
++++ b/tests/lake/tests/storeOnce/failure/T.lean
+@@ -0,0 +1,5 @@
++module
++
++/-! A module whose built-in facets are replaced by the LINUX-3839 failure test. -/
++
++def value := 1
+diff --git a/tests/lake/tests/storeOnce/failure/lakefile.lean b/tests/lake/tests/storeOnce/failure/lakefile.lean
+new file mode 100644
+index 0000000000..9ad4aef759
+--- /dev/null
++++ b/tests/lake/tests/storeOnce/failure/lakefile.lean
+@@ -0,0 +1,72 @@
++import Lake
++
++/-! LINUX-3839: export-info failures stay in the job, and failed elaboration never waits for input. -/
++
++open System Lake DSL
++
++package storeOnceFailure
++
++lean_lib T
++
++def gateFile (name : String) : IO FilePath := do
++  let some dir ← IO.getEnv "STORE_ONCE_GATE_DIR"
++    | throw <| IO.userError "STORE_ONCE_GATE_DIR is not set"
++  return FilePath.mk dir / name
++
++def signal (name : String) : IO Unit := do
++  IO.FS.writeFile (← gateFile name) ""
++
++-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
++-- start another; so each latch polls on a dedicated thread and its caller waits for it.
++def onDedicated (loop : IO α) : IO α := do
++  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
++  | .ok a => return a
++  | .error e => throw e
++
++def waitFor (name : String) : IO Unit := onDedicated do
++  let file ← gateFile name
++  let start ← IO.monoMsNow
++  while !(← file.pathExists) do
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      throw <| IO.userError s!"gate timed out: {name}"
++    IO.sleep 10
++
++@[«module_facet»] def replacedElabArts : ModuleFacetDecl :=
++  ⟨Module.elabArtsFacet, mkFacetJobConfig fun _ => do
++    if (← IO.getEnv "EXPORT_FAILURE_VARIANT") == some "b" then
++      Job.async do error "elabArts failed"
++    else
++      return Job.pure {isModule := false, olean := default, ilean := default}⟩
++
++@[«module_facet»] def replacedInput : ModuleFacetDecl :=
++  ⟨Module.inputFacet, mkFacetJobConfig fun _ => do
++    signal "input-created"
++    if (← IO.getEnv "EXPORT_FAILURE_VARIANT") == some "b" then
++      Job.async (prio := .dedicated) do
++        waitFor "releaseInput"
++        error "released input failed"
++    else
++      error "input creation failed"⟩
++
++def showResult (r : JobResult ModuleExportInfo) : IO Unit := do
++  match r with
++  | .ok _ s =>
++    IO.println "export job: success"
++    IO.println s.log.toString
++  | .error pos s =>
++    IO.println s!"export job: failure position={pos.val}"
++    for entry in s.log.entries do
++      IO.println s!"export log: {entry}"
++
++target exportInfoFailure pkg : Unit := do
++  let some mod := pkg.findModule? `T | error "missing T"
++  try
++    let job ← mod.exportInfo.fetch
++    IO.println "export fetch: returned job"
++    showResult (← job.wait)
++  catch pos =>
++    IO.println s!"export fetch: threw position={pos.val}"
++    for entry in (← getThe Log).entries do
++      IO.println s!"export fetch log: {entry}"
++  signal "releaseInput"
++  return .nil
+diff --git a/tests/lake/tests/storeOnce/test.sh b/tests/lake/tests/storeOnce/test.sh
+new file mode 100755
+index 0000000000..e43b99a6a2
+--- /dev/null
++++ b/tests/lake/tests/storeOnce/test.sh
+@@ -0,0 +1,39 @@
++#!/usr/bin/env bash
++source ../common.sh
++export LEAN_ABORT_ON_PANIC=1 LAKE_RESIDENT=0
++set +e
++
++failed=0
++for name in consumer exportInfoFailure-a exportInfoFailure-b; do
++  if [ "${STORE_ONCE_CASES+x}" = x ]; then
++    case " ${STORE_ONCE_CASES//,/ } " in
++      *" $name "*|*" ${name%%-*} "*) ;;
++      *) continue ;;
++    esac
++  fi
++  export STORE_ONCE_GATE_DIR="$PWD/work/$name"
++  rm -rf "$STORE_ONCE_GATE_DIR"
++  mkdir -p "$STORE_ONCE_GATE_DIR"
++  case "$name" in
++    consumer)
++      rm -rf consumer/.lake
++      timeout 120 "$LAKE" -d consumer build -v race >"produced.$name.log" 2>&1
++      rc=$?
++      ;;
++    exportInfoFailure-*)
++      EXPORT_FAILURE_VARIANT=${name##*-} timeout 120 "$LAKE" -d failure build exportInfoFailure >"produced.$name.log" 2>&1
++      rc=$?
++      ;;
++  esac
++  cat "produced.$name.log"
++  if [ "$rc" = 124 ]; then
++    verdict=timeout
++  elif python3 check.py "$name" "$rc" "produced.$name.log"; then
++    verdict=pass
++  else
++    verdict=fail
++  fi
++  echo "case $name: $verdict keys=-"
++  [ "$verdict" = pass ] || failed=1
++done
++exit "$failed"
+diff --git a/tests/lake/tests/storeOnceCycle/alias/lakefile.lean b/tests/lake/tests/storeOnceCycle/alias/lakefile.lean
+new file mode 100644
+index 0000000000..3b20dc4ce6
+--- /dev/null
++++ b/tests/lake/tests/storeOnceCycle/alias/lakefile.lean
+@@ -0,0 +1,59 @@
++import Lake
++
++/-!
++LINUX-3839: L remains the first publisher when K returns L's task unchanged; a hit must not target K.
++The bare target declarations preserve the returned task instead of mapping it at registration.
++Fetches are unsynchronized so this control requires no observation of a reservation or join.
++-/
++
++open Lean Lake DSL
++
++package storeOnceAlias
++
++abbrev bareTarget (α) (pkgName name : Name)
++    [FormatQuery α] [FamilyDef (CustomData pkgName) name α]
++    (f : NPackage pkgName → FetchM (Job α)) : TargetDecl :=
++  let cfg := mkTargetJobConfig f
++  .mk (.mk pkgName name .anonymous (.mk cfg) (by simp [Name.isAnonymous_iff_eq_anonymous])) rfl
++
++def fetchOpaque (pkg : Package) (name : Name) : FetchM OpaqueJob := do
++  let info := pkg.target name
++  let job : Job (BuildData info.key) ← info.fetch
++  return job.toOpaque
++
++family_def l : CustomOut (__name__, `l) := Unit
++abbrev l := bareTarget Unit __name__ `l fun _ =>
++  Job.async (prio := .dedicated) do IO.sleep 10
++@[«target»] def lDecl : ConfigDecl := l.toConfigDecl
++
++family_def m : CustomOut (__name__, `m) := Unit
++abbrev m := bareTarget Unit __name__ `m fun pkg =>
++  Job.async (prio := .dedicated) do
++    discard (← fetchOpaque pkg `w).await
++@[«target»] def mDecl : ConfigDecl := m.toConfigDecl
++
++family_def k : CustomOut (__name__, `k) := Unit
++abbrev k := bareTarget Unit __name__ `k fun _ => do
++  discard <| m.fetch
++  let job ← l.fetch
++  IO.println "alias K returns L unchanged"
++  return job
++@[«target»] def kDecl : ConfigDecl := k.toConfigDecl
++
++family_def w : CustomOut (__name__, `w) := Unit
++abbrev w := bareTarget Unit __name__ `w fun _ => do
++  discard <| l.fetch
++  return .pure ()
++@[«target»] def wDecl : ConfigDecl := w.toConfigDecl
++
++target aliasedJob : Unit := do
++  let jl ← l.fetch
++  let jm ← m.fetch
++  let jk ← k.fetch
++  let jw : Job Unit ← Job.async (prio := .dedicated) do discard (← w.fetch).await
++  discard jl.await
++  discard jm.await
++  discard jk.await
++  discard jw.await
++  IO.println "aliasedJob: success"
++  return .pure ()
+diff --git a/tests/lake/tests/storeOnceCycle/check.py b/tests/lake/tests/storeOnceCycle/check.py
+new file mode 100644
+index 0000000000..9c0b1ea7c8
+--- /dev/null
++++ b/tests/lake/tests/storeOnceCycle/check.py
+@@ -0,0 +1,44 @@
++import pathlib
++import re
++import sys
++
++name, status, log_path = sys.argv[1:]
++status = int(status)
++text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", pathlib.Path(log_path).read_text())
++keys = sorted(set(re.findall(r"^  (@storeOnceCycle:\w+|storeOnce(?:Cycle|Alias)/[A-Za-z]\w*)\s*$", text, re.M)) - {"@storeOnceCycle:through"})
++cycle = "build cycle detected" in text
++controls = {"acyclic", "mutual", "mutual-liveJoin", "finishedJoin", "aliasedJob"}
++expected = ["@storeOnceCycle:a"]
++if name != "guardCycle":
++    expected += ["@storeOnceCycle:b"]
++if name.startswith("shape5-"):
++    expected += ["@storeOnceCycle:c"]
++if name == "doubleFinish-ba":
++    # A's creation hit B's stored job, so B's hit of A closes no join edge; B's await of C closes C's.
++    expected = ["@storeOnceCycle:b", "@storeOnceCycle:c"]
++if name == "reentry-ab":
++    # C's join of B closes the join's cycle through A; D's hit of C closes only a loop of fetch edges.
++    expected = ["@storeOnceCycle:a", "@storeOnceCycle:b", "@storeOnceCycle:c"]
++if name == "joinErrHandoff-ab":
++    # A d-raw boundary form: its outcome is recorded, not checked.
++    outcome = "timeout" if status == 124 else "panic" if "PANIC" in text else "cycle" if cycle else "success" if status == 0 else "error"
++    print(f"case {name}: pending keys={','.join(keys) or '-'} outcome={outcome} status={status}")
++    sys.exit(0)
++if status == 124:
++    verdict = "timeout"
++elif "PANIC" in text:
++    verdict = "fail"
++elif name == "joinErr-ab":
++    # B's creation fails on purpose; the case passes when nothing raises a cycle.
++    verdict = "pass" if "joinErr: B's creation fails" in text and not cycle else "fail"
++elif name in controls:
++    verdict = "pass" if status == 0 and not cycle else "fail"
++    if name == "aliasedJob" and "aliasedJob: success" not in text:
++        verdict = "fail"
++else:
++    verdict = "pass" if status != 0 and cycle and keys == expected else "fail"
++print(f"case {name}: {verdict} keys={','.join(keys) or '-'}")
++if verdict == "fail":
++    want = "success without cycle" if name in controls else "B's failure without cycle" if name == "joinErr-ab" else "cycle keys=" + ",".join(expected)
++    print(f"expected {want}; exit={status}")
++sys.exit(0 if verdict == "pass" else 1)
+diff --git a/tests/lake/tests/storeOnceCycle/clean.sh b/tests/lake/tests/storeOnceCycle/clean.sh
+new file mode 100755
+index 0000000000..9d064cf46b
+--- /dev/null
++++ b/tests/lake/tests/storeOnceCycle/clean.sh
+@@ -0,0 +1,2 @@
++#!/usr/bin/env bash
++rm -rf .lake lake-manifest.json alias/.lake alias/lake-manifest.json work produced.*
+diff --git a/tests/lake/tests/storeOnceCycle/lakefile.lean b/tests/lake/tests/storeOnceCycle/lakefile.lean
+new file mode 100644
+index 0000000000..e687dfc0ef
+--- /dev/null
++++ b/tests/lake/tests/storeOnceCycle/lakefile.lean
+@@ -0,0 +1,546 @@
++import Lake
++
++/-!
++LINUX-3839: six cross-request cycle shapes, snapshot hits, an inline facet, non-cycle controls, two
++orders of the model's `doubleFinish` system, the model's `jobEndedLag` and `siblingJoin` fetches into a
++counted join's joined key, a joiner that catches a failed creation's error, also while that creation's
++task joins the catching creation, and a fetch whose closing search re-enters its path to the new
++edge's source. `joinErrHandoff` is a d-raw boundary form whose outcome is recorded, not checked. The
++creation and body gates separate a key's reservation lifetime from its job's lifetime.
++-/
++
++open System Lake DSL
++
++package storeOnceCycle
++
++/-- The lakefile's own state, through which `joinErrHandoff` hands a job between keys. -/
++structure Handed where
++  t : IO.Ref (Option (Job Unit))
++
++package_data handed : Handed
++
++def created := "created"
++def returned := "returned"
++def creationGo := "creation"
++def bodyGo := "body"
++def fetching := "fetching"
++
++def gateFile (gates : String) (i : Nat) : IO FilePath := do
++  let some dir ← IO.getEnv "STORE_ONCE_GATE_DIR"
++    | throw <| IO.userError "STORE_ONCE_GATE_DIR is not set"
++  return FilePath.mk dir / s!"{gates}-{i}"
++
++def signal (gates : String) (i : Nat) : IO Unit := do
++  IO.FS.writeFile (← gateFile gates i) ""
++
++-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
++-- start another; so each latch polls on a dedicated thread and its caller waits for it.
++def onDedicated (loop : IO α) : IO α := do
++  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
++  | .ok a => return a
++  | .error e => throw e
++
++def waitFor (gates : String) (i : Nat) : IO Unit := onDedicated do
++  let file ← gateFile gates i
++  let start ← IO.monoMsNow
++  while !(← file.pathExists) do
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      throw <| IO.userError s!"gate timed out: {gates}-{i}"
++    IO.sleep 10
++
++def spawn (act : JobM Unit) : SpawnM (Job Unit) := Job.async (prio := .dedicated) act
++
++def nodeName : Nat → Lean.Name
++  | 0 => `a | 1 => `b | 2 => `c | 3 => `d | _ => `e
++
++def nodeInfo (pkg : Package) (i : Nat) : BuildInfo := pkg.facet (nodeName i)
++
++def fetchNode (pkg : Package) (i : Nat) (snapshot := false) : FetchM OpaqueJob := do
++  let info := nodeInfo pkg i
++  let job : Job (BuildData info.key) ← if snapshot then do
++    let store ← getBuildStoreSnapshot
++    unless (store.getInfo? info (α := BuildData info.key)).isSome do
++      error s!"expected a snapshot hit for {info.key}"
++    fetchFrom store info
++  else info.fetch
++  return job.toOpaque
++
++def dependency (pkg : Package) (src dst : Nat) (snapshot := false) (awaitJob := true) : FetchM Unit := do
++  signal fetching src
++  let job ← fetchNode pkg dst snapshot
++  if awaitJob then discard job.await
++
++def getShape : IO String := return (← IO.getEnv "CYCLE_SHAPE").getD ""
++def useSnapshot : IO Bool := return (← IO.getEnv "CYCLE_SNAPSHOT") == some "1"
++
++def runNode (pkg : Package) (i : Nat) : FetchM (Job Unit) := do
++  let shape ← getShape
++  let snapshot ← useSnapshot
++  signal created i
++  if shape == "guardCycle" && i == 0 then
++    let job ← spawn do
++      waitFor bodyGo 0
++      dependency pkg 0 0
++    discard <| registerJob "guardCycle delayed body" job
++    return .pure ()
++  if shape == "mutual" && i < 2 then
++    return ← spawn do
++      waitFor bodyGo i
++      dependency pkg i (1-i) (awaitJob := false)
++  if shape == "reentry" then
++    -- B's creation joins A during A's creation, and stays in it until the end.
++    if i == 1 then
++      waitFor creationGo 1
++      dependency pkg 1 0 (awaitJob := false)
++      waitFor creationGo 11
++      return ← spawn do waitFor bodyGo 11
++    if i == 0 then
++      let job ← spawn do
++        waitFor bodyGo 0
++        dependency pkg 0 2 (awaitJob := false)
++        waitFor bodyGo 10
++      waitFor creationGo 0
++      return job
++    -- C's body hits D, then closes the join's cycle by joining B, and stays live with its edges.
++    if i == 2 then
++      return ← spawn do
++        waitFor bodyGo 2
++        dependency pkg 2 3 (awaitJob := false)
++        try dependency pkg 2 1 (awaitJob := false) catch _ => pure ()
++        waitFor bodyGo 12
++    -- D's body hits C: its closing search re-enters the path from A to D at C.
++    return ← spawn do
++      waitFor bodyGo 3
++      dependency pkg 3 2 (awaitJob := false)
++  if i == 3 then
++    waitFor creationGo i
++    return .pure ()
++  if i == 4 then
++    return ← spawn do
++      waitFor bodyGo i
++      dependency pkg i 3
++  if shape == "1" then
++    waitFor creationGo i
++    dependency pkg i (1-i)
++    return .pure ()
++  if shape == "2" then
++    if i == 0 then
++      waitFor creationGo 0
++      dependency pkg 0 1 snapshot
++      return .pure ()
++    else
++      return ← spawn do
++        waitFor bodyGo 1
++        dependency pkg 1 0
++  if shape == "3" then
++    if i == 0 then
++      return ← spawn do
++        waitFor bodyGo 0
++        dependency pkg 0 1
++    else
++      waitFor creationGo 1
++      dependency pkg 1 0 snapshot
++      return .pure ()
++  if shape == "4" || shape == "inline" || shape == "finishedJoin" then
++    if i == 0 then
++      return ← spawn do
++        waitFor bodyGo 0
++        dependency pkg 0 1 (awaitJob := shape != "finishedJoin")
++    else
++      waitFor creationGo 1
++      return ← spawn do
++        waitFor bodyGo 1
++        if shape == "inline" then
++          let info := pkg.facet `through
++          let job : Job (BuildData info.key) ← info.fetch
++          discard job.await
++        else
++          dependency pkg 1 0 (snapshot || shape == "finishedJoin")
++  if shape == "5" then
++    if i == 0 then
++      return ← spawn do
++        waitFor bodyGo 0
++        dependency pkg 0 1
++    else if i == 1 then
++      waitFor creationGo 1
++      signal fetching 1
++      let job ← fetchNode pkg 2
++      return ← spawn do discard job.await
++    else
++      waitFor creationGo 2
++      return ← spawn do
++        waitFor bodyGo 2
++        dependency pkg 2 0 snapshot
++  if shape == "6" then
++    if i == 0 then
++      let job ← spawn do
++        waitFor bodyGo 0
++        dependency pkg 0 1
++      waitFor creationGo 0
++      return job
++    else
++      return ← spawn do
++        waitFor bodyGo 1
++        dependency pkg 1 0
++  if shape == "acyclic" then
++    if i == 0 then
++      return ← spawn do
++        waitFor bodyGo 0
++        dependency pkg 0 1
++    else
++      waitFor creationGo 1
++      return .pure ()
++  if shape == "doubleFinish" then
++    if i == 0 then
++      waitFor creationGo 0
++      dependency pkg 0 1 (awaitJob := false)
++      return ← spawn do waitFor bodyGo 0
++    else if i == 1 then
++      waitFor creationGo 1
++      return ← spawn do
++        waitFor bodyGo 1
++        dependency pkg 1 0 (awaitJob := false)
++        dependency pkg 1 2
++    else
++      return ← spawn do
++        waitFor bodyGo 2
++        dependency pkg 2 1
++  if shape == "joinedKey" then
++    let ba := (← IO.getEnv "CYCLE_ORDER") == some "ba"
++    -- The joined key is A in order ab and B in order ba; the other of the two owns the join.
++    let (joined, owner) := if ba then (1, 0) else (0, 1)
++    if i == 2 then
++      return ← spawn do
++        waitFor bodyGo 2
++        dependency pkg 2 joined (awaitJob := false)
++    if i == joined then
++      -- The body closes the join's cycle and gets its error, and stays live with its edge.
++      let job ← spawn do
++        waitFor bodyGo i
++        try dependency pkg i owner (awaitJob := false) catch _ => pure ()
++        waitFor bodyGo (10 + i)
++      waitFor creationGo i
++      if ba then return job
++      -- A's published job would hold the body and its edge to B, and close the join's cycle again.
++      discard <| registerJob "joinedKey body" job
++      return .pure ()
++    if ba then
++      -- A's detached task joins B during B's creation; A's body hits C's stored job.
++      let detached ← spawn do
++        waitFor bodyGo 20
++        dependency pkg 5 1 (awaitJob := false)
++        waitFor bodyGo 21
++      discard <| registerJob "joinedKey detached" detached
++      return ← spawn do
++        waitFor bodyGo 0
++        dependency pkg 0 2 (awaitJob := false)
++        waitFor bodyGo 10
++    -- B's creation joins A during A's creation, then hits C's stored job. It stays in its creation
++    -- while C's body fetches A, so the join counts without a published job of B's.
++    waitFor creationGo 1
++    dependency pkg 1 0 (awaitJob := false)
++    dependency pkg 1 2 (awaitJob := false)
++    signal "hit" 1
++    waitFor creationGo 11
++    return ← spawn do waitFor bodyGo 11
++  if shape == "joinErr" then
++    if i == 1 then
++      -- B's creation starts a task that still runs, then fails, so B's record stays live.
++      let task ← spawn do
++        waitFor bodyGo 1
++        dependency pkg 1 0 (awaitJob := false)
++      discard <| registerJob "joinErr task" task
++      waitFor creationGo 1
++      error "joinErr: B's creation fails"
++    -- A's creation joins B, catches B's error and goes on; its job keeps running.
++    waitFor creationGo 0
++    try dependency pkg 0 1 catch _ => pure ()
++    return ← spawn do waitFor bodyGo 0
++  if shape == "joinErr2" then
++    if i == 1 then
++      -- B's creation starts a task that still runs, then fails. The task fetches A while A's creation,
++      -- which caught B's failure, still runs, so it joins A.
++      let task ← spawn do
++        waitFor bodyGo 1
++        dependency pkg 1 0 (awaitJob := false)
++      discard <| registerJob "joinErr2 task" task
++      waitFor creationGo 1
++      error "joinErr2: B's creation fails"
++    -- A's creation joins B, catches B's failure and stays in its creation, with its key edge to B.
++    waitFor creationGo 0
++    try dependency pkg 0 1 catch _ => pure ()
++    signal "caught" 0
++    waitFor creationGo 10
++    return .pure ()
++  if shape == "joinErrHandoff" then
++    let handed := (← (← (pkg.facet `handed).fetch).await).t
++    if i == 1 then
++      -- B's creation starts T, hands T's job over through the lakefile's state, and fails. T fetches A
++      -- after A's creation returned, a store hit, and awaits A's job.
++      let t ← spawn do
++        waitFor bodyGo 1
++        dependency pkg 1 0
++      handed.set (some t)
++      waitFor creationGo 1
++      error "joinErrHandoff: B's creation fails"
++    -- A's creation joins B and catches the failure; A's job takes T from the state and awaits it.
++    waitFor creationGo 0
++    try dependency pkg 0 1 catch _ => pure ()
++    return ← spawn do
++      waitFor bodyGo 0
++      let some t ← handed.get | error "joinErrHandoff: T was not handed over"
++      discard t.await
++  error s!"unknown cycle shape: {shape}"
++
++package_data a : Unit
++package_data b : Unit
++package_data c : Unit
++package_data d : Unit
++package_data e : Unit
++package_data through : Unit
++
++@[«package_facet»] def aFacet : PackageFacetDecl := ⟨`package.a, mkFacetJobConfig (runNode · 0)⟩
++@[«package_facet»] def bFacet : PackageFacetDecl := ⟨`package.b, mkFacetJobConfig (runNode · 1)⟩
++@[«package_facet»] def cFacet : PackageFacetDecl := ⟨`package.c, mkFacetJobConfig (runNode · 2)⟩
++@[«package_facet»] def dFacet : PackageFacetDecl := ⟨`package.d, mkFacetJobConfig (runNode · 3)⟩
++@[«package_facet»] def eFacet : PackageFacetDecl := ⟨`package.e, mkFacetJobConfig (runNode · 4)⟩
++@[«package_facet»] def handedFacet : PackageFacetDecl :=
++  ⟨`package.handed, mkFacetJobConfig fun _ => do return .pure {t := ← IO.mkRef none}⟩
++@[«package_facet»] def throughFacet : PackageFacetDecl :=
++  ⟨`package.through, mkFacetJobConfig (memoize := false) fun pkg => do
++    let job ← fetchNode pkg 0
++    return ← spawn do discard job.await⟩
++
++def root (pkg : Package) (i : Nat) : FetchM (Job Unit) :=
++  .ofFn fun _ pkg? _ store ctx log =>
++    -- Recursive fetches capture their creator's stack in the index closure.
++    let act : FetchM (Job Unit) := spawn do
++      let job ← fetchNode pkg i
++      signal returned i
++      discard job.await
++    (FetchT.run act pkg? [] store ctx).run log
++
++def letFetchStart (i : Nat) : IO Unit := do
++  waitFor fetching i
++  IO.sleep 200
++
++target run pkg : Unit := do
++  let shape ← getShape
++  let reverse := (← IO.getEnv "CYCLE_ORDER") == some "ba"
++  if shape == "guardCycle" then
++    let job ← root pkg 0
++    discard job.await
++    signal bodyGo 0
++    return .pure ()
++  if shape == "reentry" then
++    -- C and D are stored first. The join forms, then C's body closes its cycle, then D's body hits C.
++    let jc ← root pkg 2
++    waitFor returned 2
++    let jd ← root pkg 3
++    waitFor returned 3
++    let ja ← root pkg 0
++    waitFor created 0
++    let jb ← root pkg 1
++    waitFor created 1
++    signal creationGo 1
++    letFetchStart 1
++    signal creationGo 0
++    waitFor returned 0
++    signal bodyGo 0
++    letFetchStart 0
++    signal bodyGo 2
++    letFetchStart 2
++    signal bodyGo 3
++    letFetchStart 3
++    signal creationGo 11
++    for g in [10, 11, 12] do signal bodyGo g
++    return (Job.collectArray #[ja, jb, jc, jd]).map fun _ => ()
++  if shape == "doubleFinish" then
++    -- C's body joins B during B's creation. In order ab, A's creation joins B after C; in order
++    -- ba, it hits B's stored job. A's returned job keeps A's edge to B live while B's body hits A.
++    let ja ← root pkg 0
++    waitFor created 0
++    let jc ← root pkg 2
++    waitFor created 2
++    let jb ← root pkg 1
++    waitFor created 1
++    waitFor returned 2
++    signal bodyGo 2
++    letFetchStart 2
++    if reverse then
++      signal creationGo 1
++      waitFor returned 1
++      signal creationGo 0
++      waitFor returned 0
++    else
++      signal creationGo 0
++      letFetchStart 0
++      signal creationGo 1
++      waitFor returned 0
++      waitFor returned 1
++    signal bodyGo 1
++    letFetchStart 1
++    signal bodyGo 0
++    return (Job.collectArray #[ja, jb, jc]).map fun _ => ()
++  if shape == "joinedKey" then
++    -- The join forms and its cycle is reported first. Then C's body fetches the joined key over a
++    -- loop of fetch edges that passes no join's link, so that fetch raises nothing.
++    let ja ← root pkg 0
++    waitFor created 0
++    let jb ← root pkg 1
++    waitFor created 1
++    let jc ← root pkg 2
++    waitFor returned 2
++    if reverse then
++      waitFor returned 0
++      signal bodyGo 20
++      letFetchStart 5
++      signal bodyGo 0
++      letFetchStart 0
++      signal creationGo 1
++      waitFor returned 1
++      signal bodyGo 1
++      letFetchStart 1
++    else
++      signal creationGo 1
++      letFetchStart 1
++      signal bodyGo 0
++      letFetchStart 0
++      signal creationGo 0
++      waitFor returned 0
++      waitFor "hit" 1
++    signal bodyGo 2
++    letFetchStart 2
++    signal creationGo 11
++    for g in [10, 11, 21] do signal bodyGo g
++    return (Job.collectArray #[ja, jb, jc]).map fun _ => ()
++  if shape == "joinErr" then
++    -- A's creation joins B during B's creation and catches B's error. Then B's task fetches A, whose
++    -- job still runs, and the only join on that cycle is A's.
++    let jb ← root pkg 1
++    waitFor created 1
++    let ja ← root pkg 0
++    waitFor created 0
++    signal creationGo 0
++    letFetchStart 0
++    signal creationGo 1
++    waitFor returned 0
++    signal bodyGo 1
++    letFetchStart 1
++    signal bodyGo 0
++    return (Job.collectArray #[ja, jb]).map fun _ => ()
++  if shape == "joinErr2" then
++    -- B's task joins A while A's creation runs: the cycle runs through that join and A's key edge to B.
++    let jb ← root pkg 1
++    waitFor created 1
++    let ja ← root pkg 0
++    waitFor created 0
++    signal creationGo 0
++    letFetchStart 0
++    signal creationGo 1
++    waitFor "caught" 0
++    signal bodyGo 1
++    letFetchStart 1
++    signal creationGo 10
++    return (Job.collectArray #[ja, jb]).map fun _ => ()
++  if shape == "joinErrHandoff" then
++    -- A's creation joins B during B's creation and catches B's failure. Then A's job awaits B's task T,
++    -- taken from the lakefile's state, while T fetches A's stored job and awaits it. No join is live.
++    let jb ← root pkg 1
++    waitFor created 1
++    let ja ← root pkg 0
++    waitFor created 0
++    signal creationGo 0
++    letFetchStart 0
++    signal creationGo 1
++    waitFor returned 0
++    signal bodyGo 0
++    signal bodyGo 1
++    return (Job.collectArray #[ja, jb]).map fun _ => ()
++  let (first, second) := if reverse then (1, 0) else (0, 1)
++  let jFirst ← root pkg first
++  waitFor created first
++  let jSecond ← root pkg second
++  waitFor created second
++  let ja := if reverse then jSecond else jFirst
++  let jb := if reverse then jFirst else jSecond
++  if shape == "1" then
++    signal creationGo first
++    letFetchStart first
++    signal creationGo second
++  else if shape == "2" then
++    waitFor returned 1
++    if reverse then
++      signal bodyGo 1
++      letFetchStart 1
++      signal creationGo 0
++    else
++      signal creationGo 0
++      letFetchStart 0
++      signal bodyGo 1
++  else if shape == "3" then
++    waitFor returned 0
++    if reverse then
++      signal creationGo 1
++      letFetchStart 1
++      signal bodyGo 0
++    else
++      signal bodyGo 0
++      letFetchStart 0
++      signal creationGo 1
++  else if shape == "4" || shape == "inline" || shape == "finishedJoin" then
++    waitFor returned 0
++    signal bodyGo 0
++    letFetchStart 0
++    signal creationGo 1
++    waitFor returned 1
++    if shape == "finishedJoin" then discard ja.await
++    signal bodyGo 1
++  else if shape == "5" then
++    let _jc ← root pkg 2
++    waitFor created 2
++    waitFor returned 0
++    signal creationGo 1
++    letFetchStart 1
++    signal bodyGo 0
++    letFetchStart 0
++    signal creationGo 2
++    waitFor returned 1
++    waitFor returned 2
++    signal bodyGo 2
++  else if shape == "6" then
++    waitFor returned 1
++    signal bodyGo 0
++    letFetchStart 0
++    signal bodyGo 1
++    letFetchStart 1
++    signal creationGo 0
++  else if shape == "acyclic" then
++    waitFor returned 0
++    signal bodyGo 0
++    letFetchStart 0
++    signal creationGo 1
++  else if shape == "mutual" then
++    waitFor returned 0
++    waitFor returned 1
++    let liveJoin := (← IO.getEnv "CYCLE_LIVE_JOIN") == some "1"
++    let extra ← if liveJoin then do
++      let jd ← root pkg 3
++      waitFor created 3
++      let je ← root pkg 4
++      waitFor returned 4
++      signal bodyGo 4
++      letFetchStart 4
++      pure #[jd, je]
++    else pure #[]
++    signal bodyGo 0
++    signal bodyGo 1
++    discard ja.await
++    discard jb.await
++    if liveJoin then signal creationGo 3
++    return (Job.collectArray extra).map fun _ => ()
++  else
++    error s!"unknown cycle shape: {shape}"
++  if shape == "finishedJoin" || shape == "acyclic" then
++    return (Job.collectArray #[ja, jb]).map fun _ => ()
++  return ja
+diff --git a/tests/lake/tests/storeOnceCycle/test.sh b/tests/lake/tests/storeOnceCycle/test.sh
+new file mode 100755
+index 0000000000..32e6a370df
+--- /dev/null
++++ b/tests/lake/tests/storeOnceCycle/test.sh
+@@ -0,0 +1,43 @@
++#!/usr/bin/env bash
++source ../common.sh
++export LEAN_ABORT_ON_PANIC=1 LAKE_RESIDENT=0
++set +e
++
++cases=(shape1-ab shape1-ba shape2-ab shape2-ba shape3-ab shape3-ba
++       shape4-ab shape4-ba shape5-ab shape5-ba shape6-ab shape6-ba
++       shape2-ba-snapshot shape3-ab-snapshot shape3-ba-snapshot
++       shape4-ab-snapshot shape4-ba-snapshot shape5-ab-snapshot shape5-ba-snapshot
++       inline-ab inline-ba guardCycle acyclic mutual mutual-liveJoin finishedJoin aliasedJob
++       doubleFinish-ab doubleFinish-ba joinedKey-ab joinedKey-ba joinErr-ab joinErr2-ab joinErrHandoff-ab
++       reentry-ab)
++failed=0
++for name in "${cases[@]}"; do
++  if [ "${STORE_ONCE_CASES+x}" = x ]; then
++    case " ${STORE_ONCE_CASES//,/ } " in
++      *" $name "*|*" ${name%%-*} "*) ;;
++      *) continue ;;
++    esac
++  fi
++  export STORE_ONCE_GATE_DIR="$PWD/work/$name"
++  rm -rf "$STORE_ONCE_GATE_DIR"
++  mkdir -p "$STORE_ONCE_GATE_DIR"
++  CYCLE_SHAPE=${name%%-*}
++  CYCLE_SHAPE=${CYCLE_SHAPE#shape}
++  CYCLE_ORDER=ab
++  [[ "$name" = *-ba* ]] && CYCLE_ORDER=ba
++  CYCLE_SNAPSHOT=0
++  [[ "$name" = *-snapshot ]] && CYCLE_SNAPSHOT=1
++  CYCLE_LIVE_JOIN=0
++  [ "$name" = mutual-liveJoin ] && CYCLE_LIVE_JOIN=1
++  export CYCLE_SHAPE CYCLE_ORDER CYCLE_SNAPSHOT CYCLE_LIVE_JOIN
++  if [ "$name" = aliasedJob ]; then
++    timeout 120 "$LAKE" -d alias build aliasedJob >"produced.$name.log" 2>&1
++    rc=$?
++  else
++    timeout 120 "$LAKE" build run >"produced.$name.log" 2>&1
++    rc=$?
++  fi
++  cat "produced.$name.log"
++  if ! python3 check.py "$name" "$rc" "produced.$name.log"; then failed=1; fi
++done
++exit "$failed"
+diff --git a/tests/lake/tests/storeOnceLatch/.gitignore b/tests/lake/tests/storeOnceLatch/.gitignore
+new file mode 100644
+index 0000000000..76b5fe4428
+--- /dev/null
++++ b/tests/lake/tests/storeOnceLatch/.gitignore
+@@ -0,0 +1 @@
++/work/
+diff --git a/tests/lake/tests/storeOnceLatch/alias/lakefile.lean b/tests/lake/tests/storeOnceLatch/alias/lakefile.lean
+new file mode 100644
+index 0000000000..cb9be21f77
+--- /dev/null
++++ b/tests/lake/tests/storeOnceLatch/alias/lakefile.lean
+@@ -0,0 +1,143 @@
++import Lake
++
++/-!
++LINUX-3839: a hit of the forwarded K key must remain distinct from a hit of L,
++even when K returns L's job unchanged. M is created inside K before either hit.
++-/
++
++open System Lean Lake DSL
++
++package storeOnceAlias
++
++def gateFile (name : String) : IO FilePath := do
++  let some dir ← IO.getEnv "STORE_ONCE_GATE_DIR"
++    | throw <| IO.userError "STORE_ONCE_GATE_DIR is not set"
++  return FilePath.mk dir / name
++
++def hitsK : IO Bool := do
++  return ← (← gateFile "forwarded-hit").pathExists
++
++def caseName : IO String := do
++  return if ← hitsK then "forwardedHit" else "aliasedJobForced"
++
++def signal (name : String) : IO Unit := do
++  IO.FS.writeFile (← gateFile name) ""
++
++def event (line : String) : IO Unit := do
++  IO.FS.withFile (← gateFile "events.log") .append (·.putStrLn line)
++
++-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
++-- start another; so each latch polls on a dedicated thread and its caller waits for it. The
++-- `FetchM` form runs inline (`toFnInline`): the caller holds its record while it waits, and `toFn`
++-- would lease a new cell.
++def onDedicated (loop : IO α) : IO α := do
++  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
++  | .ok a => return a
++  | .error e => throw e
++
++def onDedicatedFetch (loop : FetchM α) : FetchM α :=
++  .ofFn fun fetch pkg? stack store ctx log => do
++    IO.wait (← BaseIO.asTask (prio := .dedicated) (loop.toFnInline fetch pkg? stack store ctx log))
++
++def waitFor (name : String) : IO Unit := onDedicated do
++  let file ← gateFile name
++  let start ← IO.monoMsNow
++  while !(← file.pathExists) do
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      throw <| IO.userError s!"{← caseName}: gate timed out: {name}"
++    IO.sleep 10
++
++def checkCounts (key : BuildKey) (made joined : Nat) : FetchM Unit := do
++  let (gotMade, gotJoined, _) ← reservationCounts key
++  unless (gotMade, gotJoined) == (made, joined) do
++    error s!"{← caseName}: {key}: expected counts {(made, joined)}, got {(gotMade, gotJoined)}"
++  event s!"counts {key} reservations={gotMade} joins={gotJoined}"
++
++def waitForWJoin (key : BuildKey) : FetchM Bool := onDedicatedFetch do
++  let start ← IO.monoMsNow
++  while true do
++    let (made, joined, _) ← reservationCounts key
++    if joined ≥ 1 then return true
++    if ← (← gateFile "join-raised").pathExists then return false
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      error s!"{← caseName}: W join latch timed out: {key}, reservations={made}, joins={joined}"
++    IO.sleep 10
++  return false
++
++-- Registration maps the job's task, which would hide the alias these cases exercise.
++abbrev bareTarget (α) (pkgName name : Name)
++    [FormatQuery α] [FamilyDef (CustomData pkgName) name α]
++    (f : NPackage pkgName → FetchM (Job α)) : TargetDecl :=
++  let cfg := mkTargetJobConfig f
++  .mk (.mk pkgName name .anonymous (.mk cfg) (by simp [Lake.Name.isAnonymous_iff_eq_anonymous])) rfl
++
++def fetchOpaque (pkg : Package) (name : Name) : FetchM OpaqueJob := do
++  let info := pkg.target name
++  let job : Job (BuildData info.key) ← info.fetch
++  return job.toOpaque
++
++family_def l : CustomOut (__name__, `l) := Unit
++abbrev l := bareTarget Unit __name__ `l fun _ => do
++  event "alias creation l"
++  Job.async (prio := .dedicated) do waitFor "release-l"
++@[«target»] def lDecl : ConfigDecl := l.toConfigDecl
++
++family_def m : CustomOut (__name__, `m) := Unit
++abbrev m := bareTarget Unit __name__ `m fun pkg => do
++  event "alias creation m"
++  Job.async (prio := .dedicated) do
++    waitFor "m-fetch-w"
++    try
++      discard (← fetchOpaque pkg `w).await
++    catch pos =>
++      signal "join-raised"
++      throw pos
++@[«target»] def mDecl : ConfigDecl := m.toConfigDecl
++
++family_def k : CustomOut (__name__, `k) := Unit
++abbrev k := bareTarget Unit __name__ `k fun _ => do
++  event "alias creation k"
++  discard <| m.fetch
++  let job ← l.fetch
++  event "alias K returns L unchanged"
++  return job
++@[«target»] def kDecl : ConfigDecl := k.toConfigDecl
++
++family_def w : CustomOut (__name__, `w) := Unit
++abbrev w := bareTarget Unit __name__ `w fun pkg => do
++  event "alias creation w"
++  if ← hitsK then
++    discard <| k.fetch
++    event "alias W hits K"
++  else
++    discard <| l.fetch
++    event "alias W hits L"
++  signal "w-hit"
++  if ← waitForWJoin (pkg.target `w).key then
++    checkCounts (pkg.target `w).key 1 1
++  signal "release-l"
++  return .pure ()
++@[«target»] def wDecl : ConfigDecl := w.toConfigDecl
++
++def runAlias (pkg : Package) (forwarded : Bool) : FetchM (Job Unit) := do
++  if forwarded then signal "forwarded-hit"
++  let jk ← k.fetch
++  let jm ← m.fetch
++  let jl ← l.fetch
++  let jw : Job Unit ← Job.async (prio := .dedicated) do discard (← w.fetch).await
++  let jw ← registerJob "alias W requester" jw
++  waitFor "w-hit"
++  signal "m-fetch-w"
++  discard jm.await
++  discard jw.await
++  discard jl.await
++  discard jk.await
++  checkCounts (pkg.target `l).key 1 0
++  checkCounts (pkg.target `m).key 1 0
++  checkCounts (pkg.target `k).key 1 0
++  event s!"{← caseName}: success"
++  return .nil
++
++target aliasedJobForced pkg : Unit := runAlias pkg false
++
++target forwardedHit pkg : Unit := runAlias pkg true
+diff --git a/tests/lake/tests/storeOnceLatch/check.py b/tests/lake/tests/storeOnceLatch/check.py
+new file mode 100644
+index 0000000000..8b163609fc
+--- /dev/null
++++ b/tests/lake/tests/storeOnceLatch/check.py
+@@ -0,0 +1,529 @@
++import pathlib
++import re
++import sys
++
++
++name, status, log_path, *seed = sys.argv[1:]
++status = int(status)
++text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", pathlib.Path(log_path).read_text())
++sync_wait_message = "`Task.get` called from a `(sync := true)` task"
++panic = "PANIC" in text or sync_wait_message in text
++cycle = "build cycle detected:" in text
++cycle_keys = set()
++cycle_lists = set()
++for block in text.split("build cycle detected:")[1:]:
++    named = []
++    for line in block.splitlines():
++        if not line.strip():
++            continue
++        if not line.startswith("  "):
++            break
++        cycle_keys.add(line.strip())
++        named.append(line.strip())
++    cycle_lists.add(tuple(named))
++keys = sorted(cycle_keys)
++errors = []
++
++
++def require(condition, message):
++    if not condition:
++        errors.append(message)
++
++
++def occurrences(pattern):
++    return re.findall(pattern, text)
++
++
++def counts(expected):
++    got = [(key, int(made), int(joined)) for key, made, joined in
++           occurrences(r"counts (\S+) reservations=(\d+) joins=(\d+)")]
++    require(sorted(got) == sorted(expected), f"counts: expected {expected}, got {got}")
++
++
++base = name.split("-", 1)[0]
++held = "storeOnceLatch/heldTarget" if name.endswith("-target") else "@storeOnceLatch:held"
++other = "storeOnceLatch/otherTarget" if name.endswith("-target") else "@storeOnceLatch:other"
++creations = occurrences(r"\bcreation ([01]) token=(creator-\d+)")
++if name in {"rawTaskJoin-byHand", "handedOffJoin", "rawEscapedWait", "awaitedInBody"}:
++    outcome = "timeout" if status == 124 else "panic" if panic else "cycle" if cycle else "success" if status == 0 else "error"
++    print(f"case {name}: pending keys={','.join(keys) or '-'} outcome={outcome} status={status}")
++    sys.exit(0)
++
++started_cycles = {
++    "snapshotThroughMap": ["@storeOnceStarted:k", "@storeOnceStarted:y"],
++    "snapshotThroughPureMap": ["@storeOnceStarted:k", "@storeOnceStarted:y"],
++    "snapshotThroughZip": ["@storeOnceStarted:k", "@storeOnceStarted:y"],
++    "snapshotThroughCollection": ["@storeOnceStarted:a", "@storeOnceStarted:k"],
++    "snapshotForwarded": ["@storeOnceStarted:a", "@storeOnceStarted:l"],
++    "snapshotRegistered": ["@storeOnceStarted:a", "storeOnceStarted/k"],
++    "siblingAwaitingJoin": ["@storeOnceStarted:a", "@storeOnceStarted:k"],
++    "rawTaskJoin-inside": ["@storeOnceStarted:a", "@storeOnceStarted:k"],
++    "rawTaskJoin-after": ["@storeOnceStarted:a", "@storeOnceStarted:k"],
++    "rawTaskJoin-afterJobM": ["@storeOnceStarted:a", "@storeOnceStarted:k"],
++    "boundWorkJoin": ["@storeOnceStarted:a", "@storeOnceStarted:k"],
++}
++started_made = {
++    "snapshotThroughMap": ["y"],
++    "snapshotThroughPureMap": ["y"],
++    "snapshotThroughZip": ["y"],
++    "snapshotThroughCollection": ["a"],
++    "snapshotForwarded": ["a", "l"],
++    "snapshotRegistered": ["a"],
++    "siblingAwaitingJoin": ["a"],
++    "siblingEndedJoin": ["a"],
++}
++made = re.findall(r"^creation ([a-z][a-z0-9]*)$", text, re.MULTILINE)
++attempts = re.findall(r"^creation k attempt=(\d+)$", text, re.MULTILINE)
++
++edge_cycles = {
++    "publicationCycle": ["@storeOnceEdges:a", "@storeOnceEdges:k"],
++    "sameRecordEdgeRevival": ["@storeOnceEdges:a", "@storeOnceEdges:k", "@storeOnceEdges:x"],
++    "snapshotThroughBind": ["@storeOnceEdges:k", "@storeOnceEdges:y"],
++    "handedOnByBind": ["@storeOnceEdges:a", "@storeOnceEdges:k"],
++    "handedOnByZip": ["@storeOnceEdges:a", "@storeOnceEdges:k"],
++    "handedOnByCollection": ["@storeOnceEdges:a", "@storeOnceEdges:k"],
++    "handedOnTwice": ["@storeOnceEdges:a", "@storeOnceEdges:k"],
++    "laterHold": ["@storeOnceEdges:a", "@storeOnceEdges:k"],
++    "laterHoldChain": ["@storeOnceEdges:a", "@storeOnceEdges:k"],
++    "laterHoldChain-three": ["@storeOnceEdges:a", "@storeOnceEdges:k"],
++    "innerCombineHold": ["@storeOnceEdges:a", "@storeOnceEdges:k"],
++    "handedOnAcrossKeys-storedFirst": ["@storeOnceEdges:a", "@storeOnceEdges:l"],
++    "handedOnAcrossKeys-joinFirst": ["@storeOnceEdges:a", "@storeOnceEdges:l"],
++    "handedOnAcrossKeys-joinDuringCreation": ["@storeOnceEdges:a", "@storeOnceEdges:l"],
++    "handedOnAcrossKeys-joinDuringCreation-chain": ["@storeOnceEdges:a", "@storeOnceEdges:l"],
++    "handedOnAcrossKeys-joinDuringCreation-chainRevived": ["@storeOnceEdges:a", "@storeOnceEdges:l"],
++    "handedOnAcrossKeys-holdWhileRunning": ["@storeOnceEdges:a", "@storeOnceEdges:k", "@storeOnceEdges:l"],
++    "handedOnAcrossKeys-holdWhileRunning-joiningKey": ["@storeOnceEdges:a", "@storeOnceEdges:k"],
++    "handedOnAcrossKeys-outerKey": ["@storeOnceEdges:a", "@storeOnceEdges:o"],
++    "handedOnAcrossKeys-holderChain": ["@storeOnceEdges:a", "@storeOnceEdges:l", "@storeOnceEdges:p"],
++    "handedOnAcrossKeys-zipHolder": ["@storeOnceEdges:a", "@storeOnceEdges:l"],
++    "handedOnAcrossKeys-chainCycle": ["@storeOnceEdges:a", "@storeOnceEdges:l"],
++    "handedOnAcrossKeys-secondHolder": ["@storeOnceEdges:a", "@storeOnceEdges:l2"],
++    "handedOnAcrossKeys-storeHitHolder": ["@storeOnceEdges:b", "@storeOnceEdges:l"],
++    "holderFailurePrecedence": ["@storeOnceEdges:b", "@storeOnceEdges:l"],
++    "tokenlessJob": ["@storeOnceEdges:k", "@storeOnceEdges:x", "@storeOnceEdges:z"],
++    "forwardedJoinedJob": ["@storeOnceEdges:a", "@storeOnceEdges:x"],
++    "leaseOwnerCreationEdge": ["@storeOnceEdges:a", "@storeOnceEdges:k"],
++    "rawWorkEdge": ["@storeOnceEdges:k", "@storeOnceEdges:w", "@storeOnceEdges:z"],
++}
++# A set of keys cannot tell a hold chain from the stack order, so these cases also fix each error's list.
++edge_named = {
++    "handedOnAcrossKeys-holdWhileRunning-joiningKey":
++        ["@storeOnceEdges:a", "@storeOnceEdges:k", "@storeOnceEdges:a"],
++    "handedOnAcrossKeys-outerKey": ["@storeOnceEdges:a", "@storeOnceEdges:o", "@storeOnceEdges:a"],
++    "handedOnAcrossKeys-holderChain":
++        ["@storeOnceEdges:a", "@storeOnceEdges:l", "@storeOnceEdges:p", "@storeOnceEdges:a"],
++}
++edge_made = {
++    "publicationCycle": ["a", "k"],
++    "sameRecordEdgeRevival": ["a", "k", "x"],
++    "concurrentPublicRevival": ["k"],
++    "snapshotThroughBind": ["k", "x", "y"],
++    "handedOnByBind": ["a", "k"],
++    "handedOnByZip": ["a", "k"],
++    "handedOnByCollection": ["a", "k"],
++    "handedOnTwice": ["a", "k"],
++    "laterHold": ["a", "k"],
++    "laterHoldChain": ["a", "k"],
++    "laterHoldChain-three": ["a", "k"],
++    "innerCombineHold": ["a", "k"],
++    "handedOnAcrossKeys-storedFirst": ["a", "k", "l"],
++    "handedOnAcrossKeys-joinFirst": ["a", "k", "l"],
++    "handedOnAcrossKeys-joinDuringCreation": ["a", "k", "l"],
++    "handedOnAcrossKeys-joinDuringCreation-chain": ["a", "k", "l"],
++    "handedOnAcrossKeys-joinDuringCreation-chainRevived": ["a", "k", "l"],
++    "handedOnAcrossKeys-holdWhileRunning": ["a", "k", "l"],
++    "handedOnAcrossKeys-holdWhileRunning-joiningKey": ["a", "k", "l"],
++    "handedOnAcrossKeys-outerKey": ["a", "k", "l", "o"],
++    "handedOnAcrossKeys-holderChain": ["a", "k", "l", "p", "q"],
++    "handedOnAcrossKeys-zipHolder": ["a", "k", "l"],
++    "handedOnAcrossKeys-chainCycle": ["a", "k", "l"],
++    "handedOnAcrossKeys-secondHolder": ["a", "k", "l", "l2"],
++    "handedOnAcrossKeys-fetchesEndedKey": ["a", "k", "l"],
++    "handedOnAcrossKeys-fetchesEndedChain": ["a", "k", "l"],
++    "handedOnAcrossKeys-storeHitHolder": ["b", "k", "l"],
++    "holderFailurePrecedence": ["b", "k", "l"],
++    "tokenlessJob": ["k", "x", "z"],
++    "forwardedJoinedJob": ["a", "x"],
++    "rawWorkEdge": ["k", "l", "w", "z"],
++    "snapshotFinished": ["k", "l", "m", "w"],
++    "snapshotFinishedHeld": ["k", "l", "m", "w"],
++    "snapshotUnfinished": ["l", "m", "w"],
++    "snapshotUnfinishedReordered": ["l", "m", "w"],
++    "snapshotHeldDetached": ["l", "m", "w"],
++    "detachedEdgeEnds": ["a", "k", "x"],
++    "fallbackSnapshot": ["a", "k", "x"],
++    "leaseOwnerCreationEdge": ["a", "k"],
++    "internalRunnerEndedJoin-async": ["a", "k"],
++    "internalRunnerEndedJoin-mapM": ["a", "k"],
++    "internalRunnerEndedJoin-bindM": ["a", "k"],
++    "internalRunnerEndedJoin-sync": ["a", "k"],
++    "internalRunnerEndedJoin-ensureJob": ["a", "k"],
++    "internalRunnerEndedJoin-runFetchM": ["a", "k"],
++    "internalRunnerEndedJoin-runJobM": ["a", "k"],
++    "internalRunnerEndedJoin-runSpawnM": ["a", "k"],
++    "noJoinWaitCycle": ["a", "k"],
++    "outerEndedKey": ["a", "b", "c"],
++}
++
++if name == "cycleAfterCreation":
++    require(status != 0, "cycle build unexpectedly succeeded")
++    require("build cycle detected:" in text, "missing cycle error")
++    require(keys == ["@storeOnceLatch:k", "@storeOnceLatch:m", "@storeOnceLatch:x"],
++            f"wrong cycle keys: {keys}")
++    require(sorted(occurrences(r"cycle creation ([kmx])")) == ["k", "m", "x"],
++            "cycle did not create each key once")
++elif name == "forwardedHit":
++    require(status != 0, "forwarded-hit cycle build unexpectedly succeeded")
++    require("build cycle detected:" in text, "missing forwarded-hit cycle error")
++    require(keys == ["storeOnceAlias/k", "storeOnceAlias/m", "storeOnceAlias/w"],
++            f"wrong forwarded-hit cycle keys: {keys}")
++    require(sorted(occurrences(r"\balias creation ([klmw])\b")) == ["k", "l", "m", "w"],
++            "forwarded-hit keys did not each create once")
++    require(occurrences(r"alias K returns L unchanged") == ["alias K returns L unchanged"],
++            "K did not return L's unchanged job")
++    require(occurrences(r"alias W hits K") == ["alias W hits K"],
++            "W did not hit the forwarded K key")
++elif name == "rejectedInnerRollback":
++    require(status == 0, f"build exited {status}")
++    require(sorted(made) == ["a", "k", "m"], f"wrong rollback creation events: {made}")
++    require(cycle and keys == ["@storeOnceEdges:a", "@storeOnceEdges:k"],
++            f"wrong intended/secondary rollback cycle keys: {keys}")
++    require(text.count("build cycle detected:") == 1,
++            "expected exactly one intended cycle and no second false cycle")
++    require("C ended" in text and "B ended" in text,
++            "C or B did not finish before the rollback observation")
++    require("A hit K before inner publication" in text,
++            "A did not record its edge to K before B returned C")
++    require("B callback returns ended C" in text and "intended inner rejection observed" in text,
++            "B did not reject C with the intended cycle")
++    require("no live record @storeOnceEdges:k" in text,
++            "K's work did not end before A's later fetch")
++    require("A fetched M after rejected inner" in text,
++            "A's later fetch of M did not succeed")
++    require("rejected inner rollback clean while X gated" in text,
++            "rollback was not verified while M's holder remained unfinished")
++    require(f"{name}: success" in text, "rollback case did not finish")
++elif name in edge_made:
++    require(sorted(made) == edge_made[name], f"wrong edge creation events: {made}")
++    if name in edge_cycles:
++        require(status != 0, "edge cycle build unexpectedly succeeded")
++        require(cycle, "missing edge cycle error")
++        require(keys == edge_cycles[name], f"wrong edge cycle keys: {keys}")
++        if name in edge_named:
++            require(cycle_lists == {tuple(edge_named[name])},
++                    f"wrong edge cycle order: {sorted(cycle_lists)}")
++    else:
++        require(status == 0, f"build exited {status}")
++        require(not cycle, "unexpected edge cycle error")
++        if name != "noJoinWaitCycle":
++            require(f"{name}: success" in text, "edge-lifetime case did not finish")
++    joined = {
++        "snapshotThroughBind": "y",
++        "handedOnByBind": "a",
++        "handedOnByZip": "a",
++        "handedOnByCollection": "a",
++        "handedOnTwice": "a",
++        "laterHold": "a",
++        "laterHoldChain": "a",
++        "laterHoldChain-three": "a",
++        "innerCombineHold": "a",
++        "handedOnAcrossKeys-chainCycle": "a",
++        "handedOnAcrossKeys-storedFirst": "a",
++        "handedOnAcrossKeys-outerKey": "a",
++        "handedOnAcrossKeys-holderChain": "a",
++        "handedOnAcrossKeys-joinFirst": "a",
++        "handedOnAcrossKeys-zipHolder": "a",
++        "handedOnAcrossKeys-secondHolder": "a",
++        "handedOnAcrossKeys-fetchesEndedKey": "a",
++        "handedOnAcrossKeys-fetchesEndedChain": "a",
++        "handedOnAcrossKeys-storeHitHolder": "l",
++        "tokenlessJob": "x",
++        "forwardedJoinedJob": "a",
++        "snapshotFinished": "w",
++        "snapshotFinishedHeld": "w",
++        "snapshotUnfinished": "w",
++        "snapshotUnfinishedReordered": "w",
++        "snapshotHeldDetached": "w",
++        "detachedEdgeEnds": "a",
++        "fallbackSnapshot": "a",
++        "leaseOwnerCreationEdge": "a",
++        "internalRunnerEndedJoin-async": "a",
++        "internalRunnerEndedJoin-mapM": "a",
++        "internalRunnerEndedJoin-bindM": "a",
++        "internalRunnerEndedJoin-sync": "a",
++        "internalRunnerEndedJoin-ensureJob": "a",
++        "internalRunnerEndedJoin-runFetchM": "a",
++        "internalRunnerEndedJoin-runJobM": "a",
++        "internalRunnerEndedJoin-runSpawnM": "a",
++        "outerEndedKey": "c",
++    }.get(name)
++    if joined:
++        require(f"counts @storeOnceEdges:{joined} reservations=1 joins=1" in text,
++                f"missing accepted join of {joined}")
++    ended = {
++        "sameRecordEdgeRevival": ["E"],
++        "snapshotFinished": ["J"],
++        "snapshotFinishedHeld": ["J"],
++        "handedOnByBind": ["C"],
++        "handedOnByZip": ["C"],
++        "handedOnByCollection": ["C"],
++        "handedOnTwice": ["C", "M"],
++        "laterHold": ["C"],
++        "laterHoldChain": ["C", "M"],
++        "laterHoldChain-three": ["C", "N", "M"],
++        "innerCombineHold": ["C"],
++        "handedOnAcrossKeys-joinDuringCreation": ["C"],
++        "handedOnAcrossKeys-joinDuringCreation-chain": ["D"],
++        "handedOnAcrossKeys-joinDuringCreation-chainRevived": ["D", "R"],
++        "handedOnAcrossKeys-chainCycle": ["M"],
++        "handedOnAcrossKeys-storedFirst": ["C"],
++        "handedOnAcrossKeys-outerKey": ["C"],
++        "handedOnAcrossKeys-holderChain": ["C"],
++        "handedOnAcrossKeys-joinFirst": ["C"],
++        "handedOnAcrossKeys-zipHolder": ["C"],
++        "handedOnAcrossKeys-secondHolder": ["C"],
++        "handedOnAcrossKeys-fetchesEndedKey": ["C"],
++        "handedOnAcrossKeys-fetchesEndedChain": ["M"],
++        "handedOnAcrossKeys-storeHitHolder": ["E"],
++        "tokenlessJob": ["C"],
++        "detachedEdgeEnds": ["E"],
++        "fallbackSnapshot": ["T"],
++        "leaseOwnerCreationEdge": ["T"],
++        "internalRunnerEndedJoin-async": ["J"],
++        "internalRunnerEndedJoin-mapM": ["J"],
++        "internalRunnerEndedJoin-bindM": ["J"],
++        "internalRunnerEndedJoin-sync": ["J"],
++        "internalRunnerEndedJoin-ensureJob": ["J"],
++        "internalRunnerEndedJoin-runFetchM": ["J"],
++        "internalRunnerEndedJoin-runJobM": ["J"],
++        "internalRunnerEndedJoin-runSpawnM": ["J"],
++    }.get(name, [])
++    for label in ended:
++        require(f"{label} ended" in text, f"missing finished task: {label}")
++    if name == "publicationCycle":
++        require("counts @storeOnceEdges:k reservations=1 joins=1" in text,
++                "JA did not join K before K published JA")
++        require("K publishes JA intact" in text, "K did not reach its publication")
++    if name == "sameRecordEdgeRevival":
++        require("E hit X reservations=1 joins=0" in text, "E did not hit X's stored job")
++        require("A awaits U" in text, "A did not fetch K's unrelated U")
++        require("counts @storeOnceEdges:a reservations=1 joins=1" in text,
++                "XJ did not join A while E was dead")
++        require("U revives E through mapM" in text, "U did not attempt E's revival")
++    if name == "concurrentPublicRevival":
++        require(len(occurrences(r"no live record @storeOnceEdges:k")) == 2,
++                "K did not finish before revival and retire again after both leases ended")
++        require("R1 saw live K" in text, "R1 did not see revived K")
++        require("R2 saw live K" in text, "R2 did not see revived K")
++        require("R2 entered action before K revival" not in text,
++                "R2 entered action before R1 published K's revival")
++    if name == "holderFailurePrecedence":
++        require("E hit B" in text, "E did not hit stored BJ before L held E")
++        require("counts @storeOnceEdges:l reservations=1 joins=1" in text,
++                "BJ did not join reserved L before L made E.mapM")
++        require("holder cycle observed while E gated" in text,
++                "holder cycle error was not observed while E remained gated")
++        require("E later failure observed separately" in text,
++                "E's own later failure was not observed separately after release")
++        require("E distinct later failure" not in text,
++                "E's later failure leaked into the build output")
++    if name == "noJoinWaitCycle":
++        require("A hit stored K reservations=1 joins=0" in text,
++                "A did not hit stored K with zero joins")
++        require("K hit stored A reservations=1 joins=0" in text,
++                "K did not hit stored A with zero joins")
++        require("W awaits A" in text, "third waiter W did not await A")
++        require("OK finished" in text, "unrelated job OK did not finish")
++        require("forced no-join wait cycle established: A=(1,0) K=(1,0) OK=finished" in text,
++                "forced no-join wait cycle schedule was not established")
++        require("watchdog: confirmed permitted no-join wait cycle" in text,
++                "watchdog did not confirm permitted hang before terminating subprocess")
++    no_live = {
++        "outerEndedKey": "a",
++        "handedOnAcrossKeys-storedFirst": "k",
++        "handedOnAcrossKeys-joinFirst": "k",
++        "handedOnAcrossKeys-zipHolder": "k",
++        "handedOnAcrossKeys-secondHolder": "k",
++        "handedOnAcrossKeys-fetchesEndedKey": "k",
++        "handedOnAcrossKeys-fetchesEndedChain": "k",
++        "handedOnAcrossKeys-chainCycle": "k",
++        "handedOnAcrossKeys-outerKey": "k",
++        "handedOnAcrossKeys-holderChain": "k",
++        "handedOnAcrossKeys-joinDuringCreation": "k",
++        "handedOnAcrossKeys-joinDuringCreation-chain": "k",
++        "handedOnAcrossKeys-joinDuringCreation-chainRevived": "k",
++        "handedOnAcrossKeys-storeHitHolder": "k",
++    }.get(name)
++    if no_live:
++        require(f"no live record @storeOnceEdges:{no_live}" in text,
++                f"missing finished record of {no_live}")
++    if name == "handedOnAcrossKeys-joinFirst":
++        require("counts @storeOnceEdges:l reservations=1 joins=1" in text,
++                "L's creation did not see A's join before it held C")
++    if name == "handedOnAcrossKeys-secondHolder":
++        require("counts @storeOnceEdges:l2 reservations=1 joins=1" in text,
++                "L2's creation did not see A's join before it held C")
++        published = text.find("L2 published gated job before second hold")
++        rejected = text.find("L2 delayed hold rejected at once")
++        require(published >= 0 and rejected > published,
++                "L2's second hold was not rejected after publishing its gated job")
++    if name in {"snapshotFinished", "snapshotFinishedHeld", "snapshotUnfinished",
++                "snapshotUnfinishedReordered", "snapshotHeldDetached"}:
++        state = "finished" if name in {"snapshotFinished", "snapshotFinishedHeld"} else "unfinished"
++        require(f"snapshot hit {state} J" in text, "wrong snapshot job completion state")
++    if name == "snapshotUnfinishedReordered":
++        require("D hit M during W's join" in text, "D's hit of M did not run during W's join")
++    if name == "rawWorkEdge":
++        require("J hit Z reservations=1 joins=0" in text, "raw work did not hit Z's stored job")
++    if name == "leaseOwnerCreationEdge":
++        returned = text.find("A returns K's job")
++        t_ended = text.find("T ended")
++        require(0 <= returned < t_ended, "A did not return K's job before T ended")
++elif base in {"forwardedStarted", "startedWorkEdge"} or name in started_cycles:
++    expected = started_cycles.get(name)
++    if expected is None:
++        expected = ["k", "w", "z"] if base == "startedWorkEdge" else ["a", "k"]
++        expected = [f"@storeOnceStarted:{key}" for key in expected]
++    require(status != 0, "started-work cycle build unexpectedly succeeded")
++    require(cycle, "missing started-work cycle error")
++    require(keys == expected, f"wrong started-work cycle keys: {keys}")
++    want_attempts = ["1", "2"] if name in {"forwardedStarted-failedJob", "forwardedStarted-failedMap"} else ["1"]
++    require(attempts == want_attempts, f"K attempts: expected {want_attempts}, got {attempts}")
++    if base == "forwardedStarted":
++        require(sorted(made) == ["a", "l"], f"wrong forwarded creation events: {made}")
++    elif base == "startedWorkEdge":
++        require(sorted(made) == ["l", "w", "z"], f"wrong started-edge creation events: {made}")
++        require("J hit Z reservations=1 joins=0" in text, "J did not hit Z's already-created job")
++    elif name in {"rawTaskJoin-inside", "rawTaskJoin-after", "rawTaskJoin-afterJobM", "boundWorkJoin"}:
++        require(made.count("a") == 1 and set(made) <= {"a", "l"} and made.count("l") <= 1,
++                f"wrong raw/bound creation events: {made}")
++        require("counts @storeOnceStarted:a reservations=1 joins=1" in text,
++                "the initial A join was not accepted")
++        if name == "boundWorkJoin":
++            require(occurrences(r"bound state (\w+)") == ["waiting"],
++                    "bound job did not leave its callback while waiting on A")
++        if name in {"rawTaskJoin-after", "rawTaskJoin-afterJobM"}:
++            require("public toFn returned" in text, "closing fetch preceded the public runner's return")
++            require("no live record @storeOnceStarted:k" in text,
++                    "closing fetch preceded the end of K's record")
++    else:
++        require(sorted(made) == started_made[name], f"wrong creation events: {made}")
++        subject = "y" if started_made[name] == ["y"] else "a"
++        require(f"counts @storeOnceStarted:{subject} reservations=1 joins=1" in text,
++                "the initial snapshot/sibling join was not accepted")
++elif name == "crossBuildRetainedJob":
++    require(status == 0, f"build exited {status}")
++    require("build1 registered recId=1" in text and "probe-alive=true" in text,
++            "Build 1 did not verify live registry cell and pending probe before return")
++    require("observation-a: retention-probe pass" in text,
++            "observation (a) retention probe did not pass")
++    require(any(int(n) >= 1 for n in occurrences(r"build1 end queue length=(\d+)")),
++            "Build 1 did not end with an entry in its log")
++    require("build2 start queue length=0" in text,
++            "Build 2's log did not start empty")
++    require("build2 X recId=1" in text and "build2 X->A joinId=0" in text,
++            "Build 2 did not establish colliding RecId 1 / JoinId 0")
++    require("no live record @storeOnceCross:x" in text,
++            "Build 2 X did not finish before L held J1")
++    require("build2 liveJoins=0 foreign-closure=clean" in text,
++            "Build 2 did not verify liveJoins=0 and clean foreign closure")
++    require("build2 A fetched X cleanly" in text,
++            "Build 2 A's later fetch of X did not succeed cleanly")
++    require("observation-b: build2-no-foreign-activation pass" in text,
++            "observation (b) Build 2 foreign isolation did not pass")
++    require("observation-b-control: current-build cycle detected" in text,
++            "observation (b) all-current-build cycle control did not detect cycle")
++    require(cycle and keys == ["@storeOnceCross:c1", "@storeOnceCross:c2"],
++            f"expected cycle only from Build 3 control [c1, c2], got cycle={cycle} keys={keys}")
++    require("crossBuildRetainedJob: success" in text,
++            "crossBuildRetainedJob did not finish")
++else:
++    require(status == 0, f"build exited {status}")
++    require(not cycle, "unexpected cycle error")
++    if base == "oneCreation":
++        require(creations == [("0", "creator-1")], f"wrong creations: {creations}")
++        require(sorted(occurrences(r"request ([012]) token=(creator-\d+)")) ==
++                [("0", "creator-1"), ("1", "creator-1"), ("2", "creator-1")],
++                "three requests did not receive the creator's token")
++        counts([(held, 1, 2)])
++    elif base == "failShared":
++        require(creations == [("0", "creator-1"), ("0", "creator-2")],
++                f"failure/retry creations: {creations}")
++        require(sorted(occurrences(r"failure ([012]) log-ok position=(\d+)")) ==
++                [("0", "2"), ("1", "3"), ("2", "4")],
++                "a failed fetch lost its own earlier log or the creation's error position")
++        require(occurrences(r"retry token=(creator-\d+)") == ["creator-2"],
++                "later request did not run a fresh creation")
++        counts([(held, 1, 2), (held, 2, 2)])
++    elif base == "differentKeys":
++        require(sorted(key for key, _ in creations) == ["0", "1"],
++                f"different keys did not each create once: {creations}")
++        require("different keys completed" in text, "different-key jobs did not finish")
++        counts([(held, 1, 0), (other, 1, 0)])
++    elif base == "joinReturns":
++        require(creations == [("0", "creator-1")], f"wrong creations: {creations}")
++        require(sorted(occurrences(r"request ([01]) token=(creator-\d+)")) ==
++                [("0", "creator-1"), ("1", "creator-1")], "wrong joined token")
++        require("join fetch returned before job ended" in text, "join waited for the job")
++        counts([(held, 1, 1)])
++    elif base == "syncBoundary":
++        overlap = name == "syncBoundary-overlap"
++        require(creations == [("0", "creator-1")], f"wrong sync creations: {creations}")
++        require(occurrences(r"sync request token=(creator-\d+)") == ["creator-1"],
++                "sync request did not receive the creator's token")
++        require("sync verdict=success" in text, "sync verdict differs from no-overlap success")
++        require(panic == overlap, "wrong runtime panic boundary")
++        if overlap:
++            require(sync_wait_message in text,
++                    "missing sync-task wait panic")
++        counts([(held, 1, 1 if overlap else 0)])
++    elif base in {"replacedElabArts", "replacedMetaDeps"}:
++        variant = {"replacedElabArts-input": "elab-input",
++                   "replacedElabArts-importInfo": "elab-importInfo",
++                   "replacedMetaDeps": "meta"}[name]
++        facet = "input" if variant == "elab-input" else "importInfo"
++        key = f"storeOnceLatchModule/+T:{facet}"
++        require(len(seed) == 2 and int(seed[0]) == 0, "plain seed build failed")
++        if len(seed) == 2:
++            require("PANIC" not in pathlib.Path(seed[1]).read_text(), "plain seed build panicked")
++        require(occurrences(r"held creation (\S+)") == [key], "held key created more than once")
++        require("export fetch returned; callbacks attached" in text, "missing callback attachment")
++        require(f"replacement {variant} completed" in text, "replacement jobs did not finish")
++        counts([(key, 1, 1)])
++    elif base == "aliasedJobForced":
++        require(sorted(occurrences(r"\balias creation ([klmw])\b")) == ["k", "l", "m", "w"],
++                "aliased keys did not each create once")
++        require(occurrences(r"alias K returns L unchanged") == ["alias K returns L unchanged"],
++                "K did not return L's unchanged job")
++        require(occurrences(r"alias W hits L") == ["alias W hits L"],
++                "W did not hit L's own key")
++        require("aliasedJobForced: success" in text, "aliased-job build did not finish")
++        counts([("storeOnceAlias/l", 1, 0), ("storeOnceAlias/m", 1, 0),
++                ("storeOnceAlias/k", 1, 0), ("storeOnceAlias/w", 1, 1)])
++    elif name == "siblingEndedJoin":
++        require(f"{name}: success" in text, "finished-work case did not finish")
++        require(attempts == ["1"], "K did not create once")
++        require(sorted(made) == started_made[name], f"wrong finished-work creation events: {made}")
++        require("J ended before closing fetch" in text, "J did not end before A fetched K")
++        require("counts @storeOnceStarted:a reservations=1 joins=1" in text, "missing sibling join")
++    elif name == "fallbackEnds":
++        require(f"{name}: success" in text, "fallback-end case did not finish")
++        require(attempts == ["1"], "K did not create once")
++        require(made == ["a"], f"wrong fallback-end creation events: {made}")
++        require("counts @storeOnceStarted:a reservations=1 joins=1" in text, "missing T's join of A")
++        require("public toFn returned" in text, "T's public run did not return")
++        require("T ended" in text, "R ran before T finished")
++        require("no live record @storeOnceStarted:a" in text, "R ran before A's first life ended")
++        require("R fetched K" in text, "R did not fetch K after reviving A's record")
++        require(not cycle, f"false cycle error after A revived: {keys}")
++    else:
++        require(False, f"unknown case: {name}")
++
++if name != "syncBoundary-overlap":
++    require(not panic, "unexpected runtime panic")
++verdict = "timeout" if status == 124 or (seed and int(seed[0]) == 124) else "fail" if errors else "pass"
++print(f"case {name}: {verdict} keys={','.join(keys) or '-'}")
++for message in errors:
++    print(f"  {message}")
++sys.exit(0 if verdict == "pass" else 1)
+diff --git a/tests/lake/tests/storeOnceLatch/clean.sh b/tests/lake/tests/storeOnceLatch/clean.sh
+new file mode 100644
+index 0000000000..b734e1d511
+--- /dev/null
++++ b/tests/lake/tests/storeOnceLatch/clean.sh
+@@ -0,0 +1 @@
++rm -rf work
+diff --git a/tests/lake/tests/storeOnceLatch/cross/lakefile.lean b/tests/lake/tests/storeOnceLatch/cross/lakefile.lean
+new file mode 100644
+index 0000000000..7ec7fb1912
+--- /dev/null
++++ b/tests/lake/tests/storeOnceLatch/cross/lakefile.lean
+@@ -0,0 +1,377 @@
++import Lake
++
++/-!
++LINUX-3839: a retained job from an earlier build drops its build's registry tracking state once
++that build's context is released (`forgetContext := false`), and a second build in the same process
++with colliding `RecId`/`JoinId` takes no foreign activation, traversal, or resumed join from it. Build
++1 also ends with an entry in its store's log, and Build 2's log starts empty.
++-/
++
++open System Lean Lake DSL
++
++package storeOnceCross
++
++structure CrossState where
++  j1 : IO.Ref (Option (Job Nat))
++  held : IO.Ref (Array (Job Nat))
++  tokens : IO.Ref (Array WorkToken)
++
++def gateDir : IO FilePath := do
++  let some dir ← IO.getEnv "STORE_ONCE_GATE_DIR"
++    | throw <| IO.userError "STORE_ONCE_GATE_DIR not set"
++  return dir
++
++def gateFile (name : String) : IO FilePath := return (← gateDir) / name
++
++def event (line : String) : IO Unit := do
++  let h ← IO.FS.Handle.mk ((← gateDir) / "events.log") .append
++  h.putStrLn s!"[{← IO.monoMsNow} ms] {line}"
++  h.flush
++
++def signal (name : String) : IO Unit := do
++  IO.FS.writeFile (← gateFile name) "go\n"
++
++-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
++-- start another; so each latch polls on a dedicated thread and its caller waits for it. The
++-- `FetchM` form runs inline (`toFnInline`): the caller holds its record while it waits, and `toFn`
++-- would lease a new cell.
++def onDedicated (loop : IO α) : IO α := do
++  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
++  | .ok a => return a
++  | .error e => throw e
++
++def onDedicatedFetch (loop : FetchM α) : FetchM α :=
++  .ofFn fun fetch pkg? stack store ctx log => do
++    IO.wait (← BaseIO.asTask (prio := .dedicated) (loop.toFnInline fetch pkg? stack store ctx log))
++
++def waitFor (name : String) (timeoutMs : Nat := 30000) : IO Unit := onDedicated do
++  let path ← gateFile name
++  let start ← IO.monoMsNow
++  while !(← path.pathExists) do
++    if (← IO.monoMsNow) - start > timeoutMs then
++      throw <| IO.userError s!"crossBuildRetainedJob: latch timed out: {name}"
++    IO.sleep 10
++
++def waitCounts (pkg : Package) (name : Name) (made joined : Nat) (timeoutMs : Nat := 30000) :
++    FetchM Unit := onDedicatedFetch do
++  let key := (pkg.facet name).key
++  let start ← IO.monoMsNow
++  let mut cur ← reservationCounts key
++  while cur.1 < made || cur.2.1 < joined do
++    if (← IO.monoMsNow) - start > timeoutMs then
++      error s!"crossBuildRetainedJob: count latch timed out on {key}: {cur}"
++    IO.sleep 10
++    cur ← reservationCounts key
++  event s!"counts {key} reservations={cur.1} joins={cur.2.1}"
++
++def waitNoLive (key : BuildKey) (timeoutMs : Nat := 30000) : FetchM Unit := onDedicatedFetch do
++  let start ← IO.monoMsNow
++  let mut cur ← reservationCounts key
++  while cur.2.2 > 0 do
++    if (← IO.monoMsNow) - start > timeoutMs then
++      error s!"crossBuildRetainedJob: live-record latch timed out on {key}: {cur}"
++    IO.sleep 10
++    cur ← reservationCounts key
++  event s!"no live record {key}"
++
++def waitNoJoins (timeoutMs : Nat := 30000) : FetchM Unit := onDedicatedFetch do
++  let res := (← getBuildContext).storeReservations
++  let start ← IO.monoMsNow
++  while (← res.liveJoins.get) != 0 do
++    if (← IO.monoMsNow) - start > timeoutMs then
++      error s!"crossBuildRetainedJob: a join still counts at Build 1's end: {← res.liveJoins.get}"
++    IO.sleep 10
++
++def waitQueued (n : Nat) (timeoutMs : Nat := 30000) : FetchM Nat := onDedicatedFetch do
++  let start ← IO.monoMsNow
++  let mut length ← storeLogLength
++  while length < n do
++    if (← IO.monoMsNow) - start > timeoutMs then
++      error s!"crossBuildRetainedJob: Build 1's log holds {length} entries, not {n}"
++    IO.sleep 10
++    length ← storeLogLength
++  return length
++
++package_data k1 : Nat
++package_data b1 : Unit
++package_data x : Unit
++package_data a : Unit
++package_data state : CrossState
++package_data j1snap : Nat
++package_data l : Nat
++package_data c1 : Unit
++package_data c2 : Unit
++package_data q1 : Unit
++
++@[«package_facet»] def stateFacet : PackageFacetDecl :=
++  ⟨`package.state, mkFacetJobConfig fun _ => do
++    let j1 ← IO.mkRef (none : Option (Job Nat))
++    let held ← IO.mkRef (#[] : Array (Job Nat))
++    let tokens ← IO.mkRef (#[] : Array WorkToken)
++    return .pure {j1, held, tokens}⟩
++
++def sharedState (pkg : Package) : FetchM CrossState := do
++  (← (pkg.facet `state).fetch).await
++
++@[«package_facet»] def xFacet : PackageFacetDecl :=
++  ⟨`package.x, mkFacetJobConfig fun pkg => do
++    event "build2 creation x"
++    let recId := (← getBuildContext).storeReservations.work?.map (·.id)
++    unless recId == some 1 do
++      error s!"build2: expected X RecId 1, got {recId}"
++    event "build2 X recId=1"
++    signal "x-reserved"
++    waitFor "a-reserved"
++    let c ← Job.async (prio := .dedicated) do
++      waitCounts pkg `a 1 0
++      discard <| (pkg.facet `a).fetch
++    discard c.wait
++    let nextJoin ← (← getBuildContext).storeReservations.state.atomically (return (← get).table.nextJoin)
++    unless nextJoin == 1 do
++      error s!"build2: expected X->A JoinId 0 (nextJoin=1), got {nextJoin}"
++    event "build2 X->A joinId=0"
++    return .pure ()⟩
++
++@[«package_facet»] def aFacet : PackageFacetDecl :=
++  ⟨`package.a, mkFacetJobConfig fun pkg => do
++    event "build2 creation a"
++    let recId := (← getBuildContext).storeReservations.work?.map (·.id)
++    unless recId == some 2 do
++      error s!"build2: expected A RecId 2, got {recId}"
++    signal "a-reserved"
++    waitCounts pkg `a 1 1
++    return ← Job.async (prio := .dedicated) do
++      event "build2 A waits for a-fetch-x"
++      waitFor "a-fetch-x"
++      discard <| (← (pkg.facet `x).fetch).await
++      event "build2 A fetched X cleanly"
++      signal "a-fetched-x"⟩
++
++@[«package_facet»] def j1SnapFacet : PackageFacetDecl :=
++  ⟨`package.j1snap, mkFacetJobConfig fun pkg => do
++    let some j1 ← (← sharedState pkg).j1.get | error "build2: missing J1"
++    return j1⟩
++
++@[«package_facet»] def lFacet : PackageFacetDecl :=
++  ⟨`package.l, mkFacetJobConfig fun pkg => do
++    event "build2 creation l"
++    let st ← sharedState pkg
++    let some j1 ← st.j1.get | error "build2: missing J1 in L"
++    let m1 ← j1.mapM fun v => do
++      waitFor "a-fetched-x"
++      return v + 10
++    let m2a ← (Job.pure ()).bindM fun _ => pure j1
++    discard m2a.wait
++    let m2 ← m2a.mapM fun v => do
++      waitFor "a-fetched-x"
++      return v + 20
++    let z := j1.zipWith (fun a _ => a) (Job.pure ())
++    let m3 ← z.mapM fun v => do
++      waitFor "a-fetched-x"
++      return v + 30
++    let snap ← getBuildStoreSnapshot
++    unless (snap.getInfo? (pkg.facet `j1snap) (α := Nat)).isSome do
++      error "build2: missing j1snap in snapshot"
++    let m4 ← fetchFrom snap (pkg.facet `j1snap)
++    st.held.set #[m1, m2, m3, m4]
++    let mut toks : Array WorkToken := #[]
++    for tok? in #[m1.token?, m2a.token?, m2.token?, m3.token?] do
++      if let some tok := tok? then toks := toks.push tok
++    st.tokens.set toks
++    return j1⟩
++
++@[«package_facet»] def c1Facet : PackageFacetDecl :=
++  ⟨`package.c1, mkFacetJobConfig fun pkg => do
++    signal "c1-reserved"
++    waitCounts pkg `c1 1 1
++    return ← Job.async (prio := .dedicated) do
++      waitFor "c2-returned"
++      discard <| (← (pkg.facet `c2).fetch).await⟩
++
++@[«package_facet»] def c2Facet : PackageFacetDecl :=
++  ⟨`package.c2, mkFacetJobConfig fun pkg => do
++    let c ← Job.async (prio := .dedicated) do
++      waitCounts pkg `c1 1 0
++      discard <| (← (pkg.facet `c1).fetch).await
++    return c⟩
++
++@[«package_facet»] def q1Facet : PackageFacetDecl :=
++  ⟨`package.q1, mkFacetJobConfig fun _ => return .pure ()⟩
++
++def rootRequest (act : FetchM Unit) : FetchM (Job Unit) :=
++  Job.async (prio := .dedicated) do act
++
++@[noinline]
++def readSentinel (p : IO.Promise Unit) : Option WorkToken :=
++  match p.result?.get with
++  | some () => some (.task 0)
++  | none => none
++
++-- Non-inlined helper so Build 1's `BuildContext`, `StoreReservations` and registry drop on return.
++@[noinline]
++def runBuild1 (ws : Workspace) (gateTask : Task (Option Unit)) :
++    IO (Job Nat × Task (Option Unit) × Nat) :=
++  ws.runBuild (cfg := {forgetContext := false}) do
++    let pkg := (← getWorkspace).root
++    let probeRef : IO.Ref (Option (Task (Option Unit))) ← IO.mkRef none
++    let cellIdRef : IO.Ref (Option Nat) ← IO.mkRef none
++    let b1Gate : IO.Promise Unit ← IO.Promise.new
++    let b1Reserved : IO.Promise Unit ← IO.Promise.new
++    let b1Root ← rootRequest do
++      discard <| IO.wait b1Gate.result!
++      let b1Job : Job Unit ← fetchOrCreate (pkg.facet `b1).key do
++        b1Reserved.resolve ()
++        waitCounts pkg `b1 1 1
++        return .pure ()
++      discard b1Job.await
++    let j1 : Job Nat ← fetchOrCreate (pkg.facet `k1).key do
++      let res := (← getBuildContext).storeReservations
++      let recId := res.work?.map (·.id)
++      unless recId == some 1 do
++        error s!"build1: expected K1 RecId 1, got {recId}"
++      b1Gate.resolve ()
++      discard <| IO.wait b1Reserved.result!
++      let t1 ← Job.async (prio := .dedicated) do
++        waitCounts pkg `b1 1 0
++        let _ : Job Unit ← JobM.runFetchM <| fetchOrCreate (pkg.facet `b1).key (return .pure ())
++      discard t1.wait
++      let nextJoin ← res.state.atomically (return (← get).table.nextJoin)
++      unless nextJoin == 1 do
++        error s!"build1: expected T1->B1 JoinId 0 (nextJoin=1), got {nextJoin}"
++      let p : IO.Promise Unit ← IO.Promise.new
++      let probe := p.result?
++      -- Pure `Task.map` closure calling `@[noinline] readSentinel p` so `p` is genuinely captured.
++      let inner : Task (Option WorkToken) :=
++        gateTask.map fun opt =>
++          match opt with
++          | some () => readSentinel p
++          | none => none
++      let (_, token?, cycle?) ← res.withToken [] inner
++      if cycle?.isSome then error "build1: unexpected cycle from withToken"
++      let some tok := token? | error "build1: withToken returned none"
++      let [id] := WorkToken.taskIds (some tok) | error "build1: expected one task token"
++      res.dropToken token?
++      if ← IO.hasFinished probe then error "build1: probe finished before Build 1 ended"
++      if (← res.token id).isNone then error "build1: cell missing from registry"
++      probeRef.set (some probe)
++      cellIdRef.set (some id)
++      return {Job.pure 7 with token? := WorkToken.combine? [some tok, t1.token?]}
++    discard b1Root.await
++    waitNoLive (pkg.facet `k1).key
++    let some probe ← probeRef.get | error "build1: missing probe"
++    let some cellId ← cellIdRef.get | error "build1: missing cellId"
++    let res := (← getBuildContext).storeReservations
++    if ← IO.hasFinished probe then error "build1: probe finished before Build 1 returned"
++    if (← res.token cellId).isNone then error "build1: cell missing from registry before return"
++    event s!"build1 registered recId=1 joinId=0 cell={cellId} probe-alive=true"
++    -- With no join counting, `q1`'s finish goes through the gate into the log and stays there.
++    waitNoJoins
++    discard <| (← (pkg.facet `q1).fetch).await
++    let queued ← waitQueued 1
++    event s!"build1 end queue length={queued}"
++    let _ : OptDataKind (Job Nat × Task (Option Unit) × Nat) := .anonymous
++    return Job.pure (j1, probe, cellId)
++
++def runBuild2 (ws : Workspace) (j1 : Job Nat) (build1CellId : Nat) : IO Unit :=
++  ws.runBuild (cfg := {forgetContext := false}) do
++    let pkg := (← getWorkspace).root
++    let res := (← getBuildContext).storeReservations
++    if (← res.token build1CellId).isSome then
++      error "build2: foreign cell unexpectedly present in Build 2 registry"
++    -- Whatever Build 1 left in its log, this build's log starts empty.
++    let length ← storeLogLength
++    unless length == 0 do
++      error s!"build2: the store's log did not start empty: {length} entries"
++    event "build2 start queue length=0"
++    let x ← rootRequest do discard <| (← (pkg.facet `x).fetch).await
++    waitFor "x-reserved"
++    let a ← rootRequest do discard <| (← (pkg.facet `a).fetch).await
++    discard x.await
++    event "build2 X returned"
++    waitNoLive (pkg.facet `x).key
++    let liveAfterX ← res.liveJoins.get
++    unless liveAfterX == 0 do
++      error s!"build2: expected liveJoins == 0 after X ended, got {liveAfterX}"
++    let st ← sharedState pkg
++    st.j1.set (some j1)
++    let snapVal ← (← (pkg.facet `j1snap).fetch).await
++    unless snapVal == 7 do
++      error s!"build2: unexpected j1snap value: {snapVal}"
++    event "build2 j1snap fetched"
++    let lJob ← (pkg.facet `l).fetch
++    event "build2 L returned"
++    let liveAfterL ← res.liveJoins.get
++    unless liveAfterL == 0 do
++      error s!"build2: holding J1 resumed a join (liveJoins={liveAfterL})"
++    let foreignIds := WorkToken.taskIds j1.token?
++    unless foreignIds.contains build1CellId && foreignIds.length == 2 do
++      error s!"build2: unexpected J1 foreign token ids: {foreignIds}"
++    for fid in foreignIds do
++      if (← res.token fid).isSome then
++        error s!"build2: foreign id {fid} present in Build 2 registry"
++    for tok in (← st.tokens.get) do
++      for id in WorkToken.taskIds (some tok) do
++        if let some view ← res.token id then
++          for fid in foreignIds do
++            if view.inputs.contains fid || view.inner.contains fid then
++              error s!"build2: foreign token id {fid} entered Build 2 registry cell {id}"
++    event "build2 liveJoins=0 foreign-closure=clean"
++    signal "a-fetch-x"
++    discard a.await
++    let lVal ← lJob.await
++    unless lVal == 7 do
++      error s!"build2: unexpected L value: {lVal}"
++    let #[h1, h2, h3, h4] ← st.held.get
++      | error "build2: expected 4 held jobs"
++    let v1 ← h1.await
++    let v2 ← h2.await
++    let v3 ← h3.await
++    let v4 ← h4.await
++    unless v1 == 17 && v2 == 27 && v3 == 37 && v4 == 7 do
++      error s!"build2: unexpected held values: {[v1, v2, v3, v4]}"
++    unless (← IO.hasFinished j1.task) && (← j1.wait?) == some 7 do
++      error "build2: J1 task identity or value changed"
++    event "observation-b: build2-no-foreign-activation pass"
++    return .nil
++
++def runBuild3Control (ws : Workspace) : IO Unit := do
++  let mut caught := false
++  try
++    ws.runBuild (cfg := {forgetContext := false}) do
++      let pkg := (← getWorkspace).root
++      let c1 ← rootRequest do discard <| (← (pkg.facet `c1).fetch).await
++      waitFor "c1-reserved"
++      let c2 ← (pkg.facet `c2).fetch
++      signal "c2-returned"
++      discard c1.await
++      discard c2.await
++      return .nil
++  catch _ =>
++    caught := true
++  unless caught do
++    throw <| IO.userError "observation-b-control: all-current-build cycle control did not fail"
++  event "observation-b-control: current-build cycle detected"
++
++script crossBuildRetainedJob do
++  let ws ← getWorkspace
++  let gate : IO.Promise Unit ← IO.Promise.new
++  let (j1, probe, cellId) ← runBuild1 ws gate.result?
++  onDedicated do
++    let start ← IO.monoMsNow
++    while !(← IO.hasFinished probe) do
++      if (← IO.monoMsNow) - start > 5000 then
++        throw <| IO.userError "observation-a: retention probe timed out (J1 retained Build 1 state)"
++      IO.sleep 10
++  if (← IO.wait probe).isSome then
++    throw <| IO.userError "observation-a: retention probe resolved to some instead of none"
++  if ← gate.isResolved then
++    throw <| IO.userError "observation-a: gate unexpectedly resolved"
++  unless (← IO.hasFinished j1.task) && (← j1.wait?) == some 7 do
++    throw <| IO.userError "observation-a: J1 not usable after Build 1 ended"
++  event "observation-a: retention-probe pass"
++  runBuild2 ws j1 cellId
++  runBuild3Control ws
++  if ← gate.isResolved then
++    throw <| IO.userError "gate unexpectedly resolved during Build 2/3"
++  event "crossBuildRetainedJob: success"
++  return 0
+diff --git a/tests/lake/tests/storeOnceLatch/edges/lakefile.lean b/tests/lake/tests/storeOnceLatch/edges/lakefile.lean
+new file mode 100644
+index 0000000000..e27440a1e6
+--- /dev/null
++++ b/tests/lake/tests/storeOnceLatch/edges/lakefile.lean
+@@ -0,0 +1,1281 @@
++import Lake
++
++/-!
++LINUX-3839: edge and join lifetimes through constructor tokens, held joins, ended work,
++public leases, internal runners, snapshot hits and outer stack frames.
++-/
++
++open System Lean Lake DSL
++
++package storeOnceEdges
++
++structure RevivalState where
++  r1Ready : IO.Promise Unit
++  startR1 : IO.Promise Unit
++  r1Unblocked : IO.Ref Bool
++  r2Ready : IO.Promise Unit
++  startR2 : IO.Promise Unit
++  r2Unblocked : IO.Ref Bool
++  r2Entered : IO.Ref Bool
++  revivalBlocked : IO.Ref Bool
++  r2BeforeRevival : IO.Ref Bool
++  r1 : Job Unit
++  r2 : Job Unit
++
++structure HeldState where
++  first : IO.Ref (Option (Job Unit))
++  second : IO.Ref (Option (Job Unit))
++  handed : IO.Ref (Option (Job Unit))
++  handedOn : IO.Ref (Option (Job (Job Unit)))
++  chained : IO.Ref (Option (Job (Job Unit)))
++  watched : IO.Ref (Option OpaqueJob)
++  watchedNext : IO.Ref (Option OpaqueJob)
++  snapshot : IO.Ref (Option BuildStore)
++  revival : IO.Ref (Option RevivalState)
++
++def variant : IO String := return (← IO.getEnv "LATCH_CASE").getD ""
++
++def gateFile (name : String) : IO FilePath := do
++  let some dir ← IO.getEnv "STORE_ONCE_GATE_DIR"
++    | throw <| IO.userError "STORE_ONCE_GATE_DIR is not set"
++  return FilePath.mk dir / name
++
++def signal (name : String) : IO Unit := do
++  IO.FS.writeFile (← gateFile name) ""
++
++def event (line : String) : IO Unit := do
++  IO.FS.withFile (← gateFile "events.log") .append (·.putStrLn line)
++
++-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
++-- start another; so each latch polls on a dedicated thread and its caller waits for it. The
++-- `FetchM` form runs inline (`toFnInline`): the caller holds its record while it waits, and `toFn`
++-- would lease a new cell.
++def onDedicated (loop : IO α) : IO α := do
++  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
++  | .ok a => return a
++  | .error e => throw e
++
++def onDedicatedFetch (loop : FetchM α) : FetchM α :=
++  .ofFn fun fetch pkg? stack store ctx log => do
++    IO.wait (← BaseIO.asTask (prio := .dedicated) (loop.toFnInline fetch pkg? stack store ctx log))
++
++def waitFor (name : String) : IO Unit := onDedicated do
++  let path ← gateFile name
++  let start ← IO.monoMsNow
++  while !(← path.pathExists) do
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      throw <| IO.userError s!"{← variant}: gate timed out: {name}"
++    IO.sleep 10
++
++def waitFinished (label : String) (job : Job α) : IO Unit := onDedicated do
++  let start ← IO.monoMsNow
++  while !(← IO.hasFinished job.task) do
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      throw <| IO.userError s!"{← variant}: task latch timed out: {label}"
++    IO.sleep 10
++  event s!"{label} ended"
++
++def waitStored (ref : IO.Ref (Option (Job Unit))) : IO (Job Unit) := onDedicated do
++  let start ← IO.monoMsNow
++  while true do
++    if let some job ← ref.get then return job
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      throw <| IO.userError s!"{← variant}: stored job latch timed out"
++    IO.sleep 10
++  throw <| IO.userError s!"{← variant}: stored job latch ended"
++
++def recordingRaise (name : String) (act : FetchM α) : FetchM α := do
++  try act catch pos =>
++    signal s!"raised-{name}"
++    event s!"fetch raised {name}"
++    throw pos
++
++def waitCounts (pkg : Package) (name : Name) (made joined : Nat) :
++    FetchM Bool := onDedicatedFetch do
++  let key := (pkg.facet name).key
++  let raised ← gateFile s!"raised-{name}"
++  let start ← IO.monoMsNow
++  while true do
++    let (gotMade, gotJoined, _) ← reservationCounts key
++    if gotMade ≥ made && gotJoined ≥ joined then
++      event s!"counts {key} reservations={gotMade} joins={gotJoined}"
++      return true
++    if ← raised.pathExists then return false
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      error s!"{← variant}: counts latch timed out: {key}, reservations={gotMade}, joins={gotJoined}"
++    IO.sleep 10
++  return false
++
++def waitNoLive (key : BuildKey) : FetchM Unit := onDedicatedFetch do
++  let start ← IO.monoMsNow
++  while true do
++    let (_, _, live) ← reservationCounts key
++    if live == 0 then
++      event s!"no live record {key}"
++      return
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      error s!"{← variant}: record latch timed out: {key}, live={live}"
++    IO.sleep 10
++
++package_data state : HeldState
++package_data k : Unit
++package_data l : Unit
++package_data a : Unit
++package_data b : Unit
++package_data c : Unit
++package_data m : Unit
++package_data w : Unit
++package_data x : Unit
++package_data y : Unit
++package_data z : Unit
++package_data l2 : Unit
++package_data o : Unit
++package_data p : Unit
++package_data q : Unit
++
++-- A completed memoized job shares local refs without a lakefile initializer or a live work edge.
++@[«package_facet»] def stateFacet : PackageFacetDecl :=
++  ⟨`package.state, mkFacetJobConfig fun _ => do
++    let first ← IO.mkRef (none : Option (Job Unit))
++    let second ← IO.mkRef (none : Option (Job Unit))
++    let handed ← IO.mkRef (none : Option (Job Unit))
++    let handedOn ← IO.mkRef (none : Option (Job (Job Unit)))
++    let chained ← IO.mkRef (none : Option (Job (Job Unit)))
++    let watched ← IO.mkRef (none : Option OpaqueJob)
++    let watchedNext ← IO.mkRef (none : Option OpaqueJob)
++    let snapshot ← IO.mkRef (none : Option BuildStore)
++    let revival ← IO.mkRef (none : Option RevivalState)
++    return .pure {first, second, handed, handedOn, chained, watched, watchedNext, snapshot, revival}⟩
++
++def sharedState (pkg : Package) : FetchM HeldState := do
++  (← (pkg.facet `state).fetch).await
++
++def stored (ref : IO.Ref (Option (Job Unit))) : FetchM (Job Unit) := do
++  let some job ← ref.get | error "missing stored job"
++  return job
++
++def storedC (pkg : Package) : FetchM (Job (Job Unit)) := do
++  let some c ← (← sharedState pkg).handedOn.get | error "missing C"
++  return c
++
++def storedD (pkg : Package) : FetchM (Job (Job Unit)) := do
++  let some d ← (← sharedState pkg).chained.get | error "missing D"
++  return d
++
++def waitC (pkg : Package) : FetchM Unit := do
++  waitFinished "C" (← storedC pkg)
++
++def waitWatched (pkg : Package) (label : String) : FetchM Unit := do
++  let some job ← (← sharedState pkg).watched.get | error "missing watched job"
++  waitFinished label job
++
++def snapshotFetchK (snapshot : BuildStore) (pkg : Package) : FetchM (Job Unit) := do
++  unless (snapshot.getInfo? (pkg.facet `k) (α := Unit)).isSome do
++    error "expected a snapshot hit on K"
++  fetchFrom snapshot (pkg.facet `k)
++
++def snapshotFetchL (snapshot : BuildStore) (pkg : Package) : FetchM (Job Unit) := do
++  unless (snapshot.getInfo? (pkg.facet `l) (α := Unit)).isSome do
++    error "expected a snapshot hit on L"
++  fetchFrom snapshot (pkg.facet `l)
++
++def snapshotFetchX (snapshot : BuildStore) (pkg : Package) : FetchM (Job Unit) := do
++  unless (snapshot.getInfo? (pkg.facet `x) (α := Unit)).isSome do
++    error "expected a snapshot hit on X"
++  fetchFrom snapshot (pkg.facet `x)
++
++def waitL2Published (pkg : Package) : FetchM Unit := onDedicatedFetch do
++  let start ← IO.monoMsNow
++  while true do
++    if ((← getBuildStoreSnapshot).getInfo? (pkg.facet `l2) (α := Unit)).isSome then return
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      error s!"{← variant}: L2 publication latch timed out"
++    IO.sleep 10
++
++def joinA (pkg : Package) : FetchM (Job Unit) := do
++  discard <| waitCounts pkg `a 1 0
++  recordingRaise "a" (pkg.facet `a).fetch
++
++-- `c` returns A's joined job as its value, so later constructors can hand that job on.
++def startC (pkg : Package) : FetchM (Job (Job Unit)) := do
++  let _ : OptDataKind (Job Unit) := .anonymous
++  let c ← Job.async (prio := .dedicated) do return ← joinA pkg
++  (← sharedState pkg).handedOn.set (some c)
++  return c
++
++def startRaw (act : FetchM Unit) (gate? : Option String := none) : FetchM (Job Unit) :=
++  .ofFn fun fetch pkg? stack store ctx log => do
++    let run : BaseIO (JobResult Unit) := do
++      if let some gate := gate? then
++        if let .error e ← EIO.toBaseIO (waitFor gate) then
++          return .error 0 {log := ⟨#[.error e.toString]⟩}
++      match ← act.toFn fetch pkg? stack store ctx {} with
++      | .ok _ log => return .ok () {log}
++      | .error pos log => return .error pos {log}
++    let task ← IO.asTask (prio := .dedicated) do run
++    let task := task.map (sync := true) fun
++      | .ok result => result
++      | .error e => .error 0 {log := ⟨#[.error e.toString]⟩}
++    return .ok (Job.ofTask task) log
++
++def startRawPromised (ready start : IO.Promise Unit) (unblocked : IO.Ref Bool)
++    (act : FetchM Unit) : FetchM (Job Unit) :=
++  .ofFn fun fetch pkg? stack store ctx log => do
++    let run : BaseIO (JobResult Unit) := do
++      ready.resolve ()
++      discard <| IO.wait start.result!
++      unblocked.set true
++      match ← act.toFn fetch pkg? stack store ctx {} with
++      | .ok _ log => return .ok () {log}
++      | .error pos log => return .error pos {log}
++    let task ← IO.asTask (prio := .dedicated) do run
++    let task := task.map (sync := true) fun
++      | .ok result => result
++      | .error e => .error 0 {log := ⟨#[.error e.toString]⟩}
++    return .ok (Job.ofTask task) log
++
++def finishedSnapshot (v : String) : Bool :=
++  v == "snapshotFinished" || v == "snapshotFinishedHeld"
++
++def isSnapshot (v : String) : Bool :=
++  finishedSnapshot v || v == "snapshotUnfinished" || v == "snapshotUnfinishedReordered" ||
++  v == "snapshotHeldDetached"
++
++def chainedJoin (v : String) : Bool :=
++  v == "handedOnAcrossKeys-joinDuringCreation-chain" ||
++  v == "handedOnAcrossKeys-joinDuringCreation-chainRevived"
++
++def joinDuring (v : String) : Bool :=
++  v == "handedOnAcrossKeys-joinDuringCreation" || chainedJoin v
++
++def holdsWhileRunning (v : String) : Bool :=
++  v == "handedOnAcrossKeys-holdWhileRunning" || v == "handedOnAcrossKeys-holdWhileRunning-joiningKey"
++
++def isAcross (v : String) : Bool :=
++  v == "handedOnAcrossKeys-storedFirst" || v == "handedOnAcrossKeys-joinFirst" ||
++  v == "handedOnAcrossKeys-zipHolder" || v == "handedOnAcrossKeys-secondHolder" ||
++  v == "handedOnAcrossKeys-fetchesEndedKey" || v == "handedOnAcrossKeys-fetchesEndedChain" ||
++  v == "handedOnAcrossKeys-storeHitHolder" || joinDuring v || holdsWhileRunning v ||
++  v == "handedOnAcrossKeys-chainCycle" || v == "handedOnAcrossKeys-outerKey" ||
++  v == "handedOnAcrossKeys-holderChain"
++
++def endedChain (v : String) : Bool :=
++  v == "handedOnAcrossKeys-fetchesEndedChain" || v == "handedOnAcrossKeys-chainCycle"
++
++def polledByA (v : String) : Bool :=
++  v == "handedOnByBind" || v == "awaitedInBody"
++
++def heldLater (v : String) : Bool :=
++  v == "laterHold" || v == "laterHoldChain" || v == "laterHoldChain-three" ||
++  v == "innerCombineHold"
++
++def isInternalRunner (v : String) : Bool :=
++  v == "internalRunnerEndedJoin-async" || v == "internalRunnerEndedJoin-mapM" ||
++  v == "internalRunnerEndedJoin-bindM" || v == "internalRunnerEndedJoin-sync" ||
++  v == "internalRunnerEndedJoin-ensureJob" || v == "internalRunnerEndedJoin-runFetchM" ||
++  v == "internalRunnerEndedJoin-runJobM" || v == "internalRunnerEndedJoin-runSpawnM"
++
++def startInternalJoin (pkg : Package) (v : String) : FetchM (Job Unit) := do
++  match v with
++  | "internalRunnerEndedJoin-async" =>
++    Job.async (prio := .dedicated) do
++      discard <| joinA pkg
++      signal "fetch-returned"
++  | "internalRunnerEndedJoin-mapM" =>
++    (Job.pure ()).mapM (prio := .dedicated) fun _ => do
++      discard <| joinA pkg
++      signal "fetch-returned"
++  | "internalRunnerEndedJoin-bindM" =>
++    (Job.pure ()).bindM (prio := .dedicated) fun _ => do
++      discard <| joinA pkg
++      signal "fetch-returned"
++      return Job.pure ()
++  | "internalRunnerEndedJoin-sync" =>
++    Job.async (prio := .dedicated) do
++      discard <| Job.sync do
++        discard <| joinA pkg
++        signal "fetch-returned"
++  | "internalRunnerEndedJoin-ensureJob" =>
++    Job.async (prio := .dedicated) do
++      discard <| ensureJob do
++        discard <| joinA pkg
++        signal "fetch-returned"
++        return Job.pure ()
++  | "internalRunnerEndedJoin-runFetchM" =>
++    Job.async (prio := .dedicated) do
++      JobM.runFetchM do
++        discard <| joinA pkg
++        signal "fetch-returned"
++  | "internalRunnerEndedJoin-runJobM" =>
++    Job.async (prio := .dedicated) do
++      let body : JobM Unit := do
++        discard <| joinA pkg
++        signal "fetch-returned"
++      JobM.runFetchM (FetchM.runJobM body)
++  | "internalRunnerEndedJoin-runSpawnM" =>
++    Job.async (prio := .dedicated) do
++      let sp : SpawnM (Job Unit) := Job.sync do
++        discard <| joinA pkg
++        signal "fetch-returned"
++      discard <| JobM.runSpawnM sp
++  | _ => error s!"unknown internalRunnerEndedJoin selector: {v}"
++
++@[«package_facet»] def kFacet : PackageFacetDecl :=
++  ⟨`package.k, mkFacetJobConfig fun pkg => do
++    event "creation k"
++    let state ← sharedState pkg
++    match ← variant with
++    | "rejectedInnerRollback" =>
++      let c : Job Unit ← Job.async (prio := .dedicated) do
++        discard <| joinA pkg
++      state.second.set (some c)
++      let b ← (Job.pure ()).bindM (prio := .dedicated) fun _ => do
++        waitFor "rollback-return-c"
++        event "B callback returns ended C"
++        return c
++      state.first.set (some b)
++      return b
++    | "publicationCycle" =>
++      let ja ← stored state.first
++      signal "k-paused"
++      waitFor "k-publish"
++      event "K publishes JA intact"
++      return ja
++    | "sameRecordEdgeRevival" =>
++      let _ : OptDataKind (Job Unit) := .anonymous
++      let e : Job (Job Unit) ← Job.async (prio := .dedicated) do
++        let xj : Job Unit ← (pkg.facet `x).fetch
++        let (made, joined, _) ← reservationCounts (pkg.facet `x).key
++        event s!"E hit X reservations={made} joins={joined}"
++        return xj
++      state.handedOn.set (some e)
++      waitFinished "E" e
++      let u ← Job.async (prio := .dedicated) do
++        waitFor "u-go"
++        event "U revives E through mapM"
++        let h ← e.mapM fun xj => xj.await
++        discard h.await
++      state.first.set (some u)
++      return u
++    | "concurrentPublicRevival" =>
++      let r1Ready ← IO.Promise.new
++      let startR1 ← IO.Promise.new
++      let r1Unblocked ← IO.mkRef false
++      let r2Ready ← IO.Promise.new
++      let startR2 ← IO.Promise.new
++      let r2Unblocked ← IO.mkRef false
++      let r2Entered ← IO.mkRef false
++      let revivalBlocked ← IO.mkRef false
++      let r2BeforeRevival ← IO.mkRef false
++      let r1 ← startRawPromised r1Ready startR1 r1Unblocked do
++        let (_, _, live) ← reservationCounts (pkg.facet `k).key
++        if live == 0 then error "R1 saw unrevived K"
++        event "R1 saw live K"
++      let r2 ← startRawPromised r2Ready startR2 r2Unblocked do
++        if ← revivalBlocked.get then
++          r2BeforeRevival.set true
++          event "R2 entered action before K revival"
++        r2Entered.set true
++        let (_, _, live) ← reservationCounts (pkg.facet `k).key
++        if live == 0 then error "R2 saw unrevived K"
++        event "R2 saw live K"
++      state.revival.set (some {
++        r1Ready, startR1, r1Unblocked, r2Ready, startR2, r2Unblocked,
++        r2Entered, revivalBlocked, r2BeforeRevival, r1, r2})
++      return .pure ()
++    | "holderFailurePrecedence" =>
++      let e ← Job.async (prio := .dedicated) do
++        discard <| (pkg.facet `b).fetch
++        event "E hit B"
++        signal "e-hit-b"
++        waitFor "e-fail-go"
++        error "E distinct later failure"
++      state.first.set (some e)
++      waitFor "e-hit-b"
++      return .pure ()
++    | "noJoinWaitCycle" =>
++      return ← Job.async (prio := .dedicated) do
++        waitFor "go-mutual"
++        let aj ← (pkg.facet `a).fetch
++        let (made, joined, _) ← reservationCounts (pkg.facet `a).key
++        event s!"K hit stored A reservations={made} joins={joined}"
++        signal "k-hit-a"
++        discard aj.await
++    | "snapshotThroughBind" =>
++      let xj : Job Unit ← (pkg.facet `x).fetch
++      xj.bindM fun _ => do
++        let ij ← Job.async (prio := .dedicated) do
++          discard <| waitCounts pkg `y 1 0
++          discard <| (← recordingRaise "y" (pkg.facet `y).fetch).await
++        waitFor "p"
++        return ij
++    | "handedOnByBind" =>
++      let c ← startC pkg
++      c.bindM pure
++    | "handedOnByZip" =>
++      let _ : OptDataKind (Job Unit) := .anonymous
++      let c ← startC pkg
++      (c.zipWith (fun aj _ => aj) (Job.pure ())).bindM pure
++    | "handedOnByCollection" =>
++      let c ← startC pkg
++      let z := Job.collectArray #[c]
++      z.bindM fun a => pure a[0]!
++    | "handedOnTwice" =>
++      let _ : OptDataKind (Job Unit) := .anonymous
++      let c ← startC pkg
++      let m ← c.mapM pure
++      state.watched.set (some m.toOpaque)
++      m.bindM pure
++    | "laterHold" =>
++      let c ← startC pkg
++      let x ← Job.async (prio := .dedicated) do waitFor "px"
++      x.bindM fun _ => do
++        let b' ← c.bindM fun aj => pure (Job.ofTask aj.task)
++        pure (Job.ofTask b'.task)
++    | "laterHoldChain" =>
++      let _ : OptDataKind (Job Unit) := .anonymous
++      let c ← startC pkg
++      let m ← c.mapM pure
++      state.watched.set (some m.toOpaque)
++      let x ← Job.async (prio := .dedicated) do waitFor "px"
++      x.bindM fun _ => m.bindM pure
++    | "laterHoldChain-three" =>
++      let _ : OptDataKind (Job Unit) := .anonymous
++      let c ← startC pkg
++      let n ← c.mapM pure
++      state.watchedNext.set (some n.toOpaque)
++      let m ← n.mapM pure
++      state.watched.set (some m.toOpaque)
++      let x ← Job.async (prio := .dedicated) do waitFor "px"
++      x.bindM fun _ => m.bindM pure
++    | "innerCombineHold" =>
++      let _ : OptDataKind (Job Unit) := .anonymous
++      let c ← startC pkg
++      let x ← Job.async (prio := .dedicated) do waitFor "px"
++      let inner ← x.bindM fun _ => pure (c.zipWith (fun aj _ => aj) (Job.pure ()))
++      inner.bindM pure
++    | "awaitedInBody" =>
++      let c ← startC pkg
++      Job.async (prio := .dedicated) do
++        let aj ← c.await
++        aj.await
++    | "tokenlessJob" =>
++      let _ : OptDataKind (Job Unit) := .anonymous
++      let c : Job (Job Unit) ← Job.async (prio := .dedicated) do return ← (pkg.facet `z).fetch
++      state.handedOn.set (some c)
++      let b ← c.bindM pure
++      return Job.ofTask (b.task.map id)
++    | "detachedEdgeEnds" =>
++      let e ← Job.async (prio := .dedicated) do discard <| (pkg.facet `x).fetch
++      state.watched.set (some e.toOpaque)
++      let u ← Job.async (prio := .dedicated) do waitFor "finish-u"
++      state.first.set (some u)
++      return .pure ()
++    | "rawWorkEdge" =>
++      let raw ← startRaw do
++        let zj ← (pkg.facet `z).fetch
++        let (made, joined, _) ← reservationCounts (pkg.facet `z).key
++        event s!"J hit Z reservations={made} joins={joined}"
++        signal "j-hit-z"
++        discard zj.await
++      state.first.set (some raw)
++      waitFor "j-hit-z"
++      return .pure ()
++    | "fallbackSnapshot" =>
++      let raw ← startRaw do discard <| joinA pkg
++      state.watched.set (some raw.toOpaque)
++      return ← Job.async (prio := .dedicated) do
++        waitFor "j-go"
++        discard <| (pkg.facet `a).fetch
++    | "leaseOwnerCreationEdge" =>
++      -- A returns `j`, so A waits on K's work; once T ends, d-raw's fallback keeps T's join edge from K
++      -- to A, so this hit of A closes `[a, k, a]`.
++      let raw ← startRaw do discard <| joinA pkg
++      let j ← Job.async (prio := .dedicated) do waitFor "k-hit-a"
++      state.first.set (some j)
++      waitFinished "T" raw
++      try
++        discard <| (pkg.facet `a).fetch
++        let (made, joined, _) ← reservationCounts (pkg.facet `a).key
++        event s!"K hit A reservations={made} joins={joined}"
++      finally
++        signal "k-hit-a"
++      return j
++    | "handedOffJoin" =>
++      let u ← Job.async (prio := .dedicated) do
++        discard (← waitStored state.handed).await
++      let j ← Job.async (prio := .dedicated) do
++        let aj ← try joinA pkg catch pos =>
++          signal "fetch-returned"
++          throw pos
++        signal "fetch-returned"
++        state.handed.set (some aj)
++      state.watched.set (some j.toOpaque)
++      return u
++    | "rawEscapedWait" =>
++      let aj ← joinA pkg
++      let task ← IO.asTask (prio := .dedicated) do aj.wait
++      let task := task.map (sync := true) fun
++        | .ok result => result
++        | .error e => .error 0 {log := ⟨#[.error e.toString]⟩}
++      state.first.set (some (Job.ofTask task))
++      return .pure ()
++    | v =>
++      if finishedSnapshot v then return ← waitStored state.first
++      if isInternalRunner v then
++        let u ← Job.async (prio := .dedicated) do waitFor "finish-u"
++        state.first.set (some u)
++        let j ← startInternalJoin pkg v
++        state.watched.set (some j.toOpaque)
++        return .pure ()
++      if v == "handedOnAcrossKeys-storeHitHolder" then
++        let _ : OptDataKind (Job Unit) := .anonymous
++        let e : Job (Job Unit) ← Job.async (prio := .dedicated) do return ← (pkg.facet `b).fetch
++        state.handedOn.set (some e)
++        return e.map fun _ => ()
++      if endedChain v then
++        let _ : OptDataKind (Job Unit) := .anonymous
++        let c ← startC pkg
++        let m ← c.mapM pure
++        state.chained.set (some m)
++        state.watched.set (some m.toOpaque)
++        return m.map fun _ => ()
++      if holdsWhileRunning v then
++        let _ : OptDataKind (Job Unit) := .anonymous
++        let c ← Job.async (prio := .dedicated) do
++          waitFor "pc"
++          return ← joinA pkg
++        state.handedOn.set (some c)
++        return c.map fun _ => ()
++      if chainedJoin v then
++        let _ : OptDataKind (Job Unit) := .anonymous
++        let c ← startC pkg
++        let m ← c.mapM pure
++        let d ← m.mapM fun aj => do
++          if v == "handedOnAcrossKeys-joinDuringCreation-chain" then waitFor "pd"
++          pure aj
++        state.chained.set (some d)
++        state.watched.set (some d.toOpaque)
++        if v == "handedOnAcrossKeys-joinDuringCreation-chainRevived" then
++          state.handed.set (some (← startRaw (pure ()) (some "run-r")))
++        return d.map fun _ => ()
++      if isAcross v then
++        let c ← startC pkg
++        return c.map fun _ => ()
++      error s!"K has no creation for {v}"⟩
++
++def startD (pkg : Package) (v : String) : FetchM (Job Unit) := do
++  if v == "snapshotHeldDetached" then
++    let e ← Job.async (prio := .dedicated) do
++      discard <| (pkg.facet `m).fetch
++      signal "d-fetched-m"
++      waitFor "finish-d"
++    return ← e.mapM pure
++  Job.async (prio := .dedicated) do
++    if v == "snapshotUnfinishedReordered" then
++      -- W's creation waits for this fetch, so M's join of W and W's snapshot edge to J are live when the
++      -- hit adds `L → M`, and the later-fetch check walks from W through J's token to L's record.
++      discard <| waitCounts pkg `w 1 1
++      try
++        discard <| (pkg.facet `m).fetch
++      catch pos =>
++        signal "d-fetched-m"
++        throw pos
++      event "D hit M during W's join"
++    else
++      discard <| (pkg.facet `m).fetch
++    signal "d-fetched-m"
++    waitFor "finish-d"
++
++@[«package_facet»] def lFacet : PackageFacetDecl :=
++  ⟨`package.l, mkFacetJobConfig fun pkg => do
++    event "creation l"
++    let state ← sharedState pkg
++    let v ← variant
++    if v == "holderFailurePrecedence" then
++      discard <| waitCounts pkg `l 1 1
++      let e ← stored state.first
++      return ← e.mapM fun _ => pure ()
++    if isAcross v then
++      if v == "handedOnAcrossKeys-joinFirst" then
++        waitC pkg
++        waitNoLive (pkg.facet `k).key
++        discard <| waitCounts pkg `l 1 1
++      if v == "handedOnAcrossKeys-storeHitHolder" then
++        discard <| waitCounts pkg `l 1 1
++      if !holdsWhileRunning v then discard <| (pkg.facet `k).fetch
++      if endedChain v || v == "handedOnAcrossKeys-holderChain" then
++        let some m ← state.chained.get | error "missing M"
++        return ← m.bindM pure
++      let c ← if chainedJoin v then storedD pkg
++        else storedC pkg
++      if v == "handedOnAcrossKeys-storeHitHolder" then
++        return ← c.bindM fun bj => pure (Job.ofTask bj.task)
++      if joinDuring v then
++        let b ← c.bindM fun aj => pure (Job.ofTask aj.task)
++        if v == "handedOnAcrossKeys-joinDuringCreation-chain" then
++          signal "pd"
++          waitFinished "D" (← storedD pkg)
++          waitNoLive (pkg.facet `k).key
++        if v == "handedOnAcrossKeys-joinDuringCreation-chainRevived" then
++          signal "run-r"
++          waitFinished "R" (← stored state.handed)
++          waitNoLive (pkg.facet `k).key
++        signal "l-held"
++        discard <| waitCounts pkg `l 1 1
++        return b
++      if v == "handedOnAcrossKeys-zipHolder" then
++        let _ : OptDataKind (Job Unit) := .anonymous
++        return ← (c.zipWith (fun aj _ => aj) (Job.pure ())).bindM pure
++      if v == "handedOnAcrossKeys-joinFirst" then
++        return ← c.bindM fun aj => pure (Job.ofTask aj.task)
++      if holdsWhileRunning v then
++        let b ← c.bindM pure
++        state.first.set (some b)
++        return Job.ofTask (b.task.map id)
++      return ← c.bindM pure
++    unless isSnapshot v do return ← stored state.first
++    if finishedSnapshot v then
++      let j ← Job.async (prio := .dedicated) do
++        discard <| (pkg.facet `m).fetch
++        signal "j-fetched-m"
++        waitFor "finish-j"
++      state.first.set (some j)
++      -- A live holder keeps J's token counting after J ends, so only the snapshot's own end
++      -- check stops W's snapshot edge.
++      if v == "snapshotFinishedHeld" then
++        state.second.set (some (← j.mapM fun _ => waitFor "finish-l"))
++      signal "j-published"
++      waitFor "finish-l"
++      return .pure ()
++    state.second.set (some (← startD pkg v))
++    let j ← Job.async (prio := .dedicated) do waitFor "finish-j"
++    state.first.set (some j)
++    return j⟩
++
++@[«package_facet»] def l2Facet : PackageFacetDecl :=
++  ⟨`package.l2, mkFacetJobConfig fun pkg => do
++    event "creation l2"
++    discard <| waitCounts pkg `l2 1 1
++    discard <| (pkg.facet `k).fetch
++    let c ← storedC pkg
++    Job.async (prio := .dedicated) do
++      waitFor "l2-hold-go"
++      let b2 ← c.bindM fun aj => pure (Job.ofTask aj.task)
++      unless ← IO.hasFinished b2.task do
++        error "L2 delayed hold was not rejected at once"
++      match ← b2.wait with
++      | .ok _ _ => error "L2 delayed hold unexpectedly succeeded"
++      | .error _ s =>
++        unless (s.log.toString.splitOn "build cycle detected:").length > 1 do
++          error s!"L2 delayed hold failed without cycle: {s.log.toString}"
++      event "L2 delayed hold rejected at once"
++      discard b2.await⟩
++
++-- `K` is made in `O`'s creation, so `c`'s join has `O` on its stack while `O`'s job waits.
++@[«package_facet»] def oFacet : PackageFacetDecl :=
++  ⟨`package.o, mkFacetJobConfig fun pkg => do
++    event "creation o"
++    discard <| (pkg.facet `k).fetch
++    return ← Job.async (prio := .dedicated) do waitFor "o-release"⟩
++
++-- `P`'s task `m` holds `c`, and `L`'s task later holds `m`: `L` holds `c` two holds up.
++@[«package_facet»] def pFacet : PackageFacetDecl :=
++  ⟨`package.p, mkFacetJobConfig fun pkg => do
++    event "creation p"
++    let _ : OptDataKind (Job Unit) := .anonymous
++    let m ← (← storedC pkg).mapM pure
++    (← sharedState pkg).chained.set (some m)
++    return ← Job.async (prio := .dedicated) do waitFor "p-release"⟩
++
++-- `Q`'s task holds `c` while it waits: a live holder of `c` that is off the cycle through `L`.
++@[«package_facet»] def qFacet : PackageFacetDecl :=
++  ⟨`package.q, mkFacetJobConfig fun pkg => do
++    event "creation q"
++    let _ : OptDataKind (Job Unit) := .anonymous
++    let x ← (← storedC pkg).mapM fun aj => do
++      waitFor "q-release"
++      pure aj
++    return x.map fun _ => ()⟩
++
++@[«package_facet»] def aFacet : PackageFacetDecl :=
++  ⟨`package.a, mkFacetJobConfig fun pkg => do
++    event "creation a"
++    signal "created-a"
++    match ← variant with
++    | "rejectedInnerRollback" =>
++      discard <| waitCounts pkg `a 1 1
++      return ← Job.async (prio := .dedicated) do
++        waitFor "rollback-a-hit-k"
++        discard <| (pkg.facet `k).fetch
++        event "A hit K before inner publication"
++        signal "rollback-a-edge-ready"
++        waitFor "rollback-a-fetch-m"
++        discard <| (pkg.facet `m).fetch
++        event "A fetched M after rejected inner"
++    | "publicationCycle" =>
++      let ja ← Job.async (prio := .dedicated) do
++        waitFor "ja-go"
++        discard <| waitCounts pkg `k 1 0
++        discard <| (← recordingRaise "k" (pkg.facet `k).fetch).await
++      (← sharedState pkg).first.set (some ja)
++      return ja
++    | "noJoinWaitCycle" =>
++      return ← Job.async (prio := .dedicated) do
++        waitFor "go-mutual"
++        let kj ← (pkg.facet `k).fetch
++        let (made, joined, _) ← reservationCounts (pkg.facet `k).key
++        event s!"A hit stored K reservations={made} joins={joined}"
++        signal "a-hit-k"
++        discard kj.await
++    | "sameRecordEdgeRevival" =>
++      let u : Job Unit ← (pkg.facet `k).fetch
++      event "A awaits U"
++      signal "xj-go"
++      discard <| waitCounts pkg `a 1 1
++      signal "u-go"
++      discard u.await
++      return .pure ()
++    | "detachedEdgeEnds" =>
++      discard <| (pkg.facet `k).fetch
++      waitWatched pkg "E"
++      signal "x-go"
++      discard <| waitCounts pkg `a 1 1
++      return .pure ()
++    | "outerEndedKey" =>
++      discard <| (pkg.facet `b).fetch
++      return .pure ()
++    | "handedOnAcrossKeys-joinDuringCreation" | "handedOnAcrossKeys-joinDuringCreation-chain" | "handedOnAcrossKeys-joinDuringCreation-chainRevived" =>
++      return ← Job.async (prio := .dedicated) do
++        waitFor "l-held"
++        discard <| waitCounts pkg `l 1 0
++        discard <| (← recordingRaise "l" (pkg.facet `l).fetch).await
++    | "handedOnAcrossKeys-holdWhileRunning-joiningKey" =>
++      let kj : Job Unit ← (pkg.facet `k).fetch
++      signal "pc"
++      discard <| waitCounts pkg `a 1 1
++      return ← Job.async (prio := .dedicated) do discard kj.await
++    | "handedOnAcrossKeys-holdWhileRunning" =>
++      let lj : Job Unit ← (pkg.facet `l).fetch
++      signal "pc"
++      discard <| waitCounts pkg `a 1 1
++      return ← Job.async (prio := .dedicated) do discard lj.await
++    | "forwardedJoinedJob" =>
++      discard <| waitCounts pkg `a 1 1
++      return ← Job.async (prio := .dedicated) do
++        waitFor "x-returned"
++        discard <| (← (pkg.facet `x).fetch).await
++    | "fallbackSnapshot" =>
++      discard <| waitCounts pkg `a 1 1
++      return ← Job.async (prio := .dedicated) do
++        waitWatched pkg "T"
++        waitFor "k-returned"
++        let snapshot ← getBuildStoreSnapshot
++        let job ← snapshotFetchK snapshot pkg
++        let xj ← snapshotFetchX snapshot pkg
++        signal "j-go"
++        discard job.await
++        discard xj.await
++    | "leaseOwnerCreationEdge" =>
++      discard <| waitCounts pkg `a 1 1
++      let j ← waitStored (← sharedState pkg).first
++      event "A returns K's job"
++      return j
++    | v =>
++      discard <| waitCounts pkg `a 1 1
++      return ← Job.async (prio := .dedicated) do
++        if v == "handedOnAcrossKeys-joinFirst" then
++          discard <| waitCounts pkg `l 1 0
++          discard <| (← recordingRaise "l" (pkg.facet `l).fetch).await
++          return
++        if polledByA v then
++          waitC pkg
++        else if isInternalRunner v then
++          waitFor "fetch-returned"
++          waitWatched pkg "J"
++        else if v == "handedOffJoin" then
++          waitFor "fetch-returned"
++          waitWatched pkg "J"
++        waitFor "k-returned"
++        if v == "handedOnAcrossKeys-storedFirst" || v == "handedOnAcrossKeys-zipHolder" ||
++            v == "handedOnAcrossKeys-chainCycle" || v == "handedOnAcrossKeys-holderChain" then
++          discard <| (← (pkg.facet `l).fetch).await
++          return
++        if v == "handedOnAcrossKeys-outerKey" then
++          discard <| (← (pkg.facet `o).fetch).await
++          return
++        if v == "handedOnAcrossKeys-secondHolder" then
++          discard <| waitCounts pkg `l2 1 0
++          discard <| (← recordingRaise "l2" (pkg.facet `l2).fetch).await
++          return
++        let kj : Job Unit ← (pkg.facet `k).fetch
++        if heldLater v then signal "px"
++        if v == "rawEscapedWait" then
++          discard <| (← (pkg.facet `l).fetch).await
++        else if v != "handedOffJoin" && v != "handedOnAcrossKeys-fetchesEndedKey" &&
++            v != "handedOnAcrossKeys-fetchesEndedChain" then
++          discard kj.await⟩
++
++@[«package_facet»] def bFacet : PackageFacetDecl :=
++  ⟨`package.b, mkFacetJobConfig fun pkg => do
++    event "creation b"
++    let v ← variant
++    return ← Job.async (prio := .dedicated) do
++      if v == "handedOnAcrossKeys-storeHitHolder" || v == "holderFailurePrecedence" then
++        waitFor "bj-go"
++        discard <| waitCounts pkg `l 1 0
++        discard <| (← recordingRaise "l" (pkg.facet `l).fetch).await
++      else
++        waitFor "a-ended"
++        waitFor "c-fetched-a"
++        discard <| waitCounts pkg `c 1 0
++        discard <| (← recordingRaise "c" (pkg.facet `c).fetch).await⟩
++
++@[«package_facet»] def cFacet : PackageFacetDecl :=
++  ⟨`package.c, mkFacetJobConfig fun pkg => do
++    event "creation c"
++    signal "created-c"
++    discard <| (pkg.facet `a).fetch
++    signal "c-fetched-a"
++    discard <| waitCounts pkg `c 1 1
++    return .pure ()⟩
++
++@[«package_facet»] def mFacet : PackageFacetDecl :=
++  ⟨`package.m, mkFacetJobConfig fun pkg => do
++    event "creation m"
++    let v ← variant
++    if v == "rejectedInnerRollback" then
++      let state ← sharedState pkg
++      let b ← stored state.first
++      let x ← Job.async (prio := .dedicated) do waitFor "rollback-release-x"
++      state.watchedNext.set (some x.toOpaque)
++      let b3 ← (b.zipWith (fun _ x => x) x).mapM pure
++      state.handed.set (some b3)
++      return b3
++    return ← Job.async (prio := .dedicated) do
++      waitFor "w-hit-snapshot"
++      discard <| waitCounts pkg `w 1 0
++      let job ← try
++        let job ← recordingRaise "w" (pkg.facet `w).fetch
++        signal "m-join-returned"
++        pure job
++      catch pos =>
++        signal "m-join-returned"
++        throw pos
++      if v == "snapshotUnfinishedReordered" then waitFor "d-fetched-m"
++      discard job.await⟩
++
++@[«package_facet»] def wFacet : PackageFacetDecl :=
++  ⟨`package.w, mkFacetJobConfig fun pkg => do
++    event "creation w"
++    let state ← sharedState pkg
++    let v ← variant
++    if isSnapshot v then
++      let some snapshot ← state.snapshot.get | error "missing snapshot"
++      let job ← if finishedSnapshot v then snapshotFetchK snapshot pkg
++        else snapshotFetchL snapshot pkg
++      let finished ← IO.hasFinished job.task
++      unless finished == finishedSnapshot v do error "wrong snapshot job completion state"
++      event s!"snapshot hit {if finished then "finished" else "unfinished"} J"
++      signal "w-hit-snapshot"
++      discard <| waitCounts pkg `w 1 1
++      if v == "snapshotUnfinishedReordered" then waitFor "d-fetched-m"
++      return .pure ()
++    discard <| (pkg.facet `k).fetch
++    let job ← (pkg.facet `l).fetch
++    waitFor "j-hit-z"
++    signal "z-fetch-w"
++    discard <| waitCounts pkg `w 1 1
++    discard job.await
++    return .pure ()⟩
++
++@[«package_facet»] def xFacet : PackageFacetDecl :=
++  ⟨`package.x, mkFacetJobConfig fun pkg => do
++    event "creation x"
++    signal "created-x"
++    match ← variant with
++    | "sameRecordEdgeRevival" =>
++      return ← Job.async (prio := .dedicated) do
++        waitFor "xj-go"
++        discard <| (← joinA pkg).await
++    | "tokenlessJob" =>
++      discard <| waitCounts pkg `x 1 1
++      return ← Job.async (prio := .dedicated) do
++        discard <| (← (pkg.facet `k).fetch).await
++    | "forwardedJoinedJob" => joinA pkg
++    | "detachedEdgeEnds" =>
++      return ← Job.async (prio := .dedicated) do
++        waitFor "x-go"
++        discard <| (← joinA pkg).await
++    | "fallbackSnapshot" =>
++      return ← Job.async (prio := .dedicated) do
++        waitFor "j-go"
++        discard <| (pkg.facet `k).fetch
++    | _ => return .pure ()⟩
++
++@[«package_facet»] def yFacet : PackageFacetDecl :=
++  ⟨`package.y, mkFacetJobConfig fun pkg => do
++    event "creation y"
++    signal "created-y"
++    discard <| waitCounts pkg `y 1 1
++    waitFor "k-returned"
++    let job ← snapshotFetchK (← getBuildStoreSnapshot) pkg
++    signal "p"
++    discard job.await
++    return .pure ()⟩
++
++@[«package_facet»] def zFacet : PackageFacetDecl :=
++  ⟨`package.z, mkFacetJobConfig fun pkg => do
++    event "creation z"
++    let v ← variant
++    return ← Job.async (prio := .dedicated) do
++      if v == "tokenlessJob" then
++        waitFor "zj-go"
++        discard <| waitCounts pkg `x 1 0
++        discard <| (← recordingRaise "x" (pkg.facet `x).fetch).await
++      else
++        waitFor "z-fetch-w"
++        discard <| waitCounts pkg `w 1 0
++        discard <| (← recordingRaise "w" (pkg.facet `w).fetch).await⟩
++
++def rootRequest (act : FetchM Unit) : FetchM (Job Unit) :=
++  Job.async (prio := .dedicated) do act
++
++def requestA (pkg : Package) : FetchM (Job Unit) := do
++  let request ← rootRequest do discard <| (← (pkg.facet `a).fetch).await
++  waitFor "created-a"
++  return request
++
++def known (v : String) : Bool :=
++  isSnapshot v || isAcross v || polledByA v || v == "snapshotThroughBind" ||
++  v == "handedOnByZip" || v == "handedOnByCollection" || v == "handedOnTwice" ||
++  heldLater v || v == "tokenlessJob" ||
++  v == "forwardedJoinedJob" || v == "detachedEdgeEnds" || v == "rawWorkEdge" ||
++  v == "fallbackSnapshot" || isInternalRunner v || v == "outerEndedKey" ||
++  v == "handedOffJoin" || v == "rawEscapedWait" || v == "leaseOwnerCreationEdge" ||
++  v == "publicationCycle" || v == "sameRecordEdgeRevival" || v == "concurrentPublicRevival" ||
++  v == "holderFailurePrecedence" || v == "noJoinWaitCycle" || v == "rejectedInnerRollback"
++
++target run pkg : Unit := do
++  let v ← variant
++  unless known v do error s!"unknown edge case: {v}"
++  let state ← sharedState pkg
++  if v == "rejectedInnerRollback" then
++    let a ← requestA pkg
++    let k ← (pkg.facet `k).fetch
++    let b ← stored state.first
++    let c ← stored state.second
++    try
++      waitFinished "C" c
++      signal "rollback-a-hit-k"
++      waitFor "rollback-a-edge-ready"
++      let b3 ← (pkg.facet `m).fetch
++      let some x ← state.watchedNext.get | error "missing rollback X"
++      signal "rollback-return-c"
++      waitFinished "B" b
++      match ← k.wait with
++      | .ok _ _ => error "rejectedInnerRollback: B/K unexpectedly succeeded"
++      | .error _ s =>
++        let logText := s.log.toString
++        unless (logText.splitOn "build cycle detected:").length > 1 do
++          error s!"rejectedInnerRollback: missing intended B cycle: {logText}"
++        event "intended inner rejection observed"
++        for entry in s.log.entries do event entry.message
++      waitNoLive (pkg.facet `k).key
++      if (← IO.hasFinished b3.task) || (← IO.hasFinished x.task) then
++        error "rejectedInnerRollback: M's B3 or X ended before A's fetch"
++      signal "rollback-a-fetch-m"
++      discard a.await
++      if (← IO.hasFinished b3.task) || (← IO.hasFinished x.task) then
++        error "rejectedInnerRollback: M's B3 or X ended before rollback check"
++      let (_, _, liveA) ← reservationCounts (pkg.facet `a).key
++      event s!"rejected inner rollback clean while X gated; A-live={liveA}"
++    finally
++      signal "rollback-a-hit-k"
++      signal "rollback-a-fetch-m"
++      signal "rollback-return-c"
++      signal "rollback-release-x"
++    discard (← stored state.handed).wait
++    event s!"{v}: success"
++    return .nil
++  if v == "publicationCycle" then
++    let a ← (pkg.facet `a).fetch
++    let k ← rootRequest do discard <| (← (pkg.facet `k).fetch).await
++    waitFor "k-paused"
++    signal "ja-go"
++    discard <| waitCounts pkg `k 1 1
++    signal "k-publish"
++    discard k.await
++    discard a.await
++  else if v == "holderFailurePrecedence" then
++    let bj ← (pkg.facet `b).fetch
++    discard <| (pkg.facet `k).fetch
++    let e ← stored state.first
++    signal "bj-go"
++    let l ← rootRequest do discard <| (← (pkg.facet `l).fetch).await
++    let lRes ← try
++      let lRes ← l.wait
++      discard bj.wait
++      if ← IO.hasFinished e.task then
++        error "holderFailurePrecedence: E finished before holder cycle was observed"
++      match lRes with
++      | .ok _ _ => error "holderFailurePrecedence: L unexpectedly succeeded"
++      | .error _ s =>
++        let logText := s.log.toString
++        unless (logText.splitOn "build cycle detected").length > 1 do
++          error s!"holderFailurePrecedence: L failed without cycle error: {logText}"
++        if (logText.splitOn "E distinct later failure").length > 1 then
++          error "holderFailurePrecedence: L reported E's later failure instead of holder cycle"
++        event "holder cycle observed while E gated"
++      pure lRes
++    finally
++      signal "e-fail-go"
++    match ← e.wait with
++    | .ok _ _ => error "holderFailurePrecedence: E unexpectedly succeeded after release"
++    | .error _ s =>
++      let logText := s.log.toString
++      unless (logText.splitOn "E distinct later failure").length > 1 do
++        error s!"holderFailurePrecedence: E missing its own later failure: {logText}"
++      if (logText.splitOn "build cycle detected").length > 1 then
++        error "holderFailurePrecedence: E unexpectedly logged a cycle error"
++      event "E later failure observed separately"
++    match lRes with
++    | .error _ _ => discard l.await
++    | .ok _ _ => pure ()
++  else if v == "noJoinWaitCycle" then
++    let ja ← (pkg.facet `a).fetch
++    let jk ← (pkg.facet `k).fetch
++    let w ← Job.async (prio := .dedicated) do
++      event "W awaits A"
++      signal "w-awaits-a"
++      discard ja.await
++    let ok ← Job.async (prio := .dedicated) do
++      event "OK finished"
++    discard ok.await
++    signal "go-mutual"
++    waitFor "a-hit-k"
++    waitFor "k-hit-a"
++    waitFor "w-awaits-a"
++    IO.sleep 50
++    let (am, aj, _) ← reservationCounts (pkg.facet `a).key
++    let (km, kj, _) ← reservationCounts (pkg.facet `k).key
++    if aj != 0 || kj != 0 then
++      error s!"noJoinWaitCycle: unexpected reservation joins A={aj} K={kj}"
++    if (← IO.hasFinished ja.task) || (← IO.hasFinished jk.task) || (← IO.hasFinished w.task) then
++      error "noJoinWaitCycle: cycle job or transitive waiter finished unexpectedly"
++    event s!"forced no-join wait cycle established: A=({am},{aj}) K=({km},{kj}) OK=finished"
++    signal "wait-cycle-ready"
++    discard w.await
++  else if v == "sameRecordEdgeRevival" then
++    let x ← (pkg.facet `x).fetch
++    let k ← (pkg.facet `k).fetch
++    let a ← rootRequest do discard <| (← (pkg.facet `a).fetch).await
++    discard a.await
++    discard k.await
++    discard x.await
++  else if v == "concurrentPublicRevival" then
++    discard <| (pkg.facet `k).fetch
++    waitNoLive (pkg.facet `k).key
++    let some rv ← state.revival.get | error "missing revival state"
++    discard <| IO.wait rv.r1Ready.result!
++    discard <| IO.wait rv.r2Ready.result!
++    let res := (← getBuildContext).storeReservations
++    let hold : IO Unit := res.state.atomically do
++      rv.revivalBlocked.set true
++      rv.startR1.resolve ()
++      onDedicated do
++        let start ← IO.monoMsNow
++        while !(← rv.r1Unblocked.get) && (← IO.monoMsNow) - start < 5000 do
++          IO.sleep 1
++      -- Give awake R1 time to reach the table mutex before starting R2.
++      IO.sleep 50
++      rv.startR2.resolve ()
++      onDedicated do
++        let start ← IO.monoMsNow
++        while !(← rv.r2Unblocked.get) && (← IO.monoMsNow) - start < 5000 do
++          IO.sleep 1
++      onDedicated do
++        let start ← IO.monoMsNow
++        while !(← rv.r2Entered.get) && (← IO.monoMsNow) - start < 200 do
++          IO.sleep 1
++      rv.revivalBlocked.set false
++    hold
++    discard rv.r1.await
++    discard rv.r2.await
++    waitNoLive (pkg.facet `k).key
++    if ← rv.r2BeforeRevival.get then
++      error "concurrentPublicRevival: R2 entered action before R1 published K's revival"
++  else if isSnapshot v then
++    let finished := finishedSnapshot v
++    let mut l? : Option (Job Unit) := none
++    if finished then
++      l? := some (← rootRequest do discard <| (← (pkg.facet `l).fetch).await)
++      waitFor "j-published"
++      waitFor "j-fetched-m"
++    if v == "snapshotUnfinishedReordered" then discard <| (pkg.facet `m).fetch
++    let held ← if finished then (pkg.facet `k).fetch else (pkg.facet `l).fetch
++    if v == "snapshotUnfinished" || v == "snapshotHeldDetached" then waitFor "d-fetched-m"
++    state.snapshot.set (some (← getBuildStoreSnapshot))
++    if finished then
++      signal "finish-j"
++      waitFinished "J" held
++    let w ← rootRequest do discard <| (← (pkg.facet `w).fetch).await
++    try
++      waitFor "m-join-returned"
++      if v == "snapshotUnfinishedReordered" then waitFor "d-fetched-m"
++      signal "finish-j"
++      discard w.await
++      discard <| (← (pkg.facet `m).fetch).await
++      discard held.await
++    finally
++      signal "finish-j"
++      signal "finish-d"
++      signal "finish-l"
++    if let some l := l? then discard l.await
++    if let some d ← state.second.get then discard d.await
++  else if v == "snapshotThroughBind" then
++    discard <| (pkg.facet `x).fetch
++    let y ← rootRequest do discard <| (← (pkg.facet `y).fetch).await
++    waitFor "created-y"
++    let k ← (pkg.facet `k).fetch
++    signal "k-returned"
++    discard y.await
++    discard k.await
++  else if v == "tokenlessJob" then
++    discard <| (pkg.facet `z).fetch
++    let x ← rootRequest do discard <| (← (pkg.facet `x).fetch).await
++    waitFor "created-x"
++    let k ← (pkg.facet `k).fetch
++    waitC pkg
++    signal "zj-go"
++    discard x.await
++    discard k.await
++  else if v == "forwardedJoinedJob" then
++    let a ← requestA pkg
++    let x ← (pkg.facet `x).fetch
++    signal "x-returned"
++    discard a.await
++    discard x.await
++  else if v == "detachedEdgeEnds" then
++    let x ← (pkg.facet `x).fetch
++    discard <| (pkg.facet `k).fetch
++    let a ← rootRequest do discard <| (← (pkg.facet `a).fetch).await
++    try
++      discard a.await
++      discard x.await
++    finally
++      signal "finish-u"
++    discard (← stored state.first).await
++  else if v == "rawWorkEdge" then
++    let z ← (pkg.facet `z).fetch
++    let w ← rootRequest do discard <| (← (pkg.facet `w).fetch).await
++    discard w.await
++    discard z.await
++  else if v == "outerEndedKey" then
++    discard <| (pkg.facet `a).fetch
++    waitNoLive (pkg.facet `a).key
++    signal "a-ended"
++    let c ← rootRequest do discard <| (← (pkg.facet `c).fetch).await
++    discard c.await
++    discard <| (← (pkg.facet `b).fetch).await
++  else if v == "handedOnAcrossKeys-storeHitHolder" then
++    let bj ← (pkg.facet `b).fetch
++    discard <| (pkg.facet `k).fetch
++    waitFinished "E" (← storedC pkg)
++    waitNoLive (pkg.facet `k).key
++    signal "bj-go"
++    let l ← rootRequest do discard <| (← (pkg.facet `l).fetch).await
++    discard bj.await
++    discard l.await
++  else if joinDuring v then
++    let a ← (pkg.facet `a).fetch
++    discard <| (pkg.facet `k).fetch
++    if v == "handedOnAcrossKeys-joinDuringCreation" then
++      waitC pkg
++      waitNoLive (pkg.facet `k).key
++    if v == "handedOnAcrossKeys-joinDuringCreation-chainRevived" then
++      waitWatched pkg "D"
++      waitNoLive (pkg.facet `k).key
++    let l ← rootRequest do discard <| (← (pkg.facet `l).fetch).await
++    discard a.await
++    discard l.await
++  else if v == "handedOnAcrossKeys-outerKey" then
++    let a ← requestA pkg
++    discard <| (pkg.facet `o).fetch
++    try
++      waitC pkg
++      waitNoLive (pkg.facet `k).key
++      let l ← (pkg.facet `l).fetch
++      signal "k-returned"
++      discard a.await
++      discard l.await
++    finally
++      signal "o-release"
++  else if v == "handedOnAcrossKeys-holderChain" then
++    let a ← requestA pkg
++    discard <| (pkg.facet `k).fetch
++    waitC pkg
++    waitNoLive (pkg.facet `k).key
++    try
++      discard <| (pkg.facet `q).fetch
++      discard <| (pkg.facet `p).fetch
++      let l ← (pkg.facet `l).fetch
++      signal "k-returned"
++      discard a.await
++      discard l.await
++    finally
++      signal "q-release"
++      signal "p-release"
++  else if holdsWhileRunning v then
++    discard <| (pkg.facet `k).fetch
++    let l ← (pkg.facet `l).fetch
++    let a ← rootRequest do discard <| (← (pkg.facet `a).fetch).await
++    discard a.await
++    discard l.await
++  else if isAcross v then
++    let a ← requestA pkg
++    discard <| (pkg.facet `k).fetch
++    if v == "handedOnAcrossKeys-joinFirst" then
++      let l ← rootRequest do discard <| (← (pkg.facet `l).fetch).await
++      discard a.await
++      discard l.await
++    else
++      if endedChain v then waitWatched pkg "M" else waitC pkg
++      waitNoLive (pkg.facet `k).key
++      let l ← (pkg.facet `l).fetch
++      let mut l2? : Option (Job Unit) := none
++      if v == "handedOnAcrossKeys-secondHolder" then
++        l2? := some (← rootRequest do discard <| (← (pkg.facet `l2).fetch).await)
++      signal "k-returned"
++      try
++        if v == "handedOnAcrossKeys-secondHolder" then
++          waitL2Published pkg
++          event "L2 published gated job before second hold"
++          signal "l2-hold-go"
++        discard a.await
++        discard l.await
++        if let some l2 := l2? then discard l2.await
++      finally
++        signal "l2-hold-go"
++  else
++    let a ← requestA pkg
++    let k ← (pkg.facet `k).fetch
++    if v == "handedOnByZip" || v == "handedOnByCollection" || v == "laterHold" ||
++        v == "innerCombineHold" then
++      waitC pkg
++    if v == "handedOnTwice" || v == "laterHoldChain" || v == "laterHoldChain-three" then
++      waitC pkg
++      if v == "laterHoldChain-three" then
++        let some n ← state.watchedNext.get | error "missing N"
++        waitFinished "N" n
++      waitWatched pkg "M"
++    if v == "fallbackSnapshot" then discard <| (pkg.facet `x).fetch
++    signal "k-returned"
++    try
++      discard a.await
++      discard k.await
++    finally
++      if isInternalRunner v then signal "finish-u"
++    if isInternalRunner v then discard (← stored state.first).await
++  event s!"{v}: success"
++  return .nil
+diff --git a/tests/lake/tests/storeOnceLatch/lakefile.lean b/tests/lake/tests/storeOnceLatch/lakefile.lean
+new file mode 100644
+index 0000000000..da3569b883
+--- /dev/null
++++ b/tests/lake/tests/storeOnceLatch/lakefile.lean
+@@ -0,0 +1,296 @@
++import Lake
++
++/-!
++LINUX-3839: reservations share creations, fetch failures and creator tokens without
++serializing unrelated keys or waiting for a joined job. The sync case covers the
++lakefile boundary; the three-key cycle keeps an edge after its creation returns.
++-/
++
++open Lake DSL
++
++package storeOnceLatch
++
++def caseName : IO String := return (← IO.getEnv "LATCH_CASE").getD ""
++def targetForm : IO Bool := return (← IO.getEnv "LATCH_FORM") == some "target"
++
++def gatePath (name : String) : IO System.FilePath := do
++  let some dir ← IO.getEnv "STORE_ONCE_GATE_DIR"
++    | throw <| IO.userError "STORE_ONCE_GATE_DIR is not set"
++  return System.FilePath.mk dir / name
++
++def signal (name : String) : IO Unit := do
++  IO.FS.writeFile (← gatePath name) ""
++
++def nextCreation : IO Nat := do
++  let mut n := 1
++  while true do
++    try
++      discard <| IO.FS.Handle.mk (← gatePath s!"creation-{n}") .writeNew
++      return n
++    catch e =>
++      match e with
++      | .alreadyExists .. => n := n + 1
++      | _ => throw e
++  return n
++
++-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
++-- start another; so each latch polls on a dedicated thread and its caller waits for it. The
++-- `FetchM` form runs inline (`toFnInline`): the caller holds its record while it waits, and `toFn`
++-- would lease a new cell.
++def onDedicated (loop : IO α) : IO α := do
++  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
++  | .ok a => return a
++  | .error e => throw e
++
++def onDedicatedFetch (loop : FetchM α) : FetchM α :=
++  .ofFn fun fetch pkg? stack store ctx log => do
++    IO.wait (← BaseIO.asTask (prio := .dedicated) (loop.toFnInline fetch pkg? stack store ctx log))
++
++def waitFor (label : String) (ready : BaseIO Bool) (bounded := true) : IO Unit := onDedicated do
++  let start ← IO.monoMsNow
++  while !(← ready) do
++    if bounded && (← IO.monoMsNow) - start ≥ 60000 then
++      throw <| IO.userError s!"{← caseName}: latch timed out: {label}"
++    IO.sleep 10
++
++def waitGate (name : String) (bounded := true) : IO Unit := do
++  let path ← gatePath name
++  waitFor name path.pathExists bounded
++
++def recordingRaise (act : FetchM α) : FetchM α := do
++  try act catch pos =>
++    signal "join-raised"
++    throw pos
++
++def waitCounts (key : BuildKey) (joins : Nat) : FetchM Unit := onDedicatedFetch do
++  let start ← IO.monoMsNow
++  while true do
++    let (made, joined, _) ← reservationCounts key
++    if made + joined ≥ joins + 1 then return
++    if ← (← gatePath "join-raised").pathExists then return
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      error s!"{← caseName}: counts latch timed out: {key}, reservations={made}, joins={joined}"
++    IO.sleep 10
++
++def checkCounts (key : BuildKey) (made joined : Nat) : FetchM Unit := do
++  let (gotMade, gotJoined, _) ← reservationCounts key
++  unless (gotMade, gotJoined) == (made, joined) do
++    error s!"{← caseName}: {key}: expected counts {(made, joined)}, got {(gotMade, gotJoined)}"
++  IO.println s!"counts {key} reservations={gotMade} joins={gotJoined}"
++
++def create (key : BuildKey) (i : Nat) : FetchM (Job String) := do
++  let n ← nextCreation
++  let token := s!"creator-{n}"
++  IO.println s!"creation {i} token={token}"
++  signal s!"started-{i}"
++  let name ← caseName
++  if name == "differentKeys" then
++    waitGate s!"started-{1-i}" (bounded := false)
++  else if name == "syncBoundary" then
++    waitGate "release-creation"
++  else if name == "failShared" then
++    if n == 1 then
++      logInfo "creation-log"
++      waitCounts key 2
++      error "creation-error"
++  else
++    waitCounts key (if name == "oneCreation" then 2 else 1)
++  IO.FS.writeFile (← gatePath "creator-token") token
++  if name == "joinReturns" then
++    return ← Job.async do
++      waitGate "fetch-returned"
++      return token
++  return .pure token
++
++package_data held : String
++package_data other : String
++
++@[«package_facet»] def heldFacet : PackageFacetDecl :=
++  ⟨`package.held, mkFacetJobConfig fun pkg => create (pkg.facet `held).key 0⟩
++
++@[«package_facet»] def otherFacet : PackageFacetDecl :=
++  ⟨`package.other, mkFacetJobConfig fun pkg => create (pkg.facet `other).key 1⟩
++
++family_def heldTarget : CustomOut (__name__, `heldTarget) := String
++family_def otherTarget : CustomOut (__name__, `otherTarget) := String
++
++-- Fetch failures must reach the caller, rather than being wrapped by the target DSL's ensureJob.
++abbrev rawTarget (name : Lean.Name) [FamilyOut (CustomData __name__) name String]
++    (i : Nat) : TargetDecl :=
++  let cfg : TargetConfig __name__ name := mkTargetJobConfig fun pkg =>
++    create (pkg.target name).key i
++  .mk (.mk __name__ name .anonymous (.mk cfg)
++    (by simp [Lake.Name.isAnonymous_iff_eq_anonymous])) rfl
++
++abbrev heldTarget : TargetDecl := rawTarget `heldTarget 0
++abbrev otherTarget : TargetDecl := rawTarget `otherTarget 1
++
++@[«target»] def heldTargetDecl : ConfigDecl := heldTarget.toConfigDecl
++@[«target»] def otherTargetDecl : ConfigDecl := otherTarget.toConfigDecl
++
++def heldKey (pkg : Package) : FetchM BuildKey := do
++  return if ← targetForm then (pkg.target `heldTarget).key else (pkg.facet `held).key
++
++def otherKey (pkg : Package) : FetchM BuildKey := do
++  return if ← targetForm then (pkg.target `otherTarget).key else (pkg.facet `other).key
++
++def fetchHeld (pkg : Package) : FetchM (Job String) := recordingRaise do
++  if ← targetForm then heldTarget.fetch else (pkg.facet `held).fetch
++
++def fetchOther (pkg : Package) : FetchM (Job String) := do
++  if ← targetForm then otherTarget.fetch else (pkg.facet `other).fetch
++
++def checkToken (token : String) : FetchM Unit := do
++  unless token == (← IO.FS.readFile (← gatePath "creator-token")) do
++    error s!"wrong creator token: {token}"
++
++def request (pkg : Package) (i : Nat) : FetchM (Job Unit) := do
++  (Job.pure ()).mapM fun _ => do
++    let job ← fetchHeld pkg
++    if i == 1 then signal "fetch-returned"
++    let token ← job.await
++    checkToken token
++    IO.println s!"request {i} token={token}"
++
++def observeFailure (pkg : Package) (i : Nat) : FetchM Unit := do
++  let saved ← getLog
++  set ({} : Log)
++  let mut earlier := #[]
++  for j in [0:i+1] do
++    let line := s!"before-{i}-{j}"
++    logInfo line
++    earlier := earlier.push line
++  let failedAt ← try
++    discard <| fetchHeld pkg
++    pure none
++  catch pos =>
++    pure (some pos)
++  let log ← getLog
++  set saved
++  let some pos := failedAt | error s!"request {i}: failed creation returned a job"
++  unless log.entries.map (·.message) == earlier ++ #["creation-log", "creation-error"] do
++    error s!"request {i}: wrong failure log: {log}"
++  unless pos.val == earlier.size + 1 do
++    error s!"request {i}: wrong error position: {pos.val}"
++  unless log.entries[pos.val]!.level == .error do
++    error s!"request {i}: error position does not point to an error"
++  IO.println s!"failure {i} log-ok position={pos.val}"
++
++def failingRequest (pkg : Package) (i : Nat) : FetchM (Job Unit) := do
++  (Job.pure ()).mapM fun _ => do observeFailure pkg i
++
++def runOneCreation (pkg : Package) : FetchM (Job Unit) := do
++  let a ← request pkg 0
++  waitGate "started-0"
++  let b ← request pkg 1
++  let c ← request pkg 2
++  discard <| (Job.collectArray #[a, b, c]).await
++  checkCounts (← heldKey pkg) 1 2
++  return .nil
++
++def runFailShared (pkg : Package) : FetchM (Job Unit) := do
++  let a ← failingRequest pkg 0
++  waitGate "started-0"
++  let b ← failingRequest pkg 1
++  let c ← failingRequest pkg 2
++  discard <| (Job.collectArray #[a, b, c]).await
++  checkCounts (← heldKey pkg) 1 2
++  let token ← (← fetchHeld pkg).await
++  unless token == "creator-2" do error s!"failed creation was memoized: {token}"
++  checkCounts (← heldKey pkg) 2 2
++  IO.println s!"retry token={token}"
++  return .nil
++
++def runDifferentKeys (pkg : Package) : FetchM (Job Unit) := do
++  let a ← (Job.pure ()).mapM fun _ => do
++    discard <| (← fetchHeld pkg).await
++  let b ← (Job.pure ()).mapM fun _ => do
++    discard <| (← fetchOther pkg).await
++  discard <| (Job.collectArray #[a, b]).await
++  checkCounts (← heldKey pkg) 1 0
++  checkCounts (← otherKey pkg) 1 0
++  IO.println "different keys completed"
++  return .nil
++
++def runJoinReturns (pkg : Package) : FetchM (Job Unit) := do
++  let a ← request pkg 0
++  waitGate "started-0"
++  let b ← request pkg 1
++  discard <| (Job.collectArray #[a, b]).await
++  checkCounts (← heldKey pkg) 1 1
++  IO.println "join fetch returned before job ended"
++  return .nil
++
++def runSyncBoundary (pkg : Package) : FetchM (Job Unit) := do
++  let overlap := (← IO.getEnv "LATCH_OVERLAP") != some "0"
++  if !overlap then signal "release-creation"
++  let creator ← request pkg 0
++  waitGate "started-0"
++  if !overlap then discard creator.wait
++  let input : IO.Promise (JobResult Unit) ← IO.Promise.new
++  let deferred := Job.ofTask input.result!
++  let joined ← deferred.mapM (sync := true) fun _ => do
++    let token ← (← fetchHeld pkg).await
++    checkToken token
++    IO.println s!"sync request token={token}"
++  -- The sync join runs inside `input.resolve` on the root's worker; its `Task.get` adds no worker.
++  let release ← Job.async (prio := .dedicated) do
++    if overlap then
++      waitCounts (← heldKey pkg) 1
++      -- Let the registered join enter Task.get before publishing the creator's job.
++      IO.sleep 200
++      signal "release-creation"
++  input.resolve (.ok () {})
++  discard <| (Job.collectArray #[creator, joined, release]).await
++  checkCounts (← heldKey pkg) 1 (if overlap then 1 else 0)
++  IO.println "sync verdict=success"
++  return .nil
++
++package_data k : Unit
++package_data m : Unit
++package_data x : Unit
++
++-- Fetch failure can discard captured IO, so creation events need a separate log.
++def recordCycleCreation (key : String) : IO Unit := do
++  IO.FS.withFile (← gatePath "events.log") .append fun h =>
++    h.putStrLn s!"cycle creation {key}"
++
++@[«package_facet»] def kFacet : PackageFacetDecl :=
++  ⟨`package.k, mkFacetJobConfig fun pkg => do
++    recordCycleCreation "k"
++    let job : Job Unit ← (pkg.facet `m).fetch
++    signal "m-returned"
++    discard job.await
++    return .nil⟩
++
++@[«package_facet»] def mFacet : PackageFacetDecl :=
++  ⟨`package.m, mkFacetJobConfig fun pkg => do
++    recordCycleCreation "m"
++    Job.async do
++      waitGate "m-returned"
++      let job : Job Unit ← fetchFrom (← getBuildStoreSnapshot) (pkg.facet `x)
++      signal "x-fetched"
++      discard job.await⟩
++
++@[«package_facet»] def xFacet : PackageFacetDecl :=
++  ⟨`package.x, mkFacetJobConfig fun pkg => do
++    recordCycleCreation "x"
++    Job.async do
++      waitGate "x-fetched"
++      let job : Job Unit ← (pkg.facet `k).fetch
++      discard job.await⟩
++
++def runCycleAfterCreation (pkg : Package) : FetchM (Job Unit) := do
++  let _x : Job Unit ← (pkg.facet `x).fetch
++  let job : Job Unit ← (pkg.facet `k).fetch
++  return job
++
++target run pkg : Unit := do
++  match ← caseName with
++  | "oneCreation" => runOneCreation pkg
++  | "failShared" => runFailShared pkg
++  | "differentKeys" => runDifferentKeys pkg
++  | "joinReturns" => runJoinReturns pkg
++  | "syncBoundary" => runSyncBoundary pkg
++  | "cycleAfterCreation" => runCycleAfterCreation pkg
++  | name => error s!"unknown latch case: {name}"
+diff --git a/tests/lake/tests/storeOnceLatch/module/T.lean b/tests/lake/tests/storeOnceLatch/module/T.lean
+new file mode 100644
+index 0000000000..6ff58c234f
+--- /dev/null
++++ b/tests/lake/tests/storeOnceLatch/module/T.lean
+@@ -0,0 +1,3 @@
++/-! LINUX-3839: a non-module-system seed whose real olean feeds replaced facet jobs. -/
++
++def latchSeed : Nat := 37
+diff --git a/tests/lake/tests/storeOnceLatch/module/lakefile.lean b/tests/lake/tests/storeOnceLatch/module/lakefile.lean
+new file mode 100644
+index 0000000000..22ad8eba98
+--- /dev/null
++++ b/tests/lake/tests/storeOnceLatch/module/lakefile.lean
+@@ -0,0 +1,185 @@
++import Lake
++
++/-!
++LINUX-3839: replaced elaboration and IR jobs expose export-info callbacks that
++fetch a reserved input or importInfo without having fetched presetup first.
++The seed build supplies real artifacts for the non-module source T.
++-/
++
++open Lake DSL
++
++package storeOnceLatchModule
++
++lean_lib T
++
++def variant : IO String := return (← IO.getEnv "LATCH_MODULE").getD "seed"
++
++def gatePath (name : String) : IO System.FilePath := do
++  let some dir ← IO.getEnv "STORE_ONCE_GATE_DIR"
++    | throw <| IO.userError "STORE_ONCE_GATE_DIR is not set"
++  return System.FilePath.mk dir / name
++
++def signal (name : String) : IO Unit := do
++  IO.FS.writeFile (← gatePath name) ""
++
++-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
++-- start another; so each latch polls on a dedicated thread and its caller waits for it. The
++-- `FetchM` form runs inline (`toFnInline`): the caller holds its record while it waits, and `toFn`
++-- would lease a new cell.
++def onDedicated (loop : IO α) : IO α := do
++  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
++  | .ok a => return a
++  | .error e => throw e
++
++def onDedicatedFetch (loop : FetchM α) : FetchM α :=
++  .ofFn fun fetch pkg? stack store ctx log => do
++    IO.wait (← BaseIO.asTask (prio := .dedicated) (loop.toFnInline fetch pkg? stack store ctx log))
++
++def waitFor (label : String) (ready : BaseIO Bool) : IO Unit := onDedicated do
++  let start ← IO.monoMsNow
++  while !(← ready) do
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      throw <| IO.userError s!"{← variant}: latch timed out: {label}"
++    IO.sleep 10
++
++def waitGate (name : String) : IO Unit := do
++  let path ← gatePath name
++  waitFor name path.pathExists
++
++def hold (key : BuildKey) : FetchM Unit := do
++  IO.println s!"held creation {key}"
++  signal "held-started"
++  waitGate "release-held"
++
++def waitForJoin (key : BuildKey) : FetchM Unit := onDedicatedFetch do
++  let start ← IO.monoMsNow
++  while true do
++    let (made, joined, _) ← reservationCounts key
++    if made + joined ≥ 2 then return
++    if ← (← gatePath "join-raised").pathExists then return
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      error s!"{← variant}: join latch timed out: {key}, reservations={made}, joins={joined}"
++    IO.sleep 10
++
++def checkCounts (key : BuildKey) : FetchM Unit := do
++  let (made, joined, _) ← reservationCounts key
++  unless (made, joined) == (1, 1) do
++    error s!"{← variant}: expected one creation and one join of {key}, got {(made, joined)}"
++  IO.println s!"counts {key} reservations={made} joins={joined}"
++
++def savedArtifacts (mod : Module) : JobM ModuleOutputArtifacts := do
++  let olean ← computeArtifact mod.oleanFile "olean"
++  let ilean ← computeArtifact mod.ileanFile "ilean"
++  return {isModule := false, olean, ilean}
++
++@[«module_facet»] def replacedInput : ModuleFacetDecl :=
++  ⟨Module.inputFacet, mkFacetJobConfig fun mod => do
++    if (← variant) == "elab-input" then hold mod.input.key
++    Module.inputFacetConfig.run mod⟩
++
++@[«module_facet»] def replacedImportInfo : ModuleFacetDecl :=
++  ⟨Module.importInfoFacet, mkFacetJobConfig fun mod => do
++    let v ← variant
++    if v == "elab-importInfo" || v == "meta" then hold mod.importInfo.key
++    Module.importInfoFacetConfig.run mod⟩
++
++@[«module_facet»] def replacedElabArts : ModuleFacetDecl :=
++  ⟨Module.elabArtsFacet, mkFacetJobConfig fun mod => do
++    let v ← variant
++    if v == "elab-input" || v == "elab-importInfo" then
++      return ← Job.async do
++        waitGate "elab-ready"
++        savedArtifacts mod
++    Module.elabArtsFacetConfig.run mod⟩
++
++@[«module_facet»] def replacedIRArts : ModuleFacetDecl :=
++  ⟨Module.irArtsFacet, mkFacetJobConfig fun mod => do
++    if (← variant) == "meta" then
++      let result : IO.Promise (JobResult ModuleOutputArtifacts) ← IO.Promise.new
++      let producer ← Job.async do
++        let outcome : JobResult ModuleOutputArtifacts ← try
++          waitGate "ir-ready"
++          let arts ← savedArtifacts mod
++          pure (.ok arts (← getThe JobState))
++        catch pos =>
++          pure (.error pos (← getThe JobState))
++        result.resolve outcome
++        signal "ir-resolved"
++      discard <| registerJob "IR latch producer" producer
++      return Job.ofTask result.result!
++    Module.irArtsFacetConfig.run mod⟩
++
++@[«module_facet»] def replacedExportInfo : ModuleFacetDecl :=
++  ⟨Module.exportInfoFacet, mkFacetJobConfig fun mod => do
++    if (← variant) == "meta" then
++      return ← Job.async do
++        waitGate "export-ready"
++        let arts ← savedArtifacts mod
++        let srcTrace : BuildTrace ← computeTrace (TextFilePath.mk mod.leanFile)
++        return {
++          srcTrace
++          arts := .ofArrays #[#[arts.olean.path]]
++          artsTrace := arts.olean.trace
++          transTrace := .nil "seed transitive imports"
++        }
++    Module.exportInfoFacetConfig.run mod⟩
++
++target run pkg : Unit := do
++  let some mod := pkg.findModule? `T | error "missing T"
++  let v ← variant
++  unless v == "elab-input" || v == "elab-importInfo" || v == "meta" do
++    error s!"unknown replacement variant: {v}"
++  let arts ← savedArtifacts mod
++  let srcTrace : BuildTrace ← computeTrace (TextFilePath.mk mod.leanFile)
++  let holdInput := v == "elab-input"
++  let key := if holdInput then mod.input.key else mod.importInfo.key
++  let holder ← (Job.pure ()).mapM fun _ => do
++    if holdInput then
++      discard <| (← mod.input.fetch).await
++    else
++      discard <| (← mod.importInfo.fetch).await
++  waitGate "held-started"
++  let info ← if v == "meta" then do
++    let info ← mod.metaExportInfo.fetch
++    pure info.toOpaque
++  else do
++    let info ← mod.exportInfo.fetch
++    pure info.toOpaque
++  let observed ← Job.async do
++    try discard info.await catch pos =>
++      signal "join-raised"
++      throw pos
++  IO.println "export fetch returned; callbacks attached"
++  let release ← Job.async do
++    waitForJoin key
++    -- Keep the reservation unfinished until the callback enters its wait.
++    IO.sleep 200
++    signal "release-held"
++  if v == "meta" then
++    let ir ← mod.irArts.fetch
++    signal "ir-ready"
++    -- The raw IR promise resolves its sync outer callback before this event is written.
++    waitGate "ir-resolved"
++    discard ir.await
++    signal "export-ready"
++  else
++    signal "elab-ready"
++  discard info.await
++  discard observed.wait
++  discard holder.await
++  discard release.await
++  checkCounts key
++  if v == "meta" then
++    let result ← (← mod.metaExportInfo.fetch).await
++    unless result.allArts.olean? == some arts.olean.path do
++      error "meta export info lost the seed olean"
++    unless result.srcTrace.hash == srcTrace.hash do
++      error "meta export info lost the seed source trace"
++  else
++    let result ← (← mod.exportInfo.fetch).await
++    unless result.arts.olean? == some arts.olean.path do
++      error "export info lost the seed olean"
++    unless result.srcTrace.hash == srcTrace.hash do
++      error "export info lost the source trace"
++  IO.println s!"replacement {v} completed"
++  return .nil
+diff --git a/tests/lake/tests/storeOnceLatch/started/lakefile.lean b/tests/lake/tests/storeOnceLatch/started/lakefile.lean
+new file mode 100644
+index 0000000000..43c30a0ea3
+--- /dev/null
++++ b/tests/lake/tests/storeOnceLatch/started/lakefile.lean
+@@ -0,0 +1,442 @@
++import Lake
++
++/-!
++LINUX-3839: started jobs, public raw-task leases, bound jobs, snapshot constructor
++paths and sibling joins retain exactly their own work and joins.
++-/
++
++open System Lean Lake DSL
++
++package storeOnceStarted
++
++structure HeldState where
++  saved : IO.Ref (Option (Job Unit))
++  attempts : IO.Ref Nat
++  other : IO.Ref (Option (Job Unit))
++
++def variant : IO String := return (← IO.getEnv "LATCH_CASE").getD ""
++
++def gateFile (name : String) : IO FilePath := do
++  let some dir ← IO.getEnv "STORE_ONCE_GATE_DIR"
++    | throw <| IO.userError "STORE_ONCE_GATE_DIR is not set"
++  return FilePath.mk dir / name
++
++def signal (name : String) : IO Unit := do
++  IO.FS.writeFile (← gateFile name) ""
++
++def event (line : String) : IO Unit := do
++  IO.FS.withFile (← gateFile "events.log") .append (·.putStrLn line)
++
++-- `IO.sleep` keeps its pool worker, while a pool task blocked in `IO.wait` lets the task manager
++-- start another; so each latch polls on a dedicated thread and its caller waits for it. The
++-- `FetchM` form runs inline (`toFnInline`): the caller holds its record while it waits, and `toFn`
++-- would lease a new cell.
++def onDedicated (loop : IO α) : IO α := do
++  match ← IO.wait (← IO.asTask (prio := .dedicated) loop) with
++  | .ok a => return a
++  | .error e => throw e
++
++def onDedicatedFetch (loop : FetchM α) : FetchM α :=
++  .ofFn fun fetch pkg? stack store ctx log => do
++    IO.wait (← BaseIO.asTask (prio := .dedicated) (loop.toFnInline fetch pkg? stack store ctx log))
++
++def waitFor (name : String) : IO Unit := onDedicated do
++  let path ← gateFile name
++  let start ← IO.monoMsNow
++  while !(← path.pathExists) do
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      throw <| IO.userError s!"{← variant}: gate timed out: {name}"
++    IO.sleep 10
++
++def waitFinished (label : String) (job : Job α) : IO Unit := onDedicated do
++  let start ← IO.monoMsNow
++  while !(← IO.hasFinished job.task) do
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      throw <| IO.userError s!"{← variant}: task latch timed out: {label}"
++    IO.sleep 10
++  event s!"{label} ended"
++
++def recordingRaise (name : String) (act : FetchM α) : FetchM α := do
++  try act catch pos =>
++    signal s!"raised-{name}"
++    event s!"fetch raised {name}"
++    throw pos
++
++def waitCounts (pkg : Package) (name : Name) (made joined : Nat) :
++    FetchM Bool := onDedicatedFetch do
++  let key := (pkg.facet name).key
++  let raised ← gateFile s!"raised-{name}"
++  let start ← IO.monoMsNow
++  while true do
++    let (gotMade, gotJoined, _) ← reservationCounts key
++    if gotMade ≥ made && gotJoined ≥ joined then
++      event s!"counts {key} reservations={gotMade} joins={gotJoined}"
++      return true
++    if ← raised.pathExists then return false
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      error s!"{← variant}: counts latch timed out: {key}, reservations={gotMade}, joins={gotJoined}"
++    IO.sleep 10
++  return false
++
++def waitNoLive (key : BuildKey) : FetchM Unit := onDedicatedFetch do
++  let start ← IO.monoMsNow
++  while true do
++    let (_, _, live) ← reservationCounts key
++    if live == 0 then
++      event s!"no live record {key}"
++      return
++    if (← IO.monoMsNow) - start ≥ 60000 then
++      error s!"{← variant}: record latch timed out: {key}, live={live}"
++    IO.sleep 10
++
++package_data state : HeldState
++package_data k : Unit
++package_data l : Unit
++package_data a : Unit
++package_data w : Unit
++package_data z : Unit
++package_data y : Unit
++
++-- A completed memoized job shares local refs without a lakefile initializer or a live work edge.
++@[«package_facet»] def stateFacet : PackageFacetDecl :=
++  ⟨`package.state, mkFacetJobConfig fun _ => do
++    let saved ← IO.mkRef (none : Option (Job Unit))
++    let attempts ← IO.mkRef 0
++    let other ← IO.mkRef (none : Option (Job Unit))
++    return .pure {saved, attempts, other}⟩
++
++def sharedState (pkg : Package) : FetchM HeldState := do
++  (← (pkg.facet `state).fetch).await
++
++def savedJob (pkg : Package) : FetchM (Job Unit) := do
++  let some job ← (← sharedState pkg).saved.get | error "missing saved job"
++  return job
++
++def otherJob (pkg : Package) : FetchM (Job Unit) := do
++  let some job ← (← sharedState pkg).other.get | error "missing sibling job"
++  return job
++
++def snapshotThrough (v : String) : Bool :=
++  v == "snapshotThroughMap" || v == "snapshotThroughPureMap" || v == "snapshotThroughZip"
++
++def snapshotCycle (v : String) : Bool :=
++  snapshotThrough v || v == "snapshotForwarded" || v == "snapshotRegistered" ||
++  v == "snapshotThroughCollection"
++
++def isAfter (v : String) : Bool :=
++  v == "rawTaskJoin-after" || v == "rawTaskJoin-afterJobM" || v == "fallbackEnds"
++
++def snapshotFetch (info : BuildInfo) : FetchM OpaqueJob := do
++  let snapshot ← getBuildStoreSnapshot
++  unless (snapshot.getInfo? info (α := BuildData info.key)).isSome do
++    error s!"expected a snapshot hit for {info.key}"
++  event s!"snapshot lookup {info.key}"
++  let job : Job (BuildData info.key) ← fetchFrom snapshot info
++  return job.toOpaque
++
++def waitBoundCallback (pkg : Package) : JobM Unit := do
++  let job ← savedJob pkg
++  let state? : Option IO.TaskState ← onDedicated do
++    let start ← IO.monoMsNow
++    while true do
++      match ← IO.getTaskState job.task with
++      | .running =>
++        if (← IO.monoMsNow) - start ≥ 60000 then return none
++        IO.sleep 10
++      | state => return some state
++    return none
++  let some state := state? | error "boundWorkJoin: callback state latch timed out"
++  event s!"bound state {state}"
++
++def fetchK (pkg : Package) : FetchM Unit := do
++  let start ← getLogPos
++  try
++    discard <| (pkg.facet `k).fetch
++  catch pos =>
++    let log ← getLog
++    match log.entries[pos.val]? with
++    | some entry =>
++      if entry.message == "expected K creation failure" then dropLogFrom start else throw pos
++    | none => throw pos
++
++def firstFails (v : String) : Bool :=
++  v == "forwardedStarted-failedJob" || v == "forwardedStarted-failedMap" ||
++  v == "startedWorkEdge-failed"
++
++def mapsJob (v : String) : Bool :=
++  v == "forwardedStarted-failedMap" || v == "forwardedStarted-finishedMap"
++
++def fetchSignalling (pkg : Package) : FetchM (Job Unit) := do
++  try
++    let job ← recordingRaise "a" (pkg.facet `a).fetch
++    signal "fetch-returned"
++    return job
++  catch pos =>
++    signal "fetch-returned"
++    throw pos
++
++def markPublicReturned : IO Unit := do
++  event "public toFn returned"
++  signal "public-returned"
++
++def rawJob (pkg : Package) (v : String) : FetchM (Job Unit) :=
++  .ofFn fun fetch pkg? stack store ctx log => do
++    let inside : FetchM Unit := do
++      discard <| waitCounts pkg `a 1 0
++      discard (← fetchSignalling pkg).await
++    let after : FetchM (Job Unit) := do
++      discard <| waitCounts pkg `a 1 0
++      fetchSignalling pkg
++    let afterJobM : JobM (Job Unit) := do
++      discard <| waitCounts pkg `a 1 0
++      fetchSignalling pkg
++    let finishAfter (job : Job Unit) (log : Log) : BaseIO (JobResult Unit) := do
++      match ← EIO.toBaseIO markPublicReturned with
++      | .ok _ => return (← job.wait).prependLog log
++      | .error e =>
++        let failed : JobResult Unit := .error 0 {log := ⟨#[.error e.toString]⟩}
++        return failed.prependLog log
++    let run : BaseIO (JobResult Unit) := do
++      if v == "rawTaskJoin-afterJobM" then
++        match ← afterJobM.toFn fetch pkg? stack store ctx {} with
++        | .ok job s => finishAfter job s.log
++        | .error pos s => return .error pos s
++      else if isAfter v then
++        match ← after.toFn fetch pkg? stack store ctx {} with
++        | .ok job log => finishAfter job log
++        | .error pos log => return .error pos {log}
++      else
++        let result ← if v == "rawTaskJoin-byHand" then
++          ELogT.run (EquipT.run inside fetch pkg? stack store ctx) {}
++        else
++          inside.toFn fetch pkg? stack store ctx {}
++        match result with
++        | .ok _ log => return .ok () {log}
++        | .error pos log => return .error pos {log}
++    let task ← IO.asTask (prio := .dedicated) do run
++    let task := task.map (sync := true) fun
++      | .ok result => result
++      | .error e => .error 0 {log := ⟨#[.error e.toString]⟩}
++    return .ok (Job.ofTask task) log
++
++def rawLater (act : FetchM Unit) : FetchM (Job Unit) :=
++  .ofFn fun fetch pkg? stack store ctx log => do
++    let run : BaseIO (JobResult Unit) := do
++      match ← EIO.toBaseIO (waitFor "run-r") with
++      | .error e => return .error 0 {log := ⟨#[.error e.toString]⟩}
++      | .ok _ =>
++        match ← act.toFn fetch pkg? stack store ctx {} with
++        | .ok _ log => return .ok () {log}
++        | .error pos log => return .error pos {log}
++    let task ← IO.asTask (prio := .dedicated) do run
++    let task := task.map (sync := true) fun
++      | .ok result => result
++      | .error e => .error 0 {log := ⟨#[.error e.toString]⟩}
++    return .ok (Job.ofTask task) log
++
++@[«package_facet»] def kFacet : PackageFacetDecl :=
++  ⟨`package.k, mkFacetJobConfig fun pkg => do
++    let state ← sharedState pkg
++    let n ← state.attempts.modifyGet fun n => (n + 1, n + 1)
++    event s!"creation k attempt={n}"
++    if n > 1 then return .pure ()
++    let v ← variant
++    if v.startsWith "rawTaskJoin-" || v == "fallbackEnds" then
++      let job ← rawJob pkg v
++      state.saved.set (some job)
++      if v == "fallbackEnds" then signal "t-saved"
++      discard <| waitCounts pkg `a 1 1
++      return .pure ()
++    if v == "boundWorkJoin" then
++      let job ← (Job.pure ()).bindM fun _ => do
++        discard <| waitCounts pkg `a 1 0
++        fetchSignalling pkg
++      state.saved.set (some job)
++      discard <| waitCounts pkg `a 1 1
++      return .pure ()
++    if v.startsWith "sibling" then
++      let u ← Job.async (prio := .dedicated) do waitFor "finish-u"
++      state.other.set (some u)
++      let j ← Job.async (prio := .dedicated) do
++        discard <| waitCounts pkg `a 1 0
++        let job ← fetchSignalling pkg
++        if v == "siblingAwaitingJoin" then discard job.await
++      state.saved.set (some j)
++      discard <| waitCounts pkg `a 1 1
++      return .pure ()
++    if v == "snapshotForwarded" then return ← (pkg.facet `l).fetch
++    -- K's facet carries `Unit`; `Job.map` keeps the collection's `.combine` token and adds no holder.
++    if v == "snapshotThroughCollection" then
++      let c ← Job.async (prio := .dedicated) do
++        discard <| waitCounts pkg `a 1 0
++        discard <| (← recordingRaise "a" (pkg.facet `a).fetch).await
++      return (Job.collectArray #[c]).map fun _ => ()
++    if snapshotThrough v then
++      let c ← Job.async (prio := .dedicated) do
++        discard <| waitCounts pkg `y 1 0
++        discard <| (← recordingRaise "y" (pkg.facet `y).fetch).await
++      if v == "snapshotThroughMap" then
++        return ← c.mapM fun _ => pure ()
++      if v == "snapshotThroughZip" then
++        return c.zipWith (fun c _ => c) (Job.pure ())
++      return c.map id
++    let j ← Job.async (prio := .dedicated) do
++      if v.startsWith "forwardedStarted-" then
++        waitFor "release-j"
++        discard <| waitCounts pkg `a 1 0
++        discard <| (← recordingRaise "a" (pkg.facet `a).fetch).await
++      else
++        let z ← (pkg.facet `z).fetch
++        let (made, joined, _) ← reservationCounts (pkg.facet `z).key
++        event s!"J hit Z reservations={made} joins={joined}"
++        signal "j-hit-z"
++        discard z.await
++    state.saved.set (some j)
++    if firstFails v then error "expected K creation failure"
++    return .pure ()⟩
++
++@[«package_facet»] def lFacet : PackageFacetDecl :=
++  ⟨`package.l, mkFacetJobConfig fun pkg => do
++    event "creation l"
++    if (← variant) == "snapshotForwarded" then
++      return ← Job.async (prio := .dedicated) do
++        discard <| waitCounts pkg `a 1 0
++        discard <| (← recordingRaise "a" (pkg.facet `a).fetch).await
++    let job ← savedJob pkg
++    return if mapsJob (← variant) then job.map id else job⟩
++
++@[«package_facet»] def aFacet : PackageFacetDecl :=
++  ⟨`package.a, mkFacetJobConfig fun pkg => do
++    event "creation a"
++    signal "created-a"
++    let v ← variant
++    if v == "snapshotForwarded" || v == "snapshotRegistered" || v == "snapshotThroughCollection" then
++      discard <| waitCounts pkg `a 1 1
++      waitFor "k-returned"
++      let info := if v == "snapshotRegistered" then pkg.target `k else pkg.facet `k
++      discard <| (← snapshotFetch info).await
++      return .pure ()
++    if v.startsWith "forwardedStarted-" then
++      fetchK pkg
++      let job ← (pkg.facet `l).fetch
++      signal "release-j"
++      discard <| waitCounts pkg `a 1 1
++      discard job.await
++      return .pure ()
++    if v == "fallbackEnds" then
++      let r ← rawLater do
++        discard <| (pkg.facet `k).fetch
++        event "R fetched K"
++      (← sharedState pkg).other.set (some r)
++      signal "r-saved"
++    discard <| waitCounts pkg `a 1 1
++    return ← Job.async (prio := .dedicated) do
++      waitFor "fetch-returned"
++      waitFor "pk"
++      if isAfter v then waitFor "public-returned"
++      if v == "fallbackEnds" then return
++      if v == "rawTaskJoin-after" || v == "rawTaskJoin-afterJobM" then
++        waitNoLive (pkg.facet `k).key
++      if v == "boundWorkJoin" then waitBoundCallback pkg
++      if v == "siblingEndedJoin" then
++        waitFinished "J" (← savedJob pkg)
++        event "J ended before closing fetch"
++      discard <| (pkg.facet `k).fetch
++      if v.startsWith "rawTaskJoin-" || v == "boundWorkJoin" then
++        discard <| (← (pkg.facet `l).fetch).await⟩
++
++@[«package_facet»] def yFacet : PackageFacetDecl :=
++  ⟨`package.y, mkFacetJobConfig fun pkg => do
++    event "creation y"
++    signal "created-y"
++    discard <| waitCounts pkg `y 1 1
++    waitFor "k-returned"
++    discard <| (← snapshotFetch (pkg.facet `k)).await
++    return .pure ()⟩
++
++@[«package_facet»] def zFacet : PackageFacetDecl :=
++  ⟨`package.z, mkFacetJobConfig fun pkg => do
++    event "creation z"
++    return ← Job.async (prio := .dedicated) do
++      waitFor "z-fetch-w"
++      discard <| waitCounts pkg `w 1 0
++      discard <| (← recordingRaise "w" (pkg.facet `w).fetch).await⟩
++
++
++@[«package_facet»] def wFacet : PackageFacetDecl :=
++  ⟨`package.w, mkFacetJobConfig fun pkg => do
++    event "creation w"
++    fetchK pkg
++    let job ← (pkg.facet `l).fetch
++    waitFor "j-hit-z"
++    signal "z-fetch-w"
++    discard <| waitCounts pkg `w 1 1
++    discard job.await
++    return .pure ()⟩
++
++def rootRequest (act : FetchM Unit) : FetchM (Job Unit) :=
++  Job.async (prio := .dedicated) do act
++
++def known (v : String) : Bool :=
++  v.startsWith "forwardedStarted-" || v.startsWith "startedWorkEdge-" ||
++  v.startsWith "rawTaskJoin-" || v == "boundWorkJoin" || snapshotCycle v ||
++  v.startsWith "sibling" || v == "fallbackEnds"
++
++target k pkg : Unit := do
++  event "creation k attempt=1"
++  return ← Job.async (prio := .dedicated) do
++    discard <| waitCounts pkg `a 1 0
++    discard <| (← recordingRaise "a" (pkg.facet `a).fetch).await
++
++target run pkg : Unit := do
++  let v ← variant
++  unless known v do error s!"unknown started case: {v}"
++  discard <| sharedState pkg
++  if v.startsWith "forwardedStarted-" then
++    fetchK pkg
++    discard <| (← (pkg.facet `a).fetch).await
++  else if v.startsWith "startedWorkEdge-" then
++    let z ← (pkg.facet `z).fetch
++    let w ← rootRequest do discard <| (← (pkg.facet `w).fetch).await
++    discard w.await
++    discard z.await
++  else if snapshotCycle v then
++    let y := snapshotThrough v
++    let request ← rootRequest do
++      if y then discard <| (← (pkg.facet `y).fetch).await
++      else discard <| (← (pkg.facet `a).fetch).await
++    waitFor (if y then "created-y" else "created-a")
++    let job ← if v == "snapshotRegistered" then k.fetch else (pkg.facet `k).fetch
++    signal "k-returned"
++    discard request.await
++    discard job.await
++  else if v == "fallbackEnds" then
++    let a ← rootRequest do discard <| (← (pkg.facet `a).fetch).await
++    waitFor "created-a"
++    let k ← rootRequest do discard <| (← (pkg.facet `k).fetch).await
++    waitFor "t-saved"
++    waitFor "r-saved"
++    -- Any later fetch searches the joins, and a search while A is finished ends T's fallback join on
++    -- every version; so take both jobs now, so no search runs between A's finish and R's revival.
++    let t ← savedJob pkg
++    let r ← otherJob pkg
++    signal "pk"
++    discard a.await
++    waitFinished "T" t
++    waitNoLive (pkg.facet `a).key
++    signal "run-r"
++    discard r.await
++    discard k.await
++  else
++    let a ← rootRequest do discard <| (← (pkg.facet `a).fetch).await
++    waitFor "created-a"
++    let k ← rootRequest do discard <| (← (pkg.facet `k).fetch).await
++    discard k.await
++    signal "pk"
++    try
++      discard a.await
++    finally
++      if v.startsWith "sibling" then signal "finish-u"
++    if v.startsWith "sibling" then discard <| (← otherJob pkg).await
++  event s!"{v}: success"
++  return .nil
+diff --git a/tests/lake/tests/storeOnceLatch/test.sh b/tests/lake/tests/storeOnceLatch/test.sh
+new file mode 100755
+index 0000000000..317a9b5f12
+--- /dev/null
++++ b/tests/lake/tests/storeOnceLatch/test.sh
+@@ -0,0 +1,166 @@
++#!/usr/bin/env bash
++source ../common.sh
++export LEAN_ABORT_ON_PANIC=1 LAKE_RESIDENT=0
++set +e
++
++rm -rf work
++copy_to_work lakefile.lean module alias started edges cross check.py
++
++cases=(oneCreation-facet oneCreation-target failShared-facet failShared-target
++       differentKeys-facet differentKeys-target joinReturns-facet joinReturns-target
++       syncBoundary-overlap syncBoundary-noOverlap replacedElabArts-input
++       replacedElabArts-importInfo replacedMetaDeps cycleAfterCreation
++       aliasedJobForced forwardedHit
++       forwardedStarted-failedJob forwardedStarted-failedMap
++       forwardedStarted-finishedJob forwardedStarted-finishedMap
++       startedWorkEdge-failed startedWorkEdge-finished
++       rawTaskJoin-inside rawTaskJoin-after rawTaskJoin-afterJobM rawTaskJoin-byHand fallbackEnds
++       boundWorkJoin snapshotFinished snapshotFinishedHeld snapshotUnfinished snapshotUnfinishedReordered snapshotHeldDetached
++       snapshotThroughMap snapshotThroughZip snapshotThroughCollection snapshotThroughPureMap snapshotThroughBind
++       snapshotForwarded snapshotRegistered siblingEndedJoin siblingAwaitingJoin
++       handedOnByBind handedOnByZip handedOnByCollection handedOnTwice laterHold laterHoldChain
++       laterHoldChain-three innerCombineHold handedOnAcrossKeys-storedFirst
++       handedOnAcrossKeys-joinFirst handedOnAcrossKeys-joinDuringCreation
++       handedOnAcrossKeys-joinDuringCreation-chain handedOnAcrossKeys-joinDuringCreation-chainRevived
++       handedOnAcrossKeys-holdWhileRunning handedOnAcrossKeys-holdWhileRunning-joiningKey
++       handedOnAcrossKeys-outerKey handedOnAcrossKeys-holderChain handedOnAcrossKeys-zipHolder
++       handedOnAcrossKeys-secondHolder handedOnAcrossKeys-chainCycle
++       handedOnAcrossKeys-fetchesEndedKey handedOnAcrossKeys-fetchesEndedChain
++       handedOnAcrossKeys-storeHitHolder
++       tokenlessJob forwardedJoinedJob detachedEdgeEnds rawWorkEdge fallbackSnapshot leaseOwnerCreationEdge
++       internalRunnerEndedJoin-async internalRunnerEndedJoin-mapM internalRunnerEndedJoin-bindM
++       internalRunnerEndedJoin-sync internalRunnerEndedJoin-ensureJob
++       internalRunnerEndedJoin-runFetchM internalRunnerEndedJoin-runJobM internalRunnerEndedJoin-runSpawnM
++       outerEndedKey handedOffJoin rawEscapedWait awaitedInBody
++       publicationCycle sameRecordEdgeRevival concurrentPublicRevival
++       holderFailurePrecedence noJoinWaitCycle crossBuildRetainedJob rejectedInnerRollback)
++failed=0
++selected=0
++
++finish_case() {
++  if [ -f "$STORE_ONCE_GATE_DIR/events.log" ]; then
++    cat "$STORE_ONCE_GATE_DIR/events.log" >>"$log"
++  fi
++  cat "$log"
++  if ! python3 check.py "$name" "$rc" "$log" "$@"; then failed=1; fi
++}
++
++for name in "${cases[@]}"; do
++  if [ "${STORE_ONCE_CASES+x}" = x ]; then
++    case " ${STORE_ONCE_CASES//,/ } " in
++      *" $name "*|*" ${name%%-*} "*) ;;
++      *) continue ;;
++    esac
++  fi
++  selected=$((selected + 1))
++  log="produced.$name.log"
++  export STORE_ONCE_GATE_DIR="$PWD/$name"
++  rm -rf "$STORE_ONCE_GATE_DIR"
++  mkdir -p "$STORE_ONCE_GATE_DIR"
++  case "$name" in
++    aliasedJobForced|forwardedHit)
++      timeout 120 "$LAKE" -d alias build "$name" >"$log" 2>&1
++      rc=$?
++      finish_case
++      ;;
++    crossBuildRetainedJob)
++      timeout 120 "$LAKE" -d cross script run crossBuildRetainedJob >"$log" 2>&1
++      rc=$?
++      finish_case
++      ;;
++    noJoinWaitCycle)
++      env LATCH_CASE="$name" "$LAKE" -d edges build run >"$log" 2>&1 &
++      pid=$!
++      ready=0
++      for _ in $(seq 1 300); do
++        if [ -f "$STORE_ONCE_GATE_DIR/wait-cycle-ready" ]; then
++          ready=1
++          break
++        fi
++        if ! kill -0 "$pid" 2>/dev/null; then
++          break
++        fi
++        sleep 0.1
++      done
++      if [ "$ready" = 1 ]; then
++        sleep 1
++        if kill -0 "$pid" 2>/dev/null; then
++          echo "watchdog: confirmed permitted no-join wait cycle; terminating subprocess" >>"$STORE_ONCE_GATE_DIR/events.log"
++          kill -TERM "$pid" 2>/dev/null || true
++          for _ in $(seq 1 30); do
++            kill -0 "$pid" 2>/dev/null || break
++            sleep 0.1
++          done
++          kill -KILL "$pid" 2>/dev/null || true
++          wait "$pid" 2>/dev/null || true
++          rc=0
++        else
++          wait "$pid"
++          rc=$?
++          echo "watchdog: subprocess exited prematurely after wait-cycle-ready with rc=$rc" >>"$STORE_ONCE_GATE_DIR/events.log"
++        fi
++      else
++        if kill -0 "$pid" 2>/dev/null; then
++          kill -KILL "$pid" 2>/dev/null || true
++          wait "$pid" 2>/dev/null || true
++          rc=124
++        else
++          wait "$pid"
++          rc=$?
++        fi
++      fi
++      finish_case
++      ;;
++    snapshotFinished|snapshotFinishedHeld|snapshotUnfinished|snapshotUnfinishedReordered|snapshotHeldDetached|snapshotThroughBind|handedOn*|laterHold*|innerCombineHold|tokenlessJob|forwardedJoinedJob|detachedEdgeEnds|rawWorkEdge|fallbackSnapshot|leaseOwnerCreationEdge|internalRunnerEndedJoin-*|outerEndedKey|handedOffJoin|rawEscapedWait|awaitedInBody|publicationCycle|sameRecordEdgeRevival|concurrentPublicRevival|holderFailurePrecedence|rejectedInnerRollback)
++      timeout 120 env LATCH_CASE="$name" "$LAKE" -d edges build run >"$log" 2>&1
++      rc=$?
++      finish_case
++      ;;
++    forwardedStarted-*|startedWorkEdge-*|rawTaskJoin-*|fallbackEnds|boundWorkJoin|snapshot*|sibling*)
++      timeout 120 env LATCH_CASE="$name" "$LAKE" -d started build run >"$log" 2>&1
++      rc=$?
++      finish_case
++      ;;
++    replacedElabArts-*|replacedMetaDeps)
++      seed_log="produced.$name.seed.log"
++      timeout 120 env LATCH_MODULE=seed "$LAKE" -d module build +T:olean >"$seed_log" 2>&1
++      seed_rc=$?
++      cat "$seed_log"
++      if [ "$seed_rc" != 0 ]; then
++        cp "$seed_log" "$log"
++        rc=$seed_rc
++      else
++        case "$name" in
++          replacedElabArts-input) variant=elab-input ;;
++          replacedElabArts-importInfo) variant=elab-importInfo ;;
++          replacedMetaDeps) variant=meta ;;
++        esac
++        timeout 120 env LATCH_MODULE="$variant" "$LAKE" -d module build run >"$log" 2>&1
++        rc=$?
++      fi
++      finish_case "$seed_rc" "$seed_log"
++      ;;
++    syncBoundary-*)
++      overlap=1
++      [ "$name" = syncBoundary-noOverlap ] && overlap=0
++      timeout 120 env -u LEAN_ABORT_ON_PANIC LATCH_CASE=syncBoundary LATCH_FORM=facet \
++        LATCH_OVERLAP="$overlap" "$LAKE" build run >"$log" 2>&1
++      rc=$?
++      finish_case
++      ;;
++    *)
++      case_name=${name%%-*}
++      form=facet
++      [[ "$name" = *-target ]] && form=target
++      timeout 120 env LATCH_CASE="$case_name" LATCH_FORM="$form" "$LAKE" build run >"$log" 2>&1
++      rc=$?
++      finish_case
++      ;;
++  esac
++done
++if [ "$selected" = 0 ]; then
++  echo "case selection: fail keys=-"
++  echo "STORE_ONCE_CASES selected no known storeOnceLatch case"
++  failed=1
++fi
++exit "$failed"

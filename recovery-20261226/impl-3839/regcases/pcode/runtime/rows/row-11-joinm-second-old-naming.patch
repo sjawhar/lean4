@@ -1,0 +1,40 @@
+diff --git a/src/lake/Lake/Build/ReservationTable.lean b/src/lake/Lake/Build/ReservationTable.lean
+index 991f882..5151aeb 100644
+--- a/src/lake/Lake/Build/ReservationTable.lean
++++ b/src/lake/Lake/Build/ReservationTable.lean
+@@ -2028,6 +2028,23 @@ structure Judged (κ σ : Type) where
+   checkedAt? : Option Nat := none
+   pairs : List (κ × κ) := []
+ 
++/--
++Mutation (row 11): `cycleKeys`' key-level erasure, over the keys of the walk's positions from position `s`: a repeated
++key cuts back to its first visit, and the first return to the first key closes the cycle.
++-/
++def eraseKeys (walk : Array (WalkPos κ σ)) (s : Nat) (joined? : Option κ) : List κ := Id.run do
++  let keys := ((List.range walk.size).filterMap fun d => walk[(s + d) % walk.size]?).filterMap (·.key?)
++  let some first := keys.head? | return []
++  let mut kept : List κ := [first]
++  for k in keys.drop 1 do
++    if k == first then break
++    kept := if kept.contains k then kept.dropWhile (· != k) else k :: kept
++  let cycle := kept.reverse
++  let named := match joined?.bind (fun k => cycle.findIdx? (· == k)) with
++    | some i => cycle.drop i ++ cycle.take i
++    | none => cycle
++  return named ++ named.head?.toList
++
+ /-- The verdict of a check of kind `kind` on what its search judged, with `j`'s chains in `stack`. -/
+ def judgeFound [Monad m] (R : Readers m κ σ) (kind : CheckKind) (elements : Array (Element κ σ)) (j : Join κ)
+     (joinId? : Option JoinId) (stack : List κ) (fallback : Bool) (judged : Judged κ σ) (forced : Bool) :
+@@ -2040,7 +2057,10 @@ def judgeFound [Monad m] (R : Readers m κ σ) (kind : CheckKind) (elements : Ar
+     | .hold | .publish => heldChecked R.snapId elements judged.pairs forced pos next? (nextKey walk i)
+   let firstJoin := ((List.range walk.size).find? fun i => (walk[i]?.map (·.joinStep)).getD false).getD 0
+   let checkedFrom := judged.checkedAt?.getD firstJoin
+-  let (nameKind, start, name) := nameWalk walk checkedFrom (← R.key? j.target)
++  let joined? ← R.key? j.target
++  let (nameKind, start, name) := nameWalk walk checkedFrom joined?
++  -- Mutation (row 11): joinM's second check keeps the key-level erasure from its checked edge.
++  let name := if kind == .joinOwnEdge then eraseKeys walk checkedFrom joined? else name
+   return {check := kind, join := j, joinId?, walk := walk.toList, checkedFrom, start, kind := nameKind, name}
+ 
+ def closingFrom [Monad m] (R : Readers m κ σ)
