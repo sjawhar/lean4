@@ -18,6 +18,7 @@ public import Lake.Build.Claim
 import Lake.Util.BuildSlots
 import Lean.Util.ModuleUsage.Basic
 import Std.Time.DateTime.Timestamp
+import Std.Sync.Mutex
 public import Lake.Build.ModuleReads
 
 /-! # Common Build Tools
@@ -423,14 +424,15 @@ public def readTraceFile (path : FilePath) : LogIO SavedTrace := do
     error s!"{path}: read failed: {e}"
 
 /-- Write a trace file containing the metadata, tagged with the running build's id and open segment (`tagTraceWrite`),
-or, for a restore from what only a committed build publishes (`restored`), as committed (`TraceCommit.restored`). -/
+or, for a restore from what only a committed build publishes (`restored`), as committed (`TraceCommit.restored`). The
+trace is a new file renamed onto `path`, so that a concurrent build reads the old trace or the new one, never a part. -/
 public def BuildMetadata.writeFile (path : FilePath) (data : BuildMetadata) (restored := false) : IO Unit := do
   createParentDirs path
   let commit? : Option TraceCommit ← if restored then do
       recordTraceWrite path
       pure (some TraceCommit.restored)
     else tagTraceWrite path
-  IO.FS.writeFile path (toJson {data with commit?}).pretty
+  writeBinFileReplacing path (toJson {data with commit?}).pretty.toUTF8
 
 /--
 Replays the log of an up-to-date trace, setting the current build action to `replay`,
@@ -561,6 +563,12 @@ public def SavedTrace.replayCachedIfUpToDate (inputHash : Hash) (self : SavedTra
 public abbrev SavedTrace.replayOrFetchIfUpToDate (inputHash : Hash) (self : SavedTrace) : JobM Bool := do
   self.replayCachedIfUpToDate inputHash
 
+/-- The trace, if it is of input `inputHash`; else `missing`, as a trace of another input describes other outputs. -/
+public def SavedTrace.forInput (trace : SavedTrace) (inputHash : Hash) : SavedTrace :=
+  match trace with
+  | .ok data => if data.depHash == inputHash then trace else .missing
+  | _ => trace
+
 /-- Decodes the single artifact output (see `ToOutputJson Artifact`) of a saved trace, if any. -/
 public def SavedTrace.artifactDescr? (self : SavedTrace) : Option ArtifactDescr := do
   let .ok data := self | none
@@ -689,11 +697,38 @@ See `buildUnlessUpToDate?` for more details on how Lake determines whether
 : JobM PUnit := do
   discard <| buildUnlessUpToDate? info depTrace traceFile build action oldTrace
 
-/-- Saves the hash of a file and to its `.hash` file. -/
+/-- The output publication locks this process holds, by thread and lock file, so that a thread that would take one it
+holds fails instead of waiting on itself (`Internal.withOutputPublicationLock`). -/
+builtin_initialize activeOutputLocks : Std.Mutex (Array (UInt64 × FilePath)) ←
+  Std.Mutex.new #[]
+
+/--
+Runs `act` holding the publication lock of the output whose trace is `traceFile`: an exclusive `flock` of
+`<traceFile>.lock`, taken in a dedicated task while another process holds it. Two Lake processes that build one output
+in one checkout thus check, build and publish it one after the other, and neither sees the other's half-written
+trace or hash (the workspace build lock no longer orders them). A thread that already holds the lock fails at once:
+a callback that publishes its own output would else wait on itself.
+-/
+public def Internal.withOutputPublicationLock (traceFile : FilePath) (act : JobM α) : JobM α := do
+  let file := traceFile.addExtension "lock"
+  createParentDirs file
+  let handle ← IO.FS.Handle.mk file .append
+  let owner := (← IO.getTID, ← IO.FS.realPath file)
+  if ← activeOutputLocks.atomically ((·.contains owner) <$> get) then
+    error s!"{traceFile}: recursive output publication"
+  unless (← handle.tryLock) do
+    IO.ofExcept <| ← IO.wait <| ← IO.asTask (prio := .dedicated) handle.lock
+  activeOutputLocks.atomically (modify (·.push owner))
+  try act finally
+    activeOutputLocks.atomically (modify (·.filter (· != owner)))
+    discard <| handle.unlock.toBaseIO
+
+/-- Saves the hash of a file to its `.hash` file, through a new file renamed onto it: a concurrent reader sees the old
+hash or the new one, never a partial one. -/
 public def writeFileHash (file : FilePath) (hash : Hash) : IO Unit := do
   let hashFile := FilePath.mk <| file.toString ++ ".hash"
   createParentDirs hashFile
-  IO.FS.writeFile hashFile hash.toString
+  writeBinFileReplacing hashFile hash.toString.toUTF8
 
 /--
 Computes the hash of a file and saves it to a `.hash` file.
@@ -734,8 +769,7 @@ public def fetchFileHash (file : FilePath) (text := false) : JobM Hash := do
     if let some hash ← Hash.load? hashFile then
       return hash
   let hash ← computeFileHash file text
-  createParentDirs hashFile
-  IO.FS.writeFile hashFile hash.toString
+  writeFileHash file hash
   return hash
 
 /--
