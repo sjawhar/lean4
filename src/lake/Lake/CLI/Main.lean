@@ -1328,7 +1328,8 @@ protected def translateConfig : CliM PUnit := do
   let outFile := outFile?.getD <| pkg.configFile.withExtension lang.fileExtension
   if (← outFile.pathExists) then
     throw (.outputConfigExists outFile)
-  IO.FS.writeFile outFile (← pkg.mkConfigString lang)
+  IO.FS.writeFile outFile (← pkg.mkConfigString lang
+    (cfg.lakeEnv.leanSrcPath ++ [cfg.lakeEnv.lean.srcDir]))
   if outFile?.isNone then
     IO.FS.rename pkg.configFile (pkg.configFile.addExtension "bak")
 
