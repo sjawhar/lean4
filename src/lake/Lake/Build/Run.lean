@@ -798,10 +798,7 @@ def finalizeBuild
 Runs `act` holding an exclusive `flock` on the workspace's `.lake/build.lock`, so that two Lake
 processes never build the same workspace at once (they would delete, rewrite, and cache each
 other's outputs mid-build). The lock is released when `act` finishes, or by the OS when the
-process dies. On Unix-like systems, the processes spawned while it is held inherit it (`spawnProc`,
-which registers it as `buildLockHandle`), so if Lake is killed, the lock is held until they exit
-too: the compiler of a killed Lake cannot write into the workspace while another Lake builds it.
-A process that runs in a session of its own (the detached `lake cache push`, the cache token command) does not inherit it. (Windows releases the lock with the process.)
+process dies. No process Lake spawns inherits it (`spawnProc`).
 Setting `LAKE_NO_BUILD_LOCK=1` disables it and the input lock (`acquireInputLock?`) of each module build
 and each promotion to the build service.
 -/
@@ -820,10 +817,7 @@ public def Workspace.withBuildLock (ws : Workspace) (act : IO α) : IO α := do
     IO.eprintln s!"waiting for another Lake process building this workspace to finish \
       (lock: {lockFile})"
     h.lock
-  h.setInheritable true
-  buildLockHandle.set (some h)
   try act finally
-    buildLockHandle.set none
     h.unlock
 
 /--

@@ -101,11 +101,9 @@ def reap {cfg : IO.Process.StdioConfig} (child : IO.Process.Child cfg) : BaseIO 
 /--
 How long Lake waits for a bridge to exit after closing its standard input, before it kills it. End
 of input tells the bridge that Lake is gone: its daemon cancels the requests in flight, starts no
-further write into the workspace, and closes the connection once they have returned, and only then
-does the bridge exit (measured: 12 ms). The bridge inherits the workspace build lock, so the lock is
-held until no write of this Lake can land. The bound is the bridge's own limit for reaching its
-daemon (10 s, contract C5.1): far above that time, and it caps how long a wedged daemon can delay
-Lake's exit.
+further writes, and closes the connection once they have returned (measured: 12 ms). The bound is
+the bridge's own limit for reaching its daemon (10 s, contract C5.1): far above that time, and it
+caps how long a wedged daemon can delay Lake's exit.
 -/
 def bridgeExitTimeoutMs : Nat := 10000
 
@@ -209,10 +207,10 @@ def ProbeStop.unwatch (s : ProbeStop) : BaseIO Unit :=
 
 /-- Starts a bridge (`lean-remote bridge`, with `--socket` if set) with `spawnProc`, its messages on
 Lake's standard error; with `setsid`, in a session and process group of its own. -/
-def spawnBridge (cfg : ClientConfig) (setsid : Bool) (inheritBuildLock := true) :
+def spawnBridge (cfg : ClientConfig) (setsid : Bool) :
     BaseIO (Except Error (IO.Process.Child {stdin := .piped, stdout := .piped, stderr := .inherit})) := do
   let args := #["bridge"] ++ (cfg.socket?.elim #[] fun s => #["--socket", s.toString])
-  match ← (spawnProc (inheritBuildLock := inheritBuildLock)
+  match ← (spawnProc
       {cmd := cfg.exe.toString, args, stdin := .piped, stdout := .piped, stderr := .inherit, setsid}).toBaseIO with
   | .ok c => return .ok c
   | .error e => return .error {code := .invalid, message := s!"LAKE_REMOTE_EXEC is set but `{cfg.exe}` cannot run: {e}"}
@@ -236,8 +234,7 @@ def connect (cfg : ClientConfig) : BaseIO (Except Error Conn) := do
   -- The bridge writes its messages to Lake's standard error. A reader of that stream (a pipe, `tee`)
   -- therefore sees it end only when the bridge exits too, which after a killed Lake is once the
   -- daemon has cancelled that Lake's requests; no limit of Lake's applies then.
-  -- It stays in Lake's process group (unlike a probe's bridge), so a signal to the group reaches it
-  -- as the build lock design expects: a connected bridge ignores it and outlives Lake until end of input.
+  -- Unlike a probe's bridge, it stays in Lake's process group and receives signals sent to it.
   let spawnedChild ← match ← spawnBridge cfg (setsid := false) with
     | .ok c => pure c
     | .error e => return .error e
@@ -281,9 +278,7 @@ public def probe (cfg : ClientConfig) (stop? : Option ProbeStop := none) : BaseI
   -- A process group of its own, so that a kill also reaches a bridge that the bridge command runs as
   -- its child (a wrapper without `exec`), which would otherwise hold its standard output open until it
   -- answers; the daemon that a bridge may start is in a session of its own, which the kill never reaches.
-  -- Without the build lock: it carries no write into the workspace, and one that hangs on its `hello`
-  -- after a killed Lake must not keep the workspace locked
-  let child ← match ← spawnBridge cfg (setsid := true) (inheritBuildLock := false) with
+  let child ← match ← spawnBridge cfg (setsid := true) with
     | .ok c => pure c
     | .error e => return .error e
   if let some stop := stop? then
