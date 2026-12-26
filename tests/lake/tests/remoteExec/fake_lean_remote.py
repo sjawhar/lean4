@@ -273,9 +273,20 @@ def enforced(target):
     return bool(v) and (v == "*" or target in v.split(","))
 
 
+def put_bytes(data):
+    """The blob `data` in the CAS; its digest."""
+    d = bytes_digest(data); dst = blob_path(d)
+    if not os.path.exists(dst):
+        tmp = tmp_name(dst)
+        with open(tmp, "wb") as f: f.write(data)
+        os.replace(tmp, dst)
+    return d
+
+
 def stream_digests(out, err):
-    """The digests of an action's streams, as the bridge gives them: none for an empty stream."""
-    return {k: bytes_digest(b) for k, b in (("stdoutDigest", out), ("stderrDigest", err)) if b}
+    """The digests of an action's streams, as the bridge gives them (none for an empty stream), each stored in the CAS as
+    the service stores them, so that a stream a log line names by digest can be read back."""
+    return {k: put_bytes(b) for k, b in (("stdoutDigest", out), ("stderrDigest", err)) if b}
 
 
 def metadata(queued, started, ended, done):
