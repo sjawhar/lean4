@@ -71,8 +71,14 @@ package pair
 target chainA : Dynlib := return Job.pure {name := "chaina", path := "$PLUG/libchaina.so"}
 target twinA : Dynlib := return Job.pure {name := "twina", path := "$PLUG/libtwina.so"}
 
+-- Pair.ReadsPkg reads the package file: a read of an undeclared file leaves the compile with no key, so no entry
+input_file pkgfile where
+  path := "lakefile.lean"
+  text := true
+
 @[default_target] lean_lib Pair where
   globs := #[.submodules \`Pair]
+  needs := #[\`@/pkgfile]
 @[default_target] lean_lib Native where
   precompileModules := true
 @[default_target] lean_lib Chain where
