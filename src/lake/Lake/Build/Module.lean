@@ -2061,13 +2061,20 @@ def Module.sourceChanged? (mod : Module) (presetup : ModulePreSetup) : JobM (Opt
     return some s!"{relSrcFile}: source file was modified during the build"
   return none
 
-/-- Fails, discarding the module's outputs, if its source changed since `recFetchInput` read it
-(`Module.sourceChanged?`). -/
-def Module.checkSourceUnchanged (mod : Module) (presetup : ModulePreSetup) : JobM Unit := do
+/--
+Fails if the module's source changed since `recFetchInput` read it (`Module.sourceChanged?`), after `discard`, which
+removes only what this attempt wrote. The canonical outputs are another build's as soon as this attempt does not hold
+the module's publication lock (`Module.lockPublication`): without the workspace build lock, a newer build of the same
+module may have published them meanwhile. So a caller outside the lock passes nothing (its private files go with its
+staging directory), and only a caller that holds the lock and has written canonical files itself passes their removal.
+A stale trace never stands for outputs it does not describe: a publication removes the old trace before any output.
+-/
+def Module.checkSourceUnchanged (mod : Module) (presetup : ModulePreSetup) (discard : JobM Unit := pure ()) :
+    JobM Unit := do
   if let some msg ← mod.sourceChanged? presetup then
-    mod.clearOutputArtifacts
+    discard
     removeStamp mod.sourceStampFile mod.name.toString
-    error s!"{msg}; its outputs were discarded (build again to compile the current version)"
+    error s!"{msg}; this build published nothing for it (build again to compile the current version)"
 
 /--
 The outputs that a module's archive (`.ltar`) holds after its trace, in archive order, each with
@@ -3188,7 +3195,8 @@ def Module.keepFromStore (mod : Module) (presetup : ModulePreSetup) (depTrace : 
       | .error e => throw <| IO.userError e
     match ← restore.toBaseIO with
     | .ok (log, reads) =>
-      mod.checkSourceUnchanged presetup
+      -- under the lock, the outputs just restored are this attempt's own: on a source change they go
+      mod.checkSourceUnchanged presetup (discard := mod.clearOutputArtifacts)
       let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
       let arts := {arts with contribSha256? := some entry.contrib.hex, qtraceSha256? := some entry.trace.hex}
       updateAction .replay
@@ -3662,6 +3670,9 @@ def Module.buildLean
       -- Publication, under the lock: the trace goes first, so that no outputs that are not the ones it describes are
       -- ever next to it, then the old outputs and records
       lock.set (some (← mod.lockPublication))
+      -- The source again, under the lock, before anything canonical changes: a change since the compile publishes
+      -- nothing, and the outputs another build published stay
+      mod.checkSourceUnchanged presetup
       mod.removeStaleStages stage
       removeFileIfExists mod.traceFile
       mod.clearOutputArtifacts
@@ -4148,7 +4159,8 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   materializeOrLeave s outcome attempt pos mod.name.toString recordRemoteModule result.cached
     (found.map fun (_, d, file, x) => (d, file, x))
   outcome.set (run.asError "source-changed")
-  mod.checkSourceUnchanged presetup
+  -- under the lock, which cleared the old outputs above: what is canonical now is this attempt's own
+  mod.checkSourceUnchanged presetup (discard := mod.clearOutputArtifacts)
   outcome.set (run.asError "materialize")
   -- The compile's read record in Lake's terms (`Module.serviceReads`): with only handed inputs read, a known record,
   -- which keys the module as a local compile's does; with a file of the input root that Lake did not hand (one the
