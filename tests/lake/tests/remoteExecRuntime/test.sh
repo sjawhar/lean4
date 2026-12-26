@@ -716,7 +716,7 @@ if want nolauncher; then (
   for e in "$(dirname "$bindir")"/*; do [ "${e##*/}" = bin ] || ln -s "$e" "$tc/"; done
   mkdir "$tc/bin"
   for e in "$bindir"/*; do ln -s "$e" "$tc/bin/"; done
-  for x in lake lean; do rm "$tc/bin/$x"; cp "$(realpath "$bindir/$x")" "$tc/bin/$x"; done
+  for x in lake lean; do rm "$tc/bin/$x"; ln "$(realpath "$bindir/$x")" "$tc/bin/$x"; done
   cp "$W/reclient/lake-launch" "$tc/bin/lake-launch"
   printf '\ndef again : Nat := 0\n' >> "$tree/T/A.lean"
   LAKE="$tc/bin/lake" FAKE_LAUNCHER_DEFAULT=1 remote_build nl-default "$tree" T.C

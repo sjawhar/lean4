@@ -43,7 +43,7 @@ row_D12() (
   check_lines "$LAKE_REMOTE_EXEC_LOG" --modules "$mods" --expect '*:result=stamp,action=digest,code=null'
   logs D12-again
   test_run build Rx
-  test_cmd_eq 0 count_method run
+  test_cmd_eq '' run_targets 0
   check_lines "$LAKE_REMOTE_EXEC_LOG" --modules "$mods" --expect '*:result=stamp,action=digest,code=null'
 )
 
