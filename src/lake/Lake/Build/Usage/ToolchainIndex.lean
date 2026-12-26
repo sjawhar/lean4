@@ -28,10 +28,12 @@ lookups and answers are those of a memo built from the records (C1, C5).
 
 Layout under the store's root:
 
-- `tci/<key>.json`, the pointer: the blob's SHA-256, and the blob's stamp as it was when that hash was taken, if it had
-  settled (`sha256FileStamped`).
-- `tci/blobs/<sha256>`, the blob: the `ToolchainIndex`, written as one compacted region (`CompactedRegion.save`), as an
-  `.olean` is, and mapped on load, never freed (`mappedIndexes`).
+- `tci/<key>.json`, the pointer: the blob's file name, its SHA-256, and its stamp as it was when that hash was taken, if
+  it had settled (`sha256FileStamped`).
+- `tci/blobs/i<random>`, the blob: the `ToolchainIndex`, written as one compacted region (`CompactedRegion.save`), as
+  an `.olean` is, and mapped on load, never freed (`mappedIndexes`). The save writes it under a name no pointer names,
+  and never renames it: it waits until the blob's status-change time has settled, hashes it, and only then writes the
+  pointer with that stamp, so the next build maps it without hashing it again.
 - `tci/lake/<sha256 of a path>.json`: the SHA-256 and settled stamp of a file mapped into the Lake process, as read
   through a descriptor proved to be the mapped object, hashed again only when that descriptor's stamp changes.
 - `tci/<key>.writing`: made exclusively by the build that saves a new blob, so builds that find no blob at once do not
@@ -45,15 +47,15 @@ mapped object (`Lean.ModuleUsage.mappedCode`: the same device and inode, or a on
 the kernel names as it names the first); a mapping that no file at its path is (deleted, replaced, bound over), or a
 file that changed while it was hashed, gives no key, and the build uses no stored index.
 
-A build maps the blob only while a stat of it gives the pointer's settled stamp both before and after the mapping: blob
-names are their SHA-256 and a blob is only ever renamed into place, so only a write to the mapped file in place could
-change its bytes, and such a write moves its status-change time. Any other stamp hashes the blob again; a hash that
-differs discards it, and a stamp that has not settled maps nothing in that build. Without a stored index the build
-indexes the records as it would without the store, and saves a new blob at its end when its memo holds more than the
-seeded one (`ToolchainIndex.save`). Every file here is written as a private temporary file renamed into place. A save
-removes the blobs no pointer names that are older than an hour; a build that has mapped one keeps its mapping when the
-file is unlinked. `lake usage index verify` rebuilds the index afresh for the views the stored one holds and lists every
-difference (`ToolchainIndex.verify`).
+A build maps the blob only while a stat of it gives the pointer's settled stamp both before and after the mapping: the
+pointer names a blob only after its hash was taken under a settled stamp, and nothing writes the blob after that, so
+only a write to it in place could change its bytes, and such a write moves its status-change time. Any other stamp
+hashes the blob again; a hash that differs discards it, and a stamp that has not settled maps nothing in that build.
+Without a stored index the build indexes the records as it would without the store, and saves a new blob at its end
+when its memo holds more than the seeded one (`ToolchainIndex.save`). Every other file here is written as a private
+temporary file renamed into place. A save removes the blobs no pointer names that are older than an hour; a build that
+has mapped one keeps its mapping when the file is unlinked. `lake usage index verify` rebuilds the index afresh for the
+views the stored one holds and lists every difference (`ToolchainIndex.verify`).
 -/
 
 open Lean Lean.ModuleUsage System
@@ -110,19 +112,32 @@ def stampOfJson? (j : Json) : Except String FileStamp := do
     dev := ← f "dev", ino := ← f "ino", size := ← f "size", mtimeSec := ← f "mtimeSec"
     mtimeNsec := ← f "mtimeNsec", ctimeSec := ← f "ctimeSec", ctimeNsec := ← f "ctimeNsec", kind := ← f "kind" }
 
-/-- A SHA-256, with the stamp of the file it was taken from if that stamp had settled. -/
+/-- A SHA-256, with the stamp of the file it was taken from if that stamp had settled; for a pointer, also the name of
+the blob's file under `tci/blobs` (`none`: the SHA-256 names it, as in a pointer the test of a forged blob writes). -/
 structure HashRecord where
   sha256 : String
   stamp? : Option FileStamp
+  file? : Option String := none
+
+/-- The name of the blob's file under `tci/blobs` that a pointer `r` names. -/
+def HashRecord.blobName (r : HashRecord) : String := r.file?.getD r.sha256
 
 def HashRecord.json (r : HashRecord) : Json :=
-  Json.mkObj [("sha256", toJson r.sha256), ("stamp", r.stamp?.elim Json.null stampJson)]
+  Json.mkObj <| [("sha256", toJson r.sha256), ("stamp", r.stamp?.elim Json.null stampJson)] ++
+    r.file?.toList.map (("file", toJson ·))
 
 def HashRecord.ofJson? (j : Json) : Except String HashRecord := do
   let stamp? ← match j.getObjValD "stamp" with
     | .null => pure none
     | s => some <$> stampOfJson? s
-  return {sha256 := ← j.getObjValAs? String "sha256", stamp?}
+  let file? ← match j.getObjValD "file" with
+    | .null => pure none
+    | f => some <$> (fromJson? f : Except String String)
+  -- a name with a separator, or `..`, would leave `tci/blobs`: such a pointer is not read
+  if let some f := file? then
+    unless !f.isEmpty && f != "." && f != ".." && !f.contains '/' && !f.contains '\\' do
+      throw s!"the blob name {f} is not a file name"
+  return {sha256 := ← j.getObjValAs? String "sha256", stamp?, file?}
 
 /-- Writes `text` to `path` as a private temporary file renamed into place. -/
 def writeReplacing (path : FilePath) (text : String) : IO Unit := do
@@ -237,7 +252,7 @@ inductive Found where
 def findStored (tci : FilePath) (key : String) : IO Found := do
   let pointer := tci / s!"{key}.json"
   let some ptr ← readHashRecord? pointer | return .missing "none stored for this toolchain and Lake"
-  let blob := tci / "blobs" / ptr.sha256
+  let blob := tci / "blobs" / ptr.blobName
   let mismatch := s!"{blob} is missing or does not hold the SHA-256 its pointer names; the build indexes the records \
     and saves a new one"
   let stamp ← match ptr.stamp? with
@@ -256,7 +271,7 @@ where
     let .ok (sha, stamp?) ← (sha256FileStamped blob).toBaseIO | throw <| IO.userError mismatch
     unless sha.hex == ptr.sha256 do throw <| IO.userError mismatch
     let some stamp := stamp? | return none
-    writeReplacing pointer (HashRecord.json {sha256 := sha.hex, stamp? := some stamp}).compress
+    writeReplacing pointer (HashRecord.json {ptr with stamp? := some stamp}).compress
     return some stamp
 
 /-- Sets `memo`'s maps to `t`'s, its record paths under `recordDir` (the toolchain's `lib/lean` with a trailing
@@ -349,13 +364,23 @@ def removeUnnamedBlobs (tci : FilePath) : IO Unit := do
   let mut named : Std.HashSet String := {}
   for e in ← tci.readDir do
     if e.fileName.endsWith ".json" then
-      if let some r ← readHashRecord? e.path then named := named.insert r.sha256
+      if let some r ← readHashRecord? e.path then named := named.insert r.blobName
   let now := (← Std.Time.Timestamp.now).toNanosecondsSinceUnixEpoch.val / 1000000000
   for e in ← (tci / "blobs").readDir do
     if named.contains e.fileName then continue
     let .ok md ← e.path.metadata.toBaseIO | continue
     if now - md.modified.sec > 3600 then
       discard <| (IO.FS.removeFile e.path).toBaseIO
+
+/-- Waits, for at most five seconds, until the status-change time of the file at `path` lies far enough in the past
+that a hash starting now takes its stamp with it (`sha256FileStamped`: `stampSettled` by its general bound, 2 s). -/
+def waitSettled (path : FilePath) : IO Unit := do
+  for _ in [0:50] do
+    let some s ← fileStamp path | return
+    let now := (← Std.Time.Timestamp.now).toNanosecondsSinceUnixEpoch.val
+    let ctime : Int := s.ctimeSec.toNat * 1000000000 + s.ctimeNsec.toNat
+    if stampSettled false 0 s.ctimeNsec 0 (Int64.ofInt (now - ctime)) then return
+    IO.sleep 100
 
 /--
 At a build's end: when its memo holds toolchain records or views the seeded index did not (`ToolchainIndexState`), and
@@ -381,21 +406,25 @@ public def ToolchainIndex.save (storeRoot : FilePath) (state : ToolchainIndexSta
   | .ok note => return some note
   | .error e => throw e
 where
-  /-- Writes the toolchain part of `memo` as a blob, renamed into `blobs`, and points `pointer` at it. -/
+  /-- Writes the toolchain part of `memo` as a blob under a new random name in `blobs`, hashes it once its stamp has
+  settled, and points `pointer` at it with that stamp. -/
   writeBlob (blobs pointer tci : FilePath) (records views : Nat) : IO String := do
     let t ← ToolchainIndex.ofMemo memo state.key state.recordDir
-    let tmp ← uniqueTmpPath (blobs / "new")
+    -- The blob keeps the name it is written under: a rename would move its status-change time after the hash, so the
+    -- stamp the pointer holds would not have settled, and the next build would hash the whole blob again (about 2 s
+    -- for the 581 MB index of MachCSL's toolchain). No pointer names it until its hash is taken.
+    let r := (← IO.getRandomBytes 16).foldl (init := 0) fun r b => r * 256 + b.toNat
+    let name := s!"i{String.ofList (Nat.toDigits 16 r)}"
+    let blob := blobs / name
     try
-      discard <| (unsafe (CompactedRegion.save tmp `lakeToolchainIndex t #[] none : IO Compactor))
-      let sha ← Lake.sha256File tmp
-      let blob := blobs / sha.hex
-      IO.FS.rename tmp blob
-      -- the stamp after the rename has not settled: the next build that maps the blob hashes it once and keeps its stamp
-      writeReplacing pointer (HashRecord.json {sha256 := sha.hex, stamp? := none}).compress
+      discard <| (unsafe (CompactedRegion.save blob `lakeToolchainIndex t #[] none : IO Compactor))
+      waitSettled blob
+      let (sha, stamp?) ← sha256FileStamped blob
+      writeReplacing pointer (HashRecord.json {sha256 := sha.hex, stamp?, file? := some name}).compress
       removeUnnamedBlobs tci
       return s!"toolchain index: saved {blob} ({records} records, {views} views)"
     catch e =>
-      discard <| (IO.FS.removeFile tmp).toBaseIO
+      discard <| (IO.FS.removeFile blob).toBaseIO
       throw e
 
 /-! ## Verify -/

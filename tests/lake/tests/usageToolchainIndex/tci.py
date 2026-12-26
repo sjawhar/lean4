@@ -2,8 +2,11 @@
 """Helpers of usageToolchainIndex's rows: read and write the store's files as Lake lays them out, change a blob the way
 a fault would, and read builds' records.
 
-  tci.py pointer FILE                 `<sha256> <stamp|null>` of the pointer FILE
+  tci.py pointer FILE                 `<blob name> <stamp|null> <sha256>` of the pointer FILE (the name is its `file`,
+                                      else its SHA-256)
   tci.py stamp-is-stat FILE BLOB      exit 0 when the pointer's stamp is BLOB's stat now (device, inode, size, times)
+  tci.py stamp-settled FILE           exit 0 when the pointer FILE's stamp has a status-change time more than 2 s before
+                                      FILE's own modification time: the hash it stands for began after the stamp settled
   tci.py point FILE SHA               writes the pointer FILE naming blob SHA with no stamp, through a temporary file
   tci.py sha FILE                     the SHA-256 of FILE
   tci.py flip FILE [--keep-mtime]     changes one byte in the middle of FILE in place; with --keep-mtime, sets its
@@ -58,12 +61,22 @@ def main(argv):
     op, args = argv[0], argv[1:]
     if op == "pointer":
         j = json.load(open(args[0]))
-        print(j["sha256"], "null" if j.get("stamp") is None else "stamp")
+        print(j.get("file") or j["sha256"], "null" if j.get("stamp") is None else "stamp", j["sha256"])
     elif op == "stamp-is-stat":
         stamp = json.load(open(args[0])).get("stamp")
         now = stat_stamp(args[1])
         if stamp is None or any(stamp[k] != now[k] for k in STAMP_KEYS):
             print(f"pointer stamp {stamp}, stat {now}")
+            return 1
+    elif op == "stamp-settled":
+        stamp = json.load(open(args[0])).get("stamp")
+        if stamp is None:
+            print("the pointer holds no stamp")
+            return 1
+        ctime = stamp["ctimeSec"] * 10**9 + stamp["ctimeNsec"]
+        written = os.stat(args[0]).st_mtime_ns
+        if written - ctime <= 2 * 10**9:
+            print(f"the stamp's status-change time is {(written - ctime) / 1e9:.3f} s before the pointer was written")
             return 1
     elif op == "point":
         write_replacing(args[0], json.dumps({"sha256": args[1], "stamp": None}).encode())

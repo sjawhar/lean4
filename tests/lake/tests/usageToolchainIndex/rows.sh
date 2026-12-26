@@ -224,12 +224,13 @@ the_pointer() {
   pointers "$1"
 }
 blob_of() { python3 "$TCI_PY" pointer "$1" | cut -d' ' -f1; }
-# sound_pointer TCI POINTER: POINTER names a blob of TCI that holds the SHA-256 it is named by
+sha_of() { python3 "$TCI_PY" pointer "$1" | cut -d' ' -f3; }
+# sound_pointer TCI POINTER: POINTER names a blob of TCI that holds the SHA-256 the pointer gives
 sound_pointer() {
-  local sha
-  sha=$(blob_of "$2")
-  if [ ! -f "$1/blobs/$sha" ]; then fail "$2 names blob $sha, which does not exist"; return 0; fi
-  [ "$(python3 "$TCI_PY" sha "$1/blobs/$sha")" = "$sha" ] || fail "blob $sha does not hold that SHA-256"
+  local name
+  name=$(blob_of "$2")
+  if [ ! -f "$1/blobs/$name" ]; then fail "$2 names blob $name, which does not exist"; return 0; fi
+  [ "$(python3 "$TCI_PY" sha "$1/blobs/$name")" = "$(sha_of "$2")" ] || fail "blob $name does not hold its pointer's SHA-256"
 }
 # clean_store TCI: no save marker and no temporary file left in TCI
 clean_store() {
@@ -280,10 +281,33 @@ row_cold() {
   [ "${n:-0}" -ge 100 ] || fail "the cold build saved ${n:-no} toolchain records, not the closure of Lean"
   p=$(the_pointer "$tci") || return 0
   sound_pointer "$tci" "$p"
-  [ "$(python3 "$TCI_PY" pointer "$p" | cut -d' ' -f2)" = null ] || fail "a pointer written just now holds a stamp"
+  # the save hashed the blob only once its stamp had settled, and the pointer holds that stamp: the next build maps the
+  # blob without hashing it (`row_mapped_unhashed`)
+  python3 "$TCI_PY" stamp-is-stat "$p" "$tci/blobs/$(blob_of "$p")" || fail "the pointer written just now holds no stamp of its blob"
+  python3 "$TCI_PY" stamp-settled "$p" || fail "the pointer's stamp had not settled when the save hashed the blob"
   [ "$(find "$tci/blobs" -type f | wc -l)" = 1 ] || fail "the cold build left $(find "$tci/blobs" -type f | wc -l) blobs"
   [ -n "$(find "$tci/lake" -name '*.json')" ] || fail "no hash record of Lake's mapped files in $tci/lake"
   clean_store "$tci"
+}
+
+# The build after a save maps the blob without hashing it: the save kept the blob's settled stamp in the pointer, so the
+# next build finds that stamp and writes no pointer (a hash of the blob would write it again, with the stamp it took).
+# A build of another checkout on the seed's store, which decides (its modules are new to the store) and so maps the
+# index, and saves nothing (it indexes no toolchain view the seed did not)
+row_mapped_unhashed() {
+  need_seed
+  built seed || return 0
+  local tci p before after
+  tci=$(SEED_TCI)
+  p=$(the_pointer "$tci") || return 0
+  before=$(stat -c '%i %Y %y' "$p")
+  lean3 "$W/mu/ws" 20
+  lk "$W/mu/ws" "$W/seed/cache" mu
+  built mu || return 0
+  has mu "toolchain index: mapped $tci/blobs/$(blob_of "$p")"
+  hasnt mu "toolchain index: saved"
+  after=$(stat -c '%i %Y %y' "$p")
+  [ "$before" = "$after" ] || fail "the build wrote the pointer again ($before, then $after): it hashed the blob"
 }
 
 row_equal_verify() {

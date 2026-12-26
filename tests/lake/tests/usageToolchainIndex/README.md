@@ -8,7 +8,8 @@ them. `forge.lean` crafts blobs, `tci.py` reads and changes store files, `watch.
 
 | Row | Slice | What it shows |
 | --- | --- | --- |
-| `cold` | 1 | A build on an empty store finds none stored, saves one blob (the closure of `Lean`'s records) and one pointer with no stamp, and leaves no marker or temporary file. |
+| `cold` | 1 | A build on an empty store finds none stored, saves one blob (the closure of `Lean`'s records) and one pointer that holds the blob's stamp now, a stamp whose status-change time lies more than 2 s before the pointer was written (the save hashed the blob only once its stamp had settled), and leaves no marker or temporary file. |
+| `mapped_unhashed` | 1 | The build after a save, on that store, maps the blob without hashing it: it reports `mapped` and saves nothing, and the pointer keeps its inode and times (a hash would have written it again). |
 | `equal_verify` | 1 | Row 4, the index's maps: `lake usage index verify` rebuilds the stored index from the record files for the views it holds and finds 0 differences, over the counts the save reported, and keeps the settled stamp. Control: a blob with one fault of each kind (a contributor left out, one added, a declarer count raised, a slot of no view) gives exit 1 and names each of the 4. |
 | `equal_decisions` | 1 | Row 4, the fixture traces: three build steps of a package with a plain chain, a `module` chain and a probe make the same decisions, field for field, with the stored index (`mapped` at each step) and with none (`tci/` removed before each step), and no self-check differs; step 2 keeps Q.B and step 3 compiles it for a changed answer. |
 | `equal_probe` | 1 | Row 4, the whole-`Lean` probe trace: Q.W looks up every constant its imports declare; its compile is self-checked against the stored index, and step 2 keeps it on at least 10000 questions, with and without the stored index. |
