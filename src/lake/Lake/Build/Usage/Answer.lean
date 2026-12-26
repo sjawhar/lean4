@@ -144,6 +144,11 @@ record of `Lean`'s closure (about 3.2 million) took about 20 s per module job, m
 before the index existed. The check that the view is not indexed yet and its insertion hold the lock too: without it,
 two jobs that index one view at once both added it (each contributor twice, so an ordered answer and a declarer count
 changed with the jobs' timing), and a job that skipped a view another job was adding answered from a part of it.
+
+The shared maps are read without the lock (`Answerer.holders`, the check above), so each update reads its map, folds
+into it and stores the result (`get`, then `set`), the lock keeping out every other writer. `IO.Ref.modify` takes the
+map out of its reference for the whole fold, and every read meanwhile spins in `lean_st_ref_get` until it is back: in a
+cold build of MachCSL.WpMmodeBranch, 48 self-checks answered at once, each for 40-50 s, while views were indexed.
 -/
 def Memo.indexItems (m : Memo) (cm : ClosureModule) (contrib key : String) (items : Unit → Array (Question × Digest))
     (countDeclarers : Bool) (view? : Option View := none) : BaseIO Unit := do
@@ -158,19 +163,23 @@ def Memo.indexItems (m : Memo) (cm : ClosureModule) (contrib key : String) (item
       | some v => cm.loaded.contrib.consts.foldl (init := {}) fun s r =>
         if r.view == v then s.insert r.name r.kinds else s
       | none => {}
-    m.index.modify fun idx => items.foldl (init := idx) fun idx (q, d) =>
+    let idx ← m.index.get
+    m.index.set <| items.foldl (init := idx) fun idx (q, d) =>
       let k := if q.kind == .const || q.kind == .resolve then (q.names[0]? >>= kinds.get?).getD 0 else 0
       let c : Contributor := {module := cm.name, contrib, view := key, digest := d, kinds := k}
       idx.insert q (((idx.find? q).getD #[]).push c)
     if countDeclarers then
       let names := items.filterMap fun (q, _) =>
         if q.kind == .const && q.field == .exact then q.names[0]? else none
-      let dups ← m.declarers.modifyGet fun ds =>
-        names.foldl (init := (#[], ds)) fun (dups, ds) n =>
-          let count := (ds.find? n).getD 0 + 1
-          (if count ≥ 2 then dups.push n else dups, ds.insert n count)
-      unless dups.isEmpty do m.duplicated.modify fun s => dups.foldl (·.insert ·) s
-    m.indexed.modify (·.insert slot)
+      let (dups, ds) := names.foldl (init := (#[], ← m.declarers.get)) fun (dups, ds) n =>
+        let count := (ds.find? n).getD 0 + 1
+        (if count ≥ 2 then dups.push n else dups, ds.insert n count)
+      m.declarers.set ds
+      unless dups.isEmpty do
+        let s ← m.duplicated.get
+        m.duplicated.set (dups.foldl (·.insert ·) s)
+    let s ← m.indexed.get
+    m.indexed.set (s.insert slot)
 
 /--
 Adds each closure module's record to the build's index, at every view a selector can choose for it here (its loaded
