@@ -52,19 +52,44 @@ def readImportWarmupSource (stop : IO.Ref Bool) (path : FilePath)
       return none
     return String.fromUTF8? data
 
-def readImportWarmupArtifact (stop : IO.Ref Bool) (path : FilePath) : IO Unit := do
+/-- How many artifacts have had their first block read, and how many of those came from a device. -/
+structure ImportWarmupReads where
+  total : Nat := 0
+  slow : Nat := 0
+
+/--
+Between the two states with room on both sides: opening a cached file and copying its first block
+takes some 10 µs, and network disks answer in 600 µs or more.
+-/
+def importWarmupSlowNanos : Nat := 200000
+
+/--
+Reads the artifact unless its first block came from memory: rereading cached files would only slow
+down a warm start. Once most of the first artifacts did, no later one is worth a look. A wrong
+guess costs time alone, because the normal importer reads what it needs.
+-/
+def readImportWarmupArtifact (stop : IO.Ref Bool) (reads : IO.Ref ImportWarmupReads)
+    (path : FilePath) : IO Unit := do
   if ← importWarmupStopped stop then
     return
+  let start ← IO.monoNanosNow
   IO.FS.withFile path .read fun handle => do
-    repeat
+    let mut bytes ← handle.read 65536
+    let slow := (← IO.monoNanosNow) - start ≥ importWarmupSlowNanos
+    let sample ← reads.modifyGet fun r =>
+      let r := { total := r.total + 1, slow := if slow then r.slow + 1 else r.slow }
+      (r, r)
+    if sample.total == 48 && sample.slow * 4 < sample.total then
+      stop.set true
+    unless slow do return
+    while !bytes.isEmpty do
       if ← importWarmupStopped stop then
         break
-      let bytes ← handle.read 65536
-      if bytes.isEmpty then
-        break
+      bytes ← handle.read 65536
 
-def importWarmupSlice (stop : IO.Ref Bool) (sourcePath : System.SearchPath)
-    (known : NameSet) (frontier : Array Name) (first last : Nat) : BaseIO (Array Name) := do
+def importWarmupSlice (stop : IO.Ref Bool) (reads : IO.Ref ImportWarmupReads)
+    (sourcePath : System.SearchPath) (known : NameSet) (frontier : Array Name) (first last : Nat)
+    : BaseIO (Array Name) := do
   let mut discovered := known
   let mut next := #[]
   for index in [first:last] do
@@ -91,11 +116,12 @@ def importWarmupSlice (stop : IO.Ref Bool) (sourcePath : System.SearchPath)
           olean.withExtension "ir.sig", olean.withExtension "ir"] do
         if ← importWarmupStopped stop then
           break
-        discard <| (readImportWarmupArtifact stop path).toBaseIO
+        discard <| (readImportWarmupArtifact stop reads path).toBaseIO
   return next
 
-def warmConfigImports (sourcePath : System.SearchPath) (imports : Array Import) : BaseIO Bool := do
+def warmConfigImports (sourcePath : System.SearchPath) (imports : Array Import) : BaseIO Unit := do
   let stop ← IO.mkRef false
+  let reads ← IO.mkRef {}
   let mut known : NameSet := {}
   let mut frontier := #[]
   for imp in imports do
@@ -115,7 +141,7 @@ def warmConfigImports (sourcePath : System.SearchPath) (imports : Array Import) 
       let first := frontier.size * worker / workers
       let last := frontier.size * (worker + 1) / workers
       let task ← BaseIO.asTask
-        (importWarmupSlice stop sourcePath known frontier first last) (prio := .dedicated)
+        (importWarmupSlice stop reads sourcePath known frontier first last) (prio := .dedicated)
       tasks := tasks.push task
     let mut next := #[]
     for task in tasks do
@@ -133,7 +159,6 @@ def warmConfigImports (sourcePath : System.SearchPath) (imports : Array Import) 
           known := known.insert name
           next := next.push name
     frontier := next
-  importWarmupStopped stop
 
 /--
 Only an empty cache permits bounded advisory reads; the normal importer remains authoritative.
@@ -145,7 +170,8 @@ public def importModulesUsingCache
   if let some env := cache[imports]? then
     return env
   if cache.isEmpty then
-    if ← warmConfigImports sourcePath imports then
+    warmConfigImports sourcePath imports
+    if ← IO.checkCanceled then
       throw <| .interrupted "" 0 "configuration import canceled"
 
   unsafe enableInitializersExecution  -- needed for `loadExts`

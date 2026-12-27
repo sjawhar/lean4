@@ -23,10 +23,12 @@ static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static pthread_once_t resolved = PTHREAD_ONCE_INIT;
 static size_t (*real_fread)(void *, size_t, size_t, FILE *);
 static ssize_t (*real_read)(int, void *, size_t);
+static int (*real_clock)(clockid_t, struct timespec *);
 static int (*real_open)(const char *, int, ...);
 static lean_object *(*real_as_task)(lean_object *, lean_object *);
 static uint8_t (*real_task_state)(lean_object *);
-static _Thread_local unsigned in_fread, loading, in_probe;
+static _Thread_local unsigned in_fread, loading, in_probe, read_since_clock;
+static _Thread_local struct timespec last_clock;
 static lean_object *tasks[TASKS];
 static unsigned task_count, dedicated_priority, gate_open, root_done, active, baseline_fds, joining;
 static _Atomic unsigned armed;
@@ -44,9 +46,26 @@ static void resolve(void) {
     real_fread = dlsym(RTLD_NEXT, "fread");
     real_read = dlsym(RTLD_NEXT, "read");
     real_open = dlsym(RTLD_NEXT, "open");
+    real_clock = dlsym(RTLD_NEXT, "clock_gettime");
     real_as_task = dlsym(RTLD_NEXT, "lean_io_as_task");
     real_task_state = dlsym(RTLD_NEXT, "lean_io_get_task_state");
-    if (!real_fread || !real_read || !real_open || !real_as_task || !real_task_state) abort();
+    if (!real_fread || !real_read || !real_open || !real_clock || !real_as_task || !real_task_state) abort();
+}
+
+/*
+ * Lake reads an artifact whole only when its first read took as long as a device takes. Every
+ * timed read here appears to take a second, whatever this machine's page cache holds.
+ */
+int clock_gettime(clockid_t id, struct timespec *now) {
+    pthread_once(&resolved, resolve);
+    if (!armed || id != CLOCK_MONOTONIC) return real_clock(id, now);
+    if (read_since_clock) {
+        *now = last_clock;
+        now->tv_sec += 1;
+    } else if (real_clock(id, now)) return -1;
+    read_since_clock = 0;
+    last_clock = *now;
+    return 0;
 }
 
 static int under(const char *path, const char *root) {
@@ -270,6 +289,7 @@ size_t fread(void *ptr, size_t size, size_t count, FILE *stream) {
     ++in_fread;
     size_t result = real_fread(ptr, size, count, stream);
     --in_fread;
+    read_since_clock = armed;
     saved_errno = errno;
     if (watch) {
         pthread_mutex_lock(&mutex);
