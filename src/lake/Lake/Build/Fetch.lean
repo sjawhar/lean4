@@ -137,6 +137,7 @@ Records a snapshot hit: it passed no `guardCycle`, so it reaches only the work o
 returned, and only while that job runs.
 -/
 public def recordSnapshotHit (job : Job α) : FetchM Unit := do
+  StoreCounts.bump StoreCounts.snapshotHit
   let snap ← (← getBuildContext).storeReservations.newSnap job.toOpaque
   recordEdge (.snapshot snap)
 
@@ -157,11 +158,12 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
   let res := ctx.storeReservations
   let storeKey := StoreKey.of key
   if let some job := (← store.get).getHashed? storeKey.hash key then
+    StoreCounts.bump StoreCounts.fetchHitFast
     return ← run do recordFetch key; return job
   let owner? := res.work?
   -- Made before the lock; a request that joins or finds the job stored drops it.
   let fresh ← StoreWork.new 0 key
-  let decision : Reserve key ← res.locked do
+  let decision : Reserve key ← res.locked StoreCounts.lockReserve do
     let stored? := (← store.get).getHashed? storeKey.hash key
     let s ← get
     let (u, table) ← StateT.run (m := BaseIO) (σ := ReservationTable.CellTable StoreKey StoreSnap StoreWork)
@@ -180,7 +182,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
     | none, .mustJoin target =>
       StoreReservations.keepTable s table
       -- A join's marks, counter rise and search must see what admitted operations queued.
-      res.close
+      res.close StoreCounts.closeJoin
       let some joined ← (← get).inLife? target
         | return panic! "a reserved key has no record"
       match ← res.joinRecord key joined stack with
@@ -194,18 +196,24 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
     | none, .stored =>
       return panic! "the reservation table holds a key that the build store lacks"
   match decision with
-  | .stored job => run do recordFetch key; return job
-  | .cycle keys => run (throwJoinCycle keys)
+  | .stored job =>
+    StoreCounts.bump StoreCounts.fetchHitLocked
+    run do recordFetch key; return job
+  | .cycle keys =>
+    StoreCounts.bump StoreCounts.fetchJoinCycle
+    run (throwJoinCycle keys)
   | .joined id promise =>
+    StoreCounts.bump StoreCounts.fetchJoined
     -- The promise is resolved after the creator releases the lock, so this wait holds no lock.
     let outcome ← IO.wait promise.result!
     if owner?.isNone then
-      res.locked do
+      res.locked StoreCounts.lockEndJoin do
         res.install (← StoreReservations.onTable (ReservationTable.endJoinM id))
     match outcome with
     | .ok job => return .ok job log
     | .error (pos, clog) => return .error ⟨log.size + pos.val⟩ (log ++ clog)
   | .reserved work =>
+    StoreCounts.bump StoreCounts.fetchReserved
     let start := log.endPos
     let result ← match ← (owner?.mapM (res.recordEdge · (.key key res.scope))) with
       | some (some cycle) => run (throwJoinCycle cycle)
@@ -227,7 +235,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
       res.leavePublished work job.task
       return .ok job log
     | .error e log =>
-      let promise? ← res.locked do
+      let promise? ← res.locked StoreCounts.lockFail do
         work.creating.set false
         res.install (← StoreReservations.onTable (ReservationTable.failM storeKey work.id))
         work.takePromise? key
@@ -245,9 +253,9 @@ public instance instMonadFetchOrCreate1OfFetchM
 public def reservationCounts (key : BuildKey) : FetchM (Nat × Nat × Nat) :=
   .ofFn fun _ _ _ _ ctx log => do
     let res := ctx.storeReservations
-    let counts ← res.locked do
+    let counts ← res.locked StoreCounts.lockCounts do
       -- The live records then include no record whose end an admitted settle queued.
-      res.close
+      res.close StoreCounts.closeCounts
       let some cells ← (← get).table.keys.find? (StoreKey.of key) | return (0, 0, 0)
       let (made, joined) ← cells.counts.get
       return (made, joined, ((← cells.live.get).getD []).length)
@@ -284,7 +292,9 @@ exchanges on that cell.
   if let some job := s.getInfo? info then
     recordSnapshotHit job
     return job
-  else info.fetch
+  else
+    StoreCounts.bump StoreCounts.snapshotMiss
+    info.fetch
 
 /-- Fetch the result of this facet of a module. -/
 public protected def ModuleFacet.fetch (self : ModuleFacet α) (mod : Module) : FetchM (Job α) :=
