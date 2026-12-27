@@ -18,7 +18,7 @@ def inspect_reads(sysroot):
     sizes.append((Path(sysroot) / "lib/lean/Init/Prelude.olean").stat().st_size)
     for index in [0, 1, 3]:
         assert sizes[index] > 1048576, "fixture must exceed the permitted read request bound"
-    for label in ["fresh", "cached", "missing-source", "stale-source", "missing-artifact", "precedence"]:
+    for label in ["fresh", "cached", "in-memory", "missing-source", "stale-source", "missing-artifact", "precedence"]:
         state = json.loads(Path(f"{label}.json").read_text())
         print(f"{label}: {json.dumps(state, sort_keys=True)}", flush=True)
         assert state["normal_reads"] > 0, f"{label}: no authoritative importer observation"
@@ -36,6 +36,12 @@ def inspect_reads(sysroot):
                 f"{label}: advisory reads did not complete before authoritative import"
             )
             assert state["gate_timeout"] == 0, f"{label}: overlap barrier deadlocked"
+        if label == "in-memory":
+            assert max(state["bytes"]) <= 65536, "in-memory: an artifact was read past its first block"
+            # Lake decides at the 48th artifact, when each other reader may hold one more.
+            assert 48 <= state["artifact_reads"] <= 55, (
+                f"in-memory: {state['artifact_reads']} advisory reads; want the pass to stop at its sample"
+            )
         if label == "precedence":
             assert state["bytes"][4] == sizes[4], "first source root was not followed to StartupE"
             assert state["bytes"][3] == 0, "lower-priority StartupA source header was followed"

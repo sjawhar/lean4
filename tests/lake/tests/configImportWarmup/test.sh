@@ -27,6 +27,7 @@ export STARTUP_PROBE_E="$PWD/artifacts/StartupE.olean"
 export STARTUP_PROBE_FALLBACK="$SYSROOT/lib/lean/Init/Prelude.olean"
 PRELOAD="$PWD/read-probe.so"
 export STARTUP_PROBE_EXE="$LAKE"
+export STARTUP_PROBE_READS_FROM=device
 
 probe() {
   local label=$1; shift
@@ -39,6 +40,8 @@ STARTUP_PROBE_GATE=1 test_cmd_eq 'ABD:AB:C' probe fresh run check
 python3 check.py snapshot project/.lake/config snapshot.json
 STARTUP_PROBE_GATE=1 test_cmd_eq 'ABD:AB:C' probe cached run check
 python3 check.py unchanged project/.lake/config snapshot.json
+
+STARTUP_PROBE_READS_FROM=memory test_cmd_eq 'ABD:AB:C' probe in-memory run check
 
 mv fixtures/StartupB.lean fixtures/StartupB.source
 test_cmd_eq 'ABD:AB:C' probe missing-source run check
