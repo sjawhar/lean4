@@ -19,8 +19,8 @@ The runtime half of `Lake.ReservationTable`: one table per build behind a mutex,
 each reserved key's creation, and the lock-free parts that the table only reads: each record's
 fetch edges and live count, the work tokens of the tasks that Lake's job constructors start, and a
 counter of live joins. While no join counts, a record's end and a task's holds pass a gate instead
-of the mutex and queue the table's part of their change, which the next section that closes the
-gate applies before its own transition.
+of the mutex and queue the table's part of their change, and a published job queues its tasks; the
+next section that closes the gate applies the queue before its own transition.
 -/
 
 namespace Lake
@@ -407,8 +407,13 @@ public def JoinScope.outlivesOwner : JoinScope → Bool
   | .task _ | .lease .. => true
   | _ => false
 
-/-- The table's part of an operation admitted through the gate, which a section that closes applies. -/
+/-- A change to the table that waits in the log until a section closes the gate and applies it. -/
 public inductive StorePending where
+  /--
+  The tasks of the job that a record published, which only a check of a join that counts reads. It precedes the
+  record's `finish`, since the creation holds its share until it has published.
+  -/
+  | job (id : ReservationTable.RecId) (tokens : List Nat)
   /-- A record's life ended: its finish, and its edges that carry a task token, for later holds. -/
   | finish (id : ReservationTable.RecId) (kept : List (Nat × ReservationTable.Target StoreKey StoreSnap))
   /--
@@ -458,7 +463,10 @@ public structure StoreReservations where
   section whose transition they could change closes it first and waits until none is admitted.
   -/
   gate : IO.Ref Nat
-  /-- The table changes that admitted operations owe, newest first, until a section that closes applies them. -/
+  /--
+  The table changes that admitted operations and publishes owe, newest first, until a section that closes applies
+  them.
+  -/
   log : IO.Ref (List StorePending)
   /-- This build's `.task` cells by id; foreign ids from earlier builds miss here. -/
   registry : TaskRegistry
@@ -793,13 +801,14 @@ partial def drain (self : StoreReservations) (polls : Nat := 0) : BaseIO Unit :=
   self.drain (polls + 1)
 
 /--
-Applies the table changes that admitted operations queued, in the order they queued them: the table
-halves of `finishLife` and `takeHolds`. Callers hold the table's lock and have closed and drained the
-gate, so the log no longer grows.
+Applies the queued table changes in the order of their pushes: the table halves of `finishLife` and
+`takeHolds`, and the published jobs' tasks. Callers hold the table's lock and have closed and drained
+the gate, so the log no longer grows.
 -/
 def applyLog (self : StoreReservations) : Std.AtomicT StoreReservationState BaseIO Unit := do
   for entry in (← self.log.swap []).reverse do
     match entry with
+    | .job id tokens => onTable (ReservationTable.setJobM id tokens)
     | .finish id kept =>
       let u ← onTable (ReservationTable.finishRecordM id)
       self.subtractEnded u.endedJoins
@@ -1051,7 +1060,11 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
         discard <| self.install checked
         return .error cycle
     else
-      onTable (ReservationTable.completeM storeKey work.id jobIds)
+      -- The first join closes the gate before its check, so no check misses the queued tasks.
+      onTable (ReservationTable.completeM storeKey work.id)
+      unless jobIds.isEmpty do
+        let entry := StorePending.job work.id jobIds
+        self.log.modify (entry :: ·)
     work.job?.set (some opaqueJob)
     work.state.modify (· ||| StoreWork.bPublished)
     store.modify (·.insertHashed storeKey.hash key job)
