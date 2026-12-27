@@ -168,7 +168,7 @@ Bump this when a definition that compiled lakefile code inlines, builds, reads o
 Route archives keep Lean's hash; mixing this version into `configHash` also makes older Lakes
 reject incompatible configurations after a rollback.
 -/
-def lakefileInterfaceVersion : Nat := 2
+def lakefileInterfaceVersion : Nat := 3
 
 structure ConfigTrace where
   idx : Nat
