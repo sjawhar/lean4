@@ -13,6 +13,7 @@ public import Lake.CLI.Shake
 public import Lake.CLI.Check
 import Lake.Version
 import Lake.Build.Run
+import Lake.Build.Reservations
 import Lake.Build.RemoteExec
 import Lake.Build.Infos
 import Lake.Build.Targets
@@ -1592,6 +1593,7 @@ public def cli (args : List String) (oneShot := false) : BaseIO ExitCode := do
   -- However a command ends (an exception included), stop the build service's re-probe timer and
   -- bridge: their tasks would otherwise keep this process from exiting.
   let rc ← try inline <| (lake).run args oneShot finally shutdownRemote
+  StoreCounts.write args
   -- When `main` returns, the runtime waits for every task, the abandoned re-probe's too, which waits
   -- for its bridge. On POSIX the status is the one that returning `rc` gives.
   if oneShot && (← remoteProbeAbandoned) then

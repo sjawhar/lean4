@@ -45,6 +45,44 @@ first, and verifies a join that reaches what changed with that join's own search
 
 namespace Lake.ReservationTable
 
+/-!
+With `LAKE_STORE_COUNTERS` set, the counts of the runtime table's rows. `Lake.StoreCounts` writes them beside
+its own; they are here because its module imports this one.
+-/
+namespace Counts
+
+public builtin_initialize path? : Option String ← IO.getEnv "LAKE_STORE_COUNTERS"
+
+@[inline] public def on : Bool := path?.isSome
+
+/-- The entries that `tokens` gained, and the ns to make and add them. -/
+public builtin_initialize tokenEntries : IO.Ref Nat ← IO.mkRef 0
+public builtin_initialize tokenEntryNs : IO.Ref Nat ← IO.mkRef 0
+/-- The entries of `tokenEntries` that made `tokens` grow, and their part of `tokenEntryNs`. -/
+public builtin_initialize tokenGrowths : IO.Ref Nat ← IO.mkRef 0
+public builtin_initialize tokenGrowthNs : IO.Ref Nat ← IO.mkRef 0
+/-- The writes that leave a token's `holders`, a record's or a token's links, or a token's `jobRecords` not empty. -/
+public builtin_initialize holderSets : IO.Ref Nat ← IO.mkRef 0
+public builtin_initialize linkSets : IO.Ref Nat ← IO.mkRef 0
+public builtin_initialize jobRecordSets : IO.Ref Nat ← IO.mkRef 0
+
+@[inline] public def bump (c : IO.Ref Nat) (n : Nat := 1) : BaseIO Unit := do
+  if on then c.modify (· + n)
+
+@[inline] public def now : BaseIO Nat := do
+  if on then IO.monoNanosNow else return 0
+
+public def noteTokenEntry (t0 : Nat) (grew : Bool) : BaseIO Unit := do
+  if !on then return
+  let ns := (← IO.monoNanosNow) - t0
+  bump tokenEntries
+  bump tokenEntryNs ns
+  if grew then
+    bump tokenGrowths
+    bump tokenGrowthNs ns
+
+end Counts
+
 /-- A retry gets a new record, separate from work that the failed creation started. -/
 public abbrev RecId := Nat
 
@@ -535,8 +573,11 @@ public def keyCells (k : κ) : StateT (CellTable κ σ ω) BaseIO KeyCells := do
 public def tokenCells (id : Nat) : StateT (CellTable κ σ ω) BaseIO (TokenCells κ σ) := do
   let c ← get
   if let some cells ← c.tokens.find? id then return cells
+  let t0 ← Counts.now
   let cells ← TokenCells.new
-  if let some tokens ← c.tokens.insert id cells then set {c with tokens}
+  let tokens? ← c.tokens.insert id cells
+  if let some tokens := tokens? then set {c with tokens}
+  Counts.noteTokenEntry t0 tokens?.isSome
   return cells
 
 /-- The runtime's work of the record `r`. -/
@@ -602,6 +643,7 @@ public instance : TableStore κ σ (StateT (CellTable κ σ ω) BaseIO) where
   setJob r js := do
     if let some cells ← (← get).records.get? r then cells.job.set js
   setLinks r ls := do
+    unless ls.isEmpty do Counts.bump Counts.linkSets
     if let some cells ← (← get).records.get? r then cells.links.set ls
   setLife r l := do
     if let some cells ← (← get).records.get? r then cells.life.set l
@@ -617,14 +659,18 @@ public instance : TableStore κ σ (StateT (CellTable κ σ ω) BaseIO) where
     cells.keptLinks.get
   setKeptLinks id v := do
     match v with
-    | some _ => (← CellTable.tokenCells id).keptLinks.set v
+    | some _ =>
+      Counts.bump Counts.linkSets
+      (← CellTable.tokenCells id).keptLinks.set v
     | none => if let some cells ← (← get).tokens.find? id then cells.keptLinks.set none
   holders? id := do
     let some cells ← (← get).tokens.find? id | return none
     cells.holders.get
   setHolders id v := do
     match v with
-    | some _ => (← CellTable.tokenCells id).holders.set v
+    | some _ =>
+      Counts.bump Counts.holderSets
+      (← CellTable.tokenCells id).holders.set v
     | none => if let some cells ← (← get).tokens.find? id then cells.holders.set none
 
 namespace CellTable
