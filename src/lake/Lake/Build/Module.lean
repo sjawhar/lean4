@@ -2239,6 +2239,51 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
 
 end
 
+/--
+Seeding is only a hint to daemon materialization, never a replacement for its digest check.
+A stable destination link keeps a later cache-path replacement from redirecting that check.
+-/
+def Module.seedRemoteOutputs (mod : Module) (inputHash : Hash) (record : RemoteExec.Record)
+    (files : Array (String × RemoteExec.Digest × FilePath × Bool)) : JobM Unit := do
+  let out? ← try (← getLakeCache).readOutputs? mod.pkg.cacheScope inputHash catch e => do
+    dropLogFrom e
+    pure none
+  let some out := out? | return
+  let some cached := out.remote? | return
+  unless cached.action == record.action && cached.outputs.size == record.outputs.size do return
+  for (ext, output) in record.outputs do
+    let some other := cached.outputs.get? ext | return
+    unless other.digest == output.digest && other.executable == output.executable do return
+  let .ok (descrs : ModuleOutputDescrs) := fromJson? out.data | return
+  for (ext, digest, file, executable) in files do
+    if executable then continue
+    let descr? := match ext with
+      | "olean" => some descrs.olean
+      | "olean.server" => descrs.oleanServer?
+      | "olean.private" => descrs.oleanPrivate?
+      | "ilean" => some descrs.ilean
+      | "ir.sig" => descrs.irSig?
+      | "ir" => descrs.ir?
+      | "c" => descrs.c?
+      | "bc" => descrs.bc?
+      | _ => none
+    let some descr := descr? | continue
+    unless descr.ext == ext do continue
+    try
+      let art ← resolveArtifact descr none none
+      let source ← art.path.symlinkMetadata
+      unless source.type == .file && source.byteSize.toNat == digest.size do continue
+      unless (← Lean.ModuleUsage.fileMode art.path) == some 0o444 do continue
+      createParentDirs file
+      if let .error _ ← (IO.FS.hardLink art.path file).toBaseIO then continue
+      let seeded ← file.symlinkMetadata
+      unless seeded.type == .file && seeded.byteSize.toNat == digest.size &&
+          (← Lean.ModuleUsage.fileMode file) == some 0o444 do
+        removeOutputFile file
+    catch e =>
+      dropLogFrom e
+      removeOutputFile file
+
 /-- The outputs of a module that a service action made (`Module.buildRemote`): their artifacts, the
 service's record of them, the module's line, and the trace of the module's inputs after the request promoted them
 (`Module.retrace`). -/
@@ -2251,20 +2296,15 @@ structure RemoteBuild where
 instance : ToOutputJson RemoteBuild := ⟨(ToOutputJson.toOutputJson ·.arts)⟩
 
 /--
-The build action of `fetchRemote`: `run` the module's action, replay Lean's output and fail on a bad
-exit, as a local compile does, then materialize the outputs and hash them, and compute the module's trace
-again from its inputs after their promotion (`Module.retrace`). The request's imports and
-plugins that have no service record are promoted first, and an input that the service lost is made
-again (`runRetryingLost`). A request that answers `UNAVAILABLE`, or a promotion whose request does,
-leaves through `remoteUnavailable`. The service's result counts once, when it is the
-module's: before Lean's output fails the module (a compile that failed on the service was executed
-there), once the outputs are here, or before `materialize` fails for another reason; not when the
-fallback is about to compile the module instead. Each step sets the line the module writes if it
-fails there (`outcome`).
+The request can promote dependencies and remake lost inputs, so publication exclusion must
+start only after it and Lean's diagnostic replay. The caller retains the lock through trace
+and cache publication, and releases it before an outage retry or local fallback.
 -/
 def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
-    (outcome : IO.Ref RemoteOutcome) (why : IO.Ref (Option (String × Nat))) : JobM RemoteBuild := do
+    (outcome : IO.Ref RemoteOutcome) (why : IO.Ref (Option (String × Nat)))
+    (held : IO.Ref (Option InputLock)) (lockLog : IO.Ref Log) : JobM RemoteBuild := do
   let pos ← getLogPos
+  let inputHash := (← getTrace).hash
   outcome.set (.error "request")
   let (runEpoch, r) ← match ← runRetryingLost s (mod.serviceRequest presetup s) with
     | .ok r => pure r
@@ -2292,8 +2332,15 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     recordRemoteModule result.cached
     outcome.set run
     throw e
-  -- From here on, a failure is the module's with the run's fields
+  let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
   outcome.set (run.asError "materialize")
+  if (← mod.pkg.isArtifactCacheWritable) then
+    -- Lock-wait diagnostics must not become part of the compile's replayable trace.
+    let lockPos ← getLogPos
+    held.set (← acquireInputLock? mod.pkg.cacheScope inputHash)
+    lockLog.set (← takeLogFrom lockPos)
+  if (← held.get).isSome then
+    mod.seedRemoteOutputs (← mod.retrace presetup s).hash record found
   materializeOrLeave s outcome why pos mod.name.toString recordRemoteModule result.cached
     (found.map fun (_, d, p, x) => (d, p, x))
   outcome.set (run.asError "source-changed")
@@ -2303,7 +2350,6 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   -- (`ReadBroker.lean`): after a lent wait, more jobs run than the pool has workers.
   let arts ← withBuildSlot do
     mod.computeArtifacts presetup.isModule presetup.postponeCompile
-  let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
   return {arts, record, outcome := run, depTrace := ← mod.retrace presetup s}
 
 /--
@@ -2354,13 +2400,18 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     line.outcome.set (.error "no-build")
   else if !(← useService s line.outcome) then
     return none
-  let some b ← retryWhileUnavailable s line.outcome fun why =>
-      buildAction depTrace mod.traceFile (mod.buildRemote presetup s line.outcome why)
+  retryWhileUnavailable s line.outcome fun why => do
+    let held ← IO.mkRef (none : Option InputLock)
+    let lockLog ← IO.mkRef ({} : Log)
+    try
+      let b ← buildAction depTrace mod.traceFile (mod.buildRemote presetup s line.outcome why held lockLog)
         (remote? := (some ·.record)) (finalTrace := (·.depTrace))
-    | return none
-  line.outcome.set b.outcome
-  serviceInputHashes.atomically (m := BaseIO) (modify (·.insert mod.name b.depTrace.hash))
-  return some (← mod.cacheRemoteOutputs presetup b.depTrace.hash b.arts b.record)
+      line.outcome.set b.outcome
+      serviceInputHashes.atomically (m := BaseIO) (modify (·.insert mod.name b.depTrace.hash))
+      mod.cacheRemoteOutputs presetup b.depTrace.hash b.arts b.record
+    finally
+      if let some lock ← held.swap none then lock.release
+      (← lockLog.get).replay
 
 end RemoteExec
 

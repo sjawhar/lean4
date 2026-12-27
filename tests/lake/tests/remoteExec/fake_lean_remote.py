@@ -71,6 +71,10 @@ Knobs, all through the environment:
                       `<FAKE_DOWN_FILE>.tripped` records it), as a service that stops answering mid-build
   FAKE_MATERIALIZE_FAIL `CODE:SUFFIX`: a `materialize` that names a path ending with SUFFIX answers
                       CODE (UNAVAILABLE, NOT_FOUND, INTERNAL) and writes none of its files
+  FAKE_RESULT_BARRIER file prefix: hold a successful run answer at <prefix>.ready until <prefix>.go
+  FAKE_MATERIALIZE_BARRIER file prefix: hold materialize before its first file until <prefix>.go
+  FAKE_OPS            JSON-lines file of flushed run answers and completed materialize operations,
+                      including bytes and file device/inode; separate from the request log
   FAKE_SLEEP_MS       sleep this long in every `run`, standing in for the service's latency
   FAKE_INPUT_BARRIER  file prefix: mark <prefix>.ready before reading inputs, wait for <prefix>.go
   FAKE_CONCURRENT     `1`: answer each request after `hello` on a thread of its own, as the daemon
@@ -154,6 +158,32 @@ def append_line(name, line):
 
 def append(name, obj):
     append_line(name, json.dumps(obj, sort_keys=True))
+
+def publication_barrier(var):
+    prefix = os.environ.get(var)
+    if not prefix:
+        return
+    open(prefix + ".ready", "w").close()
+    deadline = time.monotonic() + 300
+    while not os.path.exists(prefix + ".go"):
+        if time.monotonic() >= deadline:
+            raise Err("TIMEOUT", f"{var} was not released")
+        if _gone.wait(0.01):
+            check_gone()
+
+
+def operation(obj):
+    append(os.environ.get("FAKE_OPS"), dict(obj, pid=os.getpid(), t=time.monotonic_ns()))
+
+
+def materialized(f, result):
+    if not os.environ.get("FAKE_OPS"):
+        return
+    s = os.stat(f["path"])
+    operation({"op": "materialized", "path": f["path"], "digest": file_digest(f["path"]),
+               "result": result, "bytes": s.st_size if result == "written" else 0,
+               "device": s.st_dev, "inode": s.st_ino, "mode": s.st_mode & 0o777})
+
 
 
 def down():
@@ -275,6 +305,8 @@ def run(p):
                 if _gone.wait(0.01): check_gone()
         res = run_action(p)
         if named("FAKE_EXTRA_OUTPUT_TARGET", target): res = dict(res, outputs=(res["outputs"] or []) + [undeclared()])
+        if res.get("exitCode") == 0:
+            publication_barrier("FAKE_RESULT_BARRIER")
         if named("FAKE_MALFORMED_TARGET", target): res = dict(res, exitCode=str(res["exitCode"]))
         return res
     finally:
@@ -397,11 +429,14 @@ def materialize(p):
         code, suffix = fail.split(":", 1)
         if any(f["path"].endswith(suffix) for f in p["files"]):
             raise Err(code, f"fake: a materialize of *{suffix} answers {code}")
+    publication_barrier("FAKE_MATERIALIZE_BARRIER")
     for f in p["files"]:
         check_gone()                    # no write into the workspace starts after end of input
         src = blob_path(f["digest"])
         if os.path.exists(f["path"]) and file_digest(f["path"]) == f["digest"]:
-            present += 1; continue
+            present += 1
+            materialized(f, "present")
+            continue
         if not os.path.exists(src): raise Err("NOT_FOUND", "blob not in the CAS", [f["digest"]])
         os.makedirs(os.path.dirname(f["path"]), exist_ok=True)
         tmp = tmp_name(f["path"])
@@ -414,6 +449,7 @@ def materialize(p):
         if file_digest(tmp) != f["digest"]: os.remove(tmp); raise Err("INTERNAL", "digest mismatch")
         os.chmod(tmp, 0o555 if f.get("executable") else 0o444); os.replace(tmp, f["path"])
         written += 1; nbytes += int(f["digest"].split("/")[1])
+        materialized(f, "written")
     return {"written": written, "present": present, "bytes": nbytes}
 
 
@@ -479,10 +515,15 @@ def respond(req, greeted):
         return {"id": req["id"], "error": {"code": "INTERNAL", "message": f"{type(e).__name__}: {e}"}}
 
 
-def write(resp):
+def write(resp, req):
     with _out:
         try:
             sys.stdout.write(json.dumps(resp) + "\n"); sys.stdout.flush()
+            if req["method"] == "run" and "result" in resp:
+                operation({"op": "run-answer", "target": req["params"].get("target"),
+                           "result": resp["result"]})
+            elif req["method"] == "materialize":
+                operation({"op": "materialize-answer", **{k: v for k, v in resp.items() if k != "id"}})
         except OSError:                 # the client is gone; answers after that go nowhere
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
@@ -511,21 +552,21 @@ def main():
 
     def in_order():
         while (req := work.get()) is not None:
-            write(respond(req, True))
+            write(respond(req, True), req)
 
     greeted, requests = False, 0
     for line in sys.stdin:
         if not line.strip(): continue
         req = json.loads(line); append(LOG, dict(req, t=time.time())); requests += 1
         if not greeted:
-            write(respond(req, False))
+            write(respond(req, False), req)
             # C5.1: a connection whose first request is not `hello` gets INVALID and closes.
             if req["method"] != "hello": return 0
             greeted = True
             if not concurrent:
                 threads.append(threading.Thread(target=in_order)); threads[-1].start()
         elif concurrent:
-            threads.append(threading.Thread(target=lambda r=req: write(respond(r, True))))
+            threads.append(threading.Thread(target=lambda r=req: write(respond(r, True), r)))
             threads[-1].start()
         else:
             work.put(req)

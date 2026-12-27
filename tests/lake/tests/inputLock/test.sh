@@ -9,13 +9,6 @@ NO_BUILD_CODE=3
 
 ./clean.sh
 
-# Test the input lock: two Lake processes on one machine that share an artifact cache and must
-# compile the same module with the same input hash compile it once. One compiles it, and the
-# other waits on the exclusive `flock` of `$LAKE_CACHE_DIR/locks/<scope>/<inputHash>`, then
-# restores the outputs from the cache. The lock is off where it cannot help, and a failure to
-# take it never fails a build. The pieces that this test shares with `../inputLockClaims` are in
-# `lib.sh`; case 9 (claims) is in `../inputLockClaims`.
-
 source ./lib.sh
 
 case_1() {
@@ -30,7 +23,7 @@ case_1() {
   start_lake t1 t1 build P.X
   wait_until 60 "t1 compiles P.X" counter_is 1 "$COUNTER"
   start_lake t2 t2 build P.X
-  wait_until 60 "t2 is blocked on $lock" is_blocked "$lock"
+  wait_until 60 "t2 (pid $PID_t2) waits on $lock" is_waiting_on "$lock" "$PID_t2"
   show_locks "$lock"
   test_cmd touch "$GO"
   wait_lake t1 60
@@ -58,7 +51,7 @@ case_2() {
   start_lake t1 t1 build P.X
   wait_until 60 "t1 compiles P.X" counter_is 1 "$COUNTER"
   start_lake t2 t2 build P.X
-  wait_until 60 "t2 is blocked on $lock" is_blocked "$lock"
+  wait_until 60 "t2 (pid $PID_t2) waits on $lock" is_waiting_on "$lock" "$PID_t2"
   show_locks "$lock"
   orphans="$(pgrep -P "$PID_t1" -x lean || true)"
   echo "the lean of t1: ${orphans:-none}"
@@ -100,7 +93,7 @@ case_3() {
     start_lake t1 t1 build P.X
   wait_until 60 "t1 compiles P.X" counter_is 1 "$COUNTER"
   start_lake t2 t2 build P.X
-  wait_until 60 "t2 is blocked on $lock" is_blocked "$lock"
+  wait_until 60 "t2 (pid $PID_t2) waits on $lock" is_waiting_on "$lock" "$PID_t2"
   show_locks "$lock"
   test_cmd touch "$GO"
   wait_until 60 "t1 stalls as it publishes the mapping" test -e "$marker"
@@ -108,7 +101,7 @@ case_3() {
   test_exp ! -e "$map"
   expect_cached "$(lib_file t1 P.X olean)"
   expect_held "$lock" "$PID_t1"
-  expect_blocked "$lock"
+  expect_waiting "$lock" "$PID_t2"
   test_cmd stop_tree "$PID_t1"
   wait_lake t2 60
   expect_rc t2 0
@@ -144,7 +137,7 @@ case_4() {
   wait_until 60 "t1 compiles P.X" counter_is 1 "$COUNTER"
   wait_until 60 "t1 compiles P.Hold" counter_is 1 "$HOLD_COUNTER"
   start_lake t2 t2 build P.X
-  wait_until 60 "t2 is blocked on $lock" is_blocked "$lock"
+  wait_until 60 "t2 (pid $PID_t2) waits on $lock" is_waiting_on "$lock" "$PID_t2"
   show_locks "$lock"
   test_cmd touch "$GO"
   wait_lake t2 60
@@ -188,12 +181,12 @@ case_5() {
   wait_until 60 "t3 (pid $PID_t3) holds B's lock" is_held_by "$lock_b" "$PID_t3"
   # Past the gate, t1 requests `B` and t3 requests `A`, while their first compiles still run
   test_cmd touch "$CROSS_GATE"
-  wait_until 60 "t1 (pid $PID_t1) is blocked on B's lock" is_blocked_by "$lock_b" "$PID_t1"
-  wait_until 60 "t3 (pid $PID_t3) is blocked on A's lock" is_blocked_by "$lock_a" "$PID_t3"
+  wait_until 60 "t1 (pid $PID_t1) waits on B's lock" is_waiting_on "$lock_b" "$PID_t1"
+  wait_until 60 "t3 (pid $PID_t3) waits on A's lock" is_waiting_on "$lock_a" "$PID_t3"
   LEAN_NUM_THREADS=2 start_lake t2 t2 build r1
   LEAN_NUM_THREADS=2 start_lake t4 t4 build r2
-  wait_until 60 "t2 (pid $PID_t2) is blocked on A's lock" is_blocked_by "$lock_a" "$PID_t2"
-  wait_until 60 "t4 (pid $PID_t4) is blocked on B's lock" is_blocked_by "$lock_b" "$PID_t4"
+  wait_until 60 "t2 (pid $PID_t2) waits on A's lock" is_waiting_on "$lock_a" "$PID_t2"
+  wait_until 60 "t4 (pid $PID_t4) waits on B's lock" is_waiting_on "$lock_b" "$PID_t4"
   show_locks "$lock_a"
   show_locks "$lock_b"
   expect_held "$lock_a" "$PID_t1"
@@ -238,9 +231,9 @@ case_6() {
   start_lake t1 t1 build P.X
   wait_until 60 "t1 compiles P.X" counter_is 1 "$COUNTER"
   LEAN_NUM_THREADS=1 start_lake t2 t2 build P.X P.Y1 P.Y2 P.Y3 P.Y4
-  wait_until 60 "t2 is blocked on $lock" is_blocked "$lock"
+  wait_until 60 "t2 (pid $PID_t2) waits on $lock" is_waiting_on "$lock" "$PID_t2"
   wait_until 60 "t2 has built P.Y1 to P.Y4" ys_built t2
-  expect_blocked "$lock"
+  expect_waiting "$lock" "$PID_t2"
   show_locks "$lock"
   test_cmd touch "$GO"
   wait_lake t1 60
@@ -370,4 +363,49 @@ case_10() {
   expect_eq "compiles of P.X" 2 "$(lines "$COUNTER")"
 }
 
-run_input_lock_cases 1 2 3 4 5 6 7a 7b 7c 7d 8 10
+case_11() {
+  case_dir 11
+  probe mkp P.X
+  local lock
+  lock="$(lock_path "$HASH_P_X")"
+  hold_lock "$lock"
+  mkp t2
+  mkp independent
+  { gate_eval "$CASE_DIR/trip.counter" "$CASE_DIR/cancel.go" 240
+    printf '#eval (throw (IO.userError "input-lock cancellation requested") : IO Unit)\n'
+  } > t2/P/Trip.lean
+  { gate_eval "$HOLD_COUNTER" "$HOLD" 240
+    printf 'def Hold.v : Nat := 0\n'
+  } > t2/P/Hold.lean
+  start_lake t2 t2 build --fail-fast P.X P.Trip P.Hold
+  wait_until 60 "waiter has the held input-lock descriptor open" \
+    "$IL_DIR/../remoteExec/publication_check.py" fd "$PID_t2" "$lock" open
+  wait_until 60 "independent in-flight job is draining" counter_is 1 "$HOLD_COUNTER"
+  wait_until 60 "failure trigger is in flight" counter_is 1 "$CASE_DIR/trip.counter"
+  test_cmd touch "$CASE_DIR/cancel.go"
+  wait_until 30 "fail-fast reports its triggering failure" grep -qF \
+    'input-lock cancellation requested' t2.out t2.err
+  wait_until 30 "canceled input-lock wait closes its descriptor before owner release" \
+    "$IL_DIR/../remoteExec/publication_check.py" fd "$PID_t2" "$lock" closed
+  expect_running "waiter draining independent in-flight work" "$PID_t2"
+  expect_held "$lock" "$FLOCK_PID"
+  expect_eq "compiles of canceled P.X" 0 "$(lines "$COUNTER")"
+  test_exp ! -e "$(lib_file t2 P.X olean)"
+  run_lake independent 120 independent build P.Y1
+  expect_held "$lock" "$FLOCK_PID"
+  test_cmd touch "$HOLD"
+  wait_lake t2 30
+  expect_rc t2 1
+  match_pat 'Canceled P\.X( |$)' t2.log
+  expect_held "$lock" "$FLOCK_PID"
+  test_cmd stop_tree "$FLOCK_PID"
+  wait_until 10 "canceled waiter left no lock holder or helper" no_holder "$lock"
+  expect_eq "compiles after owner release" 0 "$(lines "$COUNTER")"
+  test_exp ! -e "$(lib_file t2 P.X olean)"
+  test_cmd touch "$GO"
+  run_lake again 120 t2 build P.X
+  expect_eq "subsequent uncanceled compile of P.X" 1 "$(lines "$COUNTER")"
+  test_exp -f "$(lib_file t2 P.X olean)"
+}
+
+run_input_lock_cases 1 2 3 4 5 6 7a 7b 7c 7d 8 10 11

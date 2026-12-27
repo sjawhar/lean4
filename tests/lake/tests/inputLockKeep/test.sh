@@ -57,7 +57,7 @@ case_keep() {
   start_lake t1 t1 build P.X
   wait_until 60 "t1 compiles P.X" counter_is 2 "$COUNTER"
   start_lake t2 t2 build P.X
-  wait_until 60 "t2 is blocked on $lock" is_blocked "$lock"
+  wait_until 60 "t2 (pid $PID_t2) waits on $lock" is_waiting_on "$lock" "$PID_t2"
   test_cmd touch "$GO"
   wait_lake t1 60
   expect_rc t1 0

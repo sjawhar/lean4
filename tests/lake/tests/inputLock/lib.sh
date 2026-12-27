@@ -1,23 +1,5 @@
-# The pieces that the tests of the input lock share (`../inputLock`, `../inputLockClaims`). A test
-# sources this file after `../common.sh` and `./clean.sh`.
-#
-# When two Lake processes share one artifact cache (`LAKE_CACHE_DIR`) and both must compile the
-# same module with the same input hash, one compiles it while the other waits on an exclusive
-# `flock` of `$LAKE_CACHE_DIR/locks/<scope>/<inputHash>`, and then restores the outputs from the
-# cache. Each build runs in a workspace root of its own (`t1`, `t2`, ...), because two Lake
-# processes in one root serialize on the root's workspace lock where Lake has one.
-#
-# The tests see the locks in `/proc/locks`, whose lines name the process that took a lock and the
-# file by `MAJ:MIN:INODE`:
-#   1: FLOCK  ADVISORY  WRITE 1234 08:01:5678 0 EOF       (held by process 1234)
-#   1: -> FLOCK  ADVISORY  WRITE 1235 08:01:5678 0 EOF    (process 1235 is blocked on it)
-# A test without a readable `/proc/locks` prints `SKIP: no /proc/locks` and exits before it
-# sources this file.
-#
-# Each case is a function `case_<name>` that `run_case` runs in a subshell of its own, in a fresh
-# directory (`case_dir`), and that ends with its background processes killed (by exact process
-# ID) whether it passed or not. `INPUT_LOCK_CASES` can name the cases to run, e.g.
-# `INPUT_LOCK_CASES="1 7c" ./test.sh`.
+# Separate workspace roots keep Lake's workspace lock from hiding input-lock contention.
+# Linux /proc exposes both lock ownership and each waiter's open file descriptors.
 
 # This file's directory, and that of the test that sources it
 IL_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
@@ -167,20 +149,39 @@ mapping_path() { echo "$LAKE_CACHE_DIR/outputs/$SCOPE/$1.json"; }
 
 ## Locks
 
-# lock_lines FILE -- the lines of `/proc/locks` whose inode is FILE's (none if FILE is missing)
 lock_lines() {
   [ -e "$1" ] || return 0
-  local ino
-  ino="$(stat -c %i -- "$1")" || return 0
-  awk -v ino="$ino" '{
+  local id dev key
+  id="$(stat -Lc '%d:%i' -- "$1")" || return 0
+  dev="${id%:*}"
+  # /proc/locks splits Linux's packed st_dev into hexadecimal major and minor numbers.
+  printf -v key '%02x:%02x:%s' \
+    "$(((dev >> 8) & 0xfff | (dev >> 32) & 0xfffff000))" \
+    "$(((dev & 0xff) | (dev >> 12) & 0xffffff00))" "${id#*:}"
+  awk -v key="$key" '{
     t = ($2 == "->") ? 3 : 2
-    if (split($(t + 4), d, ":") == 3 && d[3] == ino) print
+    if ($(t + 4) == key) print
   }' /proc/locks
 }
-# is_blocked FILE -- a process is blocked on the lock of FILE
-is_blocked() { lock_lines "$1" | awk '$2 == "->" { f = 1 } END { exit !f }'; }
-# is_blocked_by FILE PID -- process PID is blocked on the lock of FILE
-is_blocked_by() { lock_lines "$1" | awk -v pid="$2" '$2 == "->" && $6 == pid { f = 1 } END { exit !f }'; }
+
+is_waiting_on() {
+  is_running "$2" || return 1
+  local fd
+  for fd in "/proc/$2/fd/"*; do
+    [ "$fd" -ef "$1" ] || continue
+    lock_lines "$1" | awk -v pid="$2" '
+      $2 == "FLOCK" && $3 == "ADVISORY" && $4 == "WRITE" {
+        if ($5 == pid) own = 1
+        else if ($5 > 0) held = 1
+      }
+      END { exit (own || !held) }
+    ' || return 1
+    is_running "$2" && [ "$fd" -ef "$1" ]
+    return
+  done
+  return 1
+}
+
 # is_held_by FILE PID -- process PID holds the lock of FILE
 is_held_by() { lock_lines "$1" | awk -v pid="$2" '$2 != "->" && $5 == pid { f = 1 } END { exit !f }'; }
 # has_holder FILE -- some process holds the lock of FILE
@@ -406,12 +407,11 @@ same_inode() {
   return 1
 }
 
-# expect_blocked FILE -- a process is blocked on the lock of FILE now
-expect_blocked() {
-  echo "? a process is blocked on $1"
-  is_blocked "$1" && return 0
+expect_waiting() {
+  echo "? process $2 waits on the lock of $1"
+  is_waiting_on "$1" "$2" && return 0
   show_locks "$1"
-  echo "FAILURE: no process is blocked on $1"
+  echo "FAILURE: process $2 is not waiting on the lock of $1"
   return 1
 }
 

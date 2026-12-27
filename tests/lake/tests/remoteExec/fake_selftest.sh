@@ -653,6 +653,60 @@ def fields_values():
     check("a FAKE_FIELDS other than today and new stops the fake", p.returncode == 2 and "FAKE_FIELDS" in p.stderr,
           f"exit {p.returncode}: {p.stderr}")
 
+@case
+def publication_operations():
+    import select
+    ops = os.path.join(work, "publication.ops")
+    mat_gate = os.path.join(work, "publication-materialize")
+    b = greeted(FAKE_OPS=ops, FAKE_MATERIALIZE_BARRIER=mat_gate)
+    dst = os.path.join(work, "publication.out")
+    try:
+        b.id += 1
+        b.p.stdin.write(json.dumps({"id": b.id, "method": "materialize",
+                                    "params": {"files": [{"digest": want, "path": dst}]}}) + "\n")
+        b.p.stdin.flush()
+        deadline = time.monotonic() + 10
+        while not os.path.exists(mat_gate + ".ready") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        check("publication barrier holds before any file write",
+              os.path.exists(mat_gate + ".ready") and not os.path.exists(dst)
+              and not select.select([b.p.stdout], [], [], 0)[0])
+        open(mat_gate + ".go", "w").close()
+        check("publication barrier releases the actual copy",
+              result(json.loads(b.p.stdout.readline()))["written"] == 1 and digest_of(dst) == want)
+        m = result(b.call("materialize", {"files": [{"digest": want, "path": dst}]}))
+        check("publication fixture verifies reuse rather than writing again", m["present"] == 1 and m["bytes"] == 0)
+    finally:
+        open(mat_gate + ".go", "w").close()
+        b.close()
+    events = [json.loads(line) for line in open(ops)]
+    files = [e for e in events if e.get("op") == "materialized"]
+    st = os.stat(dst)
+    check("operation evidence records actual Written and Present with bytes and identity",
+          [e["result"] for e in files] == ["written", "present"]
+          and [e["bytes"] for e in files] == [st.st_size, 0]
+          and all((e["device"], e["inode"], e["digest"]) == (st.st_dev, st.st_ino, want) for e in files),
+          json.dumps(files))
+    gate = os.path.join(work, "publication-result")
+    b = greeted(FAKE_OPS=ops, FAKE_RESULT_BARRIER=gate)
+    try:
+        b.id += 1
+        b.p.stdin.write(json.dumps({"id": b.id, "method": "run", "params": req}) + "\n")
+        b.p.stdin.flush()
+        deadline = time.monotonic() + 10
+        while not os.path.exists(gate + ".ready") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        check("result barrier holds a completed action before its answer",
+              os.path.exists(gate + ".ready") and not select.select([b.p.stdout], [], [], 0)[0])
+        open(gate + ".go", "w").close()
+        check("released result remains a successful real action", result(json.loads(b.p.stdout.readline()))["exitCode"] == 0)
+    finally:
+        open(gate + ".go", "w").close()
+        b.close()
+    events = [json.loads(line) for line in open(ops)]
+    check("operation evidence records the flushed successful run answer",
+          len([e for e in events if e.get("op") == "run-answer" and e["result"]["exitCode"] == 0]) == 1)
+
 print(f"\n{len(failures)} failed")
 sys.exit(1 if failures else 0)
 PY
