@@ -180,6 +180,9 @@ public def Reclient.download (r : Reclient) (digest : Digest) (file : FilePath)
     writeMode temp executable
     let published ← r.downloads.atomically (m := IO) do
       if (← getThe (Option DownloadProcesses)).isNone then return false
+      -- Later builds trust the `.hash` file of an output, so an old one must not stay beside the new bytes if the build
+      -- ends here
+      removeFileIfExists <| file.toString ++ ".hash"
       IO.FS.rename temp file
       return true
     unless published do return .error "the reclient session was stopped before publishing the download"
