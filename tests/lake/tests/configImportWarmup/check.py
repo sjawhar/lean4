@@ -38,8 +38,9 @@ def inspect_reads(sysroot):
             assert state["gate_timeout"] == 0, f"{label}: overlap barrier deadlocked"
         if label == "in-memory":
             assert max(state["bytes"]) <= 65536, "in-memory: an artifact was read past its first block"
-            # Lake decides at the 48th artifact, when each other reader may hold one more.
-            assert 48 <= state["artifact_reads"] <= 55, (
+            # Lake decides at the 48th artifact. The other readers end at their next check, so scheduling sets how
+            # many more they read. A pass that does not stop reads thousands.
+            assert 48 <= state["artifact_reads"] < 96, (
                 f"in-memory: {state['artifact_reads']} advisory reads; want the pass to stop at its sample"
             )
         if label == "precedence":
