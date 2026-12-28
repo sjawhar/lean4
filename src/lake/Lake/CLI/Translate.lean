@@ -25,12 +25,11 @@ partial def descopeSyntax : Syntax → Syntax
 def descopeTSyntax (stx : TSyntax k) : TSyntax k :=
   ⟨descopeSyntax stx.raw⟩
 
-public def Package.mkConfigString (pkg : Package) (lang : ConfigLang)
-    (sourcePath : System.SearchPath) : LogIO String := do
+public def Package.mkConfigString (pkg : Package) (lang : ConfigLang) : LogIO String := do
   match lang with
   | .toml => pure <| ppTable pkg.mkTomlConfig
   | .lean => do
-    let env ← importModulesUsingCache #[`Lake] sourcePath {} 1024
+    let env ← importModulesUsingCache #[`Lake] {} 1024
     let pp := ppModule <| descopeTSyntax <| pkg.mkLeanConfig
     match (← pp.toIO {fileName := "", fileMap := default} {env} |>.toBaseIO) with
     | .ok (fmt, _) => pure <| (toString fmt).trimAscii.copy ++ "\n"
