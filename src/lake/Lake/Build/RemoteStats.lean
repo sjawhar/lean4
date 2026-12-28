@@ -22,7 +22,8 @@ public inductive RemoteState
   | idle
   /-- The service answered and is in use. -/
   | ok
-  /-- The service did not answer. -/
+  /-- The service did not answer: at the end of the build, or for a job that failed because of it
+  (`unavailableFailures`), also when a later `hello` found the service again. -/
   | unreachable
   /-- Service mode is off or was disabled, with a reason. -/
   | off (reason : String)

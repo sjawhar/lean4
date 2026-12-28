@@ -620,6 +620,9 @@ def finalizeBuild
   if showRemote then
     -- `ok`, `unreachable` or `off: <reason>` from this process's decision; `idle` when no `hello`.
     let state ← remoteDecisionState
+    -- `unreachable` also when a job failed because the service did not answer (`unavailableFailures`), though a later
+    -- `hello` found the service again (`recheckService`) and the decision is `active` at the end.
+    let state : RemoteState := if stats.unavailableFailures > 0 && state matches .ok then .unreachable else state
     print! mctx.out s!"{({stats with state}).line}\n"
     flush mctx.out
   -- The build is done with the service; stop the re-probe timer and the bridge before Lake goes on
