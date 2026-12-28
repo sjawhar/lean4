@@ -1060,6 +1060,9 @@ Remove all existing artifacts produced by a Lean build of the module, and their 
 usage-cutoff record paths (the pack `.usepack`, and the `.usage`, `.resolved` and `.usekey` of the layout before packs,
 `Lake.UsagePack`) and removes them also with the cutoff off, so that a rebuild never leaves an earlier build's records
 beside its outputs, or saves them to the cache with them (`cacheUsageRecords`).
+
+The module's trace goes last. After it, a build that ends early leaves no old trace next to newer outputs. Before it, no
+old output is there without its trace, which alone says that the output was kept (`ModuleOutputDescrs.keptFrom?`).
 -/
 public def Module.clearOutputArtifacts (mod : Module) : IO PUnit := do
   try
@@ -1077,6 +1080,7 @@ public def Module.clearOutputArtifacts (mod : Module) : IO PUnit := do
     removeOutputFile mod.usageFile
     removeOutputFile mod.resolvedFile
     removeOutputFile mod.usekeyFile
+    removeFileIfExists mod.traceFile
   catch e =>
     error s!"failed to remove output artifacts: {e}"
 
@@ -1644,6 +1648,19 @@ def SavedTrace.keptFrom? (self : SavedTrace) : Option Hash :=
   self.moduleOutputDescrs?.bind (·.keptFrom?)
 
 /--
+Makes the module's trace match no input and name no service record, while its files stay. The trace is removed, unless
+a kept-module check accepted the files (`ModuleOutputDescrs.keptFrom?`) and a build with `--old` could take them by
+their time (`checkExists`): only the trace says that they were kept, so it goes on saying that. With `replacing`, it
+does so also when some files are missing, because the new files come one by one.
+-/
+def Module.dropTrace (mod : Module) (replacing := false) : LogIO Unit := do
+  if let some kept := (← readTraceFile mod.traceFile).moduleOutputDescrs?.filter (·.keptFrom?.isSome) then
+    if replacing || (← mod.checkExists kept.isModule) then
+      writeFileAtomic mod.traceFile (toJson (BuildMetadata.ofFetch .nil (toJson kept) {})).pretty
+      return
+  removeFileIfExists mod.traceFile
+
+/--
 The message `<file>: source file was modified during the build` if the module's source changed since `recFetchInput`
 read it: the input hash covers the source as read then, while `lean` reads it again and a usage skip keeps old outputs.
 -/
@@ -1760,7 +1777,7 @@ def Module.retireRecord (mod : Module) (record : RemoteExec.Record) : JobM Unit 
   -- The workspace build lock excludes another Lake writer; leave a newer selected trace alone.
   let trace ← readTraceFile mod.traceFile
   if (trace.remote?.map (mod.rejectedRecordFile ·)) == some marker then
-    removeFileIfExists mod.traceFile
+    mod.dropTrace
 
 def ModuleOutputDescrs.hasOutput (descrs : ModuleOutputDescrs) (ext : String) : Bool :=
   (descrs.find? ext).any (·.ext == ext)
@@ -1811,9 +1828,10 @@ def Module.missingRecordedOutputs (mod : Module) (record : RemoteExec.Record) (e
 /-- Checks each fetched file of `files` against its record's digest and its descriptor's Lake hash before its bytes
 can be saved under an artifact-cache name; removes each that does not match, with an error. Whether all matched.
 
-A command that builds also removes the module's trace on a mismatch: the trace keeps the descriptor's hash, so every
-later build would fetch the same bytes and fail the same way, where without it the next build sends the module again
-and takes the hash of the bytes. A reader and `--no-build` write nothing (`getNoBuild`), so they keep the trace. -/
+A command that builds also drops the module's trace on a mismatch (`dropTrace`): the trace keeps the descriptor's hash,
+so every later build would fetch the same bytes and fail the same way, where without it the next build sends the
+module again and takes the hash of the bytes. A reader and `--no-build` write nothing (`getNoBuild`), so they keep the
+trace. -/
 def Module.saveFetchedOutputs (mod : Module)
     (files : Array (RemoteExec.RecordOutput × FilePath × Option ArtifactDescr)) : JobM Bool := do
   let cache? ← if (← mod.pkg.isArtifactCacheWritable) then some <$> getLakeCache else pure none
@@ -1825,7 +1843,7 @@ def Module.saveFetchedOutputs (mod : Module)
     removeFileIfExists file
     clearFileHash file
     if removeTrace then
-      removeFileIfExists mod.traceFile
+      mod.dropTrace
       logError s!"{file}: the build service's bytes do not match the digest or hash recorded for {mod.name}; \
         its trace is removed, so that the next build rebuilds it"
     else
@@ -1892,6 +1910,8 @@ def Module.fetchRecordedOutputs? [MonadJobK m] (mod : Module) (record : RemoteEx
           else pure mine
         unless mine.isEmpty do
           let files := mine.map fun (o, p, _) => (o.digest, p, o.executable)
+          -- A missing file can still have a `.hash`, which the next build would trust if this one ends before the check
+          for (_, file, _) in files do clearFileHash file
           fetched ← if inPromotion then
               pure ((← materializeFiles s (← remoteEpoch) files (files.map (·.1))) matches .ok _)
             else
@@ -3196,8 +3216,6 @@ def Module.restoreFromUsageIndex? (mod : Module) (presetup : ModulePreSetup) (de
     (line? : Option ModuleLine) : JobK ρ (Option (ModuleOutputArtifacts × Option RemoteExec.Record)) := do
   let kept := !(← getBuildContext).keptExclude.contains mod.name
   mod.lookupUsageIndex presetup importArts hashes kept requireRecord fun name cached log remote? => do
-    -- The trace goes first, so that no outputs that are not the ones it describes are ever next to it
-    removeFileIfExists mod.traceFile
     mod.clearOutputArtifacts
     let restored? : Option ModuleOutputArtifacts ← id do
       try
@@ -3709,13 +3727,17 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     if let some rel := mod.missingRemoteUsage? result then
       return .error (.failed (msg s!"the build service did not return output {rel}"))
   let inputs? ← inlineUsageInputs? source?
-  if usage && inputs?.isNone then removeFileIfExists mod.traceFile
+  let byPath := usage && inputs?.isNone
+  -- The service can have read another text of the source, so the old trace must match no input
+  if byPath then mod.dropTrace (replacing := true)
   let materializeEpoch ← remoteEpoch
-  let materialized ← materializeFiles s materializeEpoch (found.map fun (_, d, file, x) => (d, file, x))
-  -- The files can hold other bytes now
+  -- Before the files can hold other bytes. Otherwise the old trace stays: its files come from the same source as the
+  -- new ones
   mod.clearOutputHashes
+  let materialized ← materializeFiles s materializeEpoch (found.map fun (_, d, file, x) => (d, file, x))
   if let .error e := materialized then
     return .error (.ofError e materializeEpoch (msg s!"materializing failed: {e.message}"))
+  if byPath then removeFileIfExists mod.traceFile
   removeFileIfExists mod.ltarFile
   removeFileIfExists mod.usepackFile
   unless usage do
@@ -4132,6 +4154,8 @@ partial def Module.fetchHeldForReader (mod : Module) (record : RemoteExec.Record
   unless mine.isEmpty do
     try
       let files := mine.map fun (o, p, _) => (o.digest, p, o.executable)
+      -- As in `Module.fetchRecordedOutputs?`
+      for (_, file, _) in files do clearFileHash file
       let digests := files.map (·.1)
       let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
       let first ← IO.mkRef (lost?.filter fun e => digests.any (isLostBlob e))
@@ -4319,8 +4343,6 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         error s!"the build service returned an unexpected output {o.rel} for {mod.name}"
     let run := RemoteOutcome.ofRun result (found.map fun (ext, d, _, _) => (ext, d))
     let inputs? ← inlineUsageInputs? source?
-    if s.cfg.lazy || (usage && inputs?.isNone && result.exitCode == 0) then
-      removeFileIfExists mod.traceFile
     mod.clearOutputArtifacts
     -- Replay the compile's output and fail on a bad exit, as a local compile does.
     let out : IO.Process.Output := {
@@ -4897,7 +4919,6 @@ where
       -- The archive's outputs, and its trace, replace the module's: the `.hash` files of the old
       -- outputs go too, or they would describe the new ones (`fetchFileHash` trusts them)
       mod.clearOutputArtifacts
-      removeFileIfExists mod.traceFile
       -- A cached archive whose digests match but which does not unpack is a cache miss: the
       -- module compiles, and this process does not restore that archive again. A hard link made
       -- now names the exact file that the unpack reads, whatever another process later puts at
@@ -4949,7 +4970,6 @@ where
       -- whether they are kept: a mapping that names the archive alone does not
       if (← isKeptExcluded) && savedTrace.keptFrom?.isSome then
         mod.clearOutputArtifacts
-        removeFileIfExists mod.traceFile
         return .incomplete .missing none
       -- The unpacked outputs are the module's, whether they restore here or the caller replays the
       -- unpacked trace; an archive keeps no service record
@@ -4988,9 +5008,6 @@ where
             (toJson old.withoutRecords).compress == (toJson arts.descrs.withoutRecords).compress)
       let replayed ← if sameSelection then savedTrace.replayCachedIfUpToDate inputHash else pure false
       unless replayed do
-        if hasRecord then
-          removeFileIfExists mod.traceFile
-          mod.clearOutputHashes
         mod.clearOutputArtifacts
         -- The usage-cutoff records stay out of the trace, which the archives of `lake build -o` include, so that
         -- such an archive holds only outputs: a `.usekey` records the input hash of its compile.
@@ -5060,7 +5077,6 @@ where
       which could not be restored"
     -- Whatever the restore left is not this module's previous build
     mod.clearOutputArtifacts
-    removeFileIfExists mod.traceFile
     removeFileIfExists mod.ltarFile
     clearFileHash mod.ltarFile
     return (.missing, none, none)
@@ -5103,7 +5119,6 @@ where
         | do
           -- Outputs that failed the check must not stay with the unpack's trace, which can have the shared-cache mark
           mod.clearOutputArtifacts
-          removeFileIfExists mod.traceFile
           return none
       line.outcome.set (.error "source-changed")
       mod.checkSourceUnchanged presetup
@@ -5414,7 +5429,6 @@ where
   setAside : JobM (SavedTrace × Bool) := do
     unless (← getNoBuild) do
       mod.clearOutputArtifacts
-      removeFileIfExists mod.traceFile
     return (.missing, true)
   cachedOutputs? (inputHash : Hash) : JobM (Option Json) := do
     try
@@ -5586,7 +5600,6 @@ where
       clearFileHash file
     try mod.unpackLtar mod.ltarFile inputHash catch e =>
       mod.clearOutputArtifacts
-      removeFileIfExists mod.traceFile
       throw e
     return true
 
