@@ -1,9 +1,10 @@
 # The `session` group of test.sh, which sources it: the fallback `fail` when the build's session with the service
-# fails, rows F1-F7. Under `fail`, a request that the service did not answer, or a decision `.unreachable` that a job
+# fails, rows F1-F8. Under `fail`, a request that the service did not answer, or a decision `.unreachable` that a job
 # finds, fails the job only once a new `hello`, answered after the job started, finds the service not answering too
 # (`recheckService`, on a bridge of its own, 1 s after the failure); when that `hello` finds the service, the job sends
 # its request once more. So a killed bridge (F1, and F7 with a single request in flight), a simulated upload-timeout
-# reply (F6), or a request that a session could not get answered (F2) does not fail the rest of the build; a request
+# reply (F6), or a request that a session could not get answered (F2) does not fail the rest of the build; a job that
+# failed so still makes the end-of-build line `unreachable`, also when another module fails on its own (F8); a request
 # that is never answered is sent twice in all (F3); a service that is gone for good fails the module with its
 # request's error after the 1 s wait and new `hello` find the service down, with no second action request or local
 # compile (F4); and a new `hello` that finds another Lean fails as a mismatch (F5). Each row builds in a directory of
@@ -190,7 +191,8 @@ done()'
 # is sent twice (a new `hello` between them found the service), fails, and leaves the decision `.unreachable`. Rx.M and
 # Rq.N, which imports it, start only once the test has seen Lake report Rx.B's failure: Rx.M finds the decision
 # `.unreachable`, says a new `hello`, which finds the service, and both build on the service, on the connection that
-# carried Rx.B's requests (it was healthy, and stays).
+# carried Rx.B's requests (it was healthy, and stays). The end-of-build line says `unreachable`: Rx.B failed because
+# the service did not answer, which the later `hello` that found the service does not undo.
 row_F2() (
   enter F2; logs F2
   slow_pkg 'import Rx.M\n\n/-! A module whose build starts after a slow local target. -/\n\ndef n := m + 1\n'
@@ -203,7 +205,8 @@ row_F2() (
   test_exp "$RC" = 75
   match_text "the build service's run of Rx.B failed: Rx.B: the service did not answer" "$SW/F2.out"
   no_match_text "error: build service at grpc://fake:1 did not answer" "$SW/F2.out"
-  match_text "lake: remote: ok; 0 cached (0 from manifest), 3 executed, 0 local;" "$SW/F2.out"
+  match_text "lake: remote: unreachable; 0 cached (0 from manifest), 3 executed, 0 local;" "$SW/F2.out"
+  no_match_text "lake: remote: ok" "$SW/F2.out"
   # Rx.B is sent once more; Rx.M's request after its new `hello` is its first: one retry
   test_cmd grep -xF "lake: retries: 1" "$SW/F2.out"
   test_exp -e .lake/build/lib/lean/Rq/N.olean
@@ -217,6 +220,40 @@ need(len({r["pid"] for r in runs(es)}) == 1, "every run went on one connection")
 done()'
   check_lines "$LAKE_REMOTE_EXEC_LOG" --modules Rx.A,Rx.B,Rx.M,Rq.N --expect 'Rx.A|Rx.M|Rq.N:result=executed' \
     --expect 'Rx.B:result=error,code=UNAVAILABLE'
+)
+
+# F8: F2's outage, and a module that fails on its own. Rx.B's run answers UNAVAILABLE every time and Rx.B fails; Rx.M's
+# new `hello` finds the service, so the decision is `.active` again at the end; Rq.N, which imports Rx.M, has a proof
+# that Lean rejects. Lake exits with code 1, not 75 (Rq.N's failure is not the service's), and the end-of-build line
+# says `unreachable`, not `ok`: a grader that reads only that line and the exit must see that the service left a
+# request unanswered, though another module also failed.
+row_F8() (
+  enter F8; logs F8
+  slow_pkg 'import Rx.M\n\n/-! A module whose build starts after a slow local target, and fails on its own. -/\n\ntheorem bad : (1 : Nat) = 2 := rfl\n'
+  rm -f "$SW/F8.go"
+  SESSION_GO="$SW/F8.go" FAKE_UNAVAILABLE_TARGET=Rx.B start_lake "$SW/F8.out" Rx.B Rq.N
+  trap 'touch "$SW/F8.go"; kill "$LAKE_PID" 2> /dev/null || true' EXIT
+  await grep -qF "the build service's run of Rx.B failed" "$SW/F8.out"
+  touch "$SW/F8.go"
+  finish_lake
+  test_exp "$RC" = 1
+  match_text "the build service's run of Rx.B failed: Rx.B: the service did not answer" "$SW/F8.out"
+  match_text "Rq/N.lean" "$SW/F8.out"
+  match_text "lake: remote: unreachable; 0 cached (0 from manifest), 3 executed, 0 local;" "$SW/F8.out"
+  no_match_text "lake: remote: ok" "$SW/F8.out"
+  # Rx.B is sent once more; Rx.M's request after its new `hello` is its first: one retry
+  test_cmd grep -xF "lake: retries: 1" "$SW/F8.out"
+  test_exp ! -e .lake/build/lib/lean/Rq/N.olean
+  test_cmd "$PYTHON" -c "$SESSION_PY"'
+es = lines()
+seq = [e["params"]["target"] if kind(e) == "run" else "up" if e["reachable"] else "down"
+       for e in es if kind(e) == "run" or e.get("answer") == "hello"]
+need(seq == ["up", "up", "Rx.A", "Rx.B", "up", "Rx.B", "up", "Rx.M", "Rq.N"],
+     "the decision, the connection, Rx.A, Rx.B, a new hello, Rx.B, a new hello for Rx.M, Rx.M, Rq.N: %s" % seq)
+need(len({r["pid"] for r in runs(es)}) == 1, "every run went on one connection")
+done()'
+  check_lines "$LAKE_REMOTE_EXEC_LOG" --modules Rx.A,Rx.B,Rx.M,Rq.N --expect 'Rx.A|Rx.M:result=executed,exitCode=0' \
+    --expect 'Rq.N:result=executed,exitCode>0' --expect 'Rx.B:result=error,code=UNAVAILABLE'
 )
 
 # F3: a request that is never answered (Rx.B's run answers UNAVAILABLE every time) is sent twice in all, the second
@@ -324,4 +361,4 @@ done()' "$killed"
   check_lines "$LAKE_REMOTE_EXEC_LOG" --modules Rx.A,Rq.N --expect '*:result=executed'
 )
 
-run_rows F1 F2 F3 F4 F5 F6 F7
+run_rows F1 F2 F3 F4 F5 F6 F7 F8

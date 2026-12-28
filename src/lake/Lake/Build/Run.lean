@@ -625,6 +625,9 @@ def finalizeBuild
       mctx.logger.logEntry (.warning s!"{mt.path}: failed to save module compile times: {e}")
   if showRemote then
     let state ← remoteDecisionState
+    -- `unreachable` also when a job failed because the service did not answer (`unavailableFailures`), though a later
+    -- `hello` found the service again (`recheckService`) and the decision is `active` at the end.
+    let state : RemoteState := if stats.unavailableFailures > 0 && state matches .ok then .unreachable else state
     print! mctx.out s!"{({stats with state}).line}\n"
     let env := bctx.workspace.lakeEnv
     print! mctx.out s!"{stats.usageCutoffLine env.usageCutoff env.usageCutoffKeep}\n"
