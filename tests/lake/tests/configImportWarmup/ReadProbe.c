@@ -77,7 +77,12 @@ static int any_artifact(int fd) {
     ssize_t n = readlink(link, path, sizeof(path) - 1);
     if (n < 0) return 0;
     path[n] = '\0';
-    return strstr(path, ".olean") || strstr(path, ".ir");
+    static const char *suffixes[] = {".olean", ".olean.server", ".olean.private", ".ir.sig", ".ir"};
+    for (unsigned i = 0; i < sizeof(suffixes) / sizeof(*suffixes); ++i) {
+        size_t length = strlen(suffixes[i]);
+        if ((size_t)n > length && !strcmp(path + n - length, suffixes[i])) return 1;
+    }
+    return 0;
 }
 
 static int artifact(int fd) {
