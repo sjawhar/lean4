@@ -2,11 +2,13 @@
 source ../common.sh
 
 # A build that ends early must not leave an old trace next to newer files. When the inputs go back to those that the
-# trace names, Lake would replay it, report success and hand other files to every importer.
+# trace names, Lake would replay it, report success and hand other files to every importer. An old `.hash` file next to a
+# newer file hides that change in the same way.
 #
 # OLD_TRACE_CASES selects cases (default: all of them).
-CASES=" ${OLD_TRACE_CASES:-file artifact service-lost outlived service compile cache object static shared} "
-selected() { [[ $CASES == *" $1 "* ]]; }
+read -ra CASES <<< "${OLD_TRACE_CASES:-file artifact service-lost outlived service compile cache object static shared \
+  restored copied refilled service-restored}"
+selected() { [[ " ${CASES[*]} " == *" $1 "* ]]; }
 ./clean.sh
 HERE=$(pwd)
 W="$HERE/work"
@@ -47,6 +49,8 @@ start() {
     # The artifact cache would compare each file with its entry and hide the fault.
     compile | outlived | object | static | shared) export LAKE_ARTIFACT_CACHE=false ;;
   esac
+  # The default: a build reads the artifact cache and does not write it.
+  case "$1" in *restored | copied | refilled) unset LAKE_ARTIFACT_CACHE ;; esac
   mkdir -p "$T"
   printf 'name = "old"\n[[lean_lib]]\nname = "P"\n' > "$T/lakefile.toml"
   printf 'import P\n#eval IO.println s!"p is {p}"\n' > "$T/T.lean"
@@ -100,7 +104,7 @@ LEAN
   back
 fi
 
-# Lake ends before each change that it makes to the module's files, until a build makes fewer changes.
+# Lake ends at each step that it makes on the module's files, until a build makes fewer steps.
 for route in service compile cache; do
   selected "$route" || continue
   start "$route"
@@ -115,10 +119,10 @@ for route in service compile cache; do
       > "$W/$route-$step.log" 2>&1 || rc=$?
     [ "$rc" != 0 ] || break
     test_exp "$rc" = 137
-    match_text 'ended before the change of' "$W/$route-$step.log"
+    match_text 'ended at a change of' "$W/$route-$step.log"
     back
   done
-  echo "$route: Lake ended before each of $((step - 1)) changes"
+  echo "$route: Lake ended at each of $((step - 1)) steps"
   test_exp "$rc" = 0
   test_exp "$step" -gt 5
 done
@@ -136,14 +140,15 @@ each_step() {
       > "$W/$1.log" 2>&1 || rc=$?
     [ "$rc" != 0 ] || break
     test_exp "$rc" = 137
-    match_text 'ended before the change of' "$W/$1.log"
+    match_text 'ended at a change of' "$W/$1.log"
     says 1
     test_run -d "$T" build "$2"
     test_cmd cmp "$W/$1-1" "$3"
   done
-  echo "$1: Lake ended before each of $((step - 1)) changes"
+  echo "$1: Lake ended at each of $((step - 1)) steps"
   test_exp "$rc" = 0
   test_exp "$step" -gt 3
+  test_cmd_fails cmp -s "$W/$1-1" "$3"
 }
 
 if selected file; then
@@ -163,4 +168,42 @@ for native in object static shared; do
     shared) target=P:shared file="lib/libold_P.$SHARED_LIB_EXT" ;;
   esac
   each_step "$native" "$target" "$T/.lake/build/$file"
+done
+
+# Lake ends at each step of a restore of `p = 2`, and the same source is built again.
+#   restored: over the files of `p = 1`, by hard links, and with the build service as well
+#   copied: the same, but the cache cannot be linked
+#   refilled: as copied, but the files of `p = 2` were removed and their traces are still there
+for route in restored service-restored copied refilled; do
+  selected "$route" || continue
+  start "$route"
+  test_run -d "$T" build P:static
+  source_says 2
+  other="$W/$route/other"
+  cp -r "$T" "$other"
+  LAKE_ARTIFACT_CACHE=true test_run -d "$other" build P:static
+  files="lib/lean/P.olean lib/lean/P.ilean ir/P.c ir/P.c.o.export lib/libold_P.a"
+  if [ "$route" = refilled ]; then
+    test_run -d "$T" build P:static
+    (cd "$T/.lake/build"; rm $files)
+  fi
+  cp -a "$T/.lake" "$W/$route/before"
+  for step in $(seq 1 200); do
+    rm -rf "$T/.lake"
+    cp -a "$W/$route/before" "$T/.lake"
+    rc=0
+    case "$route" in copied | refilled) export NO_LINKS=1 ;; *) unset NO_LINKS ;; esac
+    LD_PRELOAD="$W/die-at-step.so" DIE_IN="$T/.lake/build/" DIE_AT_STEP="$step" "$LAKE" -d "$T" build P:static \
+      > "$W/$route-$step.log" 2>&1 || rc=$?
+    if [ "$rc" != 0 ]; then
+      test_exp "$rc" = 137
+      match_text 'ended at a change of' "$W/$route-$step.log"
+      test_run -d "$T" build P:static
+    fi
+    for file in $files; do test_cmd cmp "$other/.lake/build/$file" "$T/.lake/build/$file"; done
+    [ "$rc" != 0 ] || break
+  done
+  echo "$route: Lake ended at each of $((step - 1)) steps"
+  test_exp "$rc" = 0
+  test_exp "$step" -gt 5
 done

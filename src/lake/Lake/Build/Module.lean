@@ -2136,9 +2136,9 @@ partial def Module.promote (mod : Module) (s : RemoteSession) : JobM (Except Pro
       | return .error (.failed (msg s!"the build service returned an unexpected output {o.rel}"))
     found := found.push (ext, o.digest, file, o.executable)
   let materializeEpoch ← remoteEpoch
-  let materialized ← materializeFiles s materializeEpoch (found.map fun (_, d, file, x) => (d, file, x))
-  -- The files can hold other bytes now
+  -- Before the files can hold other bytes
   mod.clearOutputHashes
+  let materialized ← materializeFiles s materializeEpoch (found.map fun (_, d, file, x) => (d, file, x))
   if let .error e := materialized then
     return .error (.ofError e materializeEpoch (msg s!"materializing failed: {e.message}"))
   let hadLtar ← mod.ltarFile.pathExists
@@ -3301,21 +3301,26 @@ where
         let ltar ← if restoreAll then restoreArtifact mod.ltarFile ltar else pure ltar
         return .incomplete savedTrace (some ltar)
     | .arts arts =>
-      unless (← savedTrace.replayCachedIfUpToDate inputHash) do
+      let upToDate ← savedTrace.replayCachedIfUpToDate inputHash
+      unless upToDate do
+        -- As in `buildUnlessUpToDate?`
+        removeFileIfExists mod.traceFile
         mod.clearOutputArtifacts
-        -- The usage-cutoff records stay out of the trace, which the archives of `lake build -o` include, so that
-        -- such an archive holds only outputs: a `.usekey` records the input hash of its compile.
-        -- The local hash is this build's only for this build's own input.
-        writeFetchTrace mod.traceFile inputHash
-          (toJson arts.descrs.withoutRecords) hit.log
-          (if inputHash?.isNone then some presetup.localTrace.hash else none) (remote? := hit.remote?)
-          (fromArchive := hit.fromArchive)
       ModuleLine.noteFound line? hit.remote? hit.fromRemoteCache
+      let descrs := arts.descrs
       let arts ←
         if restoreAll then
           mod.restoreAllArtifacts arts
         else
           mod.restoreNeededArtifacts arts
+      unless upToDate do
+        -- The usage-cutoff records stay out of the trace, which the archives of `lake build -o` include, so that
+        -- such an archive holds only outputs: a `.usekey` records the input hash of its compile.
+        -- The local hash is this build's only for this build's own input.
+        writeFetchTrace mod.traceFile inputHash
+          (toJson descrs.withoutRecords) hit.log
+          (if inputHash?.isNone then some presetup.localTrace.hash else none) (remote? := hit.remote?)
+          (fromArchive := hit.fromArchive)
       -- Reuse a previously packed ltar if one exists and still is the one packed
       if arts.ltar?.isNone then
         if let some ltar ← mod.verifiedLocalLtar? then

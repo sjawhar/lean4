@@ -1,6 +1,7 @@
 /*
-Ends Lake just before its DIE_AT_STEP-th change to a file whose path contains DIE_IN. Each removal, rename, link and
-opening to write is a change. The processes that Lake starts inherit the library and are left alone.
+Ends Lake at its DIE_AT_STEP-th step on files whose path contains DIE_IN. The steps are just before each removal, rename,
+link and opening to write, and just after each opening, when the file is still empty. With NO_LINKS set, links to such
+files fail, as between two disks. The processes that Lake starts inherit the library and are left alone.
 */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -13,12 +14,16 @@ opening to write is a change. The processes that Lake starts inherit the library
 #include <string.h>
 #include <unistd.h>
 
+static int watched(const char *path) {
+    const char *in = getenv("DIE_IN");
+    return in && !strcmp(program_invocation_short_name, "lake") && strstr(path, in);
+}
+
 static void step(const char *path) {
     static int steps;
-    const char *in = getenv("DIE_IN"), *at = getenv("DIE_AT_STEP");
-    if (!in || !at || strcmp(program_invocation_short_name, "lake") || !strstr(path, in)) return;
-    if (__atomic_add_fetch(&steps, 1, __ATOMIC_SEQ_CST) != atoi(at)) return;
-    dprintf(2, "ended before the change of %s\n", path);
+    const char *at = getenv("DIE_AT_STEP");
+    if (!at || !watched(path) || __atomic_add_fetch(&steps, 1, __ATOMIC_SEQ_CST) != atoi(at)) return;
+    dprintf(2, "ended at a change of %s\n", path);
     kill(getpid(), SIGKILL);
 }
 
@@ -33,8 +38,11 @@ static void step(const char *path) {
         va_start(rest, flags); \
         int mode = va_arg(rest, int); \
         va_end(rest); \
-        if (flags & (O_WRONLY | O_RDWR)) step(path); \
-        return real(path, flags, mode); \
+        if (!(flags & (O_WRONLY | O_RDWR))) return real(path, flags, mode); \
+        step(path); \
+        int fd = real(path, flags, mode); \
+        step(path); \
+        return fd; \
     }
 OPEN(open)
 OPEN(open64)
@@ -42,4 +50,9 @@ OPEN(open64)
 int unlink(const char *path) { REAL(int, unlink, const char *); step(path); return real(path); }
 int remove(const char *path) { REAL(int, remove, const char *); step(path); return real(path); }
 int rename(const char *from, const char *to) { REAL(int, rename, const char *, const char *); step(to); return real(from, to); }
-int link(const char *from, const char *to) { REAL(int, link, const char *, const char *); step(to); return real(from, to); }
+int link(const char *from, const char *to) {
+    REAL(int, link, const char *, const char *);
+    if (getenv("NO_LINKS") && watched(to)) { errno = EXDEV; return -1; }
+    step(to);
+    return real(from, to);
+}
