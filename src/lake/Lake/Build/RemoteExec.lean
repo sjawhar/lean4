@@ -1959,8 +1959,7 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (pkg : Pac
   let some out := out?
     | recordRemoteNative result.cached
       error s!"the build service's run of {act.target} made no output"
-  removeFileIfExists act.file
-  clearFileHash act.file
+  clearTracedFile act.file (nativeTraceFile act.file)
   let output : RemoteExec.RecordOutput := {digest := out.digest, executable := out.executable}
   let record := RemoteExec.Record.ofOutputs result.action #[(name, out.digest, out.executable)]
   if s.cfg.lazy then

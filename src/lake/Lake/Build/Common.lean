@@ -360,7 +360,7 @@ public def BuildMetadata.writeFile (path : FilePath) (data : BuildMetadata) : IO
 Replays the log of an up-to-date trace, setting the current build action to `replay`,
 or to `reuse` for a synthetic trace with an empty log.
 -/
-def BuildMetadata.replayCached (data : BuildMetadata) : JobM Unit := do
+public def BuildMetadata.replayCached (data : BuildMetadata) : JobM Unit := do
   if data.synthetic && data.log.isEmpty then
     updateAction .reuse
   else
@@ -608,7 +608,8 @@ then `depTrace` / `oldTrace`. No log will be replayed.
   if (← savedTrace.replayIfUpToDate info depTrace oldTrace) then
     return true
   else
-    buildAction depTrace traceFile build action
+    -- The old trace goes first, so that a build that ends early never leaves it next to a newer `info`
+    buildAction depTrace traceFile (do removeFileIfExists traceFile; build) action
     return false
 
 /--
@@ -658,6 +659,15 @@ public def clearFileHash (file : FilePath) : IO Unit := do
   removeFileIfExists <| file.toString ++ ".hash"
 
 /--
+Removes `file` before it is built or restored: first its trace `traceFile`, then its `.hash` file. Later builds trust
+both, so a build that ends early must leave neither next to a newer `file`.
+-/
+public def clearTracedFile (file traceFile : FilePath) : IO Unit := do
+  removeFileIfExists traceFile
+  clearFileHash file
+  removeFileIfExists file
+
+/--
 Fetches the hash of a file that may already be cached in a `.hash` file.
 If hash files are not trusted (e.g., with `--rehash`) or the `.hash` file does
 not exist, it will be created with a newly computed hash.
@@ -703,6 +713,7 @@ public def buildFileUnlessUpToDate'
 : JobM Unit := do
   let traceFile := FilePath.mk <| file.toString ++ ".trace"
   buildUnlessUpToDate file (← getTrace) traceFile do
+    clearFileHash file
     build
     clearFileHash file
   setTrace (← fetchFileTrace file text)
@@ -1149,6 +1160,8 @@ public def Cache.restoreServiceOutput (cache : Cache) (out : RemoteExec.RecordOu
     unless hash == descr.hash && ((mode &&& 0o111 != 0) == out.executable) do return false
     let r : IO.AccessRight := {read := true, write := false, execution := out.executable}
     setAccessRightsIfChanged tmp ⟨r, r, r⟩
+    -- An old one must not stay beside the new bytes if the build ends here
+    clearFileHash file
     IO.FS.rename tmp file
     writeFileHash file descr.hash
     return true
@@ -1518,20 +1531,28 @@ public def restoreArtifact?
     logWarning s!"{file}: does not match the cache entry its trace names; restoring the entry\
       \n  cache entry: {art.path}"
     removeFileIfExists file
-    clearFileHash file
   logVerbose s!"found artifact in cache: {art.path}"
+  -- It can still describe an earlier file
+  clearFileHash file
   createParentDirs file
   if let .error e ← (IO.FS.hardLink art.path file).toBaseIO then
     logVerbose s!"could not hard link artifact, copying from cache instead; error: {e}"
-    match ← (copyFile art.path file).toBaseIO with
-    | .ok _ => pure ()
-    | .error e@(.noFileOrDirectory path ..) =>
-      if path == art.path.toString then return none else error e.toString
-    | .error e => error e.toString
-    -- make the local file unwritable where possible to discourage users from
-    -- writing to such paths as this can corrupt the cache if the file was hard linked instead
-    let r := {read := true, write := false, execution := exe}
-    setAccessRightsIfChanged file ⟨r, r, r⟩
+    -- A copy that ends early must leave no part of the artifact at `file`. The temporary name does not hold that of
+    -- `file`, so that it cannot be too long
+    let tmp := file.withFileName (← uniqueTmpSuffix)
+    try
+      match ← (copyFile art.path tmp).toBaseIO with
+      | .ok _ => pure ()
+      | .error e@(.noFileOrDirectory path ..) =>
+        if path == art.path.toString then return none else error e.toString
+      | .error e => error e.toString
+      -- make the local file unwritable where possible to discourage users from
+      -- writing to such paths as this can corrupt the cache if the file was hard linked instead
+      let r := {read := true, write := false, execution := exe}
+      setAccessRightsIfChanged tmp ⟨r, r, r⟩
+      IO.FS.rename tmp file
+    finally
+      discard <| (removeFileIfExists tmp).toBaseIO
   else if exe then
     -- Ensure restored executables are executable
     -- They may not have been if acquired through `lake cache get`
@@ -1610,7 +1631,7 @@ public def buildArtifactUnlessUpToDate
           getArtifactsUsingCache? (α := XArtifact exe) inputHash pkg target none remoteRead (localRead := false)
         | return none
       let art := hit.arts
-      unless savedTrace.hasInputHash inputHash do removeFileIfExists file
+      unless savedTrace.hasInputHash inputHash do clearTracedFile file traceFile
       let some restored ← if restore then restoreArtifact? file art exe text else pure (some art)
         | return none
       unless (← savedTrace.replayCachedIfUpToDate inputHash) do
@@ -1679,10 +1700,9 @@ public def buildArtifactUnlessUpToDate
 where
   doBuild depTrace traceFile :=
     inline <| buildAction depTrace traceFile do
-      removeFileIfExists file
+      clearTracedFile file traceFile
       build
       clearFileHash file
-      removeFileIfExists traceFile
       computeArtifact file ext text
 
 /-! ### Service mode's native artifacts
@@ -1742,9 +1762,11 @@ public def restorePlainNative?
     | return none
   let replayed ← if savedTrace.remote?.isNone then savedTrace.replayCachedIfUpToDate inputHash else pure false
   unless replayed do
-    removeFileIfExists file
+    clearTracedFile file traceFile
+  let art ← restoreArtifact file hit.arts
+  unless replayed do
     writeFetchTrace traceFile inputHash (toJson hit.arts.descr) hit.log (fromRemoteCache := hit.fromRemoteCache)
-  return some (← restoreArtifact file hit.arts, hit.fromRemoteCache)
+  return some (art, hit.fromRemoteCache)
 
 /--
 **For internal use only.**
@@ -1762,7 +1784,7 @@ public def restoreServiceArtifact?
       getArtifacts? inputHash savedTrace pkg target none (remoteRead := false)
     | return none
   let some record := hit.remote? | return none
-  unless savedTrace.hasInputHash inputHash do removeFileIfExists file
+  unless savedTrace.hasInputHash inputHash do clearTracedFile file traceFile
   let some art ← restoreArtifact? file hit.arts (record.executable recordExt) | return none
   unless (← savedTrace.replayCachedIfUpToDate inputHash) do
     writeFetchTrace traceFile inputHash (toJson art.descr) hit.log (remote? := record)

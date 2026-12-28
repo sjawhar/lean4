@@ -20,14 +20,48 @@ import (
 )
 
 const (
-	r25ReferenceLeanHash   = "507b0038b984754789bc0ac558e883261635eae2"
-	r25ReferenceLibrarySHA = "250e9dffcc6d864f2241c16f18d6889bd173256e8bbdf06e7b547f83d9008e94"
-	r25ReferenceA          = "/-! The input to the cutoff fixture. -/\ndef a : Nat := 1\n"
-	r25ReferenceEdit       = "\ndef unused : Nat := 0\n"
-	r25ReferenceImage      = "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+	r25ReferenceA     = "/-! The input to the cutoff fixture. -/\ndef a : Nat := 1\n"
+	r25ReferenceEdit  = "\ndef unused : Nat := 0\n"
+	r25ReferenceImage = "sha256:0000000000000000000000000000000000000000000000000000000000000001"
 )
 
 var r25ReferenceModules = []string{"T.A", "T.B"}
+
+// manifestLakeSHA is the SHA-256 that the installed toolchain root's MANIFEST.sha256 names for lib/lean/libLake_shared.so.
+// Which release a reference is belongs to the recipe that installs it (it checks the archive and its manifest); the test
+// takes its expectations from that reference, so that no line's value can go stale here.
+func manifestLakeSHA(root string) (string, error) {
+	manifest, err := os.ReadFile(filepath.Join(root, "MANIFEST.sha256"))
+	if err != nil {
+		return "", fmt.Errorf("%s has no readable MANIFEST.sha256: %w", root, err)
+	}
+	sha := ""
+	for _, line := range strings.Split(string(manifest), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || strings.TrimPrefix(strings.TrimPrefix(fields[1], "*"), "./") != "lib/lean/libLake_shared.so" {
+			continue
+		}
+		if sha != "" {
+			return "", fmt.Errorf("%s/MANIFEST.sha256 names lib/lean/libLake_shared.so more than once", root)
+		}
+		sha = fields[0]
+	}
+	if decoded, err := hex.DecodeString(sha); err != nil || len(decoded) != 32 {
+		return "", fmt.Errorf("%s/MANIFEST.sha256 names no SHA-256 for lib/lean/libLake_shared.so", root)
+	}
+	return sha, nil
+}
+
+// r25ReferenceGithash is the commit that the reference's own `bin/lean --githash` answers.
+func r25ReferenceGithash(t *testing.T, sysroot string) string {
+	t.Helper()
+	out, err := exec.Command(filepath.Join(sysroot, "bin/lean"), "--githash").Output()
+	githash := strings.TrimSpace(string(out))
+	if decoded, derr := hex.DecodeString(githash); err != nil || derr != nil || len(decoded) != 20 {
+		t.Fatalf("the reference's %s/bin/lean --githash gave no commit (%q): %v", sysroot, githash, err)
+	}
+	return githash
+}
 
 func r25ReferenceTree(t *testing.T) string {
 	t.Helper()
@@ -72,7 +106,7 @@ func r25ReferenceReadTrace(t *testing.T, root, mod string) r25ReferenceTrace {
 	if trace.Remote.Action == "" || len(trace.Remote.Outputs) == 0 {
 		t.Fatalf("%s has no service record: %s", mod, raw.Remote)
 	}
-	// The pinned r25.6 Module.lean:3567–3581 passes both compiler records
+	// The reference release's Module.lean passes both compiler records
 	// to packUsageRecords even without a usekey. This is not the record-free
 	// release seed expected by remoteExecUsageKeep/test.sh:443–445.
 	trace.pack = usagePortPacked(t, stem)
@@ -128,6 +162,7 @@ func r25ReferenceStockBuild(t *testing.T, lake, sysroot, bridge, root, cas, cach
 	}
 	var runs []string
 	var hello, materialized bool
+	githash := r25ReferenceGithash(t, sysroot)
 	decoder := json.NewDecoder(bytes.NewReader(integrityRead(t, requests)))
 	for {
 		var row struct {
@@ -140,7 +175,7 @@ func r25ReferenceStockBuild(t *testing.T, lake, sysroot, bridge, root, cas, cach
 			break
 		}
 		integrityOK(t, err)
-		hello = hello || row.Answer == "hello" && row.Reachable && row.ToolchainVerified && row.ToolchainGithash == r25ReferenceLeanHash
+		hello = hello || row.Answer == "hello" && row.Reachable && row.ToolchainVerified && row.ToolchainGithash == githash
 		materialized = materialized || row.Answer == "materialize"
 		if row.Method == "run" {
 			runs = append(runs, row.Params.Target)
@@ -149,13 +184,13 @@ func r25ReferenceStockBuild(t *testing.T, lake, sysroot, bridge, root, cas, cach
 	if !hello || !materialized || len(runs) == 0 {
 		t.Fatalf("stock bridge did not verify the matched compiler, run and materialize: hello=%t materialize=%t runs=%v", hello, materialized, runs)
 	}
-	t.Logf("stock bridge=%s githash=%s verified=%t materialized=%t runs=%v", bridge, r25ReferenceLeanHash, hello, materialized, runs)
+	t.Logf("stock bridge=%s githash=%s verified=%t materialized=%t runs=%v", bridge, githash, hello, materialized, runs)
 	return nativeRouteLog(t, outcomes), runs
 }
 
 var errIdenticalR25Implementations = errors.New("stock and candidate Lake implementation libraries are identical")
 
-func checkR25ReferenceLibraries(stock, candidate, candidateSHA string) error {
+func checkR25ReferenceLibraries(stock, candidate, stockSHA, candidateSHA string) error {
 	hashes := [2]digest.Digest{}
 	for i, root := range [...]string{stock, candidate} {
 		dist := filepath.Join(root, "lib")
@@ -175,9 +210,9 @@ func checkR25ReferenceLibraries(stock, candidate, candidateSHA string) error {
 	if hashes[0] == hashes[1] {
 		return errIdenticalR25Implementations
 	}
-	if hashes[0].Hash != r25ReferenceLibrarySHA || hashes[1].Hash != candidateSHA {
+	if hashes[0].Hash != stockSHA || hashes[1].Hash != candidateSHA {
 		return fmt.Errorf("Lake implementation SHA-256: reference %s, want %s; candidate %s, want %s",
-			hashes[0].Hash, r25ReferenceLibrarySHA, hashes[1].Hash, candidateSHA)
+			hashes[0].Hash, stockSHA, hashes[1].Hash, candidateSHA)
 	}
 	return nil
 }
@@ -185,7 +220,12 @@ func checkR25ReferenceLibraries(stock, candidate, candidateSHA string) error {
 func TestR25StockReleaseReferenceReplay(t *testing.T) {
 	stockLake, sysroot := os.Getenv("C_SOURCE_REFERENCE_LAKE"), os.Getenv("C_SOURCE_REFERENCE_SYSROOT")
 	if !filepath.IsAbs(stockLake) || !filepath.IsAbs(sysroot) || stockLake != filepath.Join(sysroot, "bin/lake") {
-		t.Fatal("set C_SOURCE_REFERENCE_SYSROOT to the verified stock r25.6 overlay and C_SOURCE_REFERENCE_LAKE to its absolute bin/lake path")
+		t.Fatal("set C_SOURCE_REFERENCE_SYSROOT to the verified reference overlay and C_SOURCE_REFERENCE_LAKE to its absolute bin/lake path")
+	}
+	// The reference's library from its manifest, never from hashing the file itself (that would compare it with itself)
+	stockSHA, err := manifestLakeSHA(sysroot)
+	if err != nil {
+		t.Fatalf("the reference names no Lake library: %v", err)
 	}
 	cwd, err := os.Getwd()
 	integrityOK(t, err)
@@ -206,30 +246,26 @@ func TestR25StockReleaseReferenceReplay(t *testing.T) {
 	if got := r25ReferenceDigest(t, migration.lean); got != stockLeanDigest {
 		t.Fatalf("stock compiler %s (%s) is not the matched candidate compiler %s (%s)", stockLean, stockLeanDigest, migration.lean, got)
 	}
-	if err := checkR25ReferenceLibraries(sysroot, sysroot, r25ReferenceLibrarySHA); !errors.Is(err, errIdenticalR25Implementations) {
+	if err := checkR25ReferenceLibraries(sysroot, sysroot, stockSHA, stockSHA); !errors.Is(err, errIdenticalR25Implementations) {
 		t.Fatalf("the planted same-library pair was not refused: %v", err)
 	}
 	candidateSysroot := filepath.Dir(filepath.Dir(migration.lean))
 	candidateSHA := os.Getenv("C_SOURCE_CANDIDATE_LIBLAKE_SHA256")
 	if candidateSHA == "" {
-		manifest := integrityRead(t, filepath.Join(candidateSysroot, "MANIFEST.sha256"))
-		for _, line := range strings.Split(string(manifest), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) != 2 || strings.TrimPrefix(strings.TrimPrefix(fields[1], "*"), "./") != "lib/lean/libLake_shared.so" {
-				continue
-			}
-			if candidateSHA != "" {
-				t.Fatal("the candidate manifest names libLake_shared.so more than once")
-			}
-			candidateSHA = fields[0]
+		if candidateSHA, err = manifestLakeSHA(candidateSysroot); err != nil {
+			t.Fatalf("candidate implementation SHA-256 is not pinned in the installed manifest or test environment: %v", err)
 		}
 	}
 	if decoded, err := hex.DecodeString(candidateSHA); err != nil || len(decoded) != 32 {
 		t.Fatal("candidate implementation SHA-256 is not pinned in the installed manifest or test environment")
 	}
-	integrityOK(t, checkR25ReferenceLibraries(sysroot, candidateSysroot, candidateSHA))
-	t.Logf("r25.6 stock Lake implementation=%s, candidate implementation=%s, matched compiler=%s (planted same-library pair rejected)",
-		r25ReferenceLibrarySHA, candidateSHA, stockLeanDigest)
+	// A reference whose library is not the one its manifest names must be refused: planted with the candidate's value
+	if err := checkR25ReferenceLibraries(sysroot, candidateSysroot, candidateSHA, candidateSHA); err == nil {
+		t.Fatal("a reference whose Lake library is not the one in its manifest was not refused")
+	}
+	integrityOK(t, checkR25ReferenceLibraries(sysroot, candidateSysroot, stockSHA, candidateSHA))
+	t.Logf("reference Lake implementation=%s (its manifest), candidate implementation=%s, matched compiler=%s (planted same-library pair and wrong reference library rejected)",
+		stockSHA, candidateSHA, stockLeanDigest)
 
 	stock, cold, control := r25ReferenceTree(t), r25ReferenceTree(t), r25ReferenceTree(t)
 	stockCAS, stockCache := t.TempDir(), t.TempDir()
