@@ -1196,8 +1196,7 @@ def NativeArtifact.restorePromoted? (a : NativeArtifact) (depTrace : BuildTrace)
   let some art := art? | return none
   let savedTrace ← readTraceFile (nativeTraceFile file)
   -- The file has the local build's bytes, which `restoreArtifact` would replace only with a warning
-  removeFileIfExists file
-  clearFileHash file
+  clearTracedFile file (nativeTraceFile file)
   let art ← restoreArtifact file art o.executable
   a.notePromoted depTrace savedTrace art record
   return some o
@@ -1488,9 +1487,9 @@ public partial def NativeAction.promote (act : NativeAction) (s : RemoteSession)
   let some out := result.outputs.find? (·.rel == act.rel)
     | return .error (.failed (msg "the build service's run made no output"))
   let materializeEpoch ← remoteEpoch
-  let materialized ← materializeFiles s materializeEpoch #[(out.digest, act.file, out.executable)]
-  -- The file can hold other bytes now
+  -- Before the file can hold other bytes. The old trace stays: its file comes from the same source as the new one
   clearFileHash act.file
+  let materialized ← materializeFiles s materializeEpoch #[(out.digest, act.file, out.executable)]
   if let .error e := materialized then
     return .error (.ofError e materializeEpoch (msg s!"materializing failed: {e.message}"))
   let record := RemoteExec.Record.ofOutputs result.action #[(act.kind.outputName, out.digest, out.executable)]
@@ -1554,8 +1553,7 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace 
   let some out := out?
     | recordRemoteNative result.cached
       error s!"the build service's run of {act.target} made no output"
-  removeFileIfExists act.file
-  clearFileHash act.file
+  clearTracedFile act.file (nativeTraceFile act.file)
   materializeOrLeave s outcome why pos act.target recordRemoteNative result.cached
     #[(out.digest, act.file, out.executable)]
   let art ← computeArtifact act.file act.kind.cacheExt

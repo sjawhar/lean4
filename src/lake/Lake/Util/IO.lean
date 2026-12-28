@@ -183,10 +183,16 @@ public partial def removeDirAllIfExists (path : FilePath) : IO Unit := do
     | .noFileOrDirectory .. => return -- something else was faster
     | e => throw e
 
-/-- Copy a file from {lean}`src` to {lean}`dst`. -/
+/--
+Copy a file from {lean}`src` to {lean}`dst`. A copy that fails (e.g., on a full disk) can leave part of it at
+{lean}`dst`.
+-/
 public def copyFile (src dst : FilePath) : IO Unit := do
   let contents ← IO.FS.readBinFile src
-  IO.FS.writeBinFile dst contents
+  IO.FS.withFile dst .write fun h => do
+    h.write contents
+    -- Closing the file would hide that its last bytes could not be written
+    h.flush
 
 /-- Copy a directory and all its contents from {lean}`src` to {lean}`dst`. -/
 public partial def copyDirAll (src dst : FilePath) : IO Unit := do
