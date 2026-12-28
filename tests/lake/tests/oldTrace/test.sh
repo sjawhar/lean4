@@ -7,7 +7,7 @@ source ../common.sh
 #
 # OLD_TRACE_CASES selects cases (default: all of them).
 read -ra CASES <<< "${OLD_TRACE_CASES:-file artifact service-lost outlived service compile cache object static shared \
-  restored copied refilled service-restored}"
+  restored copied refilled service-restored full kept-copied kept-compile kept-service}"
 selected() { [[ " ${CASES[*]} " == *" $1 "* ]]; }
 ./clean.sh
 HERE=$(pwd)
@@ -171,7 +171,7 @@ for native in object static shared; do
 done
 
 # Lake ends at each step of a restore of `p = 2`, and the same source is built again.
-#   restored: over the files of `p = 1`, by hard links, and with the build service as well
+#   restored, service-restored: over the files of `p = 1`, by hard links, without and with the build service
 #   copied: the same, but the cache cannot be linked
 #   refilled: as copied, but the files of `p = 2` were removed and their traces are still there
 for route in restored service-restored copied refilled; do
@@ -205,5 +205,72 @@ for route in restored service-restored copied refilled; do
   done
   echo "$route: Lake ended at each of $((step - 1)) steps"
   test_exp "$rc" = 0
+  test_exp "$step" -gt 5
+done
+
+# The disk has no room for the last bytes of a copied file, which are written only when the file is closed.
+if selected full; then
+  start full
+  olean="$T/.lake/build/lib/lean/P.olean"
+  unset LAKE_ARTIFACT_CACHE
+  cp "$olean" "$W/full/P.olean"
+  rm -f "$olean"
+  size=$(wc -c < "$W/full/P.olean")
+  test_exp $((size % 4096)) != 0
+  (
+    trap '' XFSZ
+    ulimit -f $((size / 4096 * 4))
+    NO_LINKS=1 LD_PRELOAD="$W/die-at-step.so" DIE_IN="$T/.lake/build/" test_fails -d "$T" build P
+  )
+  test_run -d "$T" build P
+  test_cmd cmp "$W/full/P.olean" "$olean"
+fi
+
+# Only the trace of a module says that a checker kept its files for imports other than those of their compile. Lake ends
+# at each step on the files of such a module. A build that excludes the module from kept files must then not take them,
+# also with `--old`, which takes files that have no trace by their time. That build is local: the service's builds do not
+# use the time.
+#   kept-copied: the kept files are restored from the Lake cache, which cannot be linked
+#   kept-compile, kept-service: the module is built over its kept files, here and by the service
+for route in kept-copied kept-compile kept-service; do
+  selected "$route" || continue
+  T="$W/$route/tree"
+  export LAKE_CACHE_DIR="$W/$route/cache" FAKE_CAS="$W/$route/cas" LAKE_USAGE_CUTOFF=1 LAKE_RESTORE_ARTIFACTS=true
+  export LAKE_REMOTE_EXEC_FALLBACK=fail
+  unset LAKE_REMOTE_EXEC NO_LINKS
+  if [ "$route" = kept-copied ]; then export LAKE_ARTIFACT_CACHE=true; else export LAKE_ARTIFACT_CACHE=false; fi
+  mkdir -p "$T/P"
+  printf 'name = "kept"\n[[lean_lib]]\nname = "P"\n' > "$T/lakefile.toml"
+  printf 'import P.A\ntheorem B.ok : A.w = 0 := by unfold A.w; rfl\n' > "$T/P/B.lean"
+  imports() { printf 'def A.w : Nat := %s - %s\n' "$1" "$1" > "$T/P/A.lean"; }
+  imports 1
+  test_run -d "$T" build P.B
+  imports 2
+  LAKE_KEPT_CHECKER="$HERE/../keptCheck/stub.sh" STUB_LOG="$W/$route/checker.log" test_out 'Checked P.B' -d "$T" build P.B
+  test_cmd grep -q '"kf"' "$T/.lake/build/lib/lean/P/B.trace"
+  mv "$T/.lake" "$W/$route/kept"
+  case "$route" in
+    kept-copied) export NO_LINKS=1; unset LAKE_ARTIFACT_CACHE ;;
+    kept-compile) imports 3 ;;
+    kept-service) imports 3; export LAKE_REMOTE_EXEC=grpc://fake:1 ;;
+  esac
+  echo P.B > "$W/$route/exclude"
+  for step in $(seq 1 100); do
+    rm -rf "$T/.lake"
+    [ "$route" = kept-copied ] || cp -a "$W/$route/kept" "$T/.lake"
+    exited=0
+    LD_PRELOAD="$W/die-at-step.so" DIE_IN=/P/B. DIE_AT_STEP="$step" "$LAKE" -d "$T" build P.B \
+      > "$W/$route-$step.log" 2>&1 || exited=$?
+    if [ "$exited" != 0 ]; then
+      test_exp "$exited" = 137
+      match_text 'ended at a change of' "$W/$route-$step.log"
+    fi
+    (unset LAKE_REMOTE_EXEC; LAKE_KEPT_EXCLUDE="$W/$route/exclude" test_run -d "$T" build P.B --old)
+    test_exp -f "$T/.lake/build/lib/lean/P/B.olean"
+    test_cmd_fails cmp -s "$W/$route/kept/build/lib/lean/P/B.olean" "$T/.lake/build/lib/lean/P/B.olean"
+    [ "$exited" != 0 ] || break
+  done
+  echo "$route: Lake ended at each of $((step - 1)) steps"
+  test_exp "$exited" = 0
   test_exp "$step" -gt 5
 done

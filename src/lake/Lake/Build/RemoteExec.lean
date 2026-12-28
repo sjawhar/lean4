@@ -1487,7 +1487,7 @@ public partial def NativeAction.promote (act : NativeAction) (s : RemoteSession)
   let some out := result.outputs.find? (·.rel == act.rel)
     | return .error (.failed (msg "the build service's run made no output"))
   let materializeEpoch ← remoteEpoch
-  -- Before the file can hold other bytes
+  -- Before the file can hold other bytes. The old trace stays: its file comes from the same source as the new one
   clearFileHash act.file
   let materialized ← materializeFiles s materializeEpoch #[(out.digest, act.file, out.executable)]
   if let .error e := materialized then

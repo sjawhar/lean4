@@ -1125,8 +1125,9 @@ public def restoreArtifact
   createParentDirs file
   if let .error e ← (IO.FS.hardLink art.path file).toBaseIO then
     logVerbose s!"could not hard link artifact, copying from cache instead; error: {e}"
-    -- A copy that ends early must leave no part of the artifact at `file`
-    let tmp ← uniqueTmpPath file
+    -- A copy that ends early must leave no part of the artifact at `file`. The temporary name does not hold that of
+    -- `file`, so that it cannot be too long
+    let tmp := file.withFileName (← uniqueTmpSuffix)
     try
       copyFile art.path tmp
       -- make the local file unwritable where possible to discourage users from
