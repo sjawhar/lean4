@@ -484,9 +484,16 @@ See `buildUnlessUpToDate?` for more details on how Lake determines whether
 : JobM PUnit := do
   discard <| buildUnlessUpToDate? info depTrace traceFile build action oldTrace
 
-/-- Saves the hash of a file and to its `.hash` file. -/
+/--
+Saves the hash of a file and to its `.hash` file.
+
+A `.hash` file that already holds the hash is left as it is. An output can be hashed more than once in a build,
+and ext4 sends a file that is truncated and written again to the disk at once.
+-/
 public def writeFileHash (file : FilePath) (hash : Hash) : IO Unit := do
   let hashFile := FilePath.mk <| file.toString ++ ".hash"
+  if let .ok saved ← (IO.FS.readFile hashFile).toBaseIO then
+    if saved == hash.toString then return
   createParentDirs hashFile
   IO.FS.writeFile hashFile hash.toString
 
@@ -529,8 +536,7 @@ public def fetchFileHash (file : FilePath) (text := false) : JobM Hash := do
     if let some hash ← Hash.load? hashFile then
       return hash
   let hash ← computeFileHash file text
-  createParentDirs hashFile
-  IO.FS.writeFile hashFile hash.toString
+  writeFileHash file hash
   return hash
 
 /--
