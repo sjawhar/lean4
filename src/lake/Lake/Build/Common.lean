@@ -467,7 +467,8 @@ then `depTrace` / `oldTrace`. No log will be replayed.
   if (← savedTrace.replayIfUpToDate info depTrace oldTrace) then
     return true
   else
-    buildAction depTrace traceFile build action
+    -- The old trace goes first, so that a build that ends early never leaves it next to a newer `info`
+    buildAction depTrace traceFile (do removeFileIfExists traceFile; build) action
     return false
 
 /--
@@ -562,6 +563,7 @@ public def buildFileUnlessUpToDate'
 : JobM Unit := do
   let traceFile := FilePath.mk <| file.toString ++ ".trace"
   buildUnlessUpToDate file (← getTrace) traceFile do
+    clearFileHash file
     build
     clearFileHash file
   setTrace (← fetchFileTrace file text)
@@ -1248,10 +1250,12 @@ public def buildArtifactUnlessUpToDate
 where
   doBuild depTrace traceFile :=
     inline <| buildAction depTrace traceFile do
+      -- As in `buildUnlessUpToDate?`
+      removeFileIfExists traceFile
+      clearFileHash file
       removeFileIfExists file
       build
       clearFileHash file
-      removeFileIfExists traceFile
       computeArtifact file ext text
 
 /-! ### Service mode's native artifacts

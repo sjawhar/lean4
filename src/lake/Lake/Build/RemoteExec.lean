@@ -1554,8 +1554,10 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace 
   let some out := out?
     | recordRemoteNative result.cached
       error s!"the build service's run of {act.target} made no output"
-  removeFileIfExists act.file
+  -- As in `buildUnlessUpToDate?`
+  removeFileIfExists (nativeTraceFile act.file)
   clearFileHash act.file
+  removeFileIfExists act.file
   materializeOrLeave s outcome why pos act.target recordRemoteNative result.cached
     #[(out.digest, act.file, out.executable)]
   let art ← computeArtifact act.file act.kind.cacheExt

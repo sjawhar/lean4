@@ -71,6 +71,8 @@ Knobs, all through the environment:
                       `<FAKE_DOWN_FILE>.tripped` records it), as a service that stops answering mid-build
   FAKE_MATERIALIZE_FAIL `CODE:SUFFIX`: a `materialize` that names a path ending with SUFFIX answers
                       CODE (UNAVAILABLE, NOT_FOUND, INTERNAL) and writes none of its files
+  FAKE_LOSE_AFTER_WRITE `1`: a `materialize` writes all of its files and answers UNAVAILABLE, as a bridge
+                      whose connection ends before the answer
   FAKE_SLEEP_MS       sleep this long in every `run`, standing in for the service's latency
   FAKE_INPUT_BARRIER  file prefix: mark <prefix>.ready before reading inputs, wait for <prefix>.go
   FAKE_CONCURRENT     `1`: answer each request after `hello` on a thread of its own, as the daemon
@@ -414,6 +416,8 @@ def materialize(p):
         if file_digest(tmp) != f["digest"]: os.remove(tmp); raise Err("INTERNAL", "digest mismatch")
         os.chmod(tmp, 0o555 if f.get("executable") else 0o444); os.replace(tmp, f["path"])
         written += 1; nbytes += int(f["digest"].split("/")[1])
+    if os.environ.get("FAKE_LOSE_AFTER_WRITE"):
+        raise Err("UNAVAILABLE", "fake: the connection ended after the files were written")
     return {"written": written, "present": present, "bytes": nbytes}
 
 

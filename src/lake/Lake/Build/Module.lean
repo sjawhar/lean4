@@ -2280,6 +2280,8 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       outcome.set ((RemoteOutcome.ofRun result #[]).asError "undeclared-output")
       error s!"the build service returned an unexpected output {o.rel} for {mod.name}"
   let run := RemoteOutcome.ofRun result (found.map fun (ext, d, _, _) => (ext, d))
+  -- As in `buildUnlessUpToDate?`
+  removeFileIfExists mod.traceFile
   mod.clearOutputArtifacts
   mod.clearOutputHashes
   -- Replay the compile's output and fail on a bad exit, as a local compile does.
@@ -2633,6 +2635,8 @@ def Module.buildLean
   let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
   let setup ← setup?.getDM (mkModuleSetup mod presetup)
   let outputPaths := mod.mkArtifacts presetup.srcFile presetup.isModule
+  -- As in `buildUnlessUpToDate?`
+  removeFileIfExists mod.traceFile
   mod.clearOutputArtifacts
   let before? ← if usage then some <$> usekeyBefore setup.importArts hashes? else pure none
   withJobBuildSlot <| compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile outputPaths args
