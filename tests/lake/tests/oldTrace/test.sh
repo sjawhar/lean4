@@ -6,9 +6,10 @@ source ../common.sh
 # newer file hides that change in the same way.
 #
 # OLD_TRACE_CASES selects cases (default: all of them).
-read -ra CASES <<< "${OLD_TRACE_CASES:-file artifact service-lost outlived service compile cache object static shared \
-  restored copied refilled service-restored plain-restored full held-build held-read held-together held-copied \
-  kept-copied kept-compile kept-service kept-service-restored kept-promoted kept-retired}"
+read -ra CASES <<< "${OLD_TRACE_CASES:-file artifact service-lost outlived service compile cache object static \
+  shared restored copied refilled service-restored plain-restored postponed-restored promoted full held-build held-read \
+  held-together held-copied kept-copied kept-compile kept-service kept-service-restored kept-promoted \
+  kept-retired}"
 selected() { [[ " ${CASES[*]} " == *" $1 "* ]]; }
 ./clean.sh
 HERE=$(pwd)
@@ -56,6 +57,7 @@ start() {
   case "$1" in *restored | copied | refilled) unset LAKE_ARTIFACT_CACHE ;; esac
   mkdir -p "$T"
   printf 'name = "old"\n[[lean_lib]]\nname = "P"\n' > "$T/lakefile.toml"
+  [ "$1" != postponed-restored ] || echo 'leanOptions = {compiler.postponeCompile = true}' >> "$T/lakefile.toml"
   printf 'import P\n#eval IO.println s!"p is {p}"\n' > "$T/T.lean"
   source_says 1
   test_run -d "$T" build P
@@ -180,7 +182,9 @@ done
 #     service: it trusts the `.hash` file, where a build with the service reads the object file
 #   copied: as restored, but the cache cannot be linked
 #   refilled: as copied, but the files of `p = 2` were removed and their traces are still there
-for route in restored service-restored plain-restored copied refilled; do
+#   postponed-restored: as restored, but the library postpones code generation. A file that is no `module` still has its
+#     `.c` from its compile
+for route in restored service-restored plain-restored copied refilled postponed-restored; do
   selected "$route" || continue
   unset LAKE_CONFIG LAKE_REMOTE_CACHE
   start "$route"
@@ -227,6 +231,107 @@ for route in restored service-restored plain-restored copied refilled; do
   if [ "$route" = plain-restored ]; then test_cmd_fails grep -q '"remote"' "$T/.lake/build/ir/P.c.o.export.trace"; fi
 done
 unset LAKE_CONFIG LAKE_REMOTE_CACHE
+
+# A promotion shows none of Lean's messages, so the trace that it writes must have those of the compile. P has a
+# `sorry`. The service was down when Lake took P as it is, and the request for P's importer then makes the service build
+# P too. Each row is another way that this can go: CUTOFF-WAY. After it, a build of P with `--wfail` must show the
+# warning, on the service and here, and P can be archived.
+#   by-path: the service refuses the text of P that the request has, once
+#   lost, by-path-lost: a download of P's files gets no answer, so the build starts the promotion again
+#   cached: the Lake cache has the service's P
+#   cached-silent: the entry of the Lake cache has no messages, so those of the old trace stay
+#   cached-fixed: P has no `sorry` any more, and the Lake cache has the service's P. No build may show the old warning
+if selected promoted; then
+  for row in 1-plain 1-by-path 1-lost 1-by-path-lost 1-cached 0-plain 0-lost 0-cached 1-cached-silent 0-cached-silent \
+      1-cached-fixed; do
+    echo "== promoted: $row"
+    T="$W/$row/tree"
+    export LAKE_CACHE_DIR="$W/$row/cache" FAKE_CAS="$W/$row/cas" FAKE_LOG="$W/$row/requests" FAKE_DOWN_FILE="$W/$row/down"
+    export LAKE_USAGE_CUTOFF="${row%%-*}" LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=true
+    export LAKE_REMOTE_EXEC_FALLBACK=wait
+    unset LAKE_REMOTE_EXEC
+    mkdir -p "$T"
+    printf 'name = "old"\n[[lean_lib]]\nname = "P"\nroots = ["P", "Q"]\n' > "$T/lakefile.toml"
+    echo 'theorem p : 1 = 2 := sorry' > "$T/P.lean"
+    printf 'import P\ntheorem q : 1 = 2 := p\n' > "$T/Q.lean"
+    test_run -d "$T" build +P
+    # So that the test can tell these messages from those of the service's compile
+    sed_i 's/declaration uses/old trace: &/' "$T/.lake/build/lib/lean/P.trace"
+    if [[ "$row" = *-fixed ]]; then
+      echo 'theorem p : 1 = 1 := rfl' > "$T/P.lean"
+      printf 'import P\ntheorem q : 1 = 1 := p\n' > "$T/Q.lean"
+    fi
+    export LAKE_REMOTE_EXEC=grpc://fake:1
+    if [[ "$row" = *-cached* ]]; then
+      export LAKE_ARTIFACT_CACHE=true
+      cp -r "$T" "$W/$row/other"
+      rm -r "$W/$row/other/.lake/build"
+      test_run -d "$W/$row/other" build +P
+      if [[ "$row" = *-silent ]]; then
+        "${PYTHON:-python3}" - "$LAKE_CACHE_DIR/outputs" << 'EOF'
+import json, pathlib, sys
+silenced = 0
+for path in pathlib.Path(sys.argv[1]).rglob("*.json"):
+    entry = json.loads(path.read_text())
+    if entry.pop("log", None):
+        path.write_text(json.dumps(entry))
+        silenced += 1
+sys.exit(silenced == 0)
+EOF
+      fi
+      rm "$FAKE_LOG"
+    fi
+    touch "$FAKE_DOWN_FILE"
+    (
+      [[ "$row" != *-by-path* ]] || export FAKE_ERROR_TARGET=P:INVALID FAKE_ERROR_ONCE=1
+      [[ "$row" != *-lost ]] || export FAKE_MATERIALIZE_FAIL=UNAVAILABLE:/P.olean FAKE_MATERIALIZE_FAIL_ONCE=1
+      (sleep 3; rm "$FAKE_DOWN_FILE") &
+      # Lake takes P as it is before it promotes it
+      if [[ "$row" = *-fixed ]]; then test_run -d "$T" build +Q; else test_out 'Replayed P' -v -d "$T" build +Q; fi
+      wait
+    )
+    # Each row went its own way
+    case "$row" in
+      *-cached*) test_cmd_fails grep -q '"target": "P"' "$FAKE_LOG" ;;
+      *) test_cmd grep -q '"target": "P"' "$FAKE_LOG" ;;
+    esac
+    case "$row" in *-by-path*) test_exp -e "$FAKE_CAS.errored-P" ;; esac
+    case "$row" in *-lost) test_exp -e "$FAKE_CAS.mfailed-%2FP.olean" ;; esac
+    case "$row" in
+      *-by-path) test_exp ! -e "$T/.lake/build/lib/lean/P.trace" ;;
+      *-fixed) test_cmd_fails grep 'declaration uses' "$T/.lake/build/lib/lean/P.trace" ;;
+      *)
+        test_cmd grep -q '"remote"' "$T/.lake/build/lib/lean/P.trace"
+        if [[ "$row" = *-silent ]]; then
+          test_cmd grep -q 'old trace:' "$T/.lake/build/lib/lean/P.trace"
+        else
+          test_cmd_fails grep 'old trace:' "$T/.lake/build/lib/lean/P.trace"
+        fi
+        ;;
+    esac
+    mv "$T/.lake" "$W/$row/after"
+    after() {
+      rm -rf "$T/.lake"
+      cp -a "$W/$row/after" "$T/.lake"
+    }
+    for place in service here; do
+      for old in "" --old; do
+        # Lake writes no trace for these files, and `--old` takes files that have none by their time, without a message
+        [ "$row$old" != 1-by-path--old ] || continue
+        after
+        (
+          [ "$place" = service ] || unset LAKE_REMOTE_EXEC
+          if [[ "$row" = *-fixed ]]; then test_run -d "$T" build +P --wfail $old; else
+            test_err 'declaration uses `sorry`' -d "$T" build +P --wfail $old
+          fi
+        )
+      done
+    done
+    after
+    test_run -d "$T" build +P:ltar
+  done
+  unset LAKE_USAGE_CUTOFF FAKE_DOWN_FILE FAKE_LOG
+fi
 
 # The disk has no room for the last bytes of a copied file, which are written only when the file is closed.
 if selected full; then
@@ -315,6 +420,8 @@ unset LAKE_REMOTE_EXEC_LAZY NO_LINKS
 #     never come: the service writes them, so Lake need not take a step between its change of the trace and the first one
 #   kept-retired: Lake does not end early. The service lost the kept file, and cannot make it again from today's imports,
 #     so Lake no longer trusts the record in the trace
+# In the last two cases, P.B has a `sorry`. When the import has its first text again, the usage cutoff can accept the files
+# that are there, and a build with `--wfail` must still see the warning.
 for route in kept-copied kept-compile kept-service kept-service-restored kept-promoted kept-retired; do
   selected "$route" || continue
   T="$W/$route/tree"
@@ -327,6 +434,7 @@ for route in kept-copied kept-compile kept-service kept-service-restored kept-pr
     printf 'name = "kept"\n[[lean_lib]]\nname = "P"\n' > "$T/lakefile.toml"
   fi
   printf 'import P.A\ntheorem B.ok : A.w = 0 := by unfold A.w; rfl\n' > "$T/P/B.lean"
+  case "$route" in kept-promoted | kept-retired) echo 'theorem B.open : A.w = 1 := sorry' >> "$T/P/B.lean" ;; esac
   printf 'import P.B\n' > "$T/P/C.lean"
   imports() { printf 'def A.w : Nat := %s - %s\n' "$1" "$1" > "$T/P/A.lean"; }
   imports 1
@@ -363,6 +471,14 @@ for route in kept-copied kept-compile kept-service kept-service-restored kept-pr
     test_exp -f "$T/.lake/build/lib/lean/P/B.olean"
     test_cmd_fails cmp -s "$kept" "$T/.lake/build/lib/lean/P/B.olean"
   }
+  # still_warns DIR: with the build files in DIR and the first text of the import, a build shows the warning of the `sorry`
+  still_warns() {
+    rm -rf "$T/.lake"
+    mv "$1" "$T/.lake"
+    imports 1
+    (unset LAKE_REMOTE_EXEC; test_err 'declaration uses `sorry`' -d "$T" build P.B --wfail)
+    imports 2
+  }
   if [ "$route" = kept-retired ]; then
     cp -a "$W/$route/kept" "$T/.lake"
     lost="$(sha256sum "$kept" | cut -d' ' -f1)/$(wc -c < "$kept")"
@@ -370,7 +486,9 @@ for route in kept-copied kept-compile kept-service kept-service-restored kept-pr
       > "$W/$route.log"
     match_text 'P.B: cannot recover' "$W/$route.log"
     test_cmd cmp "$kept" "$T/.lake/build/lib/lean/P/B.olean"
+    cp -a "$T/.lake" "$W/$route/left"
     not_kept
+    still_warns "$W/$route/left"
     continue
   fi
   if [ "$route" = kept-promoted ]; then
@@ -379,7 +497,9 @@ for route in kept-copied kept-compile kept-service kept-service-restored kept-pr
     FAKE_MATERIALIZE_FAIL=INTERNAL:/P/B.olean test_fails -d "$T" build "$target" > "$W/$route.log"
     match_text 'P.B: materializing failed' "$W/$route.log"
     test_cmd cmp "$kept" "$T/.lake/build/lib/lean/P/B.olean"
+    cp -a "$T/.lake" "$W/$route/left"
     not_kept
+    still_warns "$W/$route/left"
   fi
   for step in $(seq 1 100); do
     rm -rf "$T/.lake"

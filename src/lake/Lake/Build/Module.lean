@@ -1459,8 +1459,8 @@ def Module.requiredOutputFiles (self : Module) (isModule skipIR : Bool) : Array 
   if Lean.Internal.hasLLVMBackend () then files := files.push ("bc", self.bcFile)
   if isModule then
     files := files.push ("olean.server", self.oleanServerFile) |>.push ("olean.private", self.oleanPrivateFile)
-  -- A separate job produces IR and C when code generation is postponed.
-  unless skipIR do
+  -- When code generation is postponed, which only a `module` file has, a separate job produces IR and C.
+  unless isModule && skipIR do
     files := files.push ("c", self.cFile)
     if isModule then files := files.push ("ir.sig", self.irSigFile) |>.push ("ir", self.irFile)
   return files
@@ -1649,16 +1649,15 @@ def SavedTrace.keptFrom? (self : SavedTrace) : Option Hash :=
 
 /--
 Makes the module's trace match no input and name no service record, while its files stay. The trace is removed, unless
-a kept-module check accepted the files (`ModuleOutputDescrs.keptFrom?`) and a build with `--old` could take them by
-their time (`checkExists`): only the trace says that they were kept, so it goes on saying that. With `replacing`, it
-does so also when some files are missing, because the new files come one by one.
+a kept-module check accepted the files (`ModuleOutputDescrs.keptFrom?`). Only the trace says that, so it goes on saying
+it, and keeps its log: the usage cutoff and `--old` can take the files again, and must show their warnings, such as one
+for a `sorry`.
 -/
-def Module.dropTrace (mod : Module) (replacing := false) : LogIO Unit := do
-  if let some kept := (← readTraceFile mod.traceFile).moduleOutputDescrs?.filter (·.keptFrom?.isSome) then
-    if replacing || (← mod.checkExists kept.isModule) then
-      writeFileAtomic mod.traceFile (toJson (BuildMetadata.ofFetch .nil (toJson kept) {})).pretty
-      return
-  removeFileIfExists mod.traceFile
+def Module.dropTrace (mod : Module) : LogIO Unit := do
+  let trace ← readTraceFile mod.traceFile
+  match trace.moduleOutputDescrs?.filter (·.keptFrom?.isSome) with
+  | some kept => writeFileAtomic mod.traceFile (toJson (BuildMetadata.ofFetch .nil (toJson kept) trace.log)).pretty
+  | none => removeFileIfExists mod.traceFile
 
 /--
 The message `<file>: source file was modified during the build` if the module's source changed since `recFetchInput`
@@ -2399,6 +2398,14 @@ def Module.restorePromoted? (mod : Module) (depTrace : BuildTrace) (localHash? :
   if (← mod.recordRejected (some record)) then return none
   let .ok descrs := ModuleOutputDescrs.fromJson? out.data | return none
   if descrs.keptFrom?.isSome then return none
+  -- An entry has no log after a compile without messages, and also when an older Lake lost them. The module's own job
+  -- ended in this build, so its trace has them. Without a trace nothing tells the two apart: ask the service
+  let log? ← match out.log? with
+    | some log => pure (some log)
+    | none => match ← readTraceFile mod.traceFile with
+      | .ok data => pure (some data.log)
+      | _ => pure none
+  let some log := log? | return none
   let exts := (mod.remoteOutputFiles false).toArray.map (·.2.1)
   let arts? ← try
     let arts ← descrs.resolve none none (remote? := some record)
@@ -2408,7 +2415,6 @@ def Module.restorePromoted? (mod : Module) (depTrace : BuildTrace) (localHash? :
     dropLogFrom e
     pure none
   let some arts := arts? | return none
-  let log := (← readTraceFile mod.traceFile).log
   checkPromotionCanceled
   -- The files have the local build's bytes, which `restoreArtifact` would replace only with a warning; the `.ltar` and
   -- the usage sidecars go too, as in a promotion
@@ -3717,6 +3723,12 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   if let some changed ← mod.sourceChanged? presetup then
     return .error (.failed (msg
       s!"{changed}; the promotion wrote nothing (build again to compile the current version)"))
+  -- A promotion shows none of Lean's messages. They go in the trace, from the compile that made the outputs: the old
+  -- trace can be gone
+  let pos ← getLogPos
+  logLeanOutput {exitCode := 0, stdout := result.stdout, stderr := result.stderr}
+    (relPathFrom mod.pkg.dir presetup.srcFile)
+  let log ← takeLogFrom pos
   let outputFiles := mod.remoteOutputFiles usage
   let mut found := #[]
   for o in result.outputs do
@@ -3729,7 +3741,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   let inputs? ← inlineUsageInputs? source?
   let byPath := usage && inputs?.isNone
   -- The service can have read another text of the source, so the old trace must match no input
-  if byPath then mod.dropTrace (replacing := true)
+  if byPath then mod.dropTrace
   let materializeEpoch ← remoteEpoch
   -- Before the files can hold other bytes. Otherwise the old trace stays: its files come from the same source as the
   -- new ones
@@ -3748,7 +3760,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s record usage inputs? (inPromotion := true)
   checkPromotionCanceled
   let arts ← if arts.untraced then pure arts else do
-    writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) (← readTraceFile mod.traceFile).log
+    writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) log
       (localHash? := localHash?) (remote? := some record)
     mod.cacheRemoteOutputs presetup depTrace.hash arts record usage (inPromotion := true)
   let arts ← mod.notePromoted depTrace arts

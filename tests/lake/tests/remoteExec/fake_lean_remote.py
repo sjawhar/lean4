@@ -80,6 +80,8 @@ Knobs, all through the environment:
                       upload-timeout reply using the live bridge's message. This tests Lake's reaction at the
                       bridge boundary: no upload occurs and no upload deadline expires. Later runs answer as usual.
   FAKE_ERROR_TARGET   `TARGET:CODE`: TARGET's `run` answers an error with code CODE, any text without `:`
+  FAKE_ERROR_ONCE     `1`: only TARGET's first `run` answers so, across connections to this CAS (the marker
+                      `<FAKE_CAS>.errored-<TARGET>` records it)
   FAKE_REPLAY_TARGET  a target name: its `run` answers what FAKE_REPLAY_FILE holds, as it is: a
   FAKE_REPLAY_FILE    recorded response line (`recorded/*.json`), or the `result` or `error` of one
   FAKE_REPLAY_METHOD  `materialize` to replay a recorded materialize response (no target needed)
@@ -471,7 +473,8 @@ def run(p, skip_cache):
         raise Err("UNAVAILABLE", "uploading the action's inputs: the wait's bound ran out: the service did not answer "
                   f"within {go_duration(int(reply_s))}: context deadline exceeded")
     error_target, sep, code = (os.environ.get("FAKE_ERROR_TARGET") or "").rpartition(":")
-    if sep and error_target == target: raise Err(code, f"{target}: the service answered {code}")
+    if sep and error_target == target and (os.environ.get("FAKE_ERROR_ONCE") != "1" or once("errored", target)):
+        raise Err(code, f"{target}: the service answered {code}")
     if named("FAKE_REPLAY_TARGET", target): return replayed()
     if named("FAKE_TIMEOUT_TARGET", target):
         raise timeout_error(p, action_digest(action_key(p)), *killed_streams(target))
