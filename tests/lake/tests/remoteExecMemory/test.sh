@@ -19,8 +19,8 @@ source ../common.sh
 # no native case waits for one. Each native case (`native-run`, `native-materialize`) builds `Mx:static` of a package of
 # N1 independent modules whose modules a build before it brought in, so that the N1 C objects that the static library
 # takes (`CCompile`) are the only requests that the build sends, and all of them wait in the case's place. It prints (a)
-# and checks (e), and (c), the fake's highest count in flight of the native requests of its wait, at least 0.9 times
-# its reference.
+# and checks (e), and (c), the fake's highest count in flight of the native requests of its wait, against
+# INFLIGHT_FLOOR.
 #
 # The read broker's wait has no case here: that wait still lends its worker.
 #
@@ -83,34 +83,24 @@ N1=128 N2=512
 # (e): the pool's workers, a few threads of Lake's own, and the workers that Lake's other blocking waits start when no
 # worker is idle (a worker never exits)
 THREADS_BOUND=$((LEAN_NUM_THREADS + 16))
+# (c)'s floor. A wait that lent its worker would keep about LEAN_NUM_THREADS requests in flight and take N /
+# LEAN_NUM_THREADS latencies, while a wait that lends none keeps about N in flight and takes about one
+# (../remoteExec/measure-lend.sh:5-10). Four times LEAN_NUM_THREADS is above everything a build that lent its
+# worker could reach and far below what any of these cases reaches, so the floor comes from the behaviour under
+# test and not from a measurement of a particular service.
+INFLIGHT_FLOOR=${INFLIGHT_FLOOR:-$((4 * LEAN_NUM_THREADS))}
 # Bounds and references, each read from the environment if set there. A case's slope bound (KiB per module) is the
 # geometric mean of the medians of its slope over six pool-Job runs of a Lake whose service waits hold a worker and six
-# of one whose waits hold none; a reference is the median of the six runs of the first.
+# of one whose waits hold none.
 RUN_SLOPE_BOUND_KIB=${RUN_SLOPE_BOUND_KIB:-90.4}
-RUN_INFLIGHT_REF_128=${RUN_INFLIGHT_REF_128:-128}
-RUN_INFLIGHT_REF_512=${RUN_INFLIGHT_REF_512:-298}
 RUN_WALL_REF_S_128=${RUN_WALL_REF_S_128:-1.572}
 RUN_WALL_REF_S_512=${RUN_WALL_REF_S_512:-2.902}
-RUN_CUTOFF_INFLIGHT_REF_512=${RUN_CUTOFF_INFLIGHT_REF_512:-296}
-RUN_CACHE_INFLIGHT_REF_512=${RUN_CACHE_INFLIGHT_REF_512:-298}
 MATERIALIZE_SLOPE_BOUND_KIB=${MATERIALIZE_SLOPE_BOUND_KIB:-100.0}
-MATERIALIZE_INFLIGHT_REF_128=${MATERIALIZE_INFLIGHT_REF_128:-128}
-MATERIALIZE_INFLIGHT_REF_512=${MATERIALIZE_INFLIGHT_REF_512:-296}
 MATERIALIZE_WALL_REF_S_128=${MATERIALIZE_WALL_REF_S_128:-1.572}
 MATERIALIZE_WALL_REF_S_512=${MATERIALIZE_WALL_REF_S_512:-2.911}
-MATERIALIZE_CUTOFF_INFLIGHT_REF_512=${MATERIALIZE_CUTOFF_INFLIGHT_REF_512:-294}
-MATERIALIZE_CACHE_INFLIGHT_REF_512=${MATERIALIZE_CACHE_INFLIGHT_REF_512:-297}
 SLOT_SLOPE_BOUND_KIB=${SLOT_SLOPE_BOUND_KIB:-139.2}
-SLOT_INFLIGHT_REF_128=${SLOT_INFLIGHT_REF_128:-128}
-SLOT_INFLIGHT_REF_512=${SLOT_INFLIGHT_REF_512:-512}
 SLOT_WALL_REF_S_128=${SLOT_WALL_REF_S_128:-0.726}
 SLOT_WALL_REF_S_512=${SLOT_WALL_REF_S_512:-2.418}
-SLOT_CUTOFF_INFLIGHT_REF_512=${SLOT_CUTOFF_INFLIGHT_REF_512:-512}
-SLOT_CACHE_INFLIGHT_REF_512=${SLOT_CACHE_INFLIGHT_REF_512:-512}
-# The native cases' references are each one's count in flight in one pool-Job run of a Lake whose service waits hold a
-# worker, where all N1 native requests of each case were in flight at once
-NATIVE_RUN_INFLIGHT_REF_128=${NATIVE_RUN_INFLIGHT_REF_128:-128}
-NATIVE_MATERIALIZE_INFLIGHT_REF_128=${NATIVE_MATERIALIZE_INFLIGHT_REF_128:-128}
 # The `views` case's wall references, for its cold builds, are the medians of six pool-Job runs of a Lake whose service
 # waits hold a worker. Its (d) is printed and never asserted: the case's cold build sits at its reference, and a pool
 # Job's first run is slower than its others. Rule 1 is what fails a build that parses every body.
@@ -147,9 +137,8 @@ KEPT_DECLS=64 KEPT_PAD=1024
 # each key's bytes (median 226.05, from 193.5 to 232.7) and six whose bindings keep its path and digest (median 28.9,
 # from 13.3 to 55.0)
 KEPT_SLOPE_BOUND_KIB=${KEPT_SLOPE_BOUND_KIB:-80.8}
-for v in THREADS_BOUND \
-    {RUN,MATERIALIZE,SLOT}_{SLOPE_BOUND_KIB,INFLIGHT_REF_$N1,INFLIGHT_REF_$N2,WALL_REF_S_$N1,WALL_REF_S_$N2} \
-    {RUN,MATERIALIZE,SLOT}_{CUTOFF,CACHE}_INFLIGHT_REF_$N2 NATIVE_{RUN,MATERIALIZE}_INFLIGHT_REF_$N1 \
+for v in THREADS_BOUND INFLIGHT_FLOOR \
+    {RUN,MATERIALIZE,SLOT}_{SLOPE_BOUND_KIB,WALL_REF_S_$N1,WALL_REF_S_$N2} \
     VIEWS_{WALL_REF_S_$N1,WALL_REF_S_$N2,DECLS,EDITED,WARM_BODIES} FAN_AHEAD_BOUND KEPT_{DECLS,PAD,SLOPE_BOUND_KIB}; do
   echo "remoteExecMemory: $v=${!v}"
 done
@@ -282,17 +271,18 @@ finish_build() {
   return 0
 }
 
-# case_figures LABEL N DIR REF: prints the figures that finish_build took of the build of the package DIR of N modules
-# for the case LABEL, and checks (e) and (c), the fake's highest count in flight in DIR.inflight, against 0.9 x the
-# reference REF (a variable's name)
+# case_figures LABEL N DIR: prints the figures that finish_build took of the build of the package DIR of N modules
+# for the case LABEL, and checks (e) and (c), the fake's highest count in flight in DIR.inflight, against
+# INFLIGHT_FLOOR
 case_figures() {
-  local label=$1 n=$2 dir=$3 ref=$4 in_flight
+  local label=$1 n=$2 dir=$3 in_flight
   in_flight=$(cat "$dir.inflight" 2> /dev/null || echo 0)
   echo "remoteExecMemory: case=$label n=$n peak_anon_kib=$anon peak_threads=$threads in_flight=$in_flight" \
     "wall_s=$wall reading=$reading"
   echo "remoteExecMemory: case=$label n=$n (a) peak_threads=$threads: printed only"
   check "case=$label n=$n (e) peak_threads" "$threads" "<=" "$THREADS_BOUND" "LEAN_NUM_THREADS + 16"
-  check "case=$label n=$n (c) in_flight" "$in_flight" ">=" "$(scaled "${!ref}" 0.9)" "0.9 x $ref"
+  check "case=$label n=$n (c) in_flight" "$in_flight" ">=" "$INFLIGHT_FLOOR" \
+    "INFLIGHT_FLOOR, 4 x LEAN_NUM_THREADS: a wait that lent its worker would sit at LEAN_NUM_THREADS"
 }
 
 # build_case CASE VARIANT N: builds a new package of N modules for CASE in VARIANT, prints its figures, and checks
@@ -317,7 +307,7 @@ build_case() {
       release_barrier "$dir" "$n" ;;
   esac
   finish_build "$label" "$n" "$dir" || return 1
-  case_figures "$label" "$n" "$dir" "${upper}_INFLIGHT_REF_$n"
+  case_figures "$label" "$n" "$dir"
   if [ "$variant" = base ]; then check_wall "case=$label n=$n" "$wall" "${upper}_WALL_REF_S_$n"; fi
 }
 
@@ -359,7 +349,7 @@ native_case() {
   esac
   finish_build "$label" "$n" "$dir" \
     "0 cached (0 from manifest), 0 executed, 0 local; other actions: $n cached, 0 executed, 0 local" || return 1
-  case_figures "$label" "$n" "$dir" "NATIVE_${method^^}_INFLIGHT_REF_$n"
+  case_figures "$label" "$n" "$dir"
 }
 
 # usekey_bytes DIR: the bytes of the `.usekey` records of the package DIR, the `k` parts of its packs
