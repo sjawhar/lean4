@@ -322,6 +322,11 @@ endforeach(T)
 
 # Lint test suite and parts of the repository.
 add_test(NAME lint.py COMMAND python3 lint.py WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+# `script/check_not_run_tests.py` is CI's check of the tests that did not run against `disabled-tests.txt` (below).
+add_test(
+  NAME check_not_run_tests.py
+  COMMAND python3 "${LEAN_SOURCE_DIR}/../script/check_not_run_tests.py" --self-test
+)
 
 add_test_pile(../doc/examples *.lean)
 add_test_pile(compile *.lean BENCH PART2)
@@ -356,6 +361,15 @@ add_dir_of_test_dirs(
     test_extern # Flaky
     user_ext # Test started being nondeterministic
 )
+
+# Each test listed in `disabled-tests.txt` is registered but does not run. A listed name that is no test fails here, and
+# CI fails when the tests that did not run differ from the list (`script/check_not_run_tests.py`).
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/disabled-tests.txt" DISABLED_TEST_LINES REGEX "^[^# \t]")
+foreach(LINE ${DISABLED_TEST_LINES})
+  string(REGEX MATCH "^[^ ]+" DISABLED_TEST "${LINE}")
+  set_tests_properties("${DISABLED_TEST}" PROPERTIES DISABLED TRUE)
+endforeach()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/disabled-tests.txt")
 
 #######################
 ## Benchmark targets ##
