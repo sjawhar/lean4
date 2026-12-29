@@ -1020,7 +1020,12 @@ named_build() {
     F15 | F17)
       check '(r) the named build exits 1' same_value "$st" 1
       check '(r) it writes the marker' test -n "$(markers_of "$tree")"
-      check '(r) it removes the trace' no_file "$tree/$OUT/B.trace"
+      if [ "$fault" = F17 ]; then
+        # Only the trace says that a checker kept the files, so it stays, and no build takes them by it.
+        check_py '(r) its trace says that the files are kept, and names no service record' kept-trace "$tree/$OUT/B.trace"
+      else
+        check '(r) it removes the trace' no_file "$tree/$OUT/B.trace"
+      fi
       check "(r) it names lake build $mod" has_text "lake build $mod\`" "$W/$lb.all"
       echo "recovery: lake build $mod"
       run_build_cmd "${lb}b" "$tree" "$mod"

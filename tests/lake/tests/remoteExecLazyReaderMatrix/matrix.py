@@ -199,6 +199,13 @@ def cmd_record_has(trace, ext):
     sys.exit(0 if ext in outputs else 1)
 
 
+def cmd_kept_trace(trace):
+    """Exit 0 if TRACE records outputs that a kept-module checker accepted (`kf`), and no service record."""
+    found = json.loads(Path(trace).read_text()) if Path(trace).is_file() else {}
+    print(f"{norm_text(trace)}: kept from {(found.get('outputs') or {}).get('kf')}, service record {found.get('remote')}")
+    sys.exit(0 if (found.get('outputs') or {}).get('kf') and not found.get('remote') else 1)
+
+
 def cmd_absent(listing_file, *paths):
     present = [p for p in paths if p in json.loads(Path(listing_file).read_text())]
     for p in present:
@@ -1065,7 +1072,7 @@ COMMANDS = {
     'reader-message': cmd_reader_message, 'reader-facet': cmd_reader_facet,
     'integrity-message': cmd_integrity_message, 'facts': cmd_facts, 'final': cmd_final, 'compare': cmd_compare,
     'fault': cmd_fault, 'baseline': cmd_baseline, 'facets': cmd_facets,
-    'run-keys': cmd_run_keys, 'absent': cmd_absent, 'record-has': cmd_record_has, 'own-entry': cmd_own_entry,
+    'run-keys': cmd_run_keys, 'absent': cmd_absent, 'kept-trace': cmd_kept_trace, 'record-has': cmd_record_has, 'own-entry': cmd_own_entry,
     'restored': cmd_restored, 'own-files': cmd_own_files, 'runs': cmd_runs, 'change-byte': cmd_change_byte,
     'no-bytes': cmd_no_bytes, 'baseline-selftest': cmd_baseline_selftest, 'dep-hash': cmd_dep_hash,
     'cache-mapping': cmd_cache_mapping, 'shared-mapping': cmd_shared_mapping, 'rc-rekey': cmd_rc_rekey,
