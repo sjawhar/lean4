@@ -1,0 +1,2 @@
+# Tests that `script/check_not_run_tests.py --required` requires in the results of a job that selects every test.
+# One test per line: its ctest name, then why it must run. See tests/README.md.

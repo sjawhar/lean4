@@ -1,0 +1,2 @@
+# Registered tests that do not run: the ctest name, then why. CMakeLists.txt disables each one, and CI fails when the
+# tests that did not run differ from this list (../script/check_not_run_tests.py). A line cannot contain ';', '[' or ']'.
