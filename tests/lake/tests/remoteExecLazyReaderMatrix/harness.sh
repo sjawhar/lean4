@@ -18,10 +18,10 @@ source ./lib.sh
 # (no `run` at all: a lost blob is not replayed), no trace, record, `.nobuild` or marker written, no restore from a
 # cache. Every reader failure gives the reader message: `<module>: `, then the held file's absolute path under the
 # package's `.lake/build`, then its cause, then `` run `lake build +<module>:<facet>` ``. The cause: `the build service
-# did not answer` (F1, F2, F11 `down`), `the build service lost it, and a reader runs no action` (a lost blob), `the
-# build service could not supply it: <the service's error>` (F4), `the build service is refused` or `the build service
-# runs another Lean` (F9), and after an error of the fetch itself (F10) `the build service could not supply it (see the
-# error above)`, or `not fetched after the failure above` for a file of the same request.
+# did not answer` (F1, F11 `down`), `the build service lost it, and a reader runs no action` (a lost blob), `the
+# build service could not supply it: <the service's error>` (F4: `remotetool`'s error, which wraps the service's), `the
+# build service is refused` or `the build service runs another Lean` (F9), and `the build service could not supply it:
+# downloaded <file> does not match <digest>` (F10: the download checks the bytes before it writes them).
 #
 # Commands: the matrix takes its readers from the `reader` rows of ../remoteExecLazyReaders/commands.txt and fails on a
 # reader row with no cells: `env` (`lake env lean T/C.lean`), `serve`, `pack`, `upload` (with a `gh` that logs and exits
@@ -48,35 +48,36 @@ source ./lib.sh
 # Fixtures: the chain T.A <- T.B <- T.C of ../remoteExec/usage-cutoff.sh; the shake rows take the same chain of
 # module-system files, which Shake needs, except under F15 and F17, whose keeps need plain files (a `lake shake` of plain
 # files fetches its imports, then Shake refuses them: that is its success there). "Own blob": T.B's `.olean` and
-# `.ilean`, which some reader reads. With the setting on, every start but F15u's, F16u's and `pack:F2:c0:cfile` has
+# `.ilean`, which some reader reads. With the setting on, every start but F15u's, F16u's and `pack:F1:c0:cfile` has
 # them deleted from the tree with their `.hash` files (with the cutoff on, T.B's own compile fetched its `.olean`), and
 # the cell asserts them absent before the command, so that the reader must fetch them.
 #
-# Faults (the variant, if any, after the cutoff in the cell id):
+# Faults (the variant, if any, after the cutoff in the cell id). LAKE_REMOTE_EXEC_FALLBACK is `wait` or `fail`; a fault
+# that sets none runs under Lake's own default, `fail`, so that F11 `down` fails if that default changes.
 #   F0 none: success.
-#   F1 service down, LAKE_REMOTE_EXEC_FALLBACK=fail: exit 75, the reader message.
-#   F2 service down, `local`: exit 1, the reader message. `pack:F2:c0:cfile`: only the `.c` files are held; the
-#      message names the facet `c`.
+#   F1 service down, LAKE_REMOTE_EXEC_FALLBACK=fail: exit 75, the reader message. `pack:F1:c0:cfile`: only the `.c`
+#      files are held; the message names the facet `c`.
 #   F3 service down, `wait`, back after 5 s: success.
-#   F4 a `materialize` of T.B's file answers TIMEOUT, under `local` and `fail`: exit 1, the reader message.
+#   F4 a `materialize` of T.B's file answers TIMEOUT, under `fail`: exit 1, the reader message.
 #   F5 own blob lost: exit 1, the reader message, no run, nothing written. After (d), the build that the message names
 #      recovers alone with one run, T.B's action of today (the record's), and the command again succeeds with no run.
 #   F7 own blob lost, T/A.lean edited (reverted before (d)): F5's message. Plain shake stops at its checkNoBuild ("there
 #      are out of date oleans") with the setting off too, and fetches nothing.
 #   F8 T.A's .olean fetched to disk first, then own and T.A's blob lost: F5's message.
-#   F9 (`local`, `wait`, `fail`: the fallback) a hello whose toolchain is another Lean's: the reader message with the
-#      cause "the build service runs another Lean", exit 1 under `local` and 75 under `wait` and `fail`.
+#   F9 (`wait`, `fail`: the fallback) a hello whose toolchain is another Lean's: the reader message with the cause
+#      "the build service runs another Lean", exit 75.
 #      `unverified.<fallback>`: a hello that reports the client's toolchain unverified (FAKE_UNVERIFIED=1): the reader
 #      message with the cause "the build service is refused", exit 1. A reader takes the session's decision before it
 #      fetches; no F9 reader prints "falling back to local compilation". (e): the fake's log has a hello answer that
 #      names that toolchain (the other Lean's githash, or the client's) and does not verify it, and, a guard of the
 #      client rather than of the reader (`hello-only`), no request but hello: the client refuses every request after
-#      such a hello before it writes it. The `--no-build` rows run F9 under `local` only (`c0`, `c1`), as their records
-#      at c180a1e4.
-#   F10 the service's bytes of the own blob are not the record's: exit 1, the integrity message, then T.B's reader
-#      message with the cause of an error above.
+#      such a hello before it writes it. The `--no-build` rows have no F9 cells: their records at c180a1e4 are of the
+#      fallback `local`, which Lake no longer has.
+#   F10 the service's bytes of the own blob are not the record's: exit 1, T.B's reader message, whose cause is the
+#      download's digest check, and nothing written.
 #   F11 a tree built with the setting off, T.B's .olean and .ilean deleted from it; service up (`up`: success) and
-#      down (`down`, `local`: F2's result). (b) allows only the fetched files (and the archive of `lake pack` and
+#      down (`down`, Lake's default fallback `fail`: exit 75, F1's message; readers only, as the `--no-build` rows'
+#      records at c180a1e4 are of `local`). (b) allows only the fetched files (and the archive of `lake pack` and
 #      `lake upload`); (d) compares with the builds of the same start without the command, setting on. `cache`
 #      (`build-file-off` and `setup-file-off` only): the start with LAKE_ARTIFACT_CACHE=true, so that the Lake cache
 #      holds T.B's `.olean` entry, which the cell asserts before the command; a build with the setting off takes it as
@@ -148,7 +149,8 @@ source ./lib.sh
 #   F15, F16, F15u and F16u run in every combination of LAKE_ARTIFACT_CACHE (`lac-`) unset, true and false and the
 #      package's `enableArtifactCache` (`pac-`) unset, true and false. Each start of F15 to F17 has a service record in
 #      T.B's trace.
-#   F17 (c1) a kept-module check's accept (`acceptKept`) under `local`, then F15's `present` and `lost`.
+#   F17 (c1) a kept-module check's accept (`acceptKept`) of T.B after T.A's edit, in a build without the service (only
+#      a build that compiles on this machine asks the checker), then F15's `present` and `lost`.
 #   F18 (serve; c1) F15's unused definition in T/A.lean from the first build, then 1 (reverted before (d)'s three
 #      builds), T.B's blob kept: success. (d) also runs F12's builds with the edit kept under
 #      LAKE_REMOTE_EXEC_FALLBACK=wait, where the service goes down at the first materialize of T.B's `.olean` (T.B's
@@ -212,15 +214,10 @@ fi
 RC_AVAILABLE=1
 [ "${#RC_MISSING[@]}" = 0 ] || RC_AVAILABLE=0
 
-declare -A GROUP_OF=() GROUP_SEEN=() WEIGHT=() SLICE_OF=()
+declare -A GROUP_SEEN=() WEIGHT=() SLICE_OF=()
 GROUP_KEYS=() CELL_IDS=() CELL_GROUPS=()
 while read -r cell; do
-  # `group_of` reads the command only as plain or shake (`cell_fixture`), so its key is computed once per such class
-  IFS=: read -r sel_cmd sel_fault sel_cut sel_var <<< "$cell"
-  case $sel_cmd in shake | shake-force) memo=shake ;; *) memo=plain ;; esac
-  memo+=":$sel_fault:$sel_cut:$sel_var"
-  if [ -z "${GROUP_OF[$memo]:-}" ]; then GROUP_OF[$memo]=$(group_of "$cell"); fi
-  key=${GROUP_OF[$memo]}
+  group_of "$cell" key
   CELL_IDS+=("$cell") CELL_GROUPS+=("$key")
   if [ -z "${GROUP_SEEN[$key]:-}" ]; then GROUP_SEEN[$key]=1; GROUP_KEYS+=("$key"); fi
 done < <(all_cells)
@@ -350,7 +347,7 @@ groups_of() {
   local ref=$1 cell
   shift
   for cell in "$@"; do
-    key=$(group_of "$cell")
+    group_of "$cell" key
     [ -f "$W/g/$key/$ref-ready" ] || echo "$key"
   done | sort -u
 }

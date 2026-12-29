@@ -334,29 +334,6 @@ def cmd_reader_facet(out, *modules):
     print(f'+{found[0]}:{found[1]}' if found else '')
 
 
-def cmd_integrity_message(out, module, *causes):
-    """(a): OUT holds the integrity message of a file of MODULE; with CAUSES, a reader message of MODULE follows it and
-    gives one of them."""
-    lines = norm_text(Path(out).read_text(errors='replace')).splitlines()
-    stem = '<tree>/.lake/build/lib/lean/' + module.replace('.', '/') + '.'
-    i = next((n for n, line in enumerate(lines)
-              if stem in line and "the build service's bytes do not match" in line and module in line), None)
-    if i is None:
-        print(f'(a) no integrity message for {module}')
-        sys.exit(1)
-    print(f'integrity message: {lines[i].strip()}')
-    if not causes:
-        return
-    found = find_reader_message('\n'.join(lines[i + 1:]), [module], [])
-    if not found:
-        print(f'(a) no reader message of {module} after the integrity message')
-        sys.exit(1)
-    print(f'reader message: {found[2].strip()}')
-    if not any(c in found[2] for c in causes):
-        print(f'(a) the reader message after the integrity message gives none of the causes: {" | ".join(causes)}')
-        sys.exit(1)
-
-
 VERDICT = re.compile(r'^(?:[✔✖ℹ⚠] )?(?:\[\d+/\d+\] )?([A-Z][a-z]+) (T\.[A-Za-z0-9_.]+)(?=\s|$|:)')
 
 
@@ -420,9 +397,44 @@ def cmd_compare(what, ref, got, *fields):
     sys.exit(1 if bad else 0)
 
 
+# The rows of the fake's log that each fault check of (e) reads. A check whose rows the log lacks has read nothing, and
+# fails saying so: an assertion over no answer and one over the answers that show no fault are different results.
+FAULT_READS = {'down': ('answer', 'hello'), 'mismatch': ('answer', 'hello'), 'refused': ('answer', 'hello'),
+               'back': ('answer', 'hello'), 'timeout': ('answer', 'materialize'), 'lost': ('answer', 'materialize'),
+               'fetched': ('answer', 'materialize'), 'no-fetch': ('method', 'hello'),
+               'no-usage-fetch': ('method', 'hello'), 'hello-only': ('method', 'hello')}
+
+
+def unread(kind, requests, rs, args=()):
+    """Why the fault check KIND could not read the log REQUESTS (rows RS), or None: the log is missing, or it holds no
+    row of what the check reads (`FAULT_READS`), so that any verdict over it would rest on nothing. `no-fetch` (plain
+    shake stopped at its checkNoBuild, which may stop before any request) takes the setting off's log as ARGS[0]: a log
+    that holds no row counts as read when that run sent no request either."""
+    if kind not in FAULT_READS:
+        return None
+    key, value = FAULT_READS[kind]
+    if not rs and kind == 'no-fetch' and args:
+        off = rows(args[0])
+        if not off:
+            return None
+        return (f'the fake\'s log {requests} holds no row, where the setting off\'s {args[0]} holds {len(off)}, so the '
+                'command did not reach the fake\'s log')
+    if not Path(requests).is_file():
+        return f'the fake\'s log {requests} does not exist'
+    if not any(r.get(key) == value for r in rs):
+        seen = sorted({f'{k} {r[k]}' for r in rs for k in ('method', 'answer') if k in r})
+        return (f'the fake\'s log {requests} holds no `{key}: {value}` row, so there is nothing to judge '
+                f'({len(rs)} rows: {", ".join(seen) or "none"})')
+    return None
+
+
 def cmd_fault(kind, requests, *args):
     """(e): the fake's log shows the fault."""
     rs = rows(requests)
+    why = unread(kind, requests, rs, args)
+    if why:
+        print(f'(e) cannot judge {kind}: {why}')
+        sys.exit(1)
     answers = [r for r in rs if r.get('answer') == 'materialize']
     hellos = [r for r in rs if r.get('answer') == 'hello']
     ok = False
@@ -1063,7 +1075,7 @@ def cmd_facets(tree, *exclude):
 COMMANDS = {
     'list': cmd_list, 'records': cmd_records, 'check-b': cmd_check_b, 'check-c': cmd_check_c,
     'reader-message': cmd_reader_message, 'reader-facet': cmd_reader_facet,
-    'integrity-message': cmd_integrity_message, 'facts': cmd_facts, 'final': cmd_final, 'compare': cmd_compare,
+    'facts': cmd_facts, 'final': cmd_final, 'compare': cmd_compare,
     'fault': cmd_fault, 'baseline': cmd_baseline, 'facets': cmd_facets,
     'run-keys': cmd_run_keys, 'absent': cmd_absent, 'record-has': cmd_record_has, 'own-entry': cmd_own_entry,
     'restored': cmd_restored, 'own-files': cmd_own_files, 'runs': cmd_runs, 'change-byte': cmd_change_byte,

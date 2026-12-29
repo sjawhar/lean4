@@ -12,12 +12,8 @@
 {"cell": "pack-nobuild:F10:c0:rc", "errors": ["error: <tree>/.lake/build/lib/lean/T/B.ilean: the build service's bytes do not match the digest or hash recorded for T.?", "error: <tree>/.lake/build/lib/lean/T/B.olean: the build service's bytes do not match the digest or hash recorded for T.?", "error: build failed"], "exit": 1, "writes": []}
 {"cell": "pack-nobuild:F10:c1", "errors": ["error: <tree>/.lake/build/lib/lean/T/B.ilean: the build service's bytes do not match the digest or hash recorded for T.?", "error: <tree>/.lake/build/lib/lean/T/B.olean: the build service's bytes do not match the digest or hash recorded for T.?", "error: build failed"], "exit": 1, "writes": []}
 {"cell": "pack-nobuild:F10:c1:rc", "errors": ["error: <tree>/.lake/build/lib/lean/T/B.ilean: the build service's bytes do not match the digest or hash recorded for T.?", "error: <tree>/.lake/build/lib/lean/T/B.olean: the build service's bytes do not match the digest or hash recorded for T.?", "error: build failed"], "exit": 1, "writes": []}
-{"cell": "pack-nobuild:F11:c0:down", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs", "error: build failed"], "exit": 1, "writes": []}
-{"cell": "pack-nobuild:F11:c0:down.rc", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs", "error: build failed"], "exit": 1, "writes": []}
 {"cell": "pack-nobuild:F11:c0:up", "errors": [], "exit": 0, "writes": ["added .lake/cutoff-x86_64-pc-linux-gnu.tar.gz"]}
 {"cell": "pack-nobuild:F11:c0:up.rc", "errors": [], "exit": 0, "writes": ["added .lake/cutoff-<triple>.tar.gz"]}
-{"cell": "pack-nobuild:F11:c1:down", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs", "error: build failed"], "exit": 1, "writes": []}
-{"cell": "pack-nobuild:F11:c1:down.rc", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs", "error: build failed"], "exit": 1, "writes": []}
 {"cell": "pack-nobuild:F11:c1:up", "errors": [], "exit": 0, "writes": ["added .lake/cutoff-x86_64-pc-linux-gnu.tar.gz"]}
 {"cell": "pack-nobuild:F11:c1:up.rc", "errors": [], "exit": 0, "writes": ["added .lake/cutoff-<triple>.tar.gz"]}
 {"cell": "pack-nobuild:F12:c0", "errors": ["error: T.?: <tree>/.lake/build/lib/lean/T/B.olean (<digest>) is missing from the build service; --no-build forbids rebuilding it", "error: build failed"], "exit": 1, "writes": []}
@@ -240,22 +236,14 @@
 {"cell": "pack-nobuild:F1:c0:rc", "errors": ["error: materializing T.? from the build service failed: build service at grpc://fake:1 did not answer: fake: the service is down"], "exit": 75, "writes": []}
 {"cell": "pack-nobuild:F1:c1", "errors": ["error: materializing T.? from the build service failed: build service at grpc://fake:1 did not answer: fake: the service is down"], "exit": 75, "writes": []}
 {"cell": "pack-nobuild:F1:c1:rc", "errors": ["error: materializing T.? from the build service failed: build service at grpc://fake:1 did not answer: fake: the service is down"], "exit": 75, "writes": []}
-{"cell": "pack-nobuild:F2:c0", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs", "error: build failed"], "exit": 1, "writes": []}
-{"cell": "pack-nobuild:F2:c0:rc", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs", "error: build failed"], "exit": 1, "writes": []}
-{"cell": "pack-nobuild:F2:c1", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs", "error: build failed"], "exit": 1, "writes": []}
-{"cell": "pack-nobuild:F2:c1:rc", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs", "error: build failed"], "exit": 1, "writes": []}
 {"cell": "pack-nobuild:F3:c0", "errors": [], "exit": 0, "writes": ["added .lake/cutoff-x86_64-pc-linux-gnu.tar.gz"]}
 {"cell": "pack-nobuild:F3:c0:rc", "errors": [], "exit": 0, "writes": ["added .lake/cutoff-<triple>.tar.gz"]}
 {"cell": "pack-nobuild:F3:c1", "errors": [], "exit": 0, "writes": ["added .lake/cutoff-x86_64-pc-linux-gnu.tar.gz"]}
 {"cell": "pack-nobuild:F3:c1:rc", "errors": [], "exit": 0, "writes": ["added .lake/cutoff-<triple>.tar.gz"]}
 {"cell": "pack-nobuild:F4:c0:fail", "errors": ["error: build failed", "error: materializing T.? from the build service failed: fake: a materialize of */T/B.olean answers TIMEOUT"], "exit": 1, "writes": []}
 {"cell": "pack-nobuild:F4:c0:fail.rc", "errors": ["error: build failed", "error: materializing T.? from the build service failed: fake: a materialize of */T/B.olean answers TIMEOUT"], "exit": 1, "writes": []}
-{"cell": "pack-nobuild:F4:c0:local", "errors": ["error: build failed", "error: materializing T.? from the build service failed: fake: a materialize of */T/B.olean answers TIMEOUT"], "exit": 1, "writes": []}
-{"cell": "pack-nobuild:F4:c0:local.rc", "errors": ["error: build failed", "error: materializing T.? from the build service failed: fake: a materialize of */T/B.olean answers TIMEOUT"], "exit": 1, "writes": []}
 {"cell": "pack-nobuild:F4:c1:fail", "errors": ["error: build failed", "error: materializing T.? from the build service failed: fake: a materialize of */T/B.olean answers TIMEOUT"], "exit": 1, "writes": []}
 {"cell": "pack-nobuild:F4:c1:fail.rc", "errors": ["error: build failed", "error: materializing T.? from the build service failed: fake: a materialize of */T/B.olean answers TIMEOUT"], "exit": 1, "writes": []}
-{"cell": "pack-nobuild:F4:c1:local", "errors": ["error: build failed", "error: materializing T.? from the build service failed: fake: a materialize of */T/B.olean answers TIMEOUT"], "exit": 1, "writes": []}
-{"cell": "pack-nobuild:F4:c1:local.rc", "errors": ["error: build failed", "error: materializing T.? from the build service failed: fake: a materialize of */T/B.olean answers TIMEOUT"], "exit": 1, "writes": []}
 {"cell": "pack-nobuild:F5:c0", "errors": ["error: T.?: <tree>/.lake/build/lib/lean/T/B.olean (<digest>) is missing from the build service; --no-build forbids rebuilding it", "error: build failed"], "exit": 1, "writes": []}
 {"cell": "pack-nobuild:F5:c0:rc", "errors": ["error: T.?: <tree>/.lake/build/lib/lean/T/B.olean (<digest>) is missing from the build service; --no-build forbids rebuilding it", "error: build failed"], "exit": 1, "writes": []}
 {"cell": "pack-nobuild:F5:c1", "errors": ["error: T.?: <tree>/.lake/build/lib/lean/T/B.olean (<digest>) is missing from the build service; --no-build forbids rebuilding it", "error: build failed"], "exit": 1, "writes": []}
@@ -268,10 +256,6 @@
 {"cell": "pack-nobuild:F8:c0:rc", "errors": ["error: T.?: <tree>/.lake/build/lib/lean/T/B.olean (<digest>) is missing from the build service; --no-build forbids rebuilding it", "error: build failed"], "exit": 1, "writes": []}
 {"cell": "pack-nobuild:F8:c1", "errors": ["error: T.?: <tree>/.lake/build/lib/lean/T/B.olean (<digest>) is missing from the build service; --no-build forbids rebuilding it", "error: build failed"], "exit": 1, "writes": []}
 {"cell": "pack-nobuild:F8:c1:rc", "errors": ["error: T.?: <tree>/.lake/build/lib/lean/T/B.olean (<digest>) is missing from the build service; --no-build forbids rebuilding it", "error: build failed"], "exit": 1, "writes": []}
-{"cell": "pack-nobuild:F9:c0", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs", "error: build failed"], "exit": 1, "writes": []}
-{"cell": "pack-nobuild:F9:c0:rc", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs", "error: build failed"], "exit": 1, "writes": []}
-{"cell": "pack-nobuild:F9:c1", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs", "error: build failed"], "exit": 1, "writes": []}
-{"cell": "pack-nobuild:F9:c1:rc", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs", "error: build failed"], "exit": 1, "writes": []}
 {"cell": "setup-file-nobuild:F0:c0", "errors": [], "exit": 0, "writes": []}
 {"cell": "setup-file-nobuild:F0:c0:rc", "errors": [], "exit": 0, "writes": []}
 {"cell": "setup-file-nobuild:F0:c1", "errors": [], "exit": 0, "writes": []}
@@ -280,12 +264,8 @@
 {"cell": "setup-file-nobuild:F10:c0:rc", "errors": ["error: <tree>/.lake/build/lib/lean/T/B.olean: the build service's bytes do not match the digest or hash recorded for T.?", "error: build failed"], "exit": 1, "writes": []}
 {"cell": "setup-file-nobuild:F10:c1", "errors": ["error: <tree>/.lake/build/lib/lean/T/B.olean: the build service's bytes do not match the digest or hash recorded for T.?", "error: build failed"], "exit": 1, "writes": []}
 {"cell": "setup-file-nobuild:F10:c1:rc", "errors": ["error: <tree>/.lake/build/lib/lean/T/B.olean: the build service's bytes do not match the digest or hash recorded for T.?", "error: build failed"], "exit": 1, "writes": []}
-{"cell": "setup-file-nobuild:F11:c0:down", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs"], "exit": 3, "writes": []}
-{"cell": "setup-file-nobuild:F11:c0:down.rc", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs"], "exit": 3, "writes": []}
 {"cell": "setup-file-nobuild:F11:c0:up", "errors": [], "exit": 0, "writes": []}
 {"cell": "setup-file-nobuild:F11:c0:up.rc", "errors": [], "exit": 0, "writes": []}
-{"cell": "setup-file-nobuild:F11:c1:down", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs"], "exit": 3, "writes": []}
-{"cell": "setup-file-nobuild:F11:c1:down.rc", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs"], "exit": 3, "writes": []}
 {"cell": "setup-file-nobuild:F11:c1:up", "errors": [], "exit": 0, "writes": []}
 {"cell": "setup-file-nobuild:F11:c1:up.rc", "errors": [], "exit": 0, "writes": []}
 {"cell": "setup-file-nobuild:F12:c0", "errors": ["error: target is out-of-date and needs to be rebuilt"], "exit": 3, "writes": ["added .lake/build/lib/lean/T/B.trace.nobuild"]}
@@ -509,22 +489,14 @@
 {"cell": "setup-file-nobuild:F1:c0:rc", "errors": ["error: materializing T.? from the build service failed: build service at grpc://fake:1 did not answer: fake: the service is down"], "exit": 75, "writes": []}
 {"cell": "setup-file-nobuild:F1:c1", "errors": ["error: materializing T.? from the build service failed: build service at grpc://fake:1 did not answer: fake: the service is down"], "exit": 75, "writes": []}
 {"cell": "setup-file-nobuild:F1:c1:rc", "errors": ["error: materializing T.? from the build service failed: build service at grpc://fake:1 did not answer: fake: the service is down"], "exit": 75, "writes": []}
-{"cell": "setup-file-nobuild:F2:c0", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs"], "exit": 3, "writes": []}
-{"cell": "setup-file-nobuild:F2:c0:rc", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs"], "exit": 3, "writes": []}
-{"cell": "setup-file-nobuild:F2:c1", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs"], "exit": 3, "writes": []}
-{"cell": "setup-file-nobuild:F2:c1:rc", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs"], "exit": 3, "writes": []}
 {"cell": "setup-file-nobuild:F3:c0", "errors": [], "exit": 0, "writes": []}
 {"cell": "setup-file-nobuild:F3:c0:rc", "errors": [], "exit": 0, "writes": []}
 {"cell": "setup-file-nobuild:F3:c1", "errors": [], "exit": 0, "writes": []}
 {"cell": "setup-file-nobuild:F3:c1:rc", "errors": [], "exit": 0, "writes": []}
 {"cell": "setup-file-nobuild:F4:c0:fail", "errors": ["error: build failed", "error: materializing T.? from the build service failed: fake: a materialize of */T/B.olean answers TIMEOUT"], "exit": 1, "writes": []}
 {"cell": "setup-file-nobuild:F4:c0:fail.rc", "errors": ["error: build failed", "error: materializing T.? from the build service failed: fake: a materialize of */T/B.olean answers TIMEOUT"], "exit": 1, "writes": []}
-{"cell": "setup-file-nobuild:F4:c0:local", "errors": ["error: build failed", "error: materializing T.? from the build service failed: fake: a materialize of */T/B.olean answers TIMEOUT"], "exit": 1, "writes": []}
-{"cell": "setup-file-nobuild:F4:c0:local.rc", "errors": ["error: build failed", "error: materializing T.? from the build service failed: fake: a materialize of */T/B.olean answers TIMEOUT"], "exit": 1, "writes": []}
 {"cell": "setup-file-nobuild:F4:c1:fail", "errors": ["error: build failed", "error: materializing T.? from the build service failed: fake: a materialize of */T/B.olean answers TIMEOUT"], "exit": 1, "writes": []}
 {"cell": "setup-file-nobuild:F4:c1:fail.rc", "errors": ["error: build failed", "error: materializing T.? from the build service failed: fake: a materialize of */T/B.olean answers TIMEOUT"], "exit": 1, "writes": []}
-{"cell": "setup-file-nobuild:F4:c1:local", "errors": ["error: build failed", "error: materializing T.? from the build service failed: fake: a materialize of */T/B.olean answers TIMEOUT"], "exit": 1, "writes": []}
-{"cell": "setup-file-nobuild:F4:c1:local.rc", "errors": ["error: build failed", "error: materializing T.? from the build service failed: fake: a materialize of */T/B.olean answers TIMEOUT"], "exit": 1, "writes": []}
 {"cell": "setup-file-nobuild:F5:c0", "errors": ["error: T.?: <tree>/.lake/build/lib/lean/T/B.olean (<digest>) is missing from the build service; --no-build forbids rebuilding it"], "exit": 3, "writes": []}
 {"cell": "setup-file-nobuild:F5:c0:rc", "errors": ["error: T.?: <tree>/.lake/build/lib/lean/T/B.olean (<digest>) is missing from the build service; --no-build forbids rebuilding it"], "exit": 3, "writes": []}
 {"cell": "setup-file-nobuild:F5:c1", "errors": ["error: T.?: <tree>/.lake/build/lib/lean/T/B.olean (<digest>) is missing from the build service; --no-build forbids rebuilding it"], "exit": 3, "writes": []}
@@ -537,10 +509,6 @@
 {"cell": "setup-file-nobuild:F8:c0:rc", "errors": ["error: T.?: <tree>/.lake/build/lib/lean/T/B.olean (<digest>) is missing from the build service; --no-build forbids rebuilding it"], "exit": 3, "writes": []}
 {"cell": "setup-file-nobuild:F8:c1", "errors": ["error: T.?: <tree>/.lake/build/lib/lean/T/B.olean (<digest>) is missing from the build service; --no-build forbids rebuilding it"], "exit": 3, "writes": []}
 {"cell": "setup-file-nobuild:F8:c1:rc", "errors": ["error: T.?: <tree>/.lake/build/lib/lean/T/B.olean (<digest>) is missing from the build service; --no-build forbids rebuilding it"], "exit": 3, "writes": []}
-{"cell": "setup-file-nobuild:F9:c0", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs"], "exit": 3, "writes": []}
-{"cell": "setup-file-nobuild:F9:c0:rc", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs"], "exit": 3, "writes": []}
-{"cell": "setup-file-nobuild:F9:c1", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs"], "exit": 3, "writes": []}
-{"cell": "setup-file-nobuild:F9:c1:rc", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs"], "exit": 3, "writes": []}
 {"cell": "setup-file-off:F11:c0:cache", "errors": [], "exit": 0, "requests": [], "writes": ["added .lake/build/lib/lean/T/B.ilean", "added .lake/build/lib/lean/T/B.ilean.hash", "added .lake/build/lib/lean/T/B.olean", "added .lake/build/lib/lean/T/B.olean.hash"]}
 {"cell": "setup-file-off:F11:c0:cache.rc", "errors": [], "exit": 0, "requests": [], "writes": ["added .lake/build/lib/lean/T/B.ilean", "added .lake/build/lib/lean/T/B.ilean.hash", "added .lake/build/lib/lean/T/B.olean", "added .lake/build/lib/lean/T/B.olean.hash"]}
 {"cell": "setup-file-off:F11:c1:cache", "errors": [], "exit": 0, "requests": [], "writes": ["added .lake/build/lib/lean/T/B.ilean", "added .lake/build/lib/lean/T/B.ilean.hash", "added .lake/build/lib/lean/T/B.olean", "added .lake/build/lib/lean/T/B.olean.hash"]}
