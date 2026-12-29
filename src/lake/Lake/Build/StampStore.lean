@@ -197,7 +197,7 @@ public def writeStampFile (file : FilePath) (records : Array (String × String))
   let tmp := file.addExtension s!"{← IO.Process.getPID}.tmp"
   createParentDirs file
   let pieces := mergeStamps {} (fun _ => false) ∅ (records.map fun (k, v) => newPiece k v)
-  IO.FS.writeBinFile tmp (encodeStamps .empty pieces)
+  writeBinFileFlushed tmp (encodeStamps .empty pieces)
   IO.FS.rename tmp file
 
 /--
@@ -369,7 +369,7 @@ def writeStampChanges (file : FilePath) (changes : Std.HashMap String StampChang
       let hashes := changes.fold (init := (∅ : Std.HashSet UInt64)) fun s k _ => s.insert (hash k)
       let pieces := mergeStamps old changes.contains hashes new
       let bytes := encodeStamps old.bytes pieces
-      IO.FS.writeBinFile tmp bytes
+      writeBinFileFlushed tmp bytes
       IO.FS.rename tmp file
       stampFiles.atomically <| modify (·.insert file (.pure {bytes, count := pieces.size}))
     finally

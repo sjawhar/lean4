@@ -472,8 +472,7 @@ def loadDigestLog (file : FilePath) :
       return if now? == some s then m.insert p (s, d) else m
   if intact < bytes.size || 10 * (latest.size - live.size) > latest.size || records.size > 2 * latest.size then
     let compact := live.fold (fun b p (s, d) => b.append (DigestLog.encode p s d)) ByteArray.empty
-    let tmp := file.addExtension s!"tmp.{← IO.Process.getPID}"
-    discard <| (do IO.FS.writeBinFile tmp compact; IO.FS.rename tmp file : IO Unit).toBaseIO
+    discard <| (writeBinFileReplacing file compact).toBaseIO
   return live
 
 /-- The workspace's stamped digest log (`DigestLogState`), read in a task, if usage cutoff is on. -/
@@ -627,6 +626,8 @@ def finalizeBuild
     print! mctx.out s!"{({stats with state}).line}\n"
     let env := bctx.workspace.lakeEnv
     print! mctx.out s!"{stats.usageCutoffLine env.usageCutoff env.usageCutoffKeep}\n"
+    if stats.unknownHashes > 0 then
+      print! mctx.out s!"lake: unknown hash actions: {stats.unknownHashes}\n"
     flush mctx.out
   -- A command such as `lake exe` can continue after the build ends.
   shutdownRemote
