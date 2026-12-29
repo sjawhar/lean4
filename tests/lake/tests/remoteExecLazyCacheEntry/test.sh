@@ -10,12 +10,11 @@ source ../remoteExecLazyReaderReplay/lib.sh
 # bytes nor a link to it. Fixture (kept_fixture): the usage cutoff keeps T.B after an unused edit of T.A, with the Lake
 # cache written; then T.B's `.olean` blob lost on the service and the file and its `.hash` deleted from the build
 # directory, its entry kept in the cache. Rows:
-#   r2-changed-entry-outage: the entry's last byte changed, the service down, LAKE_REMOTE_EXEC_FALLBACK=local, and a
-#     local compile of T.B that gives other bytes than the record (skew_toolchain). The build fails (exit not 0) with
-#     the check of a local compile against the record (`local compilation changed its .olean`). Then the blob back and
-#     the service up: from copies of that state, `lake build T.C` gives the same facts with the setting on and off
-#     (on_off_builds).
-#   r2-control-no-entry: the same with the entry deleted, and no build after it.
+#   r2-changed-entry: the entry's last byte changed, the blob back on the service. The build exits 0, warns that the
+#     entry does not have the record's bytes, and fetches the file (a materialize, no run of T.B), which has the
+#     record's bytes and is no link to the old entry. Then from copies of that state, `lake build T.C` gives the same
+#     facts with the setting on and off (on_off_builds).
+#   r2-control-no-entry: the same with the entry deleted: the same fetch with no warning, and no build after it.
 #   unread-seq-1-RESTORE-BLOB: the entry mode 000 (not readable by the test's user), LAKE_RESTORE_ARTIFACTS=RESTORE
 #     (false|true), the blob BLOB (present: back on the service; lost). (1) The build drops the link to the entry
 #     after the failed read; with the blob present it fetches the file (a materialize, no run of T.B, the record's
@@ -26,43 +25,34 @@ source ../remoteExecLazyReaderReplay/lib.sh
 #     T/C.lean` exits 0 with no run.
 export LAKE_REMOTE_EXEC_LAZY=1
 
-# skew toolchain: $SKEW_LAKE, a Lake whose `lean` compiles T/B.lean with one more definition while the file $SKEW_ON
-# exists, so that a local compile gives other bytes than the service, whose actions use the sysroot's own `lean`
-( with_toolchain skew-toolchain )
-rm "$W/skew-toolchain/bin/lean"
-cat > "$W/skew-toolchain/bin/lean" <<'SH'
-#!/usr/bin/env bash
-skew=
-if [ -e "${SKEW_ON:-/nonexistent}" ]; then
-  for a in "$@"; do case $a in */T/B.lean | T/B.lean) skew=$a ;; esac; done
-fi
-if [ -z "$skew" ]; then exec "$REAL_LEAN" "$@"; fi
-cp -p -- "$skew" "$skew.skew-orig"
-printf '\ndef localSkew : Nat := 7\n' >> "$skew"
-st=0
-"$REAL_LEAN" "$@" || st=$?
-mv -f -- "$skew.skew-orig" "$skew"
-echo "$skew" >> "$SKEW_LOG"
-exit "$st"
-SH
-chmod +x "$W/skew-toolchain/bin/lean"
-export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean" SKEW_ON="$W/skew-on" SKEW_LOG="$W/skew.log"
-SKEW_LAKE=$W/skew-toolchain/bin/lake
+# The kept state, built once in $W/kept with its own store and Lake cache: the usage cutoff keeps T.B after an unused
+# edit of T.A, with every artifact restored.
+kept_seed() {
+  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true FAKE_CAS="$W/kept-cas"
+  new_chain kept
+  unused_edit "$W/kept"
+  remote_build kept-seed "$W/kept" T.B
+  sed_i 's/^def unused : Nat := 0$/def unused : Nat := 1/' "$W/kept/T/A.lean"
+  remote_build kept-keep "$W/kept" T.B
+  test_cmd_eq $'executed T.A\nkept T.B' remote_results kept-keep
+}
+( kept_seed )
 
-# kept_fixture NAME: in $W/NAME, with its own store and Lake cache, the usage cutoff keeps T.B after an unused edit of
-# T.A, with every artifact restored; then T.B's `.olean` blob lost (a copy kept in $W/NAME-blob) and the file and its
-# `.hash` deleted from the tree. Sets `tree`, `before` (a copy of T.B's trace), `b` (the blob's digest, the record's)
-# and `entry` (T.B's `.olean` entry in the Lake cache). Leaves LAKE_RESTORE_ARTIFACTS=false.
+# kept_fixture NAME: a copy of the kept state in $W/NAME, with its store and Lake cache; then T.B's `.olean` blob lost
+# (a copy kept in $W/NAME-blob) and the file and its `.hash` deleted from the tree. Sets `tree`, `before` (a copy of
+# T.B's trace), `b` (the blob's digest, the record's) and `entry` (T.B's `.olean` entry in the Lake cache). Leaves
+# LAKE_RESTORE_ARTIFACTS=false.
 kept_fixture() {
   local olean
   tree=$W/$1 before=$W/$1-before.trace
-  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true FAKE_CAS="$W/$1-cas"
-  new_chain "$1"
-  unused_edit "$tree"
-  remote_build "$1-seed" "$tree" T.B
-  sed_i 's/^def unused : Nat := 0$/def unused : Nat := 1/' "$tree/T/A.lean"
-  remote_build "$1-keep" "$tree" T.B
-  test_cmd_eq $'executed T.A\nkept T.B' remote_results "$1-keep"
+  # One `cp` keeps the tree's files hard links of their Lake cache entries, as the restore left them
+  test_cmd mkdir -- "$W/$1.copy"
+  test_cmd cp -a -- "$W/kept" "$W/kept-cache" "$W/kept-cas" "$W/$1.copy/"
+  test_cmd mv -- "$W/$1.copy/kept" "$tree"
+  test_cmd mv -- "$W/$1.copy/kept-cache" "$W/$1-cache"
+  test_cmd mv -- "$W/$1.copy/kept-cas" "$W/$1-cas"
+  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true FAKE_CAS="$W/$1-cas" \
+    LAKE_CACHE_DIR="$W/$1-cache"
   test_cmd cp "$tree/$OUT/B.trace" "$before"
   olean=$("$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["outputs"]["o"][0])' "$before")
   entry=$LAKE_CACHE_DIR/artifacts/$olean
@@ -129,29 +119,36 @@ on_off_builds() {
   test_cmd diff -u "$W/$name-on.facts" "$W/$name-off.facts"
 }
 
-entry_outage() (
-  local name=$1 how=$2 tree before b entry got checked=no
-  export LAKE=$SKEW_LAKE
+entry_fetch() (
+  local name=$1 how=$2 tree before b entry old
   kept_fixture "$name"
-  if [ "$how" = changed ]; then flip_last "$entry"; else test_cmd rm -- "$entry"; fi
-  : > "$SKEW_ON"
-  : > "$W/$name.down"
-  FAKE_DOWN_FILE="$W/$name.down" LAKE_REMOTE_EXEC_FALLBACK=local run_status "$name-step" \
-    remote_build "$name-step" "$tree" +T.B:olean
-  rm -f -- "$W/$name.down" "$SKEW_ON"
-  got=$(file_digest "$tree/$OUT/B.olean")
-  if grep -q 'local compilation changed its .olean' "$W/$name-step.out"; then checked=yes; fi
-  echo "INFO: $name-step: results: $(remote_results "$name-step" | tr '\n' ','); skewed compiles:" \
-    "$(grep -c . "$SKEW_LOG" 2> /dev/null || true); check message: $checked; T.B .olean: $got; record: $b"
-  test_exp "$(status_of "$name-step")" != 0
-  test_exp "$checked" = yes
   if [ "$how" = changed ]; then
-    blob_back "$name"
+    flip_last "$entry"
+    # The old entry's inode: the save of the fetched file may put a new entry at the same path
+    old=$W/$name.old-entry
+    test_cmd ln -- "$entry" "$old"
+  else
+    test_cmd rm -- "$entry"
+  fi
+  blob_back "$name"
+  run_status "$name-step" remote_build "$name-step" "$tree" +T.B:olean
+  echo "INFO: $name-step: exit $(status_of "$name-step"); runs: $(module_runs "$name-step" | tr '\n' ' ')|" \
+    "materialized: $(materialized "$name-step" | tr '\n' ' '); T.B .olean: $(file_digest "$tree/$OUT/B.olean");" \
+    "record: $b"
+  test_exp "$(status_of "$name-step")" = 0
+  test_cmd_eq '' module_runs "$name-step" T.B
+  match_text lib/lean/T/B.olean <(materialized "$name-step")
+  test_cmd_eq "$b" file_digest "$tree/$OUT/B.olean"
+  if [ "$how" = changed ]; then
+    test_exp ! "$tree/$OUT/B.olean" -ef "$old"
+    match_text 'the Lake cache entry does not have the bytes' "$W/$name-step.out"
     on_off_builds "$name" T.C
+  else
+    no_match_text 'the Lake cache entry does not have the bytes' "$W/$name-step.out"
   fi
 )
-row r2-changed-entry-outage entry_outage r2-changed-entry-outage changed
-row r2-control-no-entry entry_outage r2-control-no-entry deleted
+row r2-changed-entry entry_fetch r2-changed-entry changed
+row r2-control-no-entry entry_fetch r2-control-no-entry deleted
 
 # record_key_of TRACE: the action key of the service record in a saved trace
 record_key_of() { "$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["remote"]["action"].split("/")[0])' "$1"; }

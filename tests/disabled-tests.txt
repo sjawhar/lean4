@@ -7,7 +7,6 @@
 # removed client, named on its line. The tests of Lake with real reclient programs are lake/reclient (run.sh).
 tests/lake/tests/remoteExec/test.sh groups base, probe and session drive the removed client process (its hello, its exit, wrapper clients), group lines expects a local compile while the service does not answer, and groups native and digests read the request's mnemonic, which rewrapper does not send (cases/digests.sh:209)
 tests/lake/tests/remoteExecLazyBatch/test.sh expects one materialize request for 12 files, but Lake downloads each file with its own remotetool call
-tests/lake/tests/remoteExecLazyCacheEntry/test.sh sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses
 tests/lake/tests/remoteExecLazyFromTraceTimeout/test.sh reads the request's mnemonic, which rewrapper does not send
 tests/lake/tests/remoteExecLazyHashOutage/test.sh reads the request's mnemonic, which rewrapper does not send
 tests/lake/tests/remoteExecLazyLinkRace/test.sh races Lake's hard link of a fetched file, but Lake renames its private download instead, so no race occurs
