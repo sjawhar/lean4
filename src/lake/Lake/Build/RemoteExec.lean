@@ -1778,7 +1778,8 @@ def Cache.reuseHeldOutput (cache : Cache) (out : RemoteExec.RecordOutput) (descr
   let entry := cache.artifactDir / descr.relPath
   if (← (entry.isSameFile file).toBaseIO) matches .ok true then return true
   if ← cache.restoreServiceOutput out descr file then return true
-  unless (← file.pathExists) && (← saveMaterializedArtifact (some cache) out file descr) do return false
+  unless ← file.pathExists do return false
+  unless ← saveMaterializedArtifact (some cache) out file descr do return false
   unless (← (entry.isSameFile file).toBaseIO) matches .ok true do
     unless ← cache.restoreServiceOutput out descr file do
       error s!"{file}: cannot link the verified service output to its cache entry"
