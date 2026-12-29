@@ -177,8 +177,17 @@ def text(file, tree, sysroot):
     sys.stdout.write(normalize(Path(file).read_text(), tree, sysroot))
 
 
+def staged(params):
+    # Lake stages a run's inputs below a new temporary directory per build (`Reclient.run`); keep only `w/<rel>`.
+    inputs = params.get('inputs')
+    if not inputs:
+        return params
+    return {**params, 'inputs': [{**i, 'path': '<STAGED>/w/' + i['rel']}
+                                 if 'rel' in i and i.get('path', '').endswith('/w/' + i['rel']) else i for i in inputs]}
+
+
 def request_keys(log, tree, sysroot):
-    params = sorted(normalize(json.dumps(r['params'], sort_keys=True), tree, sysroot)
+    params = sorted(normalize(json.dumps(staged(r['params']), sort_keys=True), tree, sysroot)
                     for r in rows(log) if r.get('method') in ('run', 'materialize'))
     assert params, log
     print('REQUESTS', sha('\n'.join(params) + '\n'))

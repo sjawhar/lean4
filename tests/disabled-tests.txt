@@ -31,7 +31,6 @@ tests/lake/tests/remoteExecLazyReaderReplay/test.sh reads the request's mnemonic
 tests/lake/tests/remoteExecLazyRefetchLost/test.sh loses a blob through a wrapper of the removed client (fake_wrap.py) and sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses
 tests/lake/tests/remoteExecLazyRejectSticky/test.sh reads the request's mnemonic, which rewrapper does not send, and runs past ctest's 1500 s
 tests/lake/tests/remoteExecLazyReplayOutage/test.sh reads the request's mnemonic, which rewrapper does not send
-tests/lake/tests/remoteExecLazySharedFetch/test.sh compares the inputs of two builds' run requests by path, but Lake stages each run's inputs below a new random directory (Util/Reclient.lean Reclient.run)
 tests/lake/tests/remoteExecLazyWrongHash/test.sh sets LAKE_REMOTE_EXEC_FALLBACK=local in its importer rows, which Lake refuses
 tests/lake/tests/remoteExecMemory/test.sh measures a build of 512 modules on the removed client, reads its in-flight download counter, which the stand-in does not keep, and runs past ctest's 1500 s
 tests/lake/tests/remoteExecRestore/test.sh expects a request to take an input by its path in the checkout, but Lake sends a copy from its private input root

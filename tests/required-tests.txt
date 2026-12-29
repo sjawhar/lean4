@@ -8,3 +8,4 @@ tests/lake/tests/remoteExecLazyHandHash/test.sh runs Lake's reclient path throug
 tests/lake/tests/remoteExecLazyLibRoot/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
 tests/lake/tests/remoteExecLazyLostSetup/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
 tests/lake/tests/remoteExecLazySetting/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
+tests/lake/tests/remoteExecLazySharedFetch/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
