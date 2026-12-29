@@ -25,6 +25,3 @@ tests/lake/tests/remoteExecLazyReaderMatrix/s14/test.sh compares its cells with 
 tests/lake/tests/remoteExecLazyReaderReplay/test.sh reads the request's mnemonic, which rewrapper does not send, and runs past ctest's 1500 s
 tests/lake/tests/remoteExecLazyRejectSticky/test.sh reads the request's mnemonic, which rewrapper does not send, and runs past ctest's 1500 s
 tests/lake/tests/remoteExecMemory/test.sh measures a build of 512 modules on the removed client, reads its in-flight download counter, which the stand-in does not keep, and runs past ctest's 1500 s
-tests/lake/tests/remoteExecRestore/test.sh expects a request to take an input by its path in the checkout, but Lake sends a copy from its private input root
-tests/lake/tests/remoteExecRestorePrecompiled/test.sh expects a request to take an input by its path in the checkout, but Lake sends a copy from its private input root
-tests/lake/tests/remoteExecRestoreRace/test.sh expects a request to take an input by its path in the checkout, but Lake sends a copy from its private input root

@@ -241,9 +241,10 @@ case_5() {
     LAKE_CACHE_DIR="$W/push-$s.cache" test_run -d "$W/push-$s" cache add "$W/archive-$s.jsonl"
     find "$W/push-$s.cache/artifacts" -type f ! -name '*.ltar' -delete
     make_chain "$W/archive-$s"
+    # `Module.unpackLtar` marks a trace `fromArchive` in service mode when the build does not use the service
+    # (`buildUsesService`, `RemoteExec.lean`): `--no-build` restores the Lake cache's archive and sends no action
     LAKE_CACHE_DIR="$W/push-$s.cache" FAKE_CAS="$W/archive-$s.cas" \
-      LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNREACHABLE=1 \
-      remote_build "archive-fill-$s" "$W/archive-$s" T.A
+      remote_build "archive-fill-$s" "$W/archive-$s" --no-build T.A
     test_cmd "$PYTHON" -c 'import json, sys
 t = json.load(open(sys.argv[1]))
 assert t.get("fromArchive") is True and not t.get("remote") and not t.get("fromRemoteCache"), t' \

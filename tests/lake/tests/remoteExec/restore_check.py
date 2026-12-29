@@ -10,9 +10,10 @@
                                                      writes a native artifact
   restore_check.py by-path LOG TARGET TREE REF MODULE
                                                      the one `run` of TARGET takes each file of MODULE that it
-                                                     takes at all by path, the file of MODULE in TREE, with the
-                                                     bytes of that file in REF; it takes MODULE's `.olean` (for a
-                                                     native action, MODULE's `.c`)
+                                                     takes at all physically, under the input-root name of that
+                                                     file of MODULE, carrying the bytes that the file has in TREE
+                                                     and in REF; it takes MODULE's `.olean` (for a native action,
+                                                     MODULE's `.c`)
   restore_check.py outputs TREE MODULE...            each compile output of each MODULE in TREE with its SHA-256
   restore_check.py messages OUT                      the severity and text of each Lean message in a build's
                                                      output, without its position
@@ -37,10 +38,11 @@
                                                      build directory, its permission bits and its SHA-256
   restore_check.py native-by-path LOG TARGET TREE REF REL...
                                                      the one `run` of TARGET takes each native artifact that it
-                                                     takes at all by path: a file of TREE's build directory, with
-                                                     the name, bytes and permission bits of the file at the same
-                                                     path in REF's; it takes each REL (a path in the build
-                                                     directory)
+                                                     takes at all physically, under an input-root name of the
+                                                     artifact of TREE's build directory with that file name,
+                                                     carrying the bytes and the executable bit that the artifact
+                                                     has in TREE and at the same path in REF's; it takes each REL
+                                                     (a path in the build directory)
   restore_check.py native-by-digest LOG TARGET TREE REL...
                                                      the one `run` of TARGET takes each REL by the digest of the
                                                      file of TREE, the service's output that the tree holds
@@ -50,10 +52,9 @@
   restore_check.py keys TREE CACHE OUT               each native artifact of TREE: its key in TREE's trace, and
                                                      the keys under which the Lake cache CACHE and the outputs
                                                      file OUT of `lake build -o` name its outputs
-  restore_check.py recorded [--seed SEED] [--local] TREE REF CACHE OUT [REL...]
+  restore_check.py recorded [--seed SEED] TREE REF CACHE OUT [REL...]
                                                      each REL (by default, each native artifact of REF) has a
-                                                     service record (with `--local`, none: the local fallback
-                                                     built it) and one key, not its key in REF (the plain
+                                                     service record and one key, not its key in REF (the plain
                                                      route's): TREE's trace, the Lake cache CACHE and the outputs
                                                      file OUT of `lake build -o` name its outputs under that key
                                                      alone, and none of them names REF's key, but CACHE may hold
@@ -82,6 +83,39 @@ MESSAGE = re.compile(r'^(info|warning|error): .*?:\d+:\d+: (.*)$')
 
 def requests(log):
     return [row for row in map(json.loads, Path(log).read_text().splitlines()) if 'method' in row]
+
+
+# The fields of an action's key beside its inputs (`fake_lean_remote.py action_key`), each of them a field of the
+# request that Lake sent
+KEY_FIELDS = ('argv', 'env', 'outputs', 'platform', 'timeoutSecs', 'workingDirectory')
+
+
+def action_lines(log):
+    """Each action that the fake keyed, from `<LOG>.actions`: the fields of its key, with each input as
+    `[rel, <sha-256>/<size>, executable]`."""
+    path = Path(f'{log}.actions')
+    assert path.is_file(), f'{path}: the fake keyed no action of {log}'
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def staged_inputs(log, run):
+    """The bytes and the executable bit of each input of the request `run`, by the input's path in the action's input
+    root: what the staging gave the service. `Reclient.runStaged` copies every input that goes by path into a
+    temporary input root and removes that root when the action returns (`Lake/Util/Reclient.lean`), so the `path` of
+    such an input names no file when a check runs; the fake hashed each staged file while it existed."""
+    rels = sorted(i['rel'] for i in run['inputs'])
+    found = {json.dumps(a, sort_keys=True): a for a in action_lines(log)
+             if all(a.get(f) == run.get(f) for f in KEY_FIELDS) and sorted(i[0] for i in a['inputs']) == rels}
+    assert len(found) == 1, f'{run.get("target")}: {len(found)} actions of {log}.actions have its request\'s inputs'
+    return {rel: (digest, executable) for rel, digest, executable in next(iter(found.values()))['inputs']}
+
+
+def input_root_scope(rel, root, rest, what):
+    """The package scope of the input-root name `rel`: Lake names a file of a package's build `<root>/<scope>/<rest>`,
+    with one component for the package (contract C2.1, `Build/RemoteExec.lean`)."""
+    m = re.fullmatch(rf'{root}/([^/]+)/{re.escape(rest)}', rel)
+    assert m, f'{what}: {rel} is not {root}/<package>/{rest}'
+    return m[1]
 
 
 def shared_reads(log, input_hash, expected):
@@ -129,23 +163,31 @@ def no_native(log):
 
 
 def by_path(log, target, tree, ref, module):
-    runs = [r['params'] for r in requests(log) if r['method'] == 'run' and r['params'].get('target') == target]
-    assert len(runs) == 1, f'{target}: {len(runs)} run requests'
+    # The request's `path` is a copy in a temporary input root that `Reclient.runStaged` removes when the action
+    # returns, so no check can read it or compare it with a file of TREE. What is left of "takes the file of MODULE in
+    # TREE by path", and what this checks: the file goes physically and not by digest, under the input-root name that
+    # Lake gives MODULE's file of that extension, carrying the bytes that MODULE's file in TREE holds, which are REF's.
+    run = one_run(log, target)
+    staged = staged_inputs(log, run)
     suffixes = {f'/{module_path(module)}.{ext}': ext for ext in OUTPUTS}
-    taken = {}
-    for item in runs[0]['inputs']:
+    taken, scopes = {}, set()
+    for item in run['inputs']:
         ext = next((e for s, e in suffixes.items() if item['rel'].endswith(s)), None)
         if ext is None:
             continue
         assert 'digest' not in item and 'path' in item, f'{target}: {item["rel"]} is not by path: {item}'
-        local = module_files(tree, module)[ext]
-        assert Path(item['path']).resolve() == local.resolve(), f'{target}: {item["path"]} is not {local}'
-        expected = module_files(ref, module)[ext]
-        assert sha256(item['path']) == sha256(expected), f'{target}: {item["path"]} has other bytes than {expected}'
-        taken[ext] = item['path']
+        root = 'ir' if OUTPUTS[ext] == 'ir' else 'lib'
+        scopes.add(input_root_scope(item['rel'], root, f'{module_path(module)}.{ext}', target))
+        local, expected = module_files(tree, module)[ext], module_files(ref, module)[ext]
+        assert local.is_file(), f'{target}: {module}.{ext} is not in {tree}'
+        assert file_digest(local) == file_digest(expected), f'{target}: {local} has other bytes than {expected}'
+        assert staged[item['rel']][0] == file_digest(local), \
+            f'{target}: {item["rel"]} reached the service as {staged[item["rel"]][0]}, not as {local}'
+        taken[ext] = item['rel']
+    assert len(scopes) <= 1, f'{target}: takes {module} under the scopes {sorted(scopes)}'
     required = 'c' if ':' in target else 'olean'
     assert required in taken, f'{target}: takes no {module}.{required} ({sorted(taken)})'
-    for ext, path in sorted(taken.items()):
+    for ext in sorted(taken):
         print(f'{target} takes {module}.{ext} by path')
 
 
@@ -266,21 +308,51 @@ def native_inputs(run):
     return [item for item in run['inputs'] if item['rel'].endswith(NATIVE_SUFFIXES)]
 
 
+def native_input_names(scope, rel):
+    """The names that Lake can give the build file REL, a path in the build directory, in the action's input root: its
+    path below the package's `leanLibDir` or `buildDir` (`remoteBuildPath`), and the name of a module's plugin or of a
+    library (`remoteModulePluginPath`, `remoteLibraryPath`), which a module's request takes."""
+    names = {f'native/{scope}/{rel}', f'native/{scope}/module/{Path(rel).name}',
+             f'native/{scope}/library/{Path(rel).name}'}
+    for root, d in (('lib', 'lib/lean'), ('ir', 'ir')):
+        if rel.startswith(f'{d}/'):
+            names.add(f'{root}/{scope}/{rel[len(d) + 1:]}')
+    return names
+
+
 def native_by_path(log, target, tree, ref, rels):
-    build = (Path(tree) / BUILD).resolve()
+    # The request's `path` is a copy in a temporary input root that `Reclient.runStaged` removes when the action
+    # returns, so it is no file of TREE's build directory here and its name no longer gives the artifact's path there.
+    # The artifact is the one of TREE whose name the input root's name holds, and this checks what is left of "takes
+    # that artifact of TREE by path": it goes physically and not by digest, under a name that Lake gives it in the
+    # input root, carrying the bytes and the executable bit that it has in TREE, which are REF's. The rest of the
+    # permission bits is no longer a claim about this artifact: the staging writes its copy with `Reclient.writeMode`,
+    # which gives every copy the same bits beside the executable one.
+    run = one_run(log, target)
+    staged = staged_inputs(log, run)
+    local_files = native_files(tree)
     taken = set()
-    for item in native_inputs(one_run(log, target)):
+    for item in native_inputs(run):
         assert 'digest' not in item and 'path' in item, f'{target}: {item["rel"]} is not by path: {item}'
-        path = Path(item['path']).resolve()
-        assert path.is_relative_to(build), f'{target}: {path} is not in {build}'
-        rel = str(path.relative_to(build))
-        expected = Path(ref) / BUILD / rel
+        parts = item['rel'].split('/')
+        assert len(parts) > 2 and parts[0] in ('lib', 'ir', 'native'), \
+            f'{target}: {item["rel"]} is no name of the input root'
+        scope, name = parts[1], parts[-1]
         # A library's initializer comes from its file name, which the action sees in the input's `rel`
-        assert Path(item['rel']).name == path.name, f'{target}: takes {path} as {item["rel"]}'
+        found = [rel for rel in local_files if Path(rel).name == name]
+        assert len(found) == 1, f'{target}: {name} is {found or "no artifact"} in {tree}'
+        rel, = found
+        assert item['rel'] in native_input_names(scope, rel), \
+            f'{target}: takes {rel} as {item["rel"]}, not as one of {sorted(native_input_names(scope, rel))}'
+        local, expected = local_files[rel], Path(ref) / BUILD / rel
         assert expected.is_file(), f'{target}: {rel} is not at that path in {ref}'
-        assert sha256(path) == sha256(expected), f'{target}: {path} has other bytes than {expected}'
-        assert mode(path) == mode(expected), \
-            f'{target}: {path} has the mode {oct(mode(path))}, {expected} {oct(mode(expected))}'
+        assert file_digest(local) == file_digest(expected), f'{target}: {local} has other bytes than {expected}'
+        digest, executable = staged[item['rel']]
+        assert digest == file_digest(local), \
+            f'{target}: {item["rel"]} reached the service as {digest}, not as {local}'
+        assert executable == bool(mode(local) & 0o111) == bool(mode(expected) & 0o111), \
+            f'{target}: {item["rel"]} reached the service {"" if executable else "not "}executable, and {local} is ' \
+            f'{oct(mode(local))}, {expected} {oct(mode(expected))}'
         taken.add(rel)
     missing = set(rels) - taken
     assert not missing, f'{target}: takes no {sorted(missing)} by path ({sorted(taken)})'
@@ -332,15 +404,12 @@ def output_entries(out):
     return [(str(key), data) for key, data in map(json.loads, filter(None, Path(out).read_text().splitlines()[1:]))]
 
 
-def recorded(tree, ref, cache, out, rels, seed_mapping=None, local=False):
+def recorded(tree, ref, cache, out, rels, seed_mapping=None):
     cached, written = list(cache_mappings(cache)), output_entries(out)
     for rel in rels or native_files(ref):
         trace = trace_of(tree, rel)
         key, plain, outputs = str(trace['depHash']), str(trace_of(ref, rel)['depHash']), trace['outputs']
-        if local:
-            assert 'remote' not in trace, f'{rel}: its trace has a service record'
-        else:
-            assert 'remote' in trace, f'{rel}: its trace has no service record'
+        assert 'remote' in trace, f'{rel}: its trace has no service record'
         assert key != plain, f"{rel}: its trace has the plain route's key {plain}"
         in_cache = {k for k, data in cached if data == outputs}
         in_out = {k for k, data in written if data == outputs}
@@ -454,14 +523,11 @@ def main():
     elif command == 'keys':
         keys(*args)
     elif command == 'recorded':
-        seed_mapping, local = None, False
-        while args[:1] in (['--seed'], ['--local']):
-            if args[0] == '--seed':
-                seed_mapping, *args = args[1:]
-            else:
-                local, args = True, args[1:]
+        seed_mapping = None
+        if args[:1] == ['--seed']:
+            seed_mapping, *args = args[1:]
         tree, ref, cache, out, *rels = args
-        recorded(tree, ref, cache, out, rels, seed_mapping, local)
+        recorded(tree, ref, cache, out, rels, seed_mapping)
     elif command == 'seed':
         seed(*args)
     elif command == 'old-trace':

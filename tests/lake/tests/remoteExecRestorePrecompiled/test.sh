@@ -474,27 +474,6 @@ old_link() {
   cp -a "$W/$seed.mappings" "$dir"
 }
 
-# fallback_link PUSH PACKAGE DYNLIB: the run `fallback` of case_native_partial. The shared cache lacks P's dynamic
-# library DYNLIB and the service does not answer, so the local fallback links DYNLIB from P's restored object, with the
-# client's compiler; Lake records it under service mode's key alone, with no service record.
-fallback_link() {
-  local push=$1 pkg=$2 dynlib=$3
-  local dir label="part-fallback-$s" tree="$W/part-fallback-$s"
-  dir=$(pkg_mappings "$pkg")
-  cp -a "$dir" "$W/$label.mappings"
-  test_exp -n "$("$PYTHON" "$RESTORE_CHECK" drop "$dir" '(^|/)\+?P:dynlib$')"
-  make_precompiled "$tree" "$pkg" own
-  FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local \
-    restore_build "$label" "$label" "$tree" -o "$W/$label.outputs" +P:dynlib
-  test_cmd_eq '' run_targets "$label"
-  line_kind_result "$label" P:c.o.export c bucket
-  line_kind_result "$label" P:dynlib shared local
-  restore_check same "$tree" "$push" "$dynlib"
-  restore_check recorded --local "$tree" "$push" "$W/$label.cache" "$W/$label.outputs" "$dynlib"
-  rm -rf "$dir"
-  cp -a "$W/$label.mappings" "$dir"
-}
-
 # (8) The service builds a library of P that the shared cache lacks: P's dynamic library, with P's object restored
 # (`dynlib`); P's library's shared library, with every object of that library (P's and P.Own's) restored (`shared`);
 # and P's dynamic library, with P's object built by a service whose compile writes the client's bytes and whose link
@@ -505,9 +484,10 @@ fallback_link() {
 # request, and a later plain-route build on the tree and Lake cache does not take it: it gets the bytes of the client's
 # compiler. In the run `old` (`old_link`), the Lake cache, and in two of its builds the tree, hold what an older Lake
 # wrote for P's dynamic library, which the service linked, under the plain route's key with the service's record: Lake
-# takes neither, but restores the shared cache's entry of the library, or else has the service build the library. In
-# the run `fallback` (`fallback_link`), the service does not answer, and Lake records the library that its local
-# fallback links under service mode's key alone. `RESTORE_PARTIAL_RUNS` selects runs.
+# takes neither, but restores the shared cache's entry of the library, or else has the service build the library.
+# `RESTORE_PARTIAL_RUNS` selects runs. No run here makes a library that the service did not run: service mode has no
+# local fallback, `LAKE_REMOTE_EXEC_FALLBACK` takes `wait` or `fail` alone (`Config/Env.lean`), and
+# `reclient/refusal_test.go` (`local-disabled`) checks that Lake refuses `local` and leaves no output built here.
 case_native_partial() {
   local pkg=part$cutoff push="$W/part-push-$s" dynlib shared part
   make_precompiled "$push" "$pkg" own
@@ -515,7 +495,7 @@ case_native_partial() {
   native_mapped "$pkg"
   dynlib=$(module_libs "$push")
   shared=$(library_libs "$push" P)
-  for part in ${RESTORE_PARTIAL_RUNS:-dynlib shared equal old fallback}; do
+  for part in ${RESTORE_PARTIAL_RUNS:-dynlib shared equal old}; do
     case $part in
       dynlib)
         partial_link "$push" "$pkg" dynlib "$SERVICE_CC" '(^|/)\+?P:dynlib$' +P:dynlib P:dynlib ir/P.c.o.export \
@@ -528,8 +508,6 @@ case_native_partial() {
           $'P:c.o.export\nP:dynlib' ir/P.c.o.export "$dynlib" ir/P.c.o.export ;;
       old)
         old_link "$push" "$pkg" "$dynlib" ;;
-      fallback)
-        fallback_link "$push" "$pkg" "$dynlib" ;;
       *)
         echo "FAILURE: no partial run $part" >&2
         return 1 ;;
