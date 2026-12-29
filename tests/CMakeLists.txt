@@ -364,7 +364,7 @@ add_dir_of_test_dirs(
 
 # Each test listed in `disabled-tests.txt` is registered but does not run. A listed name that is no test fails here, and
 # CI fails when the tests that did not run differ from the list (`script/check_not_run_tests.py`).
-file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/disabled-tests.txt" DISABLED_TEST_LINES REGEX "^[^#]")
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/disabled-tests.txt" DISABLED_TEST_LINES REGEX "^[^# \t]")
 foreach(LINE ${DISABLED_TEST_LINES})
   string(REGEX MATCH "^[^ ]+" DISABLED_TEST "${LINE}")
   set_tests_properties("${DISABLED_TEST}" PROPERTIES DISABLED TRUE)
