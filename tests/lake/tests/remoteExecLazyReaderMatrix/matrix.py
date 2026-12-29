@@ -363,11 +363,15 @@ VERDICT = re.compile(r'^(?:[✔✖ℹ⚠] )?(?:\[\d+/\d+\] )?([A-Z][a-z]+) (T\.[
 WAIT_NOTICE = re.compile(r'waiting for the build service at \S+ since \S+')
 
 
-def build_facts(out, requests, status):
+def build_facts(out, requests, status, log):
     text = norm_text(Path(out).read_text(errors='replace'))
     lines = []
     messages, summary = [], []
     raws = text.splitlines()
+    # A lazy build asks the service for the hashes of the outputs it leaves there, which an eager build never does.
+    # Every such row but `unknown` counts one worker run in `other actions`; `unknown` counts on a line of its own,
+    # which no fact here takes. `remoteHashActions` checks both.
+    hashes = len([r for r in rows(log) if r.get('kind') == 'hash' and r.get('result') != 'unknown'])
     for i, raw in enumerate(raws):
         line = re.sub(r' \(\d+(?:\.\d+)?m?s\)$', '', raw)
         line = re.sub(r'\b\d+(?:\.\d+)?m?s\b', '<t>', line)
@@ -381,6 +385,9 @@ def build_facts(out, requests, status):
         if re.match(r'^(info|warning|error): ', line):
             messages.append(line)
         if re.match(r'^lake: (remote|usage cutoff):', line):
+            if hashes:
+                line = re.sub(r'(other actions: \d+ cached, )(\d+)( executed)',
+                              lambda m: f'{m.group(1)}{int(m.group(2)) - hashes}{m.group(3)}', line)
             summary.append(line)
     # Module actions only: a lazy build also asks for `<module>:hashes` where an eager build reads its own files
     runs = []
@@ -392,8 +399,8 @@ def build_facts(out, requests, status):
             'messages': sorted(messages), 'summary': summary}
 
 
-def cmd_facts(out, requests, status, dest):
-    Path(dest).write_text(json.dumps(build_facts(out, requests, status), sort_keys=True, indent=1))
+def cmd_facts(out, requests, status, log, dest):
+    Path(dest).write_text(json.dumps(build_facts(out, requests, status, log), sort_keys=True, indent=1))
 
 
 def cmd_final(tree, dest, *modules):
