@@ -15,12 +15,10 @@ public import Lake.Config.Module
 public import Lean.Setup
 import Init.Data.Iterators.Consumers.Collect
 import Init.Data.String.Search
-import Lake.Build.Infos
 import Lake.Build.InputLock
 import Lake.Util.BuildSlots
 import Lake.Util.Proc
 import Lean.Compiler.FFI
-import Lean.Util.ModuleUsage.Basic
 import Std.Data.HashMap
 import Std.Time
 
@@ -2044,16 +2042,6 @@ public def materializeHeldFiles? [MonadJobK m] (s : RemoteSession) (target : Str
     return true
   return fetched == some true
 
-/-- Checks the path itself before reading a file Lake did not materialize. -/
-public def residentServiceOutputBytes? (file : FilePath) (out : RemoteExec.RecordOutput) :
-    IO (Option (ByteArray × Hash)) := do
-  let some before ← sourceKeyMetadata? file | return none
-  let some mode ← Lean.ModuleUsage.fileMode file | return none
-  unless (mode &&& 0o111 != 0) == out.executable do return none
-  let result ← serviceOutputBytes? file out
-  let some after ← sourceKeyMetadata? file | return none
-  return if sourceStampIdentity before == sourceStampIdentity after then result else none
-
 /--
 The Lake hashes of `files`, outputs of `target`'s service action, each under its key, from bytes read once and checked
 against the output's digest (`serviceOutputBytes?`), and the bytes of those whose key `keep` selects. Lake tries to
@@ -2065,21 +2053,17 @@ wait and the fetch hold no worker.
 -/
 public def checkServiceOutputs [MonadJobK m] (s : RemoteSession) (pkg : Package) (target : String)
     (files : Array (String × FilePath × RemoteExec.RecordOutput)) (keep : String → Bool := fun _ => false)
-    (inPromotion := false) (checkResident : String → Bool := fun _ => false) :
-    m (Std.TreeMap String Hash × Std.TreeMap String ByteArray) := ofJobK do
+    (inPromotion := false) : m (Std.TreeMap String Hash × Std.TreeMap String ByteArray) := ofJobK do
   let check (absent : String) := withBuildSlot (m := JobK _) do
     let mut hashes : Std.TreeMap String Hash := {}
     let mut kept : Std.TreeMap String ByteArray := {}
     let mut bad : Array (FilePath × RemoteExec.RecordOutput × String) := #[]
     for (key, file, out) in files do
-      let read := if checkResident key then residentServiceOutputBytes? else serviceOutputBytes?
-      match ← (read file out).toBaseIO with
+      match ← (serviceOutputBytes? file out).toBaseIO with
       | .ok (some (bytes, hash)) =>
         hashes := hashes.insert key hash
         if keep key then kept := kept.insert key bytes
-      | .ok none =>
-        let why := if checkResident key then "but its bytes, file type or executable mode differ" else absent
-        bad := bad.push (file, out, why)
+      | .ok none => bad := bad.push (file, out, absent)
       | .error e => bad := bad.push (file, out, s!"but Lake could not read it: {e}")
     return (hashes, kept, bad)
   let should (out : RemoteExec.RecordOutput) := s!"digest {out.digest}"
