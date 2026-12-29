@@ -289,8 +289,10 @@ def rewrapper(worker, flags, argv):
         result = worker.run(p, skips_cache(flags))
         # An action the service killed for its memory or its disk answers the exit code -1 (contract C5.1). An
         # action log carries the process's exit status, a byte, so the removed client reported that action as
-        # `Lean exited with code 255`; keep that reading.
-        if result.get("exitCode", 0) < 0: result = dict(result, exitCode=result["exitCode"] & 0xFF)
+        # `Lean exited with code 255`; keep that reading. A result the test made malformed (FAKE_MALFORMED_TARGET)
+        # can hold anything here, and it must reach the log as it is, not end this process.
+        exit_code = result.get("exitCode")
+        if isinstance(exit_code, int) and exit_code < 0: result = dict(result, exitCode=exit_code & 0xFF)
     except worker.Err as err:
         answered(worker, "run", err.error, target=p["target"], mnemonic=p["mnemonic"])
         if err.error["code"] == "TIMEOUT":
@@ -315,7 +317,11 @@ def rewrapper(worker, flags, argv):
     # `<dir>/.<root>-<serial>/blob` (Util/Reclient.lean `Reclient.download`), never to the output's own name
     for out in result.get("outputs") or []:
         worker.append(worker.CAS + "/output-names.jsonl", {"hash": out["digest"].split("/")[0], "rel": out["rel"]})
-    if result["exitCode"]: action_log(log, "NON_ZERO_EXIT", "STATUS_NON_ZERO_EXIT", result)
+    # A result the action cache served keeps the completion status STATUS_CACHE_HIT whatever the action exited:
+    # reclient logs the command's own status (`NON_ZERO_EXIT`) beside the completion status that says where the
+    # result came from, and Lake reads only the second for `cached` (`Util/ReclientLog.lean:111`).
+    if result["exitCode"]:
+        action_log(log, "NON_ZERO_EXIT", "STATUS_CACHE_HIT" if result["cached"] else "STATUS_NON_ZERO_EXIT", result)
     elif result["cached"]: action_log(log, "CACHE_HIT", "STATUS_CACHE_HIT", result)
     else: action_log(log, "SUCCESS", "STATUS_REMOTE_EXECUTION", result)
     return int(bool(result["exitCode"]))

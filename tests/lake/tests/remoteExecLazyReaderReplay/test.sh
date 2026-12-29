@@ -19,14 +19,15 @@ source ../remoteExecLazyReaderReplay/lib.sh
 #   up-KIND-READER-on-equals-off: T.B's own blob lost and T.B's request made unpreparable for a reason other than an
 #     outage, KIND `unreadable` (T/B.lean mode 000) or `noimport` (T/A.lean moved away); READER; the change undone;
 #     three builds. With the setting on, the reader fails and names T.B, its held olean and `lake build +T.B:olean`.
-#   ri-outage-local-READER-on-equals-off: ri-BUILD's steps with READER, the service down and
-#     LAKE_REMOTE_EXEC_FALLBACK=local during the reader, which fails and may name any held file.
-#   outage-local-pack-compiles-nothing: a tree built with the setting off and one with it on, the service down and
-#     LAKE_REMOTE_EXEC_FALLBACK=local, `lake pack`: neither compiles or stores anything (no `local` line, no file under
-#     .lake/build/lib changes); with the setting on, it fails with the reader message. The matrix's F2 cells judge the
-#     setting-off run only as the reference of the setting-on one, so this row asserts the setting off's writes.
+#   ri-outage-READER-on-equals-off: ri-BUILD's steps with READER, the service down and LAKE_REMOTE_EXEC_FALLBACK=fail
+#     during the reader, which fails and may name any held file.
+#   outage-pack-compiles-nothing: a tree built with the setting off and one with it on, the service down and
+#     LAKE_REMOTE_EXEC_FALLBACK=fail, `lake pack`: neither stores anything (no file under .lake/build/lib changes);
+#     with the setting on, it fails with the reader message. The matrix's F1 cells judge the setting-off run only as
+#     the reference of the setting-on one, so this row asserts the setting off's writes.
 #   rc-READER: LAKE_REMOTE_CACHE set, the shared cache holding T's entries, READER in a fresh tree with no outputs:
-#     no `local` line with either setting. These rows need the shared-cache restore's fixtures
+#     with either setting the reader writes no line of LAKE_REMOTE_EXEC_LOG and no file under .lake/build, because a
+#     reader neither compiles nor restores. These rows need the shared-cache restore's fixtures
 #     (`../remoteExec/restore.sh`) and run only where they exist.
 # The fixture's files are not `module` files, so `lake shake --force` exits 1 with the setting off too.
 export LAKE_REMOTE_EXEC_LAZY=1
@@ -112,7 +113,7 @@ ri_one() (
   if [ -n "$outage" ]; then
     down="$W/$name.down"
     touch "$down"
-    FAKE_DOWN_FILE=$down LAKE_REMOTE_EXEC_FALLBACK=local reader "$name-read" "$tree" "$rd" || status=$?
+    FAKE_DOWN_FILE=$down LAKE_REMOTE_EXEC_FALLBACK=fail reader "$name-read" "$tree" "$rd" || status=$?
     rm -f "$down"
   else
     reader "$name-read" "$tree" "$rd" || status=$?
@@ -206,38 +207,40 @@ up_row() {
   reader_message "$pre-l1-read" "$W/$pre-l1" T.B olean
 }
 
-# outage_one LAZY READER: a tree built with the setting LAZY, the service down, LAKE_REMOTE_EXEC_FALLBACK=local, READER;
+# outage_one LAZY READER: a tree built with the setting LAZY, the service down, LAKE_REMOTE_EXEC_FALLBACK=fail, READER;
 # its exit and the files under .lake/build/lib before and after in files
 outage_one() (
   local lazy=$1 rd=$2 name tree status=0
-  name=outage-local-$2-l$1
+  name=outage-$2-l$1
   tree=$W/$name
   export LAKE_REMOTE_EXEC_LAZY=$lazy FAKE_CAS="$W/$name-cas"
   new_chain "$name"
   remote_build "$name" "$tree" T.C
   lib_state "$tree" > "$W/$name.lib-before"
   touch "$W/$name.down"
-  FAKE_DOWN_FILE="$W/$name.down" LAKE_REMOTE_EXEC_FALLBACK=local reader "$name-read" "$tree" "$rd" || status=$?
+  FAKE_DOWN_FILE="$W/$name.down" LAKE_REMOTE_EXEC_FALLBACK=fail reader "$name-read" "$tree" "$rd" || status=$?
   rm -f "$W/$name.down"
   echo "$status" > "$W/$name-read.status"
   lib_state "$tree" > "$W/$name.lib-after"
   echo "INFO: $name: reader exit $status; result lines: $(grep -oE '"target": *"[^"]*"|"result": *"[^"]*"' "$W/$name-read.jsonl" 2> /dev/null | tr '\n' ' ')"
 )
 
-# compiles_nothing NAME: the reader of outage_one wrote no `local` line and changed no file under .lake/build/lib, and
-# reader_checks
+# compiles_nothing NAME: the reader of outage_one changed no file under .lake/build/lib, and reader_checks
 compiles_nothing() {
-  no_match_pat '"result": *"local"' "$W/$1-read.jsonl" 2> /dev/null || test_exp ! -e "$W/$1-read.jsonl"
   test_cmd diff "$W/$1.lib-before" "$W/$1.lib-after"
   reader_checks "$1-read"
 }
 
+# The setting-off tree holds its outputs, so its `lake pack` needs no service and sends nothing. The setting-on reader
+# must have met the outage: `reader_checks` passes an empty request log with nothing to read, so a reader that failed
+# before its first request would prove nothing.
 outage_row() {
-  local rd=$1 on=outage-local-$1-l1
+  local rd=$1 on=outage-$1-l1
   outage_one 0 "$rd"
   outage_one 1 "$rd"
-  compiles_nothing "outage-local-$rd-l0"
+  compiles_nothing "outage-$rd-l0"
   compiles_nothing "$on"
+  test_exp -s "$W/$on-read.requests"
   test_exp "$(cat "$W/$on-read.status")" != 0
   reader_message "$on-read" "$W/$on" - -
 }
@@ -277,7 +280,11 @@ rc_row() {
   echo "INFO: rc-$rd: exits off $(cat "$W/rc-$rd-l0-read.status"), on $(cat "$W/rc-$rd-l1-read.status"); written lists equal: $(cmp -s "$W/rc-$rd-l0.written" "$W/rc-$rd-l1.written" && echo yes || echo no)"
   for lazy in 0 1; do
     reader_checks "rc-$rd-l$lazy-read"
-    no_match_pat '"result": *"local"' "$W/rc-$rd-l$lazy-read.jsonl" 2> /dev/null || test_exp ! -e "$W/rc-$rd-l$lazy-read.jsonl"
+    # Any module job writes a line (`executed`, `bucket`, `local-cache`, ...), and a compile or restore writes under
+    # .lake/build; `no_match_pat` passes on a missing file, so the list must exist
+    test_exp ! -s "$W/rc-$rd-l$lazy-read.jsonl"
+    test_exp -f "$W/rc-$rd-l$lazy.written"
+    no_match_pat '^\./\.lake/build/' "$W/rc-$rd-l$lazy.written"
   done
 }
 
@@ -290,9 +297,9 @@ for kind in unreadable noimport; do
   done
 done
 for rd in env pack upload shake; do
-  row "ri-outage-local-$rd-on-equals-off" ri_row "$rd" outage
+  row "ri-outage-$rd-on-equals-off" ri_row "$rd" outage
 done
-row outage-local-pack-compiles-nothing outage_row pack
+row outage-pack-compiles-nothing outage_row pack
 # Last: the shared cache's mock servers (../remoteCache/lib.sh) and a git repository in $W, which no row above may see.
 want() { [[ $1 =~ ${TEST_ROWS:-.} ]]; }
 if want rc-env || want rc-pack || want rc-upload || want rc-shake; then
