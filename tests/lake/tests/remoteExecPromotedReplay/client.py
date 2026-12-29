@@ -115,8 +115,8 @@ def output_name(worker, digest):
 
 def download(worker, flags):
     """`remotetool --operation=download_blob`, with the worker's knobs of a `materialize` applied by the output's name:
-    FAKE_DOWN_FILE, FAKE_MATERIALIZE_FAIL `CODE:SUFFIX`, FAKE_MATERIALIZE_FAIL_ONCE and FAKE_LOSE_AFTER_WRITE (the file is
-    written, and the answer is lost)."""
+    FAKE_DOWN_FILE, FAKE_MATERIALIZE_FAIL `CODE:SUFFIX`, FAKE_MATERIALIZE_FAIL_ONCE, FAKE_MATERIALIZE_DELAY_MS `SUFFIX:MS` and
+    FAKE_LOSE_AFTER_WRITE (the file is written, and the answer is lost)."""
     rel = output_name(worker, flags["digest"])
     worker.append(worker.LOG, {"method": "materialize", "params": {"files": [
         {"path": flags["path"], "digest": flags["digest"], "rel": rel}]}, "t": time.time()})
@@ -126,6 +126,9 @@ def download(worker, flags):
         if suffix and (rel or flags["path"]).endswith(suffix) and (
                 os.environ.get("FAKE_MATERIALIZE_FAIL_ONCE") != "1" or worker.once("mfailed", suffix.replace("/", "%2F"))):
             raise worker.Err(code, f"fake: a materialize of *{suffix} answers {code}")
+        delay_suffix, _, delay_ms = (os.environ.get("FAKE_MATERIALIZE_DELAY_MS") or "").partition(":")
+        if delay_suffix and (rel or flags["path"]).endswith(delay_suffix):
+            time.sleep(int(delay_ms) / 1000)
         shutil.copyfile(worker.blob_path(flags["digest"]), flags["path"])
         if os.environ.get("FAKE_LOSE_AFTER_WRITE"):
             raise worker.Err("UNAVAILABLE", "fake: the connection ended after the files were written")
