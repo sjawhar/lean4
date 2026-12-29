@@ -68,7 +68,10 @@ public def Package.findModule? (mod : Name) (self : Package) : Option Module :=
     else
       none
 
-/-- Get an `Array` of the library's modules (as specified by its globs). -/
+/--
+Get an `Array` of the library's modules (as specified by its globs), in the order of the globs, and each glob's
+modules in the order `Glob.forEachModuleIn` gives them.
+-/
 public def LeanLib.getModuleArray (self : LeanLib) : IO (Array Module) :=
   (·.2) <$> StateT.run (s := #[]) do
     self.config.globs.forM fun glob => do
