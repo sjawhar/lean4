@@ -24,7 +24,7 @@ null), `exitCode`, `terminationSignal`, `stdoutDigest`, `stderrDigest`, `code`, 
 import argparse, json, os, re, sys, tempfile
 
 DIGEST = re.compile(r"[0-9a-f]{64}/[0-9]+")
-KINDS = ("lean", "c", "shared")
+KINDS = ("lean", "c", "shared", "hash")
 RESULTS = ("cached", "executed", "local-cache", "stamp", "kept", "local", "toolchain-mismatch", "bucket",
            "import-failed", "timeout", "oom", "disk-limit", "error")
 LIMITS = {"oomKills": int, "writtenBytes": int, "diskLimitExceeded": bool}

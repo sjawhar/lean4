@@ -40,7 +40,7 @@ public instance : ToString RemoteState := ⟨RemoteState.toString⟩
 
 /--
 Counts for a build's end-of-build line: Lean module results, and separately C-object and
-shared-library results ("other actions"). A result is `cached` (served by the service), `executed`
+shared-library results and worker runs of held outputs' hash actions ("other actions"). A result is `cached` (served by the service), `executed`
 (the service ran the action for this build, a compile that failed there included), or `local`
 (compiled on this machine by the fallback `local`, because the service did not answer or its
 toolchain mismatched). A target counts once: one whose outputs the service made but could not
@@ -89,7 +89,7 @@ public def addLeanLocal (self : RemoteStats) : RemoteStats :=
 public def addKept (self : RemoteStats) : RemoteStats :=
   {self with kept := self.kept + 1}
 
-/-- Records one result of the service for a C object or a shared library (`other actions`). -/
+/-- Records one result in `other actions`. -/
 public def addOther (self : RemoteStats) (cached : Bool) : RemoteStats :=
   if cached then {self with otherCached := self.otherCached + 1}
   else {self with otherExecuted := self.otherExecuted + 1}

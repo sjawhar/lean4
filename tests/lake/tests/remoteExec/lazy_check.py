@@ -196,15 +196,36 @@ def trace_payload(seed, tree, *modules):
             assert before[field] == after[field], (mod, field, before[field], after[field])
 
 
+# A lazy build asks the service for the hashes of the outputs it leaves there (`<target>:hashes`), which an eager
+# build never does: its rows and its `other actions` count are the setting's own work, not a verdict on the build.
+# `remoteHashActions` checks them.
+HASH_ROW = 'hash'
+OTHER_EXECUTED = re.compile(r'(other actions: \d+ cached, )(\d+)( executed)')
+
+
+def without_hash_actions(line, counted):
+    """LINE with the COUNTED worker runs of held-output hash actions taken out of `other actions`."""
+    def sub(m):
+        return f'{m.group(1)}{int(m.group(2)) - counted}{m.group(3)}'
+    return OTHER_EXECUTED.sub(sub, line) if counted else line
+
+
 def verdict(log, out, tree, sysroot, status):
+    log_rows = rows(log)
+    assert log_rows, log
+    hash_rows = [r for r in log_rows if r['kind'] == HASH_ROW]
+    # Every hash row but `unknown` counts one worker run in `other actions`; `unknown` counts on its own line.
+    counted = len([r for r in hash_rows if r['result'] != 'unknown'])
     # Lake schedules independent jobs in either order. Keep each job's output together.
     blocks = []
     for line in normalize(Path(out).read_text(), tree, sysroot).splitlines():
-        if line.startswith('Recorded compile times of '):
+        if line.startswith('Recorded compile times of ') or re.match(r'^lake: unknown hash actions: \d+$', line):
             continue
         # Progress position and wall time are not part of a job's verdict.
         line = re.sub(r'\[\d+/\d+\] ', '', line)
         line = re.sub(r' \(\d+(?:\.\d+)?m?s\)$', '', line)
+        if line.startswith('lake: remote: '):
+            line = without_hash_actions(line, counted)
         if re.match(r'^[✔✖ℹ⚠]+ |^(Built|Replayed|Building|Running) ', line) or not blocks:
             blocks.append([])
         blocks[-1].append(line)
@@ -214,9 +235,7 @@ def verdict(log, out, tree, sysroot, status):
             print('VERDICT', line)
     stable = ('kind', 'target', 'result', 'action', 'outputs', 'exitCode', 'terminationSignal',
               'stdoutDigest', 'stderrDigest', 'code', 'limits')
-    log_rows = rows(log)
-    assert log_rows, log
-    for row in sorted(log_rows, key=lambda r: (r['kind'], r['target'])):
+    for row in sorted((r for r in log_rows if r['kind'] != HASH_ROW), key=lambda r: (r['kind'], r['target'])):
         print('VERDICT log', json.dumps({k: row[k] for k in stable}, sort_keys=True))
 
 
