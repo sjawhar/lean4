@@ -104,7 +104,7 @@ def paths(v):
     elif isinstance(v, dict):
         for i in v.values(): yield from paths(i)
 arts = list(paths(setup['importArts']))
-assert any(p.endswith('/D/X.olean') for p in arts) and any(p.endswith('/T/B.olean') for p in arts), arts
+assert any(p.endswith('/D/NotX.olean') for p in arts) and any(p.endswith('/T/B.olean') for p in arts), arts
 for p in arts:
     assert (Path(sys.argv[2]) / p).is_file(), p
 PY

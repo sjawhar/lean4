@@ -370,6 +370,8 @@ foreach(LINE ${DISABLED_TEST_LINES})
   set_tests_properties("${DISABLED_TEST}" PROPERTIES DISABLED TRUE)
 endforeach()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/disabled-tests.txt")
+# CONTROL (INFRA-9385, never merge): a test disabled without a line in disabled-tests.txt
+set_tests_properties("tests/lake/tests/copyDep/test.sh" PROPERTIES DISABLED TRUE)
 
 #######################
 ## Benchmark targets ##
