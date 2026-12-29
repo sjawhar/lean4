@@ -38,15 +38,18 @@ public def RemoteState.toString : RemoteState → String
 public instance : ToString RemoteState := ⟨RemoteState.toString⟩
 
 /--
-Counts for a build's end-of-build line: Lean module results, and separately C-object and
-shared-library results ("other actions"). A result is `cached` (served by the service), `executed`
-(the service ran the action for this build, a compile that failed there included), or `local`
+Counts for a build's end-of-build line: Lean module results, and separately C-object and shared-library
+results and worker runs of held-output hash actions (`other actions`). A result is `cached`
+(served by the service), `executed` (the service ran the action for this build,
+a compile that failed there included), or `local`
 (compiled on this machine by the fallback `local`, because the service did not answer or its
 toolchain mismatched). A target counts once: one whose outputs the service made but could not
 deliver, and that the fallback then compiled, counts as `local`. Two cases count more: each run of a
 module's action that Lake sends again past the service's action cache for a lost output counts, and
 in lazy mode a module whose service run was counted, by its own job or as such a run that another
 job sent, and that the fallback then compiles for an importer counts that run and `local`.
+Every worker execution of a held-output hash action counts in `other actions`.
+Hash actions whose remote verdict is lost while fetching streams count separately as `unknownHashes`.
 The usage-cutoff summary also counts modules that the cutoff or kept-module checker kept instead
 of compiling.
 `retried` (on a separate `lake: retries:` line) counts job restarts of build-service actions after
@@ -67,6 +70,7 @@ public structure RemoteStats where
   otherCached : Nat := 0
   otherExecuted : Nat := 0
   otherLocal : Nat := 0
+  unknownHashes : Nat := 0
   unavailableFailures : Nat := 0
   retried : Nat := 0
   deriving Inhabited
@@ -88,7 +92,7 @@ public def addLeanLocal (self : RemoteStats) : RemoteStats :=
 public def addKept (self : RemoteStats) : RemoteStats :=
   {self with kept := self.kept + 1}
 
-/-- Records one result of the service for a C object or a shared library (`other actions`). -/
+/-- Records one result in `other actions`. -/
 public def addOther (self : RemoteStats) (cached : Bool) : RemoteStats :=
   if cached then {self with otherCached := self.otherCached + 1}
   else {self with otherExecuted := self.otherExecuted + 1}
@@ -96,6 +100,10 @@ public def addOther (self : RemoteStats) (cached : Bool) : RemoteStats :=
 /-- Records one C object or shared library that the fallback built on this machine. -/
 public def addOtherLocal (self : RemoteStats) : RemoteStats :=
   {self with otherLocal := self.otherLocal + 1}
+
+/-- Records a held-output hash action whose original service verdict is unknown. -/
+public def addUnknownHash (self : RemoteStats) : RemoteStats :=
+  {self with unknownHashes := self.unknownHashes + 1}
 
 /-- Records one service action that a job started again after the service did not answer it. -/
 public def addRetried (self : RemoteStats) : RemoteStats :=
