@@ -472,8 +472,7 @@ def loadDigestLog (file : FilePath) :
       return if now? == some s then m.insert p (s, d) else m
   if intact < bytes.size || 10 * (latest.size - live.size) > latest.size || records.size > 2 * latest.size then
     let compact := live.fold (fun b p (s, d) => b.append (DigestLog.encode p s d)) ByteArray.empty
-    let tmp := file.addExtension s!"tmp.{← IO.Process.getPID}"
-    discard <| (do IO.FS.writeBinFile tmp compact; IO.FS.rename tmp file : IO Unit).toBaseIO
+    discard <| (writeBinFileReplacing file compact).toBaseIO
   return live
 
 /-- The workspace's stamped digest log (`DigestLogState`), read in a task, if usage cutoff is on. -/

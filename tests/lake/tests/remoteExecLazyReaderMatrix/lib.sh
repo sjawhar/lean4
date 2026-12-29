@@ -514,7 +514,7 @@ after_builds() {
     st=0
     remote_build "$1-b$i" "$2" T.C || st=$?
     echo "$st" > "$W/$1-b$i.status"
-    mx facts "$W/$1-b$i.out" "$W/$1-b$i.requests" "$W/$1-b$i.status" "$W/$1-b$i.facts"
+    mx facts "$W/$1-b$i.out" "$W/$1-b$i.requests" "$W/$1-b$i.status" "$W/$1-b$i.jsonl" "$W/$1-b$i.facts"
   done
 }
 
@@ -540,7 +540,7 @@ keep_build() {
     wait "$back" 2> /dev/null || true
   fi
   echo "$st" > "$W/$1.status"
-  mx facts "$W/$1.out" "$W/$1.requests" "$W/$1.status" "$W/$1.facts"
+  mx facts "$W/$1.out" "$W/$1.requests" "$W/$1.status" "$W/$1.jsonl" "$W/$1.facts"
 }
 
 # keeps_b LABEL: the build LABEL kept T.B (its LAKE_REMOTE_EXEC_LOG) and sent no run of T.B

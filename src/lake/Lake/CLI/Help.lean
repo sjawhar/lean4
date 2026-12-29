@@ -209,8 +209,9 @@ BUILD SERVICE:          compile Lean modules and their native code on a shared s
   LAKE_REMOTE_EXEC_LAZY       fetch module outputs when Lake reads them (boolean, default: false)
   LAKE_REMOTE_EXEC_FALLBACK   local (default), wait or fail: what to do when the service does not
                               answer (below)
-  LAKE_REMOTE_EXEC_LOG        append one JSON line for each module, and for each C object and shared
-                              library of a native action whose inputs were built (results below)
+  LAKE_REMOTE_EXEC_LOG        append one JSON line for each module, for each C object and shared
+                              library of a native action whose inputs were built, and for each
+                              worker run of a held output's hash action (kind hash; results below)
   LEAN_REMOTE_CLIENT_LABEL    overrides the client label reported to the service
   LAKE_USAGE_CUTOFF           record usage and skip compiles when no used constant changed
   LAKE_USAGE_CUTOFF_KEEP      false records usage but disables cutoff keeps, usage-index restores,
@@ -245,7 +246,8 @@ local-cache, stamp, kept, local, toolchain-mismatch, bucket, import-failed, time
 disk-limit or error.
 
 Unless -q is set, the build ends with `lake: remote: <state>; <c> cached (<m> from manifest),
-<e> executed, <l> local; other actions: …` (C objects and shared libraries). `cached` and
+<e> executed, <l> local; other actions: …` (C objects, shared libraries, and worker runs of held
+outputs' hash actions, as executed). `cached` and
 `executed` count, with the exceptions that README lists, the targets whose action the service
 answered, from its cache or by running it for this build, compiles that failed there included;
 `<m>` is always 0; `local` counts the targets that the fallback built here successfully; `<state>`
