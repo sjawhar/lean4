@@ -3,6 +3,7 @@
 `../remoteExec/fake_lean_remote.py`: this Lake starts these three programs and reads no LAKE_REMOTE_EXEC_CLIENT.
 
   client.py --install DIR   puts the three programs in DIR (links to this file) and the launcher beside them
+  client.py --self-test     checks the request that a `rewrapper` call becomes
 
 SERVICE_SKEW: a file. While it exists, every action runs with `PROMOTED_REPLAY_SIDE=service`, a variable that Lake does
 not send: a worker on which the same action gives other bytes.
@@ -26,19 +27,42 @@ def names(flags, key):
     return [p for p in flags.get(key, "").split(",") if p]
 
 
+def virtual_input(line):
+    """A row of `--virtual_inputs_list_paths` as the request takes it. Reproxy makes the file executable only when the row
+    has a `filemode` (octal) with the owner's execute bit (reclient `internal/pkg/reproxy/action.go`), so a row without
+    one, as Lake writes them, is a file that is not executable."""
+    entry = dict(pair.split("=", 1) for pair in line.split(","))
+    mode = int(entry.get("filemode", "0"), 8)
+    return {"rel": worker_path(entry["path"]), "digest": entry["digest"], "executable": mode & 0o100 != 0}
+
+
 def request(flags, argv):
     root, inputs = Path(flags["exec_root"]), []
     for path in Path(flags["input_list_paths"]).read_text().splitlines() + names(flags, "inputs"):
         if not (root / path).is_dir(): inputs.append({"rel": worker_path(path), "path": str(root / path)})
     for line in Path(flags["virtual_inputs_list_paths"]).read_text().splitlines():
-        entry = dict(pair.split("=", 1) for pair in line.split(","))
-        inputs.append({"rel": worker_path(entry["path"]), "digest": entry["digest"]})
+        inputs.append(virtual_input(line))
     env = {name: os.environ[name] for name in names(flags, "env_var_allowlist")}
     if os.path.exists(os.environ.get("SERVICE_SKEW", "")): env["PROMOTED_REPLAY_SIDE"] = "service"
     return {"argv": argv, "env": env, "inputs": inputs, "target": flags["command_id"],
             "outputs": [worker_path(p) for p in names(flags, "output_files")],
             "platform": dict(part.split("=", 1) for part in names(flags, "platform")),
             "timeoutSecs": int(flags["exec_timeout"].removesuffix("s")), "workingDirectory": ""}
+
+
+def self_test():
+    with tempfile.TemporaryDirectory() as d:
+        Path(d, "physical").write_text("")
+        Path(d, "virtual").write_text("path=w/lib/a.so,digest=ab/3\npath=w/b,digest=cd/4,filemode=0755\n"
+                                      "path=w/c,digest=ef/5,filemode=0644\n")
+        flags = {"exec_root": d, "input_list_paths": f"{d}/physical", "virtual_inputs_list_paths": f"{d}/virtual",
+                 "command_id": "T", "exec_timeout": "60s"}
+        got = request(flags, ["lean"])["inputs"]
+    want = [{"rel": "lib/a.so", "digest": "ab/3", "executable": False},
+            {"rel": "b", "digest": "cd/4", "executable": True}, {"rel": "c", "digest": "ef/5", "executable": False}]
+    if got != want: sys.exit(f"client.py self-test: the virtual inputs became {got}, want {want}")
+    print("client.py self-test: pass")
+    return 0
 
 
 def action_log(path, status, completion, result, message=""):
@@ -124,6 +148,7 @@ def main():
         for tool in ("bootstrap", "rewrapper", "remotetool"): (tools / tool).symlink_to(here)
         shutil.copy(here.parent / "lean_messages.py", tools / "lean_messages.py")
         return 0
+    if sys.argv[1:] == ["--self-test"]: return self_test()
     if name == "bootstrap": return 0  # no proxy: each `rewrapper` runs its action itself
     flags, argv = flags_and_command(sys.argv[1:])
     sys.dont_write_bytecode = True

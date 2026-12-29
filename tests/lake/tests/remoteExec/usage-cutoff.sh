@@ -8,13 +8,19 @@ OUT=.lake/build/lib/lean/T
 PYTHON=${PYTHON:-python3}
 mkdir -p "$W/tmp"
 export TMPDIR="$W/tmp"
-export LAKE_REMOTE_EXEC_CLIENT="$HERE/../remoteExec/fake_lean_remote.py"
+# Lake reaches the service through reclient's programs in LAKE_REMOTE_EXEC_RECLIENT_DIR. The stand-ins of
+# ../remoteExecPromotedReplay/client.py run each action on fake_lean_remote.py's worker. Each test process installs its
+# own, since the slices of the reader matrix share $W.
+"$PYTHON" "$HERE/../remoteExecPromotedReplay/client.py" --self-test
+"$PYTHON" "$HERE/../remoteExecPromotedReplay/client.py" --install "$W/reclient.$$"
+export LAKE_REMOTE_EXEC_RECLIENT_DIR="$W/reclient.$$"
 export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
 LAKE_REMOTE_EXEC_SYSROOT=$(lean --print-prefix)
 export LAKE_REMOTE_EXEC_SYSROOT
 export LAKE_REMOTE_EXEC_FALLBACK=fail FAKE_CAS="$W/cas"
 export LAKE_CACHE_DIR="$W/cache" LAKE_ARTIFACT_CACHE=false LAKE_USAGE_CUTOFF=1
 unset LAKE_REMOTE_EXEC LAKE_REMOTE_EXEC_LOG LAKE_REMOTE_EXEC_SKIP_CACHE LAKE_RESTORE_ARTIFACTS
+unset LAKE_REMOTE_EXEC_CLIENT LAKE_REMOTE_EXEC_LAUNCHER LAKE_REMOTE_EXEC_RECLIENT_LOG_DIR
 unset LAKE_USAGE_CUTOFF_KEEP LAKE_KEPT_CHECKER LAKE_KEPT_EXCLUDE LAKE_USAGE_CUTOFF_TRACE
 unset LAKE_REMOTE_CACHE LAKE_REMOTE_CACHE_QUEUE LAKE_REMOTE_CACHE_ALIASES
 

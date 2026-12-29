@@ -16,6 +16,7 @@ WORK="$TEST_DIR/work"; mkdir -p "$WORK"
 # Check the log assertions before using them below.
 test_cmd "$PYTHON" "$TEST_DIR/lines_check.py" --self-test
 test_cmd "$PYTHON" "$TEST_DIR/probe_check.py" --self-test
+test_cmd "$PYTHON" "$TEST_DIR/../remoteExecPromotedReplay/client.py" --self-test
 
 # Each case's copy of the test package is made writable, as `enter` below makes its copies: `cp` keeps the mode of
 # the checked-in files, which CI makes read-only, and cases edit their copy (e.g. `failed` rewrites Rx/B.lean).
@@ -24,7 +25,11 @@ for d in local remote remote2 failed timeout unreach later later-local later2 la
     cf-seed cf-restore cf-svc cf-svc2; do
   mkdir -p "$WORK/$d"; cp -r lakefile.toml Rx.lean Rx "$WORK/$d/"; chmod -R u+w "$WORK/$d"
 done
-export LAKE_REMOTE_EXEC_CLIENT="$TEST_DIR/fake_lean_remote.py" FAKE_CAS="$WORK/cas" FAKE_LOG="$WORK/fake.log"
+# Lake reaches the service through the stand-ins of reclient's programs (../remoteExecPromotedReplay/client.py), which run
+# each action on the worker of fake_lean_remote.py
+"$PYTHON" "$TEST_DIR/../remoteExecPromotedReplay/client.py" --install "$WORK/reclient"
+export LAKE_REMOTE_EXEC_RECLIENT_DIR="$WORK/reclient" FAKE_CAS="$WORK/cas" FAKE_LOG="$WORK/fake.log"
+unset LAKE_REMOTE_EXEC_CLIENT LAKE_REMOTE_EXEC_LAUNCHER LAKE_REMOTE_EXEC_RECLIENT_LOG_DIR
 export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
 export LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)"
 export LAKE_CACHE_DIR="$WORK/lake-cache"
