@@ -15,3 +15,5 @@ tests/lake/tests/remoteExecLazyLocalFallback/test.sh runs Lake's reclient path t
 tests/lake/tests/usageBodyUnpromotable/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
 tests/lake/tests/remoteExecLazyPresentDiffers/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
 tests/lake/tests/remoteExecLazyRefetchLost/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
+tests/lake/tests/remoteExecLazyHashOutage/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
+tests/lake/tests/remoteExecLazyReplayOutage/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
