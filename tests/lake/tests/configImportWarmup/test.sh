@@ -29,9 +29,10 @@ PRELOAD="$PWD/read-probe.so"
 export STARTUP_PROBE_EXE="$LAKE"
 export STARTUP_PROBE_READS_FROM=device
 
+# The limit ends a Lake that waits for a file forever. It is no speed requirement.
 probe() {
   local label=$1; shift
-  env LD_PRELOAD="$PRELOAD" STARTUP_PROBE_LOG="$PWD/$label.json" "$LAKE" -d project "$@"
+  timeout -k 5 60 env LD_PRELOAD="$PRELOAD" STARTUP_PROBE_LOG="$PWD/$label.json" "$LAKE" -d project "$@"
 }
 
 test_run -d project update
@@ -60,6 +61,46 @@ fi
 cat missing-artifact.out
 match_text StartupD missing-artifact.out
 mv artifacts/StartupD.saved artifacts/StartupD.olean
+
+# The importer opens none of these files, so only the early reads can wait for one or read it without end.
+# Every case runs, so that one log shows each that fails.
+failed=()
+special() {
+  local label=$1 path=$2
+  STARTUP_PROBE_SPECIAL="$path" test_cmd_eq 'ABD:AB:C' probe "$label" run check || failed+=("$label")
+}
+
+mv fixtures/StartupB.lean fixtures/StartupB.source
+mkfifo fixtures/StartupB.fifo
+ln fixtures/StartupB.fifo fixtures/StartupB.lean
+special fifo-source "$PWD/fixtures/StartupB.lean"
+rm fixtures/StartupB.lean
+
+mv fixtures/StartupA.lean fixtures/StartupA.source
+ln -s StartupA.source fixtures/StartupA.lean
+ln -s StartupB.fifo fixtures/StartupB.lean
+special linked-source "$PWD/fixtures/StartupB.fifo"
+rm fixtures/StartupA.lean fixtures/StartupB.lean
+mv fixtures/StartupA.source fixtures/StartupA.lean
+
+cp fixtures/StartupB.source fixtures/StartupB.lean
+STARTUP_PROBE_REPLACEMENT="$PWD/fixtures/StartupB.fifo" special replaced-source "$PWD/fixtures/StartupB.lean"
+rm -f fixtures/StartupB.fifo fixtures/StartupB.lean
+mv fixtures/StartupB.source fixtures/StartupB.lean
+
+# `StartupB` is no `module`, so these files are not parts of it.
+mkfifo artifacts/StartupB.olean.server artifacts/StartupB.olean.private artifacts/StartupB.ir
+special fifo-parts "$PWD/artifacts/StartupB.olean.server"
+rm artifacts/StartupB.olean.server artifacts/StartupB.olean.private artifacts/StartupB.ir
+
+ln -s /dev/zero artifacts/StartupB.olean.private
+special endless-part /dev/zero
+rm artifacts/StartupB.olean.private
+
+if [ "${#failed[@]}" -ne 0 ]; then
+  echo "FAILURE: special-file cases: ${failed[*]}"
+  exit 1
+fi
 
 LEAN_SRC_PATH="$PWD/shadow:$PWD/fixtures" test_cmd_eq 'ABD:AB:C' probe precedence run check
 python3 check.py reads "$SYSROOT"

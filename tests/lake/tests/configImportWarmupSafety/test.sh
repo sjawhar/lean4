@@ -31,10 +31,11 @@ test_cmd cc -fPIC -I"$SYSROOT/include" -o safety Safety.c -Wl,--no-as-needed "$P
   -L"$SYSROOT/lib/lean" -lLake_shared -lleanshared -lleanshared_2 -lleanshared_1 -lInit_shared \
   -Wl,-rpath,"$PWD:$SYSROOT/lib/lean" -pthread -ldl -lm
 
+# The limit ends a loader that waits for a file forever, after the observer's own 60 s guard.
 run_case() {
   local label=$1 mode=$2
   rm -rf project/.lake
-  env LD_PRELOAD="$PWD/read-probe.so" LD_LIBRARY_PATH="$SYSROOT/lib/lean" \
+  timeout -k 5 120 env LD_PRELOAD="$PWD/read-probe.so" LD_LIBRARY_PATH="$SYSROOT/lib/lean" \
     SAFETY_ARTIFACT_ROOT="$PWD/artifacts" SAFETY_SYSROOT="$SYSROOT" \
     SAFETY_LOG="$PWD/$label.json" ./safety "$mode" "$SYSROOT" "$PWD/project"
 }
@@ -57,5 +58,47 @@ fi
 mv artifacts/SafeModule.olean.private.saved artifacts/SafeModule.olean.private
 cat malformed.out
 test_exp "$rc" -eq 1
+
+# This case stops before any import, so only the early reads can wait for one of these files.
+for i in $(seq -w 0 16); do
+  mv "fixtures/Safe$i.lean" "fixtures/Safe$i.source"
+  mkfifo "fixtures/Safe$i.lean" "artifacts/Safe$i.olean.server"
+done
+failed=()
+test_cmd run_case cancel-special cancel > cancel-special.out 2>&1 || failed+=(cancel-special)
+cat cancel-special.out
+for i in $(seq -w 0 16); do
+  rm "fixtures/Safe$i.lean" "artifacts/Safe$i.olean.server"
+  mv "fixtures/Safe$i.source" "fixtures/Safe$i.lean"
+done
+
+# The importer would wait for a FIFO `.olean` or `.ir.sig`, so these cases call the early reads alone.
+files=(fixtures/SafeSpecial.lean)
+for part in olean olean.server olean.private ir.sig ir; do
+  files+=("artifacts/SafeSpecial.$part")
+done
+run_direct() {
+  timeout -k 5 60 env LD_PRELOAD="$PWD/read-probe.so" LD_LIBRARY_PATH="$SYSROOT/lib/lean" \
+    SAFETY_LOG="$PWD/$1.json" ./safety direct "$SYSROOT" "$PWD/project"
+}
+for label in regular linked special replaced; do
+  for file in "${files[@]}"; do
+    case $label in
+      regular) echo prelude > "$file" ;;
+      linked) echo prelude > "$file.target"; ln -s "${file##*/}.target" "$file" ;;
+      special) mkfifo "$file" ;;
+      replaced) echo prelude > "$file"; mkfifo "$file.fifo" ;;
+    esac
+  done
+  test_cmd run_direct "$label" > "$label.out" 2>&1 || failed+=("$label")
+  cat "$label.out"
+  for file in "${files[@]}"; do
+    rm -f "$file" "$file.target" "$file.fifo"
+  done
+done
+if [ "${#failed[@]}" -ne 0 ]; then
+  echo "FAILURE: special-file cases: ${failed[*]}"
+  exit 1
+fi
 
 python3 check.py

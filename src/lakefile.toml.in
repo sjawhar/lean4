@@ -86,12 +86,18 @@ globs = ["LeanExport.*"]
 # `Lake` links the parser into `libLake_shared`, so the export facet is required as well
 defaultFacets = ["static", "static.export"]
 
+# The object that the CMake target `lake_native` builds
+[[input_file]]
+name = "lake_native"
+path = "${LAKE_NATIVE_OBJECT}"
+
 [[lean_lib]]
 name = "Lake"
 srcDir = "lake"
 # Build Lake and all its submodules (which may not be imported elsewhere)
 globs = ["Lake.*"]
 defaultFacets = ["static", "static.export"]
+moreLinkObjs = ["lake_native"]
 # Load the previous stage's lake native code into lake's build process in order to prevent ABI
 # breakages from affecting bootstrapping.
 weakLeanArgs = ["--plugin", "${PREV_STAGE}/${CMAKE_RELATIVE_LIBRARY_OUTPUT_DIRECTORY}/libLake_shared${CMAKE_SHARED_LIBRARY_SUFFIX}=initialize_Lake_All"]

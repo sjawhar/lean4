@@ -41,6 +41,13 @@ static struct {
     unsigned active_after_join, fds_after_join, tasks_after_join, total_fds_after_join;
     unsigned returned_while_held, task_overflow;
 } observed;
+/* The direct case has no gate: one module's source and then its parts, and the slot of each open descriptor. */
+enum { FILES = PARTS + 1, DESCRIPTORS = 1024 };
+static char direct_paths[FILES][PATH_MAX];
+static int direct_slots[DESCRIPTORS];
+static unsigned direct_fds;
+static _Atomic unsigned direct;
+static struct { uint64_t opens[FILES], reads[FILES], bytes[FILES], replaced[FILES]; } direct_observed;
 
 static void resolve(void) {
     real_fread = dlsym(RTLD_NEXT, "fread");
@@ -240,6 +247,37 @@ LEAN_EXPORT uint8_t lean_io_get_task_state(lean_object *task) {
     return real_task_state(task);
 }
 
+LEAN_EXPORT lean_object *safety_probe_direct_enter(b_lean_obj_arg source, b_lean_obj_arg olean) {
+    pthread_once(&resolved, resolve);
+    const char *path = lean_string_cstr(olean);
+    int stem = (int)(strlen(path) - strlen(suffixes[0]));
+    snprintf(direct_paths[0], PATH_MAX, "%s", lean_string_cstr(source));
+    for (unsigned part = 0; part < PARTS; ++part)
+        snprintf(direct_paths[part + 1], PATH_MAX, "%.*s%s", stem, path, suffixes[part]);
+    for (unsigned i = 0; i < DESCRIPTORS; ++i) direct_slots[i] = -1;
+    direct_fds = descriptors(0, -1);
+    direct = 1;
+    return lean_box(0);
+}
+
+/* A file `<path>.fifo` takes the path after every check of it, just before the system opens it. */
+static int direct_open(const char *path, int flags, mode_t mode) {
+    char replacement[PATH_MAX + 8];
+    int slot = FILES - 1;
+    while (slot >= 0 && strcmp(path, direct_paths[slot])) --slot;
+    snprintf(replacement, sizeof(replacement), "%s.fifo", path);
+    unsigned replaced = slot >= 0 && !rename(replacement, path);
+    int fd = real_open(path, flags, mode);
+    int saved_errno = errno;
+    pthread_mutex_lock(&mutex);
+    if (replaced) ++direct_observed.replaced[slot];
+    if (fd >= 0 && slot >= 0) ++direct_observed.opens[slot];
+    if (fd >= 0 && fd < DESCRIPTORS) direct_slots[fd] = slot;
+    pthread_mutex_unlock(&mutex);
+    errno = saved_errno;
+    return fd;
+}
+
 int open(const char *path, int flags, ...) {
     pthread_once(&resolved, resolve);
     mode_t mode = 0;
@@ -249,6 +287,7 @@ int open(const char *path, int flags, ...) {
         mode = va_arg(args, mode_t);
         va_end(args);
     }
+    if (direct) return direct_open(path, flags, mode);
     int result = real_open(path, flags, mode);
     int saved_errno = errno;
     if (!in_probe && result >= 0 && armed && is_artifact(path)) {
@@ -299,6 +338,16 @@ size_t fread(void *ptr, size_t size, size_t count, FILE *stream) {
         pthread_cond_broadcast(&changed);
         pthread_mutex_unlock(&mutex);
     }
+    int fd = direct ? fileno(stream) : -1;
+    if (fd >= 0 && fd < DESCRIPTORS) {
+        pthread_mutex_lock(&mutex);
+        int slot = direct_slots[fd];
+        if (slot >= 0) {
+            ++direct_observed.reads[slot];
+            direct_observed.bytes[slot] += (uint64_t)result * size;
+        }
+        pthread_mutex_unlock(&mutex);
+    }
     errno = saved_errno;
     return result;
 }
@@ -329,11 +378,26 @@ ssize_t read(int fd, void *ptr, size_t count) {
     return real_read(fd, ptr, count);
 }
 
-static void array(int fd, const char *name, uint64_t *values) {
+static void array(int fd, const char *name, uint64_t *values, unsigned count) {
     dprintf(fd, "\"%s\":[", name);
-    for (unsigned i = 0; i < SLOTS; ++i)
+    for (unsigned i = 0; i < count; ++i)
         dprintf(fd, "%s%llu", i ? "," : "", (unsigned long long)values[i]);
     dprintf(fd, "],");
+}
+
+LEAN_EXPORT lean_object *safety_probe_direct_return(void) {
+    unsigned fds = descriptors(0, -1);
+    direct = 0;
+    int fd = real_open(getenv("SAFETY_LOG"), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) abort();
+    dprintf(fd, "{");
+    array(fd, "opens", direct_observed.opens, FILES);
+    array(fd, "reads", direct_observed.reads, FILES);
+    array(fd, "bytes", direct_observed.bytes, FILES);
+    array(fd, "replaced", direct_observed.replaced, FILES);
+    dprintf(fd, "\"fds_before\":%u,\"fds_after\":%u}\n", direct_fds, fds);
+    if (close(fd)) abort();
+    return lean_box(0);
 }
 
 LEAN_EXPORT lean_object *safety_probe_joined(void) {
@@ -345,10 +409,10 @@ LEAN_EXPORT lean_object *safety_probe_joined(void) {
     int fd = real_open(log_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) abort();
     dprintf(fd, "{");
-    array(fd, "calls", observed.calls);
-    array(fd, "bytes", observed.bytes);
-    array(fd, "before_import_bytes", observed.before_import_bytes);
-    array(fd, "normal", observed.normal);
+    array(fd, "calls", observed.calls, SLOTS);
+    array(fd, "bytes", observed.bytes, SLOTS);
+    array(fd, "before_import_bytes", observed.before_import_bytes, SLOTS);
+    array(fd, "normal", observed.normal, SLOTS);
 #define U(name) dprintf(fd, "\"" #name "\":%llu,", (unsigned long long)observed.name)
     U(started); U(ended); U(max_request); U(peak_reads); U(peak_fds);
     U(normal_reads); U(late_reads); U(spawned); U(peak_tasks); U(nondedicated);

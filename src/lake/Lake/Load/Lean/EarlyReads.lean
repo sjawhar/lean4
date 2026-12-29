@@ -46,27 +46,35 @@ takes some 10 µs, and network disks answer in 600 µs or more.
 def slowNanos : Nat := 200000
 
 /--
+Opens a regular file, or a link to one, and never waits. Anything else is `none`: a FIFO or a device
+can stall a reader forever, and the importer may never open the path. Always `none` on Windows.
+-/
+@[extern "lake_open_regular"]
+opaque openRegular? (path : @& FilePath) : BaseIO (Option IO.FS.Handle)
+
+/--
 Reads the artifact unless its first block came from memory: rereading cached files would only slow
 down a warm start. Once most of the first artifacts did, no later one is worth a look. A wrong
 guess costs time alone, because the importer reads what it needs.
 -/
 def readArtifact (reads : IO.Ref EarlyReads) (path : FilePath) : IO Unit := do
   let start ← IO.monoNanosNow
-  IO.FS.withFile path .read fun handle => do
-    let mut bytes ← handle.read 65536
-    let slow := (← IO.monoNanosNow) - start ≥ slowNanos
-    reads.modify fun r =>
-      let total := r.total + 1
-      let slow := if slow then r.slow + 1 else r.slow
-      {total, slow, stop := r.stop || (total == 48 && slow * 4 < total)}
-    unless slow do return
-    while !bytes.isEmpty && !(← stopped reads) do
-      bytes ← handle.read 65536
+  let some handle ← openRegular? path | return
+  let mut bytes ← handle.read 65536
+  let slow := (← IO.monoNanosNow) - start ≥ slowNanos
+  reads.modify fun r =>
+    let total := r.total + 1
+    let slow := if slow then r.slow + 1 else r.slow
+    {total, slow, stop := r.stop || (total == 48 && slow * 4 < total)}
+  unless slow do return
+  while !bytes.isEmpty && !(← stopped reads) do
+    bytes ← handle.read 65536
 
 /-- The imports that the module's source names. A header past the first MiB is not found. -/
 def readHeader (sourcePath : Lean.SearchPath) (mod : Name) : IO (Array Import) := do
   let path ← findLean sourcePath mod
-  let bytes ← IO.FS.withFile path .read (·.read 1048576)
+  let some handle ← openRegular? path | return #[]
+  let bytes ← handle.read 1048576
   let some input := String.fromUTF8? bytes | return #[]
   return (← parseImports' input path.toString).imports
 

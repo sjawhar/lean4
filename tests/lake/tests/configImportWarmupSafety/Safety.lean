@@ -1,4 +1,5 @@
 import Lake
+import Lake.Load.Lean.EarlyReads
 import Lake.Load.Package
 import Lake.Util.Log
 
@@ -27,10 +28,32 @@ private def runLoad (cfg : LoadConfig) : BaseIO (Option Package × Log × Bool) 
   probeReturn
   return (pkg?, log, canceled)
 
+@[extern "safety_probe_direct_enter"]
+opaque probeDirectEnter (source olean : @& String) : BaseIO Unit
+@[extern "safety_probe_direct_return"]
+opaque probeDirectReturn : BaseIO Unit
+
+/-- The importer would wait for two of the module's parts, so this calls the early reads alone. -/
+private def readDirect (sysroot : FilePath) : IO Unit := do
+  Lean.initSearchPath sysroot
+  let root ← IO.currentDir
+  let source := root / "fixtures" / "SafeSpecial.lean"
+  let olean := root / "artifacts" / "SafeSpecial.olean"
+  ensure ((← Lean.findLean (← Lean.getSrcSearchPath) `SafeSpecial) == source)
+    "the source search path does not find the fixture"
+  ensure ((← (← Lean.searchPathRef.get).findWithExt "olean" `SafeSpecial) == some olean)
+    "the artifact search path does not find the fixture"
+  probeDirectEnter source.toString olean.toString
+  Lake.readImportsEarly #[{module := `SafeSpecial}]
+  probeDirectReturn
+
 def main (args : List String) : IO UInt32 := do
   let [mode, sysroot, project] := args
-    | throw <| IO.userError "usage: Safety normal|cancel SYSROOT PROJECT"
-  ensure (mode == "normal" || mode == "cancel") "mode must be normal or cancel"
+    | throw <| IO.userError "usage: Safety normal|cancel|direct SYSROOT PROJECT"
+  if mode == "direct" then
+    readDirect (FilePath.mk sysroot)
+    return 0
+  ensure (mode == "normal" || mode == "cancel") "mode must be normal, cancel or direct"
   let lean : LeanInstall := {sysroot := FilePath.mk sysroot, githash := Lean.githash}
   let lake := LakeInstall.ofLean lean
   let lakeEnv ← (Lake.Env.compute lake lean none).toIO IO.userError

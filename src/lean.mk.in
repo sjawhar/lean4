@@ -30,6 +30,8 @@ LEANC_DEPS =
 
 # more FS entries to build SRCS from, for parallel build of .oleans (but not .os)
 EXTRA_SRC_ROOTS =
+# more object files for the library, which no .lean file produces
+EXTRA_NAT_OBJS =
 
 # ignore error messages from missing parts, e.g. Leanc/
 SRCS = $(shell find $(PKG) $(PKG).lean $(EXTRA_SRC_ROOTS) -name '*.lean' 2> /dev/null)
@@ -137,12 +139,12 @@ endif
 	$(LEANC) -o "$@" $< $(LEANC_OPTS) $(LINK_OPTS)
 
 ifeq (@CMAKE_SYSTEM_NAME@, Windows)
-$(LIB_OUT)/$(STATIC_LIB_NAME): $(NAT_OBJS) | $(LIB_OUT)
+$(LIB_OUT)/$(STATIC_LIB_NAME): $(NAT_OBJS) $(EXTRA_NAT_OBJS) | $(LIB_OUT)
 	@rm -f $@
 	$(file >$@.in) $(foreach O,$^,$(file >>$@.in,"$O"))
 	@$(LEAN_AR) rcs $@ @$@.in
 	@rm -f $@.in
-$(LIB_OUT)/$(STATIC_LIB_NAME).export: $(addsuffix .export,$(NAT_OBJS)) | $(LIB_OUT)
+$(LIB_OUT)/$(STATIC_LIB_NAME).export: $(addsuffix .export,$(NAT_OBJS)) $(EXTRA_NAT_OBJS) | $(LIB_OUT)
 	@rm -f $@
 	$(file >$@.in) $(foreach O,$^,$(file >>$@.in,"$O"))
 	# "T"hin archive seems necessary to preserve paths so that we can distinguish
@@ -151,7 +153,7 @@ $(LIB_OUT)/$(STATIC_LIB_NAME).export: $(addsuffix .export,$(NAT_OBJS)) | $(LIB_O
 	@$(LEAN_AR) rcsT $@ @$@.in
 	@rm -f $@.in
 else
-$(LIB_OUT)/$(STATIC_LIB_NAME): $(NAT_OBJS) | $(LIB_OUT)
+$(LIB_OUT)/$(STATIC_LIB_NAME): $(NAT_OBJS) $(EXTRA_NAT_OBJS) | $(LIB_OUT)
 	@rm -f $@
 # no response file support on macOS, but also no need for them
 	@$(LEAN_AR) rcs $@ $^

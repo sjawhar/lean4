@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,13 +13,14 @@
 #include <dirent.h>
 #include <unistd.h>
 
-enum { FILES = 6 };
-static const char *paths[FILES];
+enum { FILES = 7, SPECIAL = 6 };
+static const char *paths[FILES], *replacement;
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static pthread_once_t resolved = PTHREAD_ONCE_INIT;
 static size_t (*real_fread)(void *, size_t, size_t, FILE *);
 static ssize_t (*real_read)(int, void *, size_t);
+static int (*real_open)(const char *, int, ...);
 static int (*real_clock)(clockid_t, struct timespec *);
 static _Thread_local unsigned in_fread, read_since_clock;
 static _Thread_local struct timespec last_clock;
@@ -28,15 +30,16 @@ static struct {
     uint64_t calls[FILES], bytes[FILES], before_import_bytes[FILES];
     uint64_t max_request, peak, normal_reads, late_reads, artifact_reads;
     unsigned overlap, gate_timeout, normal_started, active_at_import;
-    unsigned extra_fds_at_import;
+    unsigned extra_fds_at_import, replaced, special_opens;
 } observed;
 
 __attribute__((constructor)) static void setup(void) {
     static const char *names[FILES] = {
         "STARTUP_PROBE_A", "STARTUP_PROBE_B", "STARTUP_PROBE_C",
-        "STARTUP_PROBE_D", "STARTUP_PROBE_E", "STARTUP_PROBE_FALLBACK"
+        "STARTUP_PROBE_D", "STARTUP_PROBE_E", "STARTUP_PROBE_FALLBACK", "STARTUP_PROBE_SPECIAL"
     };
     for (unsigned i = 0; i < FILES; ++i) paths[i] = getenv(names[i]);
+    replacement = getenv("STARTUP_PROBE_REPLACEMENT");
     gate_open = !getenv("STARTUP_PROBE_GATE");
     const char *source = getenv("STARTUP_PROBE_READS_FROM");
     if (source && strcmp(source, "device") && strcmp(source, "memory")) abort();
@@ -51,8 +54,9 @@ __attribute__((constructor)) static void setup(void) {
 static void resolve(void) {
     real_fread = dlsym(RTLD_NEXT, "fread");
     real_read = dlsym(RTLD_NEXT, "read");
+    real_open = dlsym(RTLD_NEXT, "open");
     real_clock = dlsym(RTLD_NEXT, "clock_gettime");
-    if (!real_fread || !real_read || !real_clock) abort();
+    if (!real_fread || !real_read || !real_open || !real_clock) abort();
 }
 
 /*
@@ -109,6 +113,24 @@ static unsigned artifact_fds(int except) {
     }
     closedir(dir);
     return count;
+}
+
+/* The replacement takes the path after every check of it, just before the system opens it. */
+int open(const char *path, int flags, ...) {
+    pthread_once(&resolved, resolve);
+    mode_t mode = 0;
+    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
+        va_list args;
+        va_start(args, flags);
+        mode = va_arg(args, mode_t);
+        va_end(args);
+    }
+    if (armed && replacement && paths[SPECIAL] && !strcmp(path, paths[SPECIAL]) && !rename(replacement, path))
+        observed.replaced = 1;
+    int fd = real_open(path, flags, mode);
+    if (fd >= 0 && armed && artifact(fd) == SPECIAL)
+        __atomic_add_fetch(&observed.special_opens, 1, __ATOMIC_RELAXED);
+    return fd;
 }
 
 size_t fread(void *ptr, size_t size, size_t count, FILE *stream) {
@@ -198,12 +220,12 @@ __attribute__((destructor)) static void finish(void) {
     for (unsigned i = 0; i < FILES; ++i) total += active[i];
     dprintf(fd, "],\"max_request\":%llu,\"peak\":%llu,\"normal_reads\":%llu,"
         "\"late_reads\":%llu,\"artifact_reads\":%llu,\"overlap\":%u,\"gate_timeout\":%u,"
-        "\"active_at_import\":%u,\"extra_fds_at_import\":%u,"
+        "\"active_at_import\":%u,\"extra_fds_at_import\":%u,\"replaced\":%u,\"special_opens\":%u,"
         "\"active_at_exit\":%u,\"artifact_fds_at_exit\":%u}\n",
         (unsigned long long)observed.max_request, (unsigned long long)observed.peak,
         (unsigned long long)observed.normal_reads, (unsigned long long)observed.late_reads,
         (unsigned long long)observed.artifact_reads, observed.overlap, observed.gate_timeout, observed.active_at_import,
-        observed.extra_fds_at_import, total, artifact_fds(-1));
+        observed.extra_fds_at_import, observed.replaced, observed.special_opens, total, artifact_fds(-1));
     if (close(fd)) abort();
     pthread_mutex_unlock(&mutex);
 }

@@ -34,10 +34,10 @@ def state(label):
     for field in ["active_at_return", "fds_at_return", "tasks_at_return",
                   "active_after_join", "fds_after_join", "tasks_after_join"]:
         assert result[field] == 0, f"{label}: leaked loader resource {field}={result[field]}"
-    if label == "cancel":
+    if label in {"cancel", "cancel-special"}:
         for field in ["total_fds_at_return", "total_fds_after_join"]:
             assert result[field] == result["baseline_fds"], f"{label}: descriptor survived: {field}"
-    assert result["before_import_bytes"] == result["bytes"] or label == "cancel", (
+    assert result["before_import_bytes"] == result["bytes"] or label in {"cancel", "cancel-special"}, (
         f"{label}: reads were not complete before authoritative import"
     )
     return result
@@ -61,6 +61,21 @@ def complete_pass(result, module, part, label):
     )
 
 
+def direct(label):
+    result = json.loads(Path(f"{label}.json").read_text())
+    print(f"{label}: {json.dumps(result, sort_keys=True)}", flush=True)
+    assert result["fds_after"] == result["fds_before"], f"{label}: the early reads left a descriptor open"
+    regular = label in {"regular", "linked"}
+    for index, part in enumerate(["lean", *parts]):
+        # An open alone would let a writer that waits for the FIFO go on.
+        assert result["opens"][index] == (label != "special"), f"{label}: .{part} opened {result['opens'][index]} times"
+        assert result["replaced"][index] == (label == "replaced"), f"{label}: .{part} was not replaced as it was opened"
+        assert result["bytes"][index] == (len("prelude\n") if regular else 0), (
+            f"{label}: .{part} gave {result['bytes'][index]} bytes"
+        )
+        assert regular or result["reads"][index] == 0, f"{label}: .{part} was read, but is not regular"
+
+
 def inspect():
     normal = state("normal")
     assert normal["normal_reads"] > 0, "normal: no authoritative import was observed"
@@ -73,13 +88,16 @@ def inspect():
                 f"normal: importer did not load the authoritative {module}.{part}"
             )
     assert "normal-load: 153:sidecar:leaf" in Path("normal.out").read_text()
-    cancel = state("cancel")
-    assert cancel["normal_reads"] == 0, "cancel: normal importer was called after task cancellation"
-    output = Path("cancel.out").read_text()
-    assert "canceled-load: interrupted" in output, "cancel: no interrupted result"
-    assert "loader-task: finished" in output, "cancel: Lean task was not finished after IO.wait"
-    assert "cancellation-flag: true" in output, "cancel: Lean cancellation flag was not observed"
-    assert "normal-load:" not in output, "cancel: success path ran"
+    for label in ["cancel", "cancel-special"]:
+        cancel = state(label)
+        assert cancel["normal_reads"] == 0, f"{label}: normal importer was called after task cancellation"
+        output = Path(f"{label}.out").read_text()
+        assert "canceled-load: interrupted" in output, f"{label}: no interrupted result"
+        assert "loader-task: finished" in output, f"{label}: Lean task was not finished after IO.wait"
+        assert "cancellation-flag: true" in output, f"{label}: Lean cancellation flag was not observed"
+        assert "normal-load:" not in output, f"{label}: success path ran"
+    for label in ["regular", "linked", "special", "replaced"]:
+        direct(label)
     broken = state("malformed")
     assert broken["normal_reads"] > 0, "malformed: no authoritative import was observed"
     index = slot("SafeModule", "olean.private")

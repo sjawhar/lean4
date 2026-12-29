@@ -943,6 +943,19 @@ if(NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
   list(APPEND STDLIBS Lake LeanChecker)
 endif()
 
+# `lakefile.toml` and `stdlib.make` add this object to `libLake`, and need one path for it on every platform.
+add_library(lake_native_obj OBJECT lake/Lake/Load/Lean/regular_file.cpp)
+set(LAKE_NATIVE_OBJECT "${CMAKE_BINARY_DIR}/lib/temp/lake_native.o")
+add_custom_command(
+  OUTPUT "${LAKE_NATIVE_OBJECT}"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/lib/temp"
+  COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_OBJECTS:lake_native_obj> "${LAKE_NATIVE_OBJECT}"
+  DEPENDS $<TARGET_OBJECTS:lake_native_obj>
+  VERBATIM
+)
+add_custom_target(lake_native DEPENDS "${LAKE_NATIVE_OBJECT}")
+add_dependencies(lake_native lake_native_obj)
+
 add_custom_target(
   make_stdlib
   ALL
@@ -953,6 +966,7 @@ add_custom_target(
   COMMAND $(MAKE) -f ${CMAKE_BINARY_DIR}/stdlib.make ${STDLIBS}
   VERBATIM
 )
+add_dependencies(make_stdlib lake_native)
 
 # if we have LLVM enabled, then build `lean.h.bc` which has the LLVM bitcode
 # of Lean runtime to be built.
@@ -1236,7 +1250,7 @@ add_custom_target(
     "${CMAKE_BINARY_DIR}/include/lean"
 )
 
-set(LEAN_HEADER_CONSUMERS initialize leanshell make_stdlib)
+set(LEAN_HEADER_CONSUMERS initialize leanshell lake_native_obj make_stdlib)
 if(NOT STAGE GREATER 1)
   # Later stages reuse the previous stage's C++ artifacts instead of compiling them
   list(APPEND LEAN_HEADER_CONSUMERS leanrt leanrt_initial-exec util kernel library constructions)

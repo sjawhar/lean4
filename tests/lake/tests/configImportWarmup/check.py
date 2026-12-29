@@ -18,7 +18,9 @@ def inspect_reads(sysroot):
     sizes.append((Path(sysroot) / "lib/lean/Init/Prelude.olean").stat().st_size)
     for index in [0, 1, 3]:
         assert sizes[index] > 1048576, "fixture must exceed the permitted read request bound"
-    for label in ["fresh", "cached", "in-memory", "missing-source", "stale-source", "missing-artifact", "precedence"]:
+    special = ["fifo-source", "linked-source", "replaced-source", "fifo-parts", "endless-part"]
+    for label in ["fresh", "cached", "in-memory", "missing-source", "stale-source", "missing-artifact", "precedence",
+                  *special]:
         state = json.loads(Path(f"{label}.json").read_text())
         print(f"{label}: {json.dumps(state, sort_keys=True)}", flush=True)
         assert state["normal_reads"] > 0, f"{label}: no authoritative importer observation"
@@ -27,6 +29,8 @@ def inspect_reads(sysroot):
                 f"{label}: advisory artifact overlap before normal import: "
                 f"{state['overlap']}; want two independent real reads held together"
             )
+            assert state["gate_timeout"] == 0, f"{label}: overlap barrier deadlocked"
+        if label in {"fresh", "cached", *special}:
             for index in [0, 1, 3, 5]:
                 assert state["bytes"][index] == sizes[index], (
                     f"{label}: artifact {index} read {state['bytes'][index]} bytes; "
@@ -35,7 +39,12 @@ def inspect_reads(sysroot):
             assert state["before_import_bytes"] == state["bytes"], (
                 f"{label}: advisory reads did not complete before authoritative import"
             )
-            assert state["gate_timeout"] == 0, f"{label}: overlap barrier deadlocked"
+        assert state["calls"][6] == 0, f"{label}: a file that is not regular was read"
+        # An open alone would let a writer that waits for the FIFO go on.
+        assert state["replaced"] == state["special_opens"] == (label == "replaced-source"), (
+            f"{label}: replaced={state['replaced']}, special_opens={state['special_opens']}; "
+            "only a file replaced after its check may be opened"
+        )
         if label == "in-memory":
             assert max(state["bytes"]) <= 65536, "in-memory: an artifact was read past its first block"
             # Lake decides at the 48th artifact. The other readers end at their next check, so scheduling sets how
