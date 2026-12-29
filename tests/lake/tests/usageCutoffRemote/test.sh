@@ -494,6 +494,25 @@ case_alias_with_data() {
   test_cmd store kept "$SCOPE_DIR" Test.B fedcba9876543210 "$H1_B"
 }
 
+case_alias_short_write() {
+  # J. The disk takes the bytes of a staged alias but fails when it writes them (`../checkedWrites/ShortWrite.c`): the
+  # push must not upload the alias without its last bytes. A push that can write then uploads it whole.
+  local cache="$WORK_DIR/wj-cache" src
+  mkdir -p "$cache"
+  src="$(store src "$SCOPE_DIR" Test.B "$H1_B")"
+  printf '%s\n' "{\"service\":\"bearer\",\"remoteScope\":\"$(remote_scope)\",\"inputHash\":\"0011223344556677\",\"target\":\"Test.B\",\"srcHash\":$src,\"data\":null,\"log\":[],\"compiledFor\":\"$H1_B\"}" \
+    > "$WORK_DIR/alias.line"
+  test_cmd "$PYTHON" "$TEST_DIR/../remoteCachePush/push_check.py" append "$cache" "$WORK_DIR/alias.line"
+  test_cmd cc -shared -fPIC -o "$WORK_DIR/short-write.so" "$TEST_DIR/../checkedWrites/ShortWrite.c" -ldl -lpthread
+  rm -f "$WORK_DIR/alias.short"
+  SHORT_WRITE=/alias.json SHORT_LOG="$WORK_DIR/alias.short" LD_PRELOAD="$WORK_DIR/short-write.so" \
+    on_r "$cache" lake_out -d "$W" cache push --wait || true
+  test_cmd grep -q '^short .*/push-staging/.*/alias.json$' "$WORK_DIR/alias.short"
+  test_exp ! -e "$SCOPE_DIR/kept/0011223344556677.json"
+  on_r "$cache" test_run -d "$W" cache push --wait
+  test_cmd store kept "$SCOPE_DIR" Test.B 0011223344556677 "$H1_B"
+}
+
 case_bad_archive_alias() {
   # D. A damaged archive behind an alias (after case 8, the archive of B's first compile does not match its
   # SHA-256 entry): a fresh reader at W's state cannot restore the compile B's alias names, logs so, and compiles
@@ -510,7 +529,7 @@ case_bad_archive_alias() {
 # The cases depend on each other in this order (W's state, the hashes they record, the store)
 run_cases case_publish case_aliases case_reader case_warm_reader case_old case_restore_off case_forged \
   case_warm_forged case_index_then_compile case_dangling case_refused case_other_module case_cutoff_off \
-  case_aliases_off case_fresh_checkout case_foreign_usekey case_alias_with_data case_bad_archive \
+  case_aliases_off case_fresh_checkout case_foreign_usekey case_alias_with_data case_alias_short_write case_bad_archive \
   case_bad_archive_alias
 
 rm -f produced.out job.out build.out

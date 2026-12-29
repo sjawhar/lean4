@@ -81,7 +81,11 @@ unset LAKE_USAGE_CUTOFF LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS LAKE_REMOTE_E
 export LEAN_NUM_THREADS=2
 N1=128 N2=512
 # (e): the pool's workers, a few threads of Lake's own, and the workers that Lake's other blocking waits start when no
-# worker is idle (a worker never exits)
+# worker is idle (a worker never exits). Because such a worker stays for the rest of the build, the peak can only
+# rise, and two measurements of one 2026-12-29 Lake differ by more than the bound's own margin: the `views` group
+# run on its own read 9, 9 and 12 (`views-warm`) on a development box, where the whole suite under `ctest -j4` read
+# 19 for `views-warm` and failed this check. What made the difference was not observed: the probe counts threads
+# and does not name them. The bound stays at 18 until the 19 is reproduced; a number chosen without that is a guess.
 THREADS_BOUND=$((LEAN_NUM_THREADS + 16))
 # Bounds and references, each read from the environment if set there. A case's slope bound (KiB per module) is the
 # geometric mean of the medians of its slope over six pool-Job runs of a Lake whose service waits hold a worker and six

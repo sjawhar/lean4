@@ -362,7 +362,7 @@ def stageMapping
 : IO StagedEntry := do
   let mapping : RemoteCacheMapping := {entry.toRemoteOutputs with data, sha256}
   let path := dir / "mapping.json"
-  IO.FS.writeFile path mapping.toJson.compress
+  writeFileFlushed path mapping.toJson.compress
   let url := service.remoteMappingUrl entry.remoteScope entry.inputHash
   let claim? := entry.claimGeneration?.map fun generation =>
     (service.remoteClaimUrl entry.remoteScope entry.inputHash, generation)
@@ -387,7 +387,7 @@ def stageOutputs
   for descr in descrs, bytes in contents do
     -- A private copy, so the upload sends exactly the bytes that were verified
     let path := dir / descr.relPath
-    IO.FS.writeBinFile path bytes
+    writeBinFileFlushed path bytes
     let digest := sha256Bytes bytes
     sha256 := sha256.insert descr.relPath.toString digest
     artifacts := artifacts.push {
@@ -422,12 +422,12 @@ def stageModule
   IO.FS.createDirAll libDir
   IO.FS.createDirAll irDir
   for (descr, inIrDir) in files, bytes in contents do
-    IO.FS.writeBinFile ((if inIrDir then irDir else libDir) / fileName descr.ext) bytes
+    writeBinFileFlushed ((if inIrDir then irDir else libDir) / fileName descr.ext) bytes
   -- The records stay out of the trace, as in every trace that a restore writes: they are files of
   -- the build directory, and a kept module's `.usekey` is rewritten later
   let traceDescrs := descrs.withoutRecords
-  (BuildMetadata.ofFetch entry.inputHash (toJson traceDescrs) entry.log).writeFile
-    (libDir / fileName "trace")
+  writeFileFlushed (libDir / fileName "trace")
+    (toJson (BuildMetadata.ofFetch entry.inputHash (toJson traceDescrs) entry.log)).pretty
   let ltar := dir / "outputs.ltar"
   let args := ltarPackArgs files fileName libDir irDir ltar
   proc (quiet := true) {cmd := ctx.env.lean.leantar.toString, args}
@@ -462,7 +462,7 @@ def stageAlias
 : IO StagedEntry := do
   let alias : RemoteAlias := {inputHash := entry.inputHash, target := entry.target, srcHash, compiledFor}
   let path := dir / "alias.json"
-  IO.FS.writeFile path (toJson alias).compress
+  writeFileFlushed path (toJson alias).compress
   return .ready {
     idx, serviceName := entry.service, service, artifacts := #[], bytes := 0
     mapping := {path, url := service.remoteAliasUrl entry.remoteScope entry.inputHash, hash := entry.inputHash}
