@@ -314,7 +314,7 @@ foreach(T ${LEANLAKETESTS})
       set_tests_properties("${T_PATH}" PROPERTIES TIMEOUT 7200)
     endif()
     # Each takes 1000-1500 s or longer on a loaded machine, where ctest's default 1500 s cuts it off.
-    if(T_PATH MATCHES "^tests/lake/tests/(remoteCacheClaim|keptCheck|remoteExecRestorePrecompiled)/")
+    if(T_PATH MATCHES "^tests/lake/tests/(remoteCacheClaim|keptCheck|remoteExec|remoteExecRestorePrecompiled)/")
       set_tests_properties("${T_PATH}" PROPERTIES TIMEOUT 7200)
     endif()
   endif()

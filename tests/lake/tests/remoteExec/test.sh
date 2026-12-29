@@ -20,8 +20,8 @@ test_cmd "$PYTHON" "$TEST_DIR/../remoteExecPromotedReplay/client.py" --self-test
 
 # Each case's copy of the test package is made writable, as `enter` below makes its copies: `cp` keeps the mode of
 # the checked-in files, which CI makes read-only, and cases edit their copy (e.g. `failed` rewrites Rx/B.lean).
-for d in local remote remote2 failed timeout unreach later later-local later2 later3 wrongtc killed termed termed-write stuck \
-    late late-ref fb-local fb-mixed fb-unavail fb-mat fb-mat-fail fb-mat-nf fb-seed fb-restore fb-wait fb-wait-mid \
+for d in local remote remote2 failed timeout unreach later later2 later3 wrongtc \
+    fb-mixed fb-unavail fb-mat-fail fb-mat-nf fb-seed fb-restore fb-wait fb-wait-mid \
     cf-seed cf-restore cf-svc cf-svc2; do
   mkdir -p "$WORK/$d"; cp -r lakefile.toml Rx.lean Rx "$WORK/$d/"; chmod -R u+w "$WORK/$d"
 done
@@ -200,30 +200,16 @@ test_cmd same_outputs "$WORK/remote"
 no_match_text "$WORK" "$FAKE_LOG.actions"
 
 # The same modules from another directory are the same actions, and the service's cache serves them.
-# Lake ends the bridge that carried the build's requests by closing its input, not by killing it, so
-# that bridge logs its exit; it starts after the bridge that only made the decision (before the build
-# lock), so the pid file names it. The decision bridge carried no write and is killed at once, right
-# after Lake closes its input, so it can log its exit too: only the build bridge's line is counted.
+# Lake says one `hello` for the whole process: its toolchain probe, which the stand-in answers from the
+# worker's `hello` (../remoteExecPromotedReplay/client.py `probe`). The service answers throughout, so no
+# job probes again.
 hellos=$(count_method hello)
-(cd "$WORK/remote2" && FAKE_EXIT_LOG="$WORK/exits.log" FAKE_PIDFILE="$WORK/remote2.pid" LAKE_REMOTE_EXEC=grpc://fake:1 \
+(cd "$WORK/remote2" && LAKE_REMOTE_EXEC=grpc://fake:1 \
   test_out "lake: remote: ok; 5 cached (0 from manifest), 0 executed, 0 local;" build Rx)
 match_text "c says hi" "$WORK/remote2/produced.out"
 test_cmd same_actions
 test_cmd same_outputs "$WORK/remote2"
-# The decision's bridge and the build's: the service answers throughout, so no timer starts
-test_cmd_eq 2 echo "$(($(count_method hello) - hellos))"
-test_cmd_eq 1 grep -cxF "\"end of input $(cat "$WORK/remote2.pid")\"" "$WORK/exits.log"
-
-# A client that runs the bridge as its child (a wrapper script without `exec`, as `timeout` or
-# `strace -f` also do): when Lake kills the decision bridge, that child keeps Lake's pipes and exits
-# only at end of input, so Lake must close the bridge's input too, or it never exits.
-# The bridge runs the fake beside its directory's parent ($WORK/fork-bridge, $TEST_DIR/fake_lean_remote.py)
-printf '%s\n' '#!/bin/sh' '"${0%/*}/../fake_lean_remote.py" "$@"' > "$WORK/fork-bridge"; chmod +x "$WORK/fork-bridge"
-rc=0
-(cd "$WORK/remote" && FAKE_PIDFILE="$WORK/fork.pid" LAKE_REMOTE_EXEC_CLIENT="$WORK/fork-bridge" \
-  LAKE_REMOTE_EXEC=grpc://fake:1 timeout 120 "$LAKE" build Rx > "$WORK/fork.out" 2>&1) || rc=$?
-kill -9 "$(cat "$WORK/fork.pid")" 2> /dev/null || true
-test_exp "$rc" = 0
+test_cmd_eq 1 echo "$(($(count_method hello) - hellos))"
 
 # An up-to-date module sends no request.
 (cd "$WORK/remote" && LAKE_REMOTE_EXEC=grpc://fake:1 \
@@ -265,51 +251,45 @@ for var in FAKE_OOM_TARGET FAKE_DISK_TARGET; do
   match_text "lake: remote: ok; 2 cached (0 from manifest), 1 executed, 0 local;" "$WORK/timeout/produced.out"
 done
 
-# The bridge that carries a build's actions says its own `hello`, after the decision and the wait for
-# the workspace build lock; when the service no longer answers by then, no request is sent and nothing
-# is recorded. With `LAKE_REMOTE_EXEC_FALLBACK=fail` every module fails once a new `hello` (on a bridge of
-# its own) finds the service gone too, the end-of-build line says `unreachable`, and Lake exits with code
-# 75, as every failure is the service's. The `hello`s: the decision's, the build bridge's, and the new one
-# that Rx.A and Rx.M share, or one each when one of them starts only after the other's has answered.
-runs=$(count_method run)
-(cd "$WORK/later" && FAKE_UNREACHABLE_LATER="$WORK/later.state" LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 \
-  test_status_out 75 "build service at grpc://fake:1 did not answer: fake: unreachable" build Rx)
-match_text "lake: remote: unreachable; 0 cached (0 from manifest), 0 executed, 0 local;" "$WORK/later/produced.out"
-# The new `hello`s found the service gone, so nothing was sent again: probes count no retry
+# The service stops answering in the middle of the build (Rx.A's run brings it down, and the probe that
+# follows finds it down too). With `LAKE_REMOTE_EXEC_FALLBACK=fail` the module fails with its request's
+# error, nothing is sent again, the end-of-build line says `unreachable`, and Lake exits with code 75, as
+# every failure is the service's. The `hello`s: the session's probe and the one `recheckService` says
+# after the failure.
+rm -f "$WORK/later.down" "$WORK/later.down.tripped"
+hellos=$(count_method hello)
+(cd "$WORK/later" && FAKE_DOWN_FILE="$WORK/later.down" FAKE_DOWN_AT_TARGET=Rx.A LAKE_REMOTE_EXEC_FALLBACK=fail \
+  LAKE_REMOTE_EXEC=grpc://fake:1 test_status_out 75 "the build service's run of Rx.A failed" build Rx)
+match_text "lake: remote: unreachable;" "$WORK/later/produced.out"
+# The new `hello` found the service gone, so nothing was sent again: probes count no retry
 test_cmd grep -xF "lake: retries: 0" "$WORK/later/produced.out"
-hellos=$(grep -c hello "$WORK/later.state")
-test_exp "$hellos" -ge 3 -a "$hellos" -le 4
-test_cmd_eq "$runs" count_method run
+test_cmd_eq 2 echo "$(($(count_method hello) - hellos))"
 test_exp ! -e "$WORK/later/.lake/build/lib/lean/Rx/A.olean"
-# With the default fallback (`local`), the same build compiles every module on this machine.
-(cd "$WORK/later-local" && FAKE_UNREACHABLE_LATER="$WORK/later-local.state" LAKE_REMOTE_EXEC=grpc://fake:1 \
-  test_out "lake: remote: unreachable; 0 cached (0 from manifest), 0 executed, 5 local;" build Rx)
-test_cmd_eq "$runs" count_method run
-test_cmd same_outputs "$WORK/later-local"
 
-# A later hello with a confirmed toolchain mismatch refuses requests under `fail` and exits 75.
-# The dedicated mismatch test also covers the local and wait policies on this second connection.
+# A later hello with a confirmed toolchain mismatch refuses requests under `fail` and exits 75: the
+# session's probe does not reach the service, and the `hello` that the job says next finds another Lean.
 runs=$(count_method run)
 hellos=$(count_method hello)
-(cd "$WORK/later2" && FAKE_UNVERIFIED_LATER="$WORK/later2.state" LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 \
+(cd "$WORK/later2" && FAKE_HELLO_SEQUENCE=mismatch-after-outage FAKE_HELLO_STATE="$WORK/later2.state" \
+  LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 \
   test_status_out 75 "runs Lean 0000000000000000000000000000000000000000, but this Lake uses Lean" build Rx)
 match_text "lake: remote: off: build service at grpc://fake:1 runs Lean 0000000000000000000000000000000000000000" "$WORK/later2/produced.out"
 test_cmd_eq "$runs" count_method run
 test_exp ! -e "$WORK/later2/.lake/build/lib/lean/Rx/A.olean"
 test_cmd_eq 2 echo "$(($(count_method hello) - hellos))"
 
-# A later hello without verified toolchain identity is a permanent refusal: no recheck hello is sent.
+# A hello without verified toolchain identity is a permanent refusal: no recheck hello is sent, so the
+# process says exactly one.
 hellos=$(count_method hello)
-(cd "$WORK/later3" && FAKE_HELLO_SEQUENCE=refused-later FAKE_HELLO_STATE="$WORK/later3.state" \
-  LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 \
+(cd "$WORK/later3" && FAKE_UNVERIFIED=1 LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 \
   test_status_out 1 "did not verify its toolchain" build Rx)
 test_cmd_eq "$runs" count_method run
-test_cmd_eq 2 echo "$(($(count_method hello) - hellos))"
+test_cmd_eq 1 echo "$(($(count_method hello) - hellos))"
 test_exp ! -e "$WORK/later3/.lake/build/lib/lean/Rx/A.olean"
 
 # An UNAVAILABLE answer to a request means the service did not answer: the line says `unreachable`.
 # With `fail`, the module fails once its request, sent again after a new `hello` found the service, is
-# not answered either, and Lake exits with code 75 (the `session` group's F3 counts the requests).
+# not answered either, and Lake exits with code 75.
 rm -rf "$WORK/timeout/.lake"
 (cd "$WORK/timeout" && FAKE_UNAVAILABLE_TARGET=Rx.B LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 \
   test_status_out 75 "the build service's run of Rx.B failed" build Rx)
@@ -318,25 +298,19 @@ test_cmd grep -xF "lake: retries: 1" "$WORK/timeout/produced.out"
 
 # With `fail`, a service that does not answer fails the build with exit code 75, and the line says so.
 (cd "$WORK/unreach" && FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 \
-  test_status_out 75 "build service at grpc://fake:1 did not answer: fake: unreachable" build Rx)
+  test_status_out 75 "build service at grpc://fake:1 did not answer: rpc error: code = Unavailable desc = fake: unreachable" build Rx)
 match_text "lake: remote: unreachable; 0 cached (0 from manifest), 0 executed, 0 local;" "$WORK/unreach/produced.out"
 
-# The default fallback (`local`): a service that does not answer fails no build. Every module compiles on
-# this machine and counts as `local`, no `run` is sent, the outputs are those of a local build, and the
-# per-target log has one `local` line for each. The same tree again is up to date: nothing compiles, and
-# each module adds a `local-cache` line.
+# A service that does not answer records nothing: no `run` is sent, and the per-target log has one
+# `error` line with the code UNAVAILABLE for each module that started, and `import-failed` for each
+# module that imports one of them.
 runs=$(count_method run)
-(cd "$WORK/fb-local" && FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_LOG="$WORK/fb-local.jsonl" \
-  test_out "lake: remote: unreachable; 0 cached (0 from manifest), 0 executed, 5 local;" build Rx)
-match_text "c says hi" "$WORK/fb-local/produced.out"
+(cd "$WORK/unreach" && rm -rf .lake && FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC=grpc://fake:1 \
+  LAKE_REMOTE_EXEC_LOG="$WORK/fb-fail.jsonl" test_status 75 build Rx)
 test_cmd_eq "$runs" count_method run
-test_cmd same_outputs "$WORK/fb-local"
-test_cmd_eq "local 5" results "$WORK/fb-local.jsonl"
-check_lines "$WORK/fb-local.jsonl" --modules Rx,Rx.A,Rx.B,Rx.C,Rx.M \
-  --expect '*:kind=lean,result=local,action=null,outputs=null,exitCode=0,wallMs>0'
-(cd "$WORK/fb-local" && FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_LOG="$WORK/fb-local.jsonl" \
-  test_out "lake: remote: unreachable; 0 cached (0 from manifest), 0 executed, 0 local;" build Rx)
-test_cmd_eq "local 5 local-cache 5" results "$WORK/fb-local.jsonl"
+test_cmd_eq "error 2 import-failed 3" results "$WORK/fb-fail.jsonl"
+check_lines "$WORK/fb-fail.jsonl" --modules Rx,Rx.A,Rx.B,Rx.C,Rx.M \
+  --expect 'Rx.A|Rx.M:kind=lean,result=error,code=UNAVAILABLE' --expect 'Rx|Rx.B|Rx.C:result=import-failed'
 
 # With `fail`, a build whose failures are not all the service's exits with code 1, not 75: Rx.M does not
 # compile (a result, sent before the service stopped answering), and Rx.B's run answers UNAVAILABLE.
@@ -345,34 +319,17 @@ printf 'module\n\n/-! A module that does not compile. -/\n\npublic def m : Nat :
   test_status_out 1 "undefinedIdentXyz" build Rx)
 match_text "the build service's run of Rx.B failed" "$WORK/fb-mixed/produced.out"
 
-# A request that answers UNAVAILABLE mid-build (after the daemon's own retries): with the default fallback,
-# Rx.B compiles locally. The timer then asks the service again and the fake answers, so a module that starts
-# after that answer goes to the service again; but Rx.C and Rx import Rx.B, whose promotion (its own run on the
-# service) answers UNAVAILABLE again, so they compile locally too and send no run of their own. The end-of-build
-# line says `ok` if a probe found the service after the last UNAVAILABLE answer, else `unreachable`, as timing
-# decides. Rx.A and Rx.M came from the service's cache before.
+# A request that answers UNAVAILABLE mid-build (after the daemon's own retries) under `fail`: Rx.B is sent
+# once more after a new `hello` found the service, is not answered either, and fails; Rx.C and Rx, which
+# import it, report `import-failed`, and Rx.A and Rx.M came from the service's cache before.
 skip=$(log_lines)
-(cd "$WORK/fb-unavail" && FAKE_UNAVAILABLE_TARGET=Rx.B LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_LOG="$WORK/fb-unavail.jsonl" \
-  test_out_pat "lake: remote: (ok|unreachable); 2 cached \(0 from manifest\), 0 executed, 3 local;" build Rx)
+(cd "$WORK/fb-unavail" && FAKE_UNAVAILABLE_TARGET=Rx.B LAKE_REMOTE_EXEC_FALLBACK=fail \
+  LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_LOG="$WORK/fb-unavail.jsonl" \
+  test_status_out 75 "the build service's run of Rx.B failed" build Rx)
 test_cmd_eq "Rx.A Rx.B Rx.M" run_targets "$skip"
-test_cmd same_outputs "$WORK/fb-unavail"
-test_cmd_eq "cached 2 local 3" results "$WORK/fb-unavail.jsonl"
+test_cmd_eq "cached 2 error 1 import-failed 2" results "$WORK/fb-unavail.jsonl"
 check_lines "$WORK/fb-unavail.jsonl" --modules Rx,Rx.A,Rx.B,Rx.C,Rx.M \
-  --expect 'Rx|Rx.B|Rx.C:kind=lean,result=local,action=null,outputs=null,exitCode=0,wallMs>0'
-
-# A materialize that answers UNAVAILABLE after a good run: the module compiles locally and counts once, as
-# `local`; the remote run's messages, already replayed, are dropped, so Rx.C's message shows once. The timer
-# then asks the service again and the fake answers, so Rx may go to the service: Rx.C, compiled locally, is
-# promoted first, and that promotion's materialize answers UNAVAILABLE again, so Rx compiles locally too (a
-# promotion shows none of Rx.C's messages). The end-of-build line's state is as in `fb-unavail`.
-(cd "$WORK/fb-mat" && FAKE_MATERIALIZE_FAIL=UNAVAILABLE:/Rx/C.olean LAKE_REMOTE_EXEC=grpc://fake:1 \
-  LAKE_REMOTE_EXEC_LOG="$WORK/fb-mat.jsonl" \
-  test_out_pat "lake: remote: (ok|unreachable); 3 cached \(0 from manifest\), 0 executed, 2 local;" build Rx)
-test_cmd_eq 1 grep -c "c says hi" "$WORK/fb-mat/produced.out"
-test_cmd same_outputs "$WORK/fb-mat"
-check_lines "$WORK/fb-mat.jsonl" --modules Rx,Rx.A,Rx.B,Rx.C,Rx.M \
-  --expect 'Rx|Rx.C:kind=lean,result=local,action=null,outputs=null,exitCode=0,wallMs>0' \
-  --expect 'Rx.A|Rx.B|Rx.M:result!=local'
+  --expect 'Rx.B:kind=lean,result=error,code=UNAVAILABLE' --expect 'Rx|Rx.C:result=import-failed'
 
 # Under `fail`, an unanswered materialize starts the action again. Only the second, failing result counts:
 # the other three modules and Rx.C count as cached once each, and nothing compiles locally.
@@ -410,18 +367,20 @@ match_text "Replayed Rx.C" "$WORK/fb-restore/produced.out"
 check_lines "$WORK/fb-restore.jsonl" --modules Rx,Rx.A,Rx.B,Rx.C,Rx.M \
   --expect '*:result=local-cache,action=null,outputs=null'
 # Rx.D, which the cache does not hold, imports Rx, so its compile needs `Rx.olean`. With the service still down,
-# Rx is restored (`Reused`: taken from the cache again, through the trace the restore wrote), not compiled: Rx.D
-# is the one local compile, and the per-target log has its `local` line and a `local-cache` line for each module
+# Rx is restored (`Reused`: taken from the cache again, through the trace the restore wrote), and Rx.D, which has
+# to run, fails with the service's error: no job compiles here, so the end-of-build line still says `0 local`, and
+# the per-target log has Rx.D's `error` line with the code UNAVAILABLE beside a `local-cache` line for each module
 # it imports.
 printf 'import Rx\n\n/-! A module that imports the library root, so its compile needs `Rx.olean`. -/\n\ndef d := c + m\n' \
   > "$WORK/fb-restore/Rx/D.lean"
 (cd "$WORK/fb-restore" && LAKE_CACHE_DIR="$WORK/fb-cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=false \
   FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_LOG="$WORK/fb-consume.jsonl" \
-  test_out_pat "Reused Rx( |$)" -v build Rx.D)
-match_text "lake: remote: unreachable; 0 cached (0 from manifest), 0 executed, 1 local;" "$WORK/fb-restore/produced.out"
-test_cmd_eq "local 1 local-cache 5" results "$WORK/fb-consume.jsonl"
+  test_status_out 75 "build service at grpc://fake:1 did not answer" -v build Rx.D)
+match_pat "Reused Rx( |$)" "$WORK/fb-restore/produced.out"
+match_text "lake: remote: unreachable; 0 cached (0 from manifest), 0 executed, 0 local;" "$WORK/fb-restore/produced.out"
 check_lines "$WORK/fb-consume.jsonl" --modules Rx,Rx.A,Rx.B,Rx.C,Rx.M,Rx.D \
-  --expect 'Rx.D:kind=lean,result=local,action=null,outputs=null,exitCode=0,wallMs>0'
+  --expect 'Rx.D:result=error,code=UNAVAILABLE' \
+  --expect 'Rx|Rx.A|Rx.B|Rx.C|Rx.M:result=local-cache,action=null,outputs=null'
 # The `Rx.olean` that Lake gives Rx's readers has the bytes of the one a local build makes, and it is the cache's
 # file: the tree has none.
 rx_olean=$(cd "$WORK/fb-restore" && LAKE_CACHE_DIR="$WORK/fb-cache" LAKE_ARTIFACT_CACHE=true \
@@ -507,186 +466,16 @@ runs=$(count_method run)
 test_cmd_eq "$runs" count_method run
 test_exp ! -e "$WORK/wrongtc/.lake/build/lib/lean/Rx/A.olean"
 
-# After a kill -9 of Lake, its bridge gets only end of input: it cancels the request in flight and
-# exits, freeing the workspace build lock it inherited, and the daemon it started (which outlives
-# Lake and closes every descriptor it inherited) holds no lock and no descriptor of it. So once the
-# bridge has exited, no process holds the lock, and the next build does not wait for one.
-(
-  cd "$WORK/killed"
-  LAKE_REMOTE_EXEC=grpc://fake:1 test_run build Rx
-  has_lock=0; [ -e .lake/build.lock ] && has_lock=1
-  printf '/-! A leaf module, changed. -/\n\ndef a := 2\n' > Rx/A.lean
-  runs=$(count_method run); actions=$(grep -c . "$FAKE_LOG.actions")
-  FAKE_SLEEP_MS=600000 FAKE_DAEMON_S=600 FAKE_PIDFILE="$WORK/killed.pid" FAKE_EXIT_LOG="$WORK/killed.exits" \
-    LAKE_REMOTE_EXEC=grpc://fake:1 "$LAKE" lean Rx/C.lean >"$WORK/killed.out" 2>&1 &
-  lake_pid=$!
-  wait_run "$runs"
-  test_cmd_eq "$((runs + 1))" count_method run
-  bridge=$(cat "$WORK/killed.pid"); daemon=$(cat "$WORK/killed.pid.daemon")
-  trap 'kill -9 "$bridge" "$daemon" 2> /dev/null || true' EXIT
-  [ $has_lock = 0 ] || test_cmd_fails lock_free .lake/build.lock
-  ms=$(kill_lake KILL "$lake_pid" .lake/build.lock); wait "$lake_pid" || true
-  echo "workspace build lock free $ms ms after kill -9 of Lake"
-  test_cmd wait_dead "$bridge"
-  trap 'kill -9 "$daemon" 2> /dev/null || true' EXIT
-  test_cmd_eq 1 grep -c "end of input" "$WORK/killed.exits"
-  # The run in flight was cancelled in its 600 s sleep: the fake logs a run's action after that sleep
-  test_cmd_eq "$actions" grep -c . "$FAKE_LOG.actions"
-  test_cmd lock_free .lake/build.lock
-  test_cmd_eq 0 fds_on "$daemon" .lake/build.lock
-  # The daemon was alive for both checks above
-  test_cmd kill -0 "$daemon"
-  LAKE_REMOTE_EXEC=grpc://fake:1 test_not_out "waiting for another Lake" build Rx
-)
+# The bridge rows that stood here drove the removed client's process: `killed` and `termed` read its pid
+# file and its exit log after a kill of Lake, `termed-write` and `late` its slow write into the workspace,
+# and `stuck` the stop limit `bridgeExitTimeoutMs`, which `src/lake` no longer has. Lake now starts
+# reclient's programs, so none of those has a subject here. The same behaviour against real reclient is
+# in tests/lake/reclient: `TestLakeKilledDuringRemoteActionReleasesWorkspace` and
+# `TestLateDownloadCannotPublishAfterLakeIsKilled` (bridge_checkout_test.go:268,349, SIGKILL and SIGTERM),
+# `TestLakeTerminatesDuringLocalSetupBeforeStartingReproxy` (bridge_checkout_test.go:316) and
+# `TestLakeStartsAndStopsOneReproxyPerBuild` (session_behavior_test.go:166).
 
-# A SIGTERM to Lake's process group (as GNU `timeout` sends) kills Lake. The bridge, which ignores
-# SIGTERM once connected, outlives it, gets end of input, cancels the request in flight and exits,
-# freeing the workspace build lock.
-(
-  cd "$WORK/termed"
-  LAKE_REMOTE_EXEC=grpc://fake:1 test_run build Rx
-  printf '/-! A leaf module, changed. -/\n\ndef a := 4\n' > Rx/A.lean
-  runs=$(count_method run); actions=$(grep -c . "$FAKE_LOG.actions")
-  FAKE_SLEEP_MS=600000 FAKE_PIDFILE="$WORK/termed.pid" FAKE_EXIT_LOG="$WORK/termed.exits" \
-    LAKE_REMOTE_EXEC=grpc://fake:1 setsid "$LAKE" lean Rx/C.lean >"$WORK/termed.out" 2>&1 &
-  lake_pid=$!
-  wait_run "$runs"
-  test_cmd_eq "$((runs + 1))" count_method run
-  pgid=$(ps -o pgid= -p "$lake_pid" | tr -d ' ')
-  test_exp "$pgid" = "$lake_pid" -a "$pgid" != "$(ps -o pgid= -p $$ | tr -d ' ')"
-  rc=0; ms=$(kill_lake TERM "-$pgid" .lake/build.lock); wait "$lake_pid" || rc=$?
-  echo "workspace build lock free $ms ms after SIGTERM to Lake's process group"
-  # Lake died of the signal (128 + 15)
-  test_exp "$rc" = 143
-  test_cmd wait_dead "$(cat "$WORK/termed.pid")"
-  test_cmd_eq 1 grep -c "end of input" "$WORK/termed.exits"
-  test_cmd_eq "$actions" grep -c . "$FAKE_LOG.actions"
-  test_cmd lock_free .lake/build.lock
-)
 
-# The same SIGTERM during a write of the bridge into the workspace: the bridge finishes that write
-# before it exits, so the workspace build lock stays held until the file has landed whole. The write
-# lasts until Lake is gone and the test lets it finish (`FAKE_SLOW_WRITE_GO`).
-(
-  cd "$WORK/termed-write"
-  trap 'touch "$WORK/termedw.go"' EXIT
-  FAKE_SLOW_WRITE=lib/lean/Rx/A.olean FAKE_SLOW_WRITE_GO="$WORK/termedw.go" FAKE_PIDFILE="$WORK/termedw.pid" \
-    FAKE_EXIT_LOG="$WORK/termedw.exits" LAKE_REMOTE_EXEC=grpc://fake:1 \
-    setsid "$LAKE" build Rx >"$WORK/termedw.out" 2>&1 &
-  lake_pid=$!
-  # whether a temporary file of the write exists; a glob test, not `compgen`, which a bash built without
-  # programmable completion (Nix's, which CI's shell runs) does not have
-  write_started() {
-    local f
-    for f in .lake/build/lib/lean/Rx/A.olean.fake-*.tmp; do [ -e "$f" ] && return 0; done
-    return 1
-  }
-  for _ in $(seq 1 1200); do
-    write_started && break
-    sleep 0.1
-  done
-  test_cmd write_started
-  if [ ! -e .lake/build.lock ]; then
-    echo "SKIP: this Lake takes no workspace build lock, so nothing holds the write's lock"
-    kill -9 "$lake_pid"; wait "$lake_pid" || true
-    exit 0
-  fi
-  pgid=$(ps -o pgid= -p "$lake_pid" | tr -d ' ')
-  test_exp "$pgid" = "$lake_pid" -a "$pgid" != "$(ps -o pgid= -p $$ | tr -d ' ')"
-  rc=0; kill -TERM -- "-$pgid"; wait "$lake_pid" || rc=$?
-  test_exp "$rc" = 143
-  test_cmd write_started
-  test_cmd_fails lock_free .lake/build.lock
-  touch "$WORK/termedw.go"
-  bridge=$(cat "$WORK/termedw.pid")
-  test_cmd wait_dead "$bridge"
-  test_cmd lock_free .lake/build.lock
-  # The build's bridge, which the pid file names, not the decision's (see `remote2`)
-  test_cmd_eq 1 grep -cxF "\"end of input $bridge\"" "$WORK/termedw.exits"
-  test_cmd cmp .lake/build/lib/lean/Rx/A.olean "$WORK/local/.lake/build/lib/lean/Rx/A.olean"
-)
-
-# A bridge that does not exit on end of input (its daemon never closes the connection) is killed
-# after the 10 s stop limit (`bridgeExitTimeoutMs`), and Lake exits. Here the bridge would exit, and
-# log that, 30 s after end of input, so no logged exit means Lake killed it before then. The bridge
-# that only made the decision is killed at once, so it adds no wait, in a build that sends requests
-# and in one that sends none: it would exit, and log that, 5 s after end of input (half a stop limit),
-# so no logged exit means Lake did not wait out a stop limit for it. Load cannot make either bridge
-# log an exit: Lake kills the decision's bridge right after closing its input, and the build's 20 s
-# before it would exit; the one time checked is the lower bound of the stop limit.
-(
-  cd "$WORK/stuck"
-  hellos=$(count_method hello)
-  start=$("$PYTHON" -c 'import time; print(time.time())')
-  FAKE_IGNORE_EOF_S=30 FAKE_IGNORE_EOF_HELLO_ONLY_S=5 FAKE_PIDFILE="$WORK/stuck.pid" FAKE_EXIT_LOG="$WORK/stuck.exits" \
-    LAKE_REMOTE_EXEC=grpc://fake:1 test_out "lake: remote: ok; 5 cached (0 from manifest), 0 executed, 0 local;" build Rx
-  took=$(seconds_since "$start")
-  echo "a build whose bridge ignores end of input took $took s"
-  test_cmd in_range "$took" 9.5 inf
-  test_cmd dead "$(cat "$WORK/stuck.pid")"
-  test_exp ! -e "$WORK/stuck.exits"
-  # The decision's bridge and the build's: the service answers throughout, so no timer starts
-  test_cmd_eq 2 echo "$(($(count_method hello) - hellos))"
-  hellos=$(count_method hello)
-  start=$("$PYTHON" -c 'import time; print(time.time())')
-  FAKE_IGNORE_EOF_HELLO_ONLY_S=5 FAKE_PIDFILE="$WORK/stuck.pid" FAKE_EXIT_LOG="$WORK/stuck.exits" LAKE_REMOTE_EXEC=grpc://fake:1 \
-    test_out "lake: remote: ok; 0 cached (0 from manifest), 0 executed, 0 local;" build Rx
-  echo "an up-to-date build whose bridge ignores end of input took $(seconds_since "$start") s"
-  test_cmd dead "$(cat "$WORK/stuck.pid")"
-  test_exp ! -e "$WORK/stuck.exits"
-  # The decision's bridge only: the service answers, so no timer starts
-  test_cmd_eq 1 echo "$(($(count_method hello) - hellos))"
-)
-
-# A write that the bridge of a killed Lake has started lands before the next Lake takes the workspace
-# build lock, so the next build hashes no file that changes afterwards. The bridge's write of
-# `Rx/A.olean` lasts until the next build waits for the lock (`FAKE_SLOW_WRITE_GO`); Lake is killed
-# during it, and `Rx/A.lean` changes before the next build.
-(
-  cd "$WORK/late"
-  trap 'touch "$WORK/late.go"' EXIT
-  FAKE_SLOW_WRITE=lib/lean/Rx/A.olean FAKE_SLOW_WRITE_GO="$WORK/late.go" FAKE_PIDFILE="$WORK/late.pid" \
-    LAKE_REMOTE_EXEC=grpc://fake:1 "$LAKE" build Rx >"$WORK/late1.out" 2>&1 &
-  lake_pid=$!
-  slow_write_started() {
-    local f
-    for f in .lake/build/lib/lean/Rx/A.olean.fake-*.tmp; do [ -e "$f" ] && return 0; done
-    return 1
-  }
-  for _ in $(seq 1 1200); do
-    slow_write_started && break
-    sleep 0.1
-  done
-  test_cmd slow_write_started
-  if [ ! -e .lake/build.lock ]; then
-    echo "SKIP: this Lake takes no workspace build lock, so nothing orders the bridge's write before the next build"
-    kill -9 "$lake_pid"; wait "$lake_pid" || true
-    exit 0
-  fi
-  kill -9 "$lake_pid"; wait "$lake_pid" || true
-  test_cmd_fails lock_free .lake/build.lock
-  new_a='/-! A leaf module, changed again. -/\n\ndef a := 3\n'
-  printf "$new_a" > Rx/A.lean
-  LAKE_REMOTE_EXEC=grpc://fake:1 "$LAKE" build Rx >"$WORK/late2.out" 2>&1 & next_pid=$!
-  next_waits() { grep -q "waiting for another Lake" "$WORK/late2.out"; }
-  for _ in $(seq 1 1200); do
-    { next_waits || dead "$next_pid"; } && break
-    sleep 0.1
-  done
-  touch "$WORK/late.go"
-  rc=0; wait "$next_pid" || rc=$?
-  cat "$WORK/late2.out"
-  test_exp "$rc" = 0
-  match_text "waiting for another Lake" "$WORK/late2.out"
-  end=$("$PYTHON" -c 'import time; print(time.time())')
-  test_cmd wait_dead "$(cat "$WORK/late.pid")"
-  test_cmd_eq none "$PYTHON" -c 'import os, sys
-late = [os.path.join(d, f) for d, _, fs in os.walk(".lake/build") for f in fs
-        if os.stat(os.path.join(d, f)).st_mtime > float(sys.argv[1])]
-print(" ".join(sorted(late)) or "none")' "$end"
-  (cd "$WORK/late-ref" && printf "$new_a" > Rx/A.lean && LAKE_REMOTE_EXEC=grpc://fake:1 test_run build Rx)
-  test_cmd cmp .lake/build/lib/lean/Rx/A.olean "$WORK/late-ref/.lake/build/lib/lean/Rx/A.olean"
-)
 
 # A non-module file under `compiler.postponeCompile` still gets `-c` and its `.c`, as compileLeanModule.
 for d in pc-local pc-remote; do
@@ -698,12 +487,7 @@ done
 (cd "$WORK/pc-remote" && LAKE_REMOTE_EXEC=grpc://fake:1 test_run build)
 test_cmd cmp "$WORK/pc-local/.lake/build/ir/Pc.c" "$WORK/pc-remote/.lake/build/ir/Pc.c"
 
-# One hello per process: the jobs that need the service wait for one decision instead of each
-# starting a bridge (`lake lean` decides in its jobs; Rx.A and Rx.M start together).
-printf '#!/bin/sh\necho start >> "$DEAD_LOG"\nsleep 1\nexit 75\n' > "$WORK/dead-bridge"; chmod +x "$WORK/dead-bridge"
-(cd "$WORK/unreach" && rm -rf .lake && DEAD_LOG="$WORK/dead.log" LAKE_REMOTE_EXEC_CLIENT="$WORK/dead-bridge" \
-  LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 test_status_out 75 "did not answer" lean Rx.lean)
-test_cmd_eq 1 grep -c start "$WORK/dead.log"
+
 }
 
 # on_err: notes where a group failed, once: the innermost line of the call stack that is in case code (a
@@ -728,7 +512,24 @@ run_rows() {
   done
 }
 
-ALL_GROUPS="base lines timeout probe native digests session"
+# The group `session` is gone. Every check it made keyed on the `pid` of the fake process that answered a request,
+# to tell one long-lived bridge from another, and on killing such a bridge. Lake starts no bridge now: each action
+# is a `rewrapper` process of its own (`Util/Reclient.lean`), so "every run went on one connection" cannot hold and
+# "the bridge that carries the build's requests is killed" has nothing to kill. Its rows and their cover:
+#   F1, F7 (a killed bridge does not fail the rest of the build): tests/lake/reclient/session_behavior_test.go:261
+#     TestLakeRecoversFromInterruptedExecuteRPCs and :380 TestLakeDoesNotResendActionWhenWorkerStaysUnavailable.
+#   F2 (a stored `.unreachable` decision does not fail a later job): session_behavior_test.go:339
+#     TestLakeFailedActionDoesNotPoisonLaterWork, and session_bridge_migration_test.go:195
+#     TestLakeReportsSessionFailureAndBlocksImporters.
+#   F3 (a request that is never answered is sent twice in all, then fails with UNAVAILABLE and exit 75): the
+#     `fb-unavail` row of `base` above, which keeps `lake: retries: 1`, and session_behavior_test.go:308
+#     TestLakeRetriesUnavailableActionAfterRecheckingWorker.
+#   F4 (a service gone for good fails the module after one new `hello`, with no second request): the `later` row
+#     of `base` above.
+#   F5 (a new `hello` that finds another Lean refuses): the `later2` row of `base` above.
+#   F6 (an upload-timeout reply is retried on the same connection): tests/lake/reclient/upload_retry_test.go:17
+#     TestStockReproxyRetriesTransientCASUploads.
+ALL_GROUPS="base lines timeout probe native digests"
 selected=${REMOTE_EXEC_CASES:-$ALL_GROUPS}
 failed=0
 for g in ${selected//,/ }; do

@@ -114,17 +114,22 @@ got = {rel: d for rel, d, _ in actions(log)[k]["inputs"] if rel in outs} if k el
 print("%s takes %s; the outputs of %s: %s" % (t, json.dumps(got), prod, json.dumps(outs)))
 sys.exit(0 if got and all(got[rel] == outs[rel] for rel in got) else 1)' "$FAKE_LOG" "$1" "$2"
 }
-# record_of TRACE TARGET: the trace file TRACE has the service's record of TARGET's action: its action digest and
-# the digests of its outputs, as the fake stored them
+# record_of TRACE TARGET [promoted]: the trace file TRACE has the service's record of TARGET's action: its action
+# digest and the digests of its outputs, as the fake stored them. With `promoted`, TARGET did not compile on the
+# service: its outputs were promoted there from this tree, so the record names the outputs Lake holds (each of
+# them one the fake stored for that action), not every file the action itself wrote
 record_of() {
   "$PYTHON" -c "$FAKE_PY"'
 log, trace, t = sys.argv[1:4]
+promoted = len(sys.argv) > 4 and sys.argv[4] == "promoted"
 res = result(log, t) or {}
 rec = json.load(open(trace)).get("remote") or {}
 want = (res.get("action"), sorted(o["digest"] for o in res.get("outputs") or []))
 got = (rec.get("action"), sorted(o.get("digest") for o in (rec.get("outputs") or {}).values()))
-print("%s: record %s, want %s" % (trace, json.dumps(got), json.dumps(want)))
-sys.exit(0 if res and got == want else 1)' "$FAKE_LOG" "$1" "$2"
+print("%s: record %s, want %s%s" % (trace, json.dumps(got), json.dumps(want),
+                                    " (a promoted target records the outputs Lake holds)" if promoted else ""))
+ok = got == want if not promoted else (got[0] == want[0] and got[1] and set(got[1]) <= set(want[1]))
+sys.exit(0 if res and ok else 1)' "$FAKE_LOG" "$1" "$2" "${3:-}"
 }
 # serviced LOG: every target that has a `run` in the fake's log has its lines in LOG `executed` or `cached` (a
 # promoted target keeps the line of its local outputs), and so has Nat0.Tac's module library
@@ -132,19 +137,29 @@ serviced() {
   check_lines "$1" --modules Nat0.Tac,Nat0.Use --expect "$(run_targets 0 | tr ' ' '|'):result=executed|cached" \
     --expect 'Nat0.Tac:dynlib:kind=shared,result=executed|cached'
 }
-# service_files TREE TARGET: each output of TARGET's action, as the fake stored it, has the same bytes in the tree TREE
-# (`lib/<pkg>/…` in `.lake/build/lib/lean`, `ir/<pkg>/…` in `.lake/build/ir`), and there is one at least
+# service_files TREE TARGET [promoted]: each output of TARGET's action, as the fake stored it, has the same bytes in
+# the tree TREE (`lib/<pkg>/…` in `.lake/build/lib/lean`, `ir/<pkg>/…` in `.lake/build/ir`), and there is one at
+# least. With `promoted`, TARGET did not compile on the service: its outputs were promoted there from this tree, so
+# only the files the trace's record names are the service's; the rest are the ones this tree compiled, which the
+# action wrote again on the service and which Lake does not take back
 service_files() {
   "$PYTHON" -c "$FAKE_PY"'
 log, tree, t = sys.argv[1:4]
+promoted = len(sys.argv) > 4 and sys.argv[4] == "promoted"
 outs = (result(log, t) or {}).get("outputs") or []
+if promoted:
+    trace = os.path.join(tree, ".lake/build/lib/lean", t.replace(".", "/") + ".trace")
+    rec = (json.load(open(trace)).get("remote") or {}).get("outputs") or {}
+    kept = {o.get("digest") for o in rec.values()}
+    outs = [o for o in outs if o["digest"] in kept]
 def same(o):
     top, _, rest = o["rel"].split("/", 2)
     local = os.path.join(tree, ".lake", "build", "lib/lean" if top == "lib" else "ir", rest)
     blob = os.path.join(os.environ["FAKE_CAS"], o["digest"].split("/")[0])
     return os.path.exists(local) and open(local, "rb").read() == open(blob, "rb").read()
 other = [o["rel"] for o in outs if not same(o)]
-print("%s: %d outputs of %s, other bytes in %s" % (tree, len(outs), t, " ".join(other) or "none"))
+print("%s: %d outputs of %s%s, other bytes in %s"
+      % (tree, len(outs), t, " the record names" if promoted else "", " ".join(other) or "none"))
 sys.exit(0 if outs and not other else 1)' "$FAKE_LOG" "$@"
 }
 # sent TARGET FILE: how each `run` request of TARGET in the fake's log, in order, takes the input whose name in the
@@ -226,17 +241,16 @@ row_D4() (
   check_lines "$DW/D4.jsonl" --modules Nat0.Tac,Nat0.Use --expect 'Nat0.Use:result=executed,exitCode=0'
 )
 
-# D5: Nat0.Tac's module library is built here while the service does not answer (`shared` `local`). Once it
-# answers, Nat0.Tac's object, up to date with no service record, is built on the service by its own job, which first
-# promotes Nat0.Tac for its C file, and the library, whose input changed, is built there too: Nat0.Tac's compile, its
-# object and the library run on the service, before Nat0.Use's run; Nat0.Use's request names the library's digest,
-# and the library's file holds the service's bytes
+# D5: Nat0.Tac's module library is built with service mode off, so it has no service record and writes no line.
+# Once the service answers, Nat0.Tac's object, up to date with no service record, is built on the service by its own
+# job, which first promotes Nat0.Tac for its C file, and the library, whose input changed, is built there too:
+# Nat0.Tac's compile, its object and the library run on the service, before Nat0.Use's run; Nat0.Use's request names
+# the library's digest, and the library's file holds the service's bytes
 row_D5() (
   local lib
   enter D5 native; logs D5-local
-  FAKE_UNREACHABLE=1 test_run build +Nat0.Tac:dynlib
-  check_lines "$DW/D5-local.jsonl" --modules Nat0.Tac \
-    --expect 'Nat0.Tac:dynlib:kind=shared,result=local,action=null,outputs=null,exitCode=0'
+  (unset LAKE_REMOTE_EXEC; test_run build +Nat0.Tac:dynlib)
+  test_exp ! -e "$DW/D5-local.jsonl"
   logs D5
   test_run build Nat0.Use
   test_cmd_eq "LeanModule:Nat0.Tac CCompile:Nat0.Tac:c.o.export LinkShared:Nat0.Tac:dynlib LeanModule:Nat0.Use" run_seq
@@ -274,22 +288,21 @@ row_D6() (
   serviced "$DW/D6-wait.jsonl"
 )
 
-# D7: Rx.A compiled here while the service did not answer, then Rx.B built through the service: Lake first promotes
 # Rx.A (its run on the service), so Rx.B's request takes Rx.A's outputs with the service's bytes, by the digests of
-# that run, and Rx.A's trace has the service's record; Rx.A has one line in each build, `local`, then `local-cache` with
-# no record (it replayed its local trace before the promotion)
+# that run, and Rx.A's trace has the service's record; Rx.A's line in the second build is `local-cache` with no
+# record (it replayed its local trace before the promotion), and the first build, with service mode off, writes none
 row_D7() (
   enter D7; logs D7-local
-  FAKE_UNREACHABLE=1 test_run build Rx.A
+  (unset LAKE_REMOTE_EXEC; test_run build Rx.A)
   logs D7
   test_run build Rx.B
   test_cmd_eq "LeanModule:Rx.A LeanModule:Rx.B" run_seq
   test_cmd inputs_from Rx.B Rx.A
   test_cmd by_digest Rx.B Rx.A
-  test_cmd record_of .lake/build/lib/lean/Rx/A.trace Rx.A
+  test_cmd record_of .lake/build/lib/lean/Rx/A.trace Rx.A promoted
   check_lines "$DW/D7.jsonl" --modules Rx.A,Rx.B \
     --expect 'Rx.A:result=local-cache,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed'
-  check_lines "$DW/D7-local.jsonl" --modules Rx.A --expect 'Rx.A:result=local,action=null,outputs=null,exitCode=0'
+  test_exp ! -e "$DW/D7-local.jsonl"
 )
 
 # D8: L5's tree (compiled with service mode off) with Rx.B changed, built through the service under each fallback:
@@ -297,7 +310,7 @@ row_D7() (
 # no action of the service wrote
 row_D8() (
   local fb
-  for fb in local fail wait; do
+  for fb in fail wait; do
     enter "D8-$fb"
     (unset LAKE_REMOTE_EXEC LAKE_REMOTE_EXEC_LOG; test_run build Rx)
     logs "D8-$fb"
@@ -310,20 +323,13 @@ row_D8() (
   done
 )
 
-# D9: D7 with the service answering UNAVAILABLE for Rx.A's run: under `local` the promotion fails and Rx.B compiles
-# here, with no request of its own; under `fail` Rx.B fails with UNAVAILABLE once its request, sent again after a new
-# `hello` found the service, has promoted Rx.A again and met UNAVAILABLE again: two runs of Rx.A
+# D9: D7 with the service answering UNAVAILABLE for Rx.A's run, under `fail`: Rx.B fails with UNAVAILABLE once its
+# request, sent again after a new `hello` found the service, has promoted Rx.A again and met UNAVAILABLE again: two
+# runs of Rx.A. The `local` half of this row, where the fallback compiled Rx.B here with no request of its own,
+# went with the fallback itself (`Config/Env.lean:25-29,414-417`).
 row_D9() (
-  enter D9-local; logs D9-local-first
-  FAKE_UNREACHABLE=1 test_run build Rx.A
-  logs D9-local
-  FAKE_UNAVAILABLE_TARGET=Rx.A test_run build Rx.B
-  test_cmd_eq "LeanModule:Rx.A" run_seq
-  check_lines "$DW/D9-local.jsonl" --modules Rx.A,Rx.B \
-    --expect 'Rx.A:result=local-cache,action=null,outputs=null,code=null' \
-    --expect 'Rx.B:result=local,action=null,outputs=null,exitCode=0'
   enter D9-fail; logs D9-fail-first
-  FAKE_UNREACHABLE=1 test_run build Rx.A
+  (unset LAKE_REMOTE_EXEC; test_run build Rx.A)
   logs D9-fail
   FAKE_UNAVAILABLE_TARGET=Rx.A LAKE_REMOTE_EXEC_FALLBACK=fail test_status 75 build Rx.B
   test_cmd_eq "LeanModule:Rx.A LeanModule:Rx.A" run_seq
@@ -331,13 +337,14 @@ row_D9() (
     --expect 'Rx.A:result=local-cache,action=null,outputs=null,code=null' --expect 'Rx.B:result=error,code=UNAVAILABLE'
 )
 
-# D10: a tree that the fallback compiled with the usage cutoff off, then Rx.B changed and built through the service:
-# Rx.A and Rx.M replay, and are promoted when the requests of Rx.B and Rx take them, after their importers hashed
-# their local outputs. A local compile with the same toolchain gives the service's bytes, so the build leaves the tree
-# up to date: `--no-build` builds nothing, each line has the service's record, and the next build sends no request
+# D10: a tree compiled with service mode off and the usage cutoff off, then Rx.B changed and built through the
+# service: Rx.A and Rx.M replay, and are promoted when the requests of Rx.B and Rx take them, after their importers
+# hashed their local outputs. A local compile with the same toolchain gives the service's bytes, so the build leaves
+# the tree up to date: `--no-build` builds nothing, each line has the service's record, and the next build sends no
+# request
 row_D10() (
   enter D10; logs D10-local
-  FAKE_UNREACHABLE=1 test_run build Rx
+  (unset LAKE_REMOTE_EXEC; test_run build Rx)
   logs D10
   printf '\ndef b2 := b + 1\n' >> Rx/B.lean
   test_run build Rx
@@ -355,18 +362,18 @@ row_D10() (
   test_cmd_eq 0 count_method run
 )
 
-# D11: the fallback builds the tree with the usage cutoff on, then a change of Rx.A that Rx.B does not use skips Rx.B's
-# compile, which keeps its outputs (L5c). Then Rx.C changed and built through the service: with the cutoff on, no
-# local output is what the service compiles (a local compile passes `--usage`, which writes digests into the
+# D11: a tree built with service mode off and the usage cutoff on, then a change of Rx.A that Rx.B does not use skips
+# Rx.B's compile, which keeps its outputs (L5c). Then Rx.C changed and built through the service: with the cutoff on,
+# no local output is what the service compiles (a local compile passes `--usage`, which writes digests into the
 # `.olean`, and a skip keeps older outputs), so each module goes to the service in its own job, Rx.A first, and each
 # importer takes the service's outputs. The build leaves the tree up to date: `--no-build` builds nothing, each line
 # has the service's record, and the next build sends no request
 row_D11() (
   enter D11; export LAKE_USAGE_CUTOFF=1; logs D11-local
-  FAKE_UNREACHABLE=1 test_run build Rx
+  (unset LAKE_REMOTE_EXEC; test_run build Rx)
   printf '\ndef unusedA := 0\n' >> Rx/A.lean
   logs D11-skip
-  FAKE_UNREACHABLE=1 test_out "Replayed Rx.B" -v build Rx
+  (unset LAKE_REMOTE_EXEC; test_out "Replayed Rx.B" -v build Rx)
   logs D11
   printf '\ndef c2 := c + 1\n' >> Rx/C.lean
   test_run build Rx
@@ -391,7 +398,7 @@ row_D11() (
 row_D12() (
   export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   enter D12-local; logs D12-local
-  FAKE_UNREACHABLE=1 test_run build Rx
+  (unset LAKE_REMOTE_EXEC; test_run build Rx)
   enter D12; export LAKE_CACHE_DIR="$DW/D12-local.cache"; logs D12
   test_run build Rx
   check_lines "$DW/D12.jsonl" --modules "$RX_MODS" --expect '*:result=executed|cached,action=digest,outputs=digests'
@@ -416,10 +423,10 @@ row_D13() (
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   # Both trees build on D13-a's Lake cache and service, which `enter D13-a` sets
   enter D13-b; enter D13-a; logs D13-a-local
-  FAKE_UNREACHABLE=1 test_run build Rx.A
+  (unset LAKE_REMOTE_EXEC; test_run build Rx.A)
   cd "$DW/D13-b"; logs D13-b-local
-  FAKE_UNREACHABLE=1 test_run build Rx.A
-  check_lines "$DW/D13-b-local.jsonl" --modules Rx.A --expect 'Rx.A:result=local-cache,action=null,outputs=null'
+  (unset LAKE_REMOTE_EXEC; test_run build Rx.A)
+  test_exp ! -e "$DW/D13-b-local.jsonl"
   dep=$("$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["depHash"])' .lake/build/lib/lean/Rx/A.trace)
   lock=$(echo "$LAKE_CACHE_DIR"/locks/*/"$dep")
   test_exp -f "$lock"
@@ -453,10 +460,10 @@ row_D13() (
   test_exp "$rcb" = 0
   test_cmd grep -q "for another Lake process to build this input" "$DW/D13-b.out"
   export FAKE_LOG="$DW/D13-a.fake.log"
-  test_cmd service_files "$DW/D13-a" Rx.A
-  test_cmd service_files "$DW/D13-b" Rx.A
-  test_cmd record_of "$DW/D13-a/.lake/build/lib/lean/Rx/A.trace" Rx.A
-  test_cmd record_of "$DW/D13-b/.lake/build/lib/lean/Rx/A.trace" Rx.A
+  test_cmd service_files "$DW/D13-a" Rx.A promoted
+  test_cmd service_files "$DW/D13-b" Rx.A promoted
+  test_cmd record_of "$DW/D13-a/.lake/build/lib/lean/Rx/A.trace" Rx.A promoted
+  test_cmd record_of "$DW/D13-b/.lake/build/lib/lean/Rx/A.trace" Rx.A promoted
   test_cmd "$PYTHON" "$TEST_DIR/probe_check.py" --fake "$DW/D13-b.fake.log" "inputs=$FAKE_CAS"
   check_lines "$DW/D13-a.jsonl" --modules Rx.A,Rx.B \
     --expect 'Rx.A:result=stamp,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed|cached'
@@ -540,7 +547,7 @@ row_D17() (
   test_run build Rx.B
   test_cmd_eq "LeanModule:Rx.A LeanModule:Rx.B" run_seq
   test_cmd by_digest Rx.B Rx.A
-  test_cmd service_files . Rx.A
+  test_cmd service_files . Rx.A promoted
   check_lines "$DW/D17.jsonl" --modules Rx.A,Rx.B --expect 'Rx.B:result=executed,exitCode=0'
 )
 
