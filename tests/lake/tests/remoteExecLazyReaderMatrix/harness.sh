@@ -4,12 +4,12 @@ MATRIX_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SLICE_DIR=$PWD
 cd "$MATRIX_DIR"
 source ../common.sh
-source ../remoteExec/lazy.sh
-# Each slice works in its own `work` beside its `test.sh`, so that ctest runs the slices at once
+# Each slice works in its own `work` beside its `test.sh`, so that ctest runs the slices at once. W is set and emptied
+# before ../remoteExec/usage-cutoff.sh (through lazy.sh) installs the stand-ins of reclient's programs and puts its
+# TMPDIR, FAKE_CAS and LAKE_CACHE_DIR in it, so that no slice reads a directory that another one removes.
 W=$SLICE_DIR/work
 rm -rf "$W"
-mkdir -p "$W/tmp"
-export TMPDIR="$W/tmp" FAKE_CAS="$W/cas" LAKE_CACHE_DIR="$W/cache"
+source ../remoteExec/lazy.sh
 source ./lib.sh
 
 # The reader matrix: every command that reads a held output and starts no build, against every fault, each with the

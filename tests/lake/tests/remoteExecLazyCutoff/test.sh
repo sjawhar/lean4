@@ -22,7 +22,12 @@ cutoff_outputs "$W/removed" T.A
 rm "$W/removed/$OUT/A.olean"
 remote_build keep-after-fetch "$W/removed" -v T.C
 match_text lib/lean/T/A.olean <(materialized keep-after-fetch)
-no_match_pat '^T\.(A|B)!?$' <(module_runs keep-after-fetch)
+# A check that a build sends no `run` of a module reads a file that `module_runs` wrote under `set -e`, and fails on a
+# log that has such a run: `removed`'s, which ran the chain
+module_runs removed > "$W/removed.runs"
+test_cmd_fails no_match_pat '^T\.(A|B)!?$' "$W/removed.runs"
+module_runs keep-after-fetch > "$W/keep-after-fetch.runs"
+no_match_pat '^T\.(A|B)!?$' "$W/keep-after-fetch.runs"
 
 # K-1b: the job that rewrites A must publish the usepack before B checks it.
 fresh_chain same-build
@@ -30,7 +35,9 @@ unused_edit "$W/same-build"
 printf '\ndef otherUnused : Nat := 0\n' >> "$W/same-build/T/A.lean"
 remote_build keep-same-build "$W/same-build" -v T.C
 match_text 'executed T.A' <(remote_results keep-same-build)
-no_match_pat '^T\.B!?$' <(module_runs keep-same-build)
+module_runs keep-same-build > "$W/keep-same-build.runs"
+match_pat '^T\.A!?$' "$W/keep-same-build.runs"
+no_match_pat '^T\.B!?$' "$W/keep-same-build.runs"
 for label in keep-after-fetch keep-same-build; do
   match_text 'kept T.B' <(remote_results "$label" kept)
   match_text 'usage cutoff: decision T.B' "$W/$label.out"

@@ -34,7 +34,10 @@ def output_paths(tree, modules):
 
 
 def materializations(log):
-    return [f for row in rows(log) if row.get('method') == 'materialize' for f in row['params']['files']]
+    files = [f for row in rows(log) if row.get('method') == 'materialize' for f in row['params']['files']]
+    # The stand-in names a download by the output that an action result gave its blob, and none when no result did
+    assert all(f['path'] for f in files), (log, [f for f in files if not f['path']])
+    return files
 
 
 def requests(log, *method):
