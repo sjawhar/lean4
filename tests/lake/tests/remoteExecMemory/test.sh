@@ -79,7 +79,7 @@ unset LAKE_USAGE_CUTOFF LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS LAKE_REMOTE_E
 
 # The two workers and two build slots of an issue pod
 export LEAN_NUM_THREADS=2
-N1=128 N2=512
+N1=${N1:-128} N2=${N2:-512}
 # (e): the pool's workers, a few threads of Lake's own, and the workers that Lake's other blocking waits start when no
 # worker is idle (a worker never exits)
 THREADS_BOUND=$((LEAN_NUM_THREADS + 16))
@@ -89,6 +89,11 @@ THREADS_BOUND=$((LEAN_NUM_THREADS + 16))
 # worker could reach and far below what any of these cases reaches, so the floor comes from the behaviour under
 # test and not from a measurement of a particular service.
 INFLIGHT_FLOOR=${INFLIGHT_FLOOR:-$((4 * LEAN_NUM_THREADS))}
+# The `slot` case's answers are all held at the fake's barrier until every one of the N modules has asked, so this
+# case's count in flight must reach N by its own construction, and a floor of 4 x LEAN_NUM_THREADS would accept a
+# build that reached a sixty-fourth of what the case demonstrates. Its floor is a fraction of N instead; the
+# fraction leaves room only for the sampling of the fake's counter, not for a build that serialises.
+SLOT_INFLIGHT_FRACTION=${SLOT_INFLIGHT_FRACTION:-0.9}
 # Bounds and references, each read from the environment if set there. A case's slope bound (KiB per module) is the
 # geometric mean of the medians of its slope over six pool-Job runs of a Lake whose service waits hold a worker and six
 # of one whose waits hold none.
@@ -137,10 +142,10 @@ KEPT_DECLS=64 KEPT_PAD=1024
 # each key's bytes (median 226.05, from 193.5 to 232.7) and six whose bindings keep its path and digest (median 28.9,
 # from 13.3 to 55.0)
 KEPT_SLOPE_BOUND_KIB=${KEPT_SLOPE_BOUND_KIB:-80.8}
-for v in THREADS_BOUND INFLIGHT_FLOOR \
+for v in THREADS_BOUND INFLIGHT_FLOOR SLOT_INFLIGHT_FRACTION N1 N2 \
     {RUN,MATERIALIZE,SLOT}_{SLOPE_BOUND_KIB,WALL_REF_S_$N1,WALL_REF_S_$N2} \
     VIEWS_{WALL_REF_S_$N1,WALL_REF_S_$N2,DECLS,EDITED,WARM_BODIES} FAN_AHEAD_BOUND KEPT_{DECLS,PAD,SLOPE_BOUND_KIB}; do
-  echo "remoteExecMemory: $v=${!v}"
+  echo "remoteExecMemory: $v=${!v-no reference at this size}"
 done
 echo "remoteExecMemory: REMOTE_EXEC_MEMORY_WALL=${REMOTE_EXEC_MEMORY_WALL:-} ((d) is checked only if it is 1)"
 echo "remoteExecMemory: REMOTE_EXEC_MEMORY_CASES=${REMOTE_EXEC_MEMORY_CASES:-} (unset: every group)"
@@ -177,14 +182,18 @@ check() {
 scaled() { awk -v x="$1" -v f="$2" 'BEGIN { print x * f }'; }
 # wall_line LABEL WALL REF: prints (d), WALL against 1.1 x the reference REF (a variable's name), as not asserted
 wall_line() {
-  echo "remoteExecMemory: $1 (d) wall_s=$2, against $(scaled "${!3}" 1.1) (1.1 x $3; wall: not asserted): printed only"
+  if [ -z "${!3-}" ]; then
+    echo "remoteExecMemory: $1 (d) wall_s=$2, with no $3 at this size (wall: not asserted): printed only"
+  else
+    echo "remoteExecMemory: $1 (d) wall_s=$2, against $(scaled "${!3}" 1.1) (1.1 x $3; wall: not asserted): printed only"
+  fi
 }
 # check_wall LABEL WALL REF: (d), WALL at most 1.1 x the reference REF, a median of pool-Job runs. Checked with
 # REMOTE_EXEC_MEMORY_WALL=1, which the pool's runs set, and otherwise printed only (wall_line): a shared CI runner's
 # wall times differ by more than two times between runs of the same code. The line says which (`wall: asserted` or
 # `wall: not asserted`), so that a record shows what kind of run it is.
 check_wall() {
-  if [ "${REMOTE_EXEC_MEMORY_WALL:-}" = 1 ]; then
+  if [ "${REMOTE_EXEC_MEMORY_WALL:-}" = 1 ] && [ -n "${!3-}" ]; then
     check "$1 (d) wall_s" "$2" "<=" "$(scaled "${!3}" 1.1)" "1.1 x $3; wall: asserted"
   else
     wall_line "$@"
@@ -271,18 +280,19 @@ finish_build() {
   return 0
 }
 
-# case_figures LABEL N DIR: prints the figures that finish_build took of the build of the package DIR of N modules
-# for the case LABEL, and checks (e) and (c), the fake's highest count in flight in DIR.inflight, against
-# INFLIGHT_FLOOR
+# case_figures LABEL N DIR [FLOOR WHY]: prints the figures that finish_build took of the build of the package DIR of
+# N modules for the case LABEL, and checks (e) and (c), the fake's highest count in flight in DIR.inflight, against
+# FLOOR (by default INFLIGHT_FLOOR)
 case_figures() {
   local label=$1 n=$2 dir=$3 in_flight
+  local floor=${4:-$INFLIGHT_FLOOR}
+  local why=${5:-"INFLIGHT_FLOOR, 4 x LEAN_NUM_THREADS: a wait that lent its worker would sit at LEAN_NUM_THREADS"}
   in_flight=$(cat "$dir.inflight" 2> /dev/null || echo 0)
   echo "remoteExecMemory: case=$label n=$n peak_anon_kib=$anon peak_threads=$threads in_flight=$in_flight" \
     "wall_s=$wall reading=$reading"
   echo "remoteExecMemory: case=$label n=$n (a) peak_threads=$threads: printed only"
   check "case=$label n=$n (e) peak_threads" "$threads" "<=" "$THREADS_BOUND" "LEAN_NUM_THREADS + 16"
-  check "case=$label n=$n (c) in_flight" "$in_flight" ">=" "$INFLIGHT_FLOOR" \
-    "INFLIGHT_FLOOR, 4 x LEAN_NUM_THREADS: a wait that lent its worker would sit at LEAN_NUM_THREADS"
+  check "case=$label n=$n (c) in_flight" "$in_flight" ">=" "$floor" "$why"
 }
 
 # build_case CASE VARIANT N: builds a new package of N modules for CASE in VARIANT, prints its figures, and checks
@@ -307,7 +317,12 @@ build_case() {
       release_barrier "$dir" "$n" ;;
   esac
   finish_build "$label" "$n" "$dir" || return 1
-  case_figures "$label" "$n" "$dir"
+  if [ "$name" = slot ]; then
+    case_figures "$label" "$n" "$dir" "$(scaled "$n" "$SLOT_INFLIGHT_FRACTION")" \
+      "SLOT_INFLIGHT_FRACTION x N: the barrier holds every answer until all N have asked"
+  else
+    case_figures "$label" "$n" "$dir"
+  fi
   if [ "$variant" = base ]; then check_wall "case=$label n=$n" "$wall" "${upper}_WALL_REF_S_$n"; fi
 }
 
