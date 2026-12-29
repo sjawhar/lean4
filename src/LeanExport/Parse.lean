@@ -69,7 +69,9 @@ def getName (nidx : Nat) : M Lean.Name := do
 @[inline]
 def addName (nidx : Nat) (n : Lean.Name) : M Unit := do
   let state ← get
-  if (state.requireMetadata && nidx != state.nameMap.size) || state.nameMap.contains nidx then
+  if state.nameMap.contains nidx then
+    fail s!"Name index {nidx} bound twice"
+  if state.requireMetadata && nidx != state.nameMap.size then
     fail s!"Invalid name index {nidx}"
   modify fun s => { s with nameMap := s.nameMap.insert nidx n }
 
@@ -81,7 +83,9 @@ def getLevel (uidx : Nat) : M Lean.Level := do
 @[inline]
 def addLevel (uidx : Nat) (l : Lean.Level) : M Unit := do
   let state ← get
-  if (state.requireMetadata && uidx != state.levelMap.size) || state.levelMap.contains uidx then
+  if state.levelMap.contains uidx then
+    fail s!"Level index {uidx} bound twice"
+  if state.requireMetadata && uidx != state.levelMap.size then
     fail s!"Invalid level index {uidx}"
   modify fun s => { s with levelMap := s.levelMap.insert uidx l }
 
@@ -93,7 +97,9 @@ def getExpr (eidx : Nat) : M Lean.Expr := do
 @[inline]
 def addExpr (eidx : Nat) (e : Lean.Expr) : M Unit := do
   let state ← get
-  if (state.requireMetadata && eidx != state.exprMap.size) || state.exprMap.contains eidx then
+  if state.exprMap.contains eidx then
+    fail s!"Expr index {eidx} bound twice"
+  if state.requireMetadata && eidx != state.exprMap.size then
     fail s!"Invalid expression index {eidx}"
   modify fun s => { s with exprMap := s.exprMap.insert eidx e }
 
