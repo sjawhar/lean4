@@ -340,6 +340,13 @@ jobs:
           echo "::error::the test suite left files in the checked-in source tree; write them to an ignored path instead"
           exit 1
         if: matrix.test && steps.test.conclusion != 'skipped'
+      # ctest passes when a test does not run; this fails the job when the tests that did not run differ from
+      # `tests/disabled-tests.txt`. A job without CTEST_OPTIONS selects every test, so each listed and each required
+      # (`tests/required-tests.txt`) one must be in it. After the source-tree check, so a failure here does not skip that.
+      - name: Check Tests Not Run
+        run: |
+          python3 script/check_not_run_tests.py build/$TARGET_STAGE/test-results.xml tests/disabled-tests.txt --required tests/required-tests.txt ${{ !matrix.CTEST_OPTIONS && '--exact' || '' }}
+        if: always() && matrix.test && steps.test.conclusion != 'skipped'
       # copy failed tests' output into the `<failure>` elements shown by the test summary
       - name: Embed Test Output
         run: |
