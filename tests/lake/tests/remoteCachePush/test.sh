@@ -413,6 +413,32 @@ case_push_staging() {
   test_cmd_eq 0 count_files "$PUSH_CACHE/push-staging"
 }
 
+case_push_short_write() {
+  # The disk takes the bytes of a file that a push stages, but fails when it writes them
+  # (`../checkedWrites/ShortWrite.c`): in turn, each mapping, each artifact's copy, each of a module's
+  # files, and the trace that each module's archive packs. The push reports the write's error and
+  # uploads none of them without their last bytes (`leantar` packs `.ilean` and `.c` files as they
+  # are, and fails on a cut `.olean` or trace). A push that can write then uploads them whole:
+  # machine B restores everything with no compile, and the same files as A.
+  local kind f
+  test_cmd cc -shared -fPIC -o "$WORK_DIR/short-write.so" "$TEST_DIR/../checkedWrites/ShortWrite.c" -ldl -lpthread
+  for kind in ${PUSH_SHORT_KINDS:-mapping.json .art .ilean .c .olean .trace}; do
+    push_fresh
+    build_a
+    rm -f "$WORK_DIR/push.short"
+    SHORT_WRITE="$kind" SHORT_LOG="$WORK_DIR/push.short" LD_PRELOAD="$WORK_DIR/short-write.so" \
+      on_a lake_out cache push || true
+    test_cmd grep -q "^short .*/push-staging/.*$kind\$" "$WORK_DIR/push.short"
+    match_text 'no space left on device' produced.out
+    on_a test_run cache push
+    test_cmd_eq 0 queued
+    restore_b $PUSH_TARGETS
+    for f in lib/lean/Push/Basic.olean lib/lean/Push/Basic.ilean ir/Push/Basic.c; do
+      test_cmd cmp "$PUSH_A/.lake/build/$f" "$PUSH_B/.lake/build/$f"
+    done
+  done
+}
+
 case_push_concurrent() {
   # Of two pushes started together, one uploads and the other exits at once,
   # writing nothing. A line appended while the first one runs is pushed by it.
@@ -1102,7 +1128,7 @@ case_push_unpack_readonly() {
 
 run_cases case_push_queue case_push_upload case_push_tree_changed case_push_mismatch \
   case_push_missing case_push_custom_target case_push_githash case_push_service_mode case_push_deny case_push_invalid \
-  case_push_many case_push_scale case_push_staging case_push_concurrent case_push_stall \
+  case_push_many case_push_scale case_push_staging case_push_short_write case_push_concurrent case_push_stall \
   case_push_dead case_push_dead_follow case_push_busy \
   case_push_curl_hang case_push_resume case_push_pack_failure \
   case_push_repair_race case_push_mapping_overwrite case_push_unset case_push_unset_caption \
