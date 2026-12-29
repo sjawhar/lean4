@@ -20,6 +20,10 @@ create a `<file>.serial` file next to the test file.
 These auxiliary files should be avoided if possible.
 When used, they should contain a short comment describing why.
 
+Any registered test can be disabled by a line in `disabled-tests.txt`: its ctest name, then why it does not run.
+CI fails when the tests that did not run differ from that list (`script/check_not_run_tests.py`),
+so a test stops running only through a change to the list that a reviewer sees.
+
 ## Directory structure
 
 Benchmarks belonging to the old framework are not included in this description.

@@ -329,6 +329,12 @@ jobs:
           unset LEAN_GITHASH
           time ctest --preset ${{ matrix.CMAKE_PRESET || 'release' }} --test-dir build/$TARGET_STAGE -j$NPROC --output-junit test-results.xml ${{ matrix.CTEST_OPTIONS }}
         if: matrix.test
+      # ctest passes when a test does not run; this fails the job when the tests that did not run differ from
+      # `tests/disabled-tests.txt`. A job without CTEST_OPTIONS selects every test, so each listed one must be in it.
+      - name: Check Tests Not Run
+        run: |
+          python3 script/check_not_run_tests.py build/$TARGET_STAGE/test-results.xml tests/disabled-tests.txt ${{ !matrix.CTEST_OPTIONS && '--exact' || '' }}
+        if: always() && matrix.test && steps.test.conclusion != 'skipped'
       # restore write access before any later step (stage 2, benchmarks, `update-stage0`) runs
       - name: Unprotect Source Tree
         run: git ls-files -z | xargs -0 chmod u+w

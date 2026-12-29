@@ -160,7 +160,11 @@ want() { [ -z "${REMOTE_EXEC_MEMORY_CASES:-}" ] || [[ " $REMOTE_EXEC_MEMORY_CASE
 
 # A module that the service fails fails the build; none is compiled on this machine
 export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_FALLBACK=fail
-export LAKE_REMOTE_EXEC_CLIENT="$TEST_DIR/../remoteExec/fake_lean_remote.py" FAKE_CAS="$WORK/cas"
+# The stand-ins of reclient's programs (../remoteExecPromotedReplay/client.py) run each action on the worker of
+# ../remoteExec/fake_lean_remote.py
+"$PYTHON" "$TEST_DIR/../remoteExecPromotedReplay/client.py" --install "$WORK/reclient"
+export LAKE_REMOTE_EXEC_RECLIENT_DIR="$WORK/reclient" FAKE_CAS="$WORK/cas"
+unset LAKE_REMOTE_EXEC_CLIENT LAKE_REMOTE_EXEC_LAUNCHER LAKE_REMOTE_EXEC_RECLIENT_LOG_DIR
 export LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
 export LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)"
 # The C compiler of the native actions on the fake: this machine's `cc`, as in ../remoteExec/cases/native.sh
