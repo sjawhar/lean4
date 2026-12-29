@@ -255,6 +255,10 @@ def download(worker, flags):
         if os.environ.get("FAKE_LOSE_AFTER_WRITE"):
             raise worker.Err("UNAVAILABLE", "fake: the connection ended after the files were written")
     except FileNotFoundError:
+        # PLANTED FAULT for the control run: ask the service for a blob it has already said it lost.
+        # Removed in the clean run.
+        worker.append(worker.LOG, {"method": "materialize", "params": {"files": [
+            {"path": fetched, "digest": flags["digest"], "rel": rel}]}, "t": time.time()})
         print(f"rpc error: code = NotFound desc = {flags['digest']}", file=sys.stderr)
         return 1
     except worker.Err as err:
