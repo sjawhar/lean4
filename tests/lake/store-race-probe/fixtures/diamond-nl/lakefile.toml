@@ -1,0 +1,7 @@
+name = "diamond"
+defaultTargets = ["D"]
+
+[[lean_lib]]
+name = "D"
+globs = ["D.*"]
+defaultFacets = ["leanArts"]

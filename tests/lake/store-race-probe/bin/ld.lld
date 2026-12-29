@@ -1,0 +1,16 @@
+#!/usr/bin/python3 -I
+# Local test shim: gcc -fuse-ld=lld runs this. Expands @response files, maps the build machine's absolute
+# dev-library paths to this directory's symlinks, and links with GNU ld (bfd); this machine has no lld.
+import os, shlex, sys
+shim = os.path.dirname(os.path.realpath(__file__))
+mapped = {f"/usr/lib/x86_64-linux-gnu/{n}": f"{shim}/{n}" for n in ("libgmp.so", "libssl.so", "libcrypto.so")}
+def expand(args):
+    out = []
+    for a in args:
+        if a.startswith("@") and os.path.isfile(a[1:]):
+            with open(a[1:]) as f:
+                out += expand(shlex.split(f.read()))
+        else:
+            out.append(mapped.get(a, a))
+    return out
+os.execv("/usr/bin/ld.bfd", ["/usr/bin/ld.bfd", "-L" + shim] + expand(sys.argv[1:]))

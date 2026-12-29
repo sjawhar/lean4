@@ -1,0 +1,65 @@
+== 10:00:22Z diamond delay30
+REF files=39 secs=21.9 lean_compiles=13
+rep 00 rc=0 secs=8.3 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 01 rc=0 secs=7.8 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 02 rc=0 secs=9.1 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 03 rc=0 secs=8.1 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 04 rc=0 secs=6.9 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+TOTALS {"n": 5, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 173, "lean_compiles_min": 13}
+== 10:01:27Z diamond delay30+singleflight
+REF files=39 secs=20.6 lean_compiles=13
+rep 00 rc=0 secs=7.3 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 01 rc=0 secs=6.8 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 02 rc=0 secs=6.7 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 03 rc=0 secs=7.1 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 04 rc=0 secs=6.5 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+TOTALS {"n": 5, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 173, "lean_compiles_min": 13}
+== 10:02:23Z twolibs delay30
+REF files=27 secs=26.8 lean_compiles=9
+rep 00 rc=0 secs=12.8 files=27 dup=0 wait=0 creates=130 creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 01 rc=0 secs=11.1 files=27 dup=0 wait=0 creates=130 creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 02 rc=0 secs=10.5 files=27 dup=0 wait=0 creates=130 creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 03 rc=0 secs=8.2 files=27 dup=0 wait=0 creates=130 creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 04 rc=0 secs=7.7 files=27 dup=0 wait=0 creates=130 creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+TOTALS {"n": 5, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 130, "lean_compiles_min": 9}
+== 10:03:41Z twolibs delay30+singleflight
+REF files=27 secs=19.1 lean_compiles=9
+rep 00 rc=0 secs=8.0 files=27 dup=0 wait=0 creates=130 creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 01 rc=0 secs=8.0 files=27 dup=0 wait=0 creates=130 creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 02 rc=0 secs=7.9 files=27 dup=0 wait=0 creates=130 creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 03 rc=0 secs=6.1 files=27 dup=0 wait=0 creates=130 creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 04 rc=0 secs=6.5 files=27 dup=0 wait=0 creates=130 creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+TOTALS {"n": 5, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 130, "lean_compiles_min": 9}
+== 10:04:38Z precompile delay30
+REF files=27 secs=26.0 lean_compiles=9
+rep 00 rc=0 secs=8.0 files=27 dup=0 wait=0 creates=117 creates2x=0 lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 01 rc=0 secs=8.2 files=27 dup=0 wait=0 creates=117 creates2x=0 lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 02 rc=0 secs=7.8 files=27 dup=0 wait=0 creates=117 creates2x=0 lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 03 rc=0 secs=8.0 files=27 dup=0 wait=0 creates=117 creates2x=0 lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 04 rc=0 secs=8.2 files=27 dup=0 wait=0 creates=117 creates2x=0 lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+TOTALS {"n": 5, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 117, "lean_compiles_min": 9}
+== 10:05:45Z precompile delay30+singleflight
+REF files=27 secs=15.6 lean_compiles=9
+rep 00 rc=0 secs=9.2 files=27 dup=0 wait=0 creates=117 creates2x=0 lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 01 rc=0 secs=7.7 files=27 dup=0 wait=0 creates=117 creates2x=0 lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 02 rc=0 secs=7.4 files=27 dup=0 wait=0 creates=117 creates2x=0 lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 03 rc=0 secs=8.7 files=27 dup=0 wait=0 creates=117 creates2x=0 lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 04 rc=0 secs=12.0 files=27 dup=0 wait=0 creates=117 creates2x=0 lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+TOTALS {"n": 5, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 117, "lean_compiles_min": 9}
+== 10:06:46Z needsdyn delay30
+REF files=15 secs=7.5 lean_compiles=5
+rep 00 rc=0 secs=9.1 files=15 dup=0 wait=0 creates=57 creates2x=0 lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 01 rc=0 secs=11.0 files=15 dup=0 wait=0 creates=57 creates2x=0 lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 02 rc=0 secs=14.3 files=15 dup=0 wait=0 creates=57 creates2x=0 lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 03 rc=0 secs=9.6 files=15 dup=0 wait=0 creates=57 creates2x=0 lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 04 rc=0 secs=13.1 files=15 dup=0 wait=0 creates=57 creates2x=0 lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+TOTALS {"n": 5, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 57, "lean_compiles_min": 5}
+== 10:07:52Z needsdyn delay30+singleflight
+REF files=15 secs=10.7 lean_compiles=5
+rep 00 rc=0 secs=10.0 files=15 dup=0 wait=0 creates=57 creates2x=0 lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 01 rc=0 secs=9.6 files=15 dup=0 wait=0 creates=57 creates2x=0 lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 02 rc=0 secs=7.2 files=15 dup=0 wait=0 creates=57 creates2x=0 lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 03 rc=0 secs=7.1 files=15 dup=0 wait=0 creates=57 creates2x=0 lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 04 rc=0 secs=5.5 files=15 dup=0 wait=0 creates=57 creates2x=0 lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+TOTALS {"n": 5, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 57, "lean_compiles_min": 5}
+== 10:08:44Z done

@@ -1,0 +1,504 @@
+{
+ "tag": "p2-racefix-plain",
+ "tc": "/work/storerace-scratch/tc-plain",
+ "fixture": "racefix",
+ "cache": "off",
+ "env": {},
+ "threads": 0,
+ "lake": "Lake version 5.0.0-src+507b003 (Lean version 4.36.0)",
+ "start": "2026-12-29T10:18:31Z",
+ "reps": [
+  {
+   "i": 0,
+   "rc": 0,
+   "secs": 4.71,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 14,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 1,
+   "rc": 0,
+   "secs": 4.81,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 4,
+   "lean_compiles": 4,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 13,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 2,
+   "rc": 0,
+   "secs": 5.13,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 4,
+   "lean_compiles": 4,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 13,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 3,
+   "rc": 0,
+   "secs": 5.32,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 14,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 4,
+   "rc": 0,
+   "secs": 6.47,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 4,
+   "lean_compiles": 4,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 14,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 5,
+   "rc": 0,
+   "secs": 6.15,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 3,
+   "lean_compiles": 3,
+   "lean2x": [
+    "A.olean"
+   ],
+   "caps": 12,
+   "cap2x": [
+    "T.A",
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 6,
+   "rc": 0,
+   "secs": 5.29,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 15,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 7,
+   "rc": 0,
+   "secs": 5.63,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 4,
+   "lean_compiles": 4,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 14,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 8,
+   "rc": 0,
+   "secs": 6.14,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 14,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 9,
+   "rc": 0,
+   "secs": 5.9,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 4,
+   "lean_compiles": 4,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 13,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 10,
+   "rc": 0,
+   "secs": 5.73,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 4,
+   "lean_compiles": 4,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 14,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 11,
+   "rc": 0,
+   "secs": 5.66,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 4,
+   "lean_compiles": 4,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 13,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 12,
+   "rc": 0,
+   "secs": 5.05,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 4,
+   "lean_compiles": 4,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 14,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 13,
+   "rc": 0,
+   "secs": 6.44,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 4,
+   "lean_compiles": 4,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 14,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 14,
+   "rc": 0,
+   "secs": 6.58,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 2,
+   "lean_compiles": 2,
+   "lean2x": [],
+   "caps": 11,
+   "cap2x": [
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 15,
+   "rc": 0,
+   "secs": 5.81,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 15,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 16,
+   "rc": 0,
+   "secs": 9.09,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 4,
+   "lean_compiles": 4,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 13,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 17,
+   "rc": 0,
+   "secs": 6.92,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 15,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 18,
+   "rc": 0,
+   "secs": 8.59,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 15,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 19,
+   "rc": 0,
+   "secs": 10.58,
+   "files": 6,
+   "mism": [],
+   "store_lines": null,
+   "dup": null,
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 14,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  }
+ ],
+ "ref": {
+  "dir": "/work/storerace-scratch/runs/p2-racefix-plain/ref.jzq7c5b1",
+  "files": 6,
+  "rc": 0,
+  "secs": 8.43,
+  "store_lines": null,
+  "dup": null,
+  "lean_runs": 2,
+  "lean_compiles": 2,
+  "lean2x": [],
+  "caps": 11,
+  "cap2x": [
+   "T.A:c.o",
+   "T:c.o",
+   "T:static"
+  ]
+ },
+ "end": "2026-12-29T10:20:46Z",
+ "totals": {
+  "n": 20,
+  "failed": 0,
+  "dup_reps": null,
+  "lean2x_reps": 19,
+  "cap2x_reps": 20,
+  "mism_reps": 0,
+  "creates_min": 0,
+  "lean_compiles_min": 2,
+  "run2x_reps": null,
+  "fake_runs_min": null
+ }
+}

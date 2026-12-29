@@ -1,0 +1,7 @@
+name = "precompile"
+defaultTargets = ["P"]
+
+[[lean_lib]]
+name = "P"
+globs = ["P.*"]
+precompileModules = true

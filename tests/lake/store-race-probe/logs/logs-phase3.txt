@@ -1,0 +1,66 @@
+== 10:32:21Z --tc tc-instr2 --fixture diamond --n 3 --cache off --no-ref --tag p3-tids-diamond
+rep 00 rc=0 secs=3.6 files=39 dup=0 wait=0 creates=173 creates2x=0 tids=1 toptid=1.0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=None
+rep 01 rc=0 secs=4.1 files=39 dup=0 wait=0 creates=173 creates2x=0 tids=1 toptid=1.0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=None
+rep 02 rc=0 secs=4.6 files=39 dup=0 wait=0 creates=173 creates2x=0 tids=1 toptid=1.0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=None
+TOTALS {"n": 3, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": null, "creates_min": 173, "lean_compiles_min": 13, "run2x_reps": null, "fake_runs_min": null}
+== 10:32:34Z --tc tc-instr2 --fixture twolibs --n 3 --cache off --no-ref --tag p3-tids-twolibs
+rep 00 rc=0 secs=3.4 files=27 dup=0 wait=0 creates=130 creates2x=0 tids=1 toptid=1.0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=None
+rep 01 rc=0 secs=3.7 files=27 dup=0 wait=0 creates=130 creates2x=0 tids=1 toptid=1.0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=None
+rep 02 rc=0 secs=3.5 files=27 dup=0 wait=0 creates=130 creates2x=0 tids=1 toptid=1.0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=None
+TOTALS {"n": 3, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": null, "creates_min": 130, "lean_compiles_min": 9, "run2x_reps": null, "fake_runs_min": null}
+== 10:32:46Z --tc tc-instr2 --fixture precompile --n 3 --cache off --no-ref --tag p3-tids-precompile
+rep 00 rc=0 secs=6.1 files=27 dup=0 wait=0 creates=117 creates2x=0 tids=1 toptid=1.0 lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=None
+rep 01 rc=0 secs=5.1 files=27 dup=0 wait=0 creates=117 creates2x=0 tids=1 toptid=1.0 lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=None
+rep 02 rc=0 secs=6.3 files=27 dup=0 wait=0 creates=117 creates2x=0 tids=1 toptid=1.0 lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=None
+TOTALS {"n": 3, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": null, "creates_min": 117, "lean_compiles_min": 9, "run2x_reps": null, "fake_runs_min": null}
+== 10:33:04Z --tc tc-instr2 --fixture needsdyn --n 3 --cache off --no-ref --tag p3-tids-needsdyn
+rep 00 rc=0 secs=5.8 files=15 dup=0 wait=0 creates=57 creates2x=0 tids=2 toptid=0.789 lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=None
+rep 01 rc=0 secs=4.6 files=15 dup=0 wait=0 creates=57 creates2x=0 tids=2 toptid=0.789 lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=None
+rep 02 rc=0 secs=5.4 files=15 dup=0 wait=0 creates=57 creates2x=0 tids=2 toptid=0.789 lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=None
+TOTALS {"n": 3, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": null, "creates_min": 57, "lean_compiles_min": 5, "run2x_reps": null, "fake_runs_min": null}
+== 10:33:21Z --tc tc-instr2 --fixture racefix --target facetFetches --n 3 --cache off --no-ref --tag p3-tids-racefix
+rep 00 rc=0 secs=8.8 files=6 dup=10 wait=0 creates=82 creates2x=11 tids=4 toptid=0.305 lean_compiles=4 lean2x=['A.olean', 'T.olean'] caps=14 cap2x=['T', 'T.A', 'T.A:c.o', 'T.A:dynlib', 'T:c.o', 'T:static'] mism=None dupkeys=['@traces:transDeps', 'traces/+T.A:dynlib', 'traces/+T.A:elabArts', 'traces/+T.A:irArts', 'traces/+T.A:precompileImports', 'traces/+T.A:presetup', 'traces/+T:elabArts', 'traces/+T:importInfo']
+rep 01 rc=0 secs=6.2 files=6 dup=6 wait=0 creates=77 creates2x=6 tids=3 toptid=0.455 lean_compiles=4 lean2x=['A.olean', 'T.olean'] caps=13 cap2x=['T', 'T.A', 'T.A:c.o', 'T:c.o', 'T:static'] mism=None dupkeys=['traces/+T.A:elabArts', 'traces/+T.A:irArts', 'traces/+T.A:presetup', 'traces/+T:elabArts', 'traces/+T:importInfo', 'traces/+T:presetup']
+rep 02 rc=0 secs=6.3 files=6 dup=16 wait=0 creates=87 creates2x=11 tids=4 toptid=0.333 lean_compiles=5 lean2x=['A.olean', 'T.olean'] caps=15 cap2x=['T', 'T.A', 'T.A:c.o', 'T.A:dynlib', 'T:c.o', 'T:static'] mism=None dupkeys=['traces/+T.A:dynlib', 'traces/+T.A:elabArts', 'traces/+T.A:exportInfo', 'traces/+T.A:irArts', 'traces/+T.A:metaExportInfo', 'traces/+T.A:precompileImports', 'traces/+T.A:presetup', 'traces/+T.A:transImports']
+TOTALS {"n": 3, "failed": 0, "dup_reps": 3, "lean2x_reps": 3, "cap2x_reps": 3, "mism_reps": null, "creates_min": 77, "lean_compiles_min": 4, "run2x_reps": null, "fake_runs_min": null}
+== 10:33:43Z --tc tc-instr2 --fixture diamond-nl --remote --n 5 --cache off --tag p3-remote-d30-diamond-nl --env LAKE_STORE_RACE_DELAY_MS=30
+REF files=39 secs=6.7 lean_compiles=13
+rep 00 rc=0 secs=9.9 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=0 fake_runs=13 run2x=[]
+rep 01 rc=0 secs=11.1 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=0 fake_runs=13 run2x=[]
+rep 02 rc=0 secs=8.9 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=0 fake_runs=13 run2x=[]
+rep 03 rc=0 secs=9.3 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=0 fake_runs=13 run2x=[]
+rep 04 rc=0 secs=8.8 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=0 fake_runs=13 run2x=[]
+TOTALS {"n": 5, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 133, "lean_compiles_min": 0, "run2x_reps": 0, "fake_runs_min": 13}
+== 10:34:38Z --tc tc-instr2 --fixture diamond-nl --remote --n 5 --cache off --no-ref --tag p3-remote-d30sf-diamond-nl --env LAKE_STORE_RACE_DELAY_MS=30 --env LAKE_STORE_RACE_SINGLE_FLIGHT=1
+rep 00 rc=0 secs=6.5 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=None fake_runs=13 run2x=[]
+rep 01 rc=0 secs=6.2 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=None fake_runs=13 run2x=[]
+rep 02 rc=0 secs=6.0 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=None fake_runs=13 run2x=[]
+rep 03 rc=0 secs=6.2 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=None fake_runs=13 run2x=[]
+rep 04 rc=0 secs=6.2 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=None fake_runs=13 run2x=[]
+TOTALS {"n": 5, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": null, "creates_min": 133, "lean_compiles_min": 0, "run2x_reps": 0, "fake_runs_min": 13}
+== 10:35:09Z --tc tc-instr2 --fixture diamond-nl --remote --n 10 --cache off --no-ref --tag p3-remote-nodelay-diamond-nl
+rep 00 rc=0 secs=5.2 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=None fake_runs=13 run2x=[]
+rep 01 rc=0 secs=4.3 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=None fake_runs=13 run2x=[]
+rep 02 rc=0 secs=4.9 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=None fake_runs=13 run2x=[]
+rep 03 rc=0 secs=4.8 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=None fake_runs=13 run2x=[]
+rep 04 rc=0 secs=4.6 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=None fake_runs=13 run2x=[]
+rep 05 rc=0 secs=3.7 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=None fake_runs=13 run2x=[]
+rep 06 rc=0 secs=3.8 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=None fake_runs=13 run2x=[]
+rep 07 rc=0 secs=4.5 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=None fake_runs=13 run2x=[]
+rep 08 rc=0 secs=4.7 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=None fake_runs=13 run2x=[]
+rep 09 rc=0 secs=4.3 files=39 dup=0 wait=0 creates=133 creates2x=0 tids=1 toptid=1.0 lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=None fake_runs=13 run2x=[]
+TOTALS {"n": 10, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": null, "creates_min": 133, "lean_compiles_min": 0, "run2x_reps": 0, "fake_runs_min": 13}
+== 10:35:54Z --tc tc-plain --fixture diamond-nl --remote --n 10 --cache off --tag p3-remote-plain-diamond-nl
+REF files=39 secs=3.9 lean_compiles=13
+rep 00 rc=0 secs=5.3 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=0 fake_runs=13 run2x=[]
+rep 01 rc=0 secs=4.2 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=0 fake_runs=13 run2x=[]
+rep 02 rc=0 secs=3.9 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=0 fake_runs=13 run2x=[]
+rep 03 rc=0 secs=4.2 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=0 fake_runs=13 run2x=[]
+rep 04 rc=0 secs=4.0 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=0 fake_runs=13 run2x=[]
+rep 05 rc=0 secs=3.9 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=0 fake_runs=13 run2x=[]
+rep 06 rc=0 secs=3.7 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=0 fake_runs=13 run2x=[]
+rep 07 rc=0 secs=3.8 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=0 fake_runs=13 run2x=[]
+rep 08 rc=0 secs=4.2 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=0 fake_runs=13 run2x=[]
+rep 09 rc=0 secs=3.9 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=13 cap2x=[] mism=0 fake_runs=13 run2x=[]
+TOTALS {"n": 10, "failed": 0, "dup_reps": null, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 0, "lean_compiles_min": 0, "run2x_reps": 0, "fake_runs_min": 13}
+== 10:36:40Z --tc tc-instr2 --fixture diamond-nl --remote --n 3 --cache warm --tag p3-remote-warm-d30-diamond-nl --env LAKE_STORE_RACE_DELAY_MS=30

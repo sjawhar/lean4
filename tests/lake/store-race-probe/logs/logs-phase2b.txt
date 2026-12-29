@@ -1,0 +1,249 @@
+== 10:13:52Z --tc tc-plain --fixture diamond --n 20 --cache off --tag p2b-plain-off-diamond
+REF files=39 secs=20.2 lean_compiles=13
+rep 00 rc=0 secs=4.9 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 01 rc=0 secs=5.0 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 02 rc=0 secs=5.7 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 03 rc=0 secs=5.9 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 04 rc=0 secs=4.5 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 05 rc=0 secs=4.7 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 06 rc=0 secs=4.6 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 07 rc=0 secs=4.4 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 08 rc=0 secs=5.3 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 09 rc=0 secs=5.1 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 10 rc=0 secs=5.1 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 11 rc=0 secs=4.8 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 12 rc=0 secs=5.3 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 13 rc=0 secs=5.5 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 14 rc=0 secs=4.4 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 15 rc=0 secs=4.6 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 16 rc=0 secs=5.5 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 17 rc=0 secs=6.0 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 18 rc=0 secs=5.5 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 19 rc=0 secs=5.9 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+TOTALS {"n": 20, "failed": 0, "dup_reps": null, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 0, "lean_compiles_min": 13}
+== 10:15:56Z --tc tc-plain --fixture diamond --n 10 --cache on --tag p2b-plain-on-diamond
+REF files=39 secs=21.3 lean_compiles=13
+rep 00 rc=0 secs=5.3 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 01 rc=0 secs=4.9 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 02 rc=0 secs=5.6 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 03 rc=0 secs=5.0 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 04 rc=0 secs=5.5 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 05 rc=0 secs=5.9 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 06 rc=0 secs=5.8 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 07 rc=0 secs=5.5 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 08 rc=0 secs=5.2 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+rep 09 rc=0 secs=5.4 files=39 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=0
+TOTALS {"n": 10, "failed": 0, "dup_reps": null, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 0, "lean_compiles_min": 13}
+== 10:17:13Z --tc tc-plain --fixture diamond --n 10 --cache warm --tag p2b-plain-warm-diamond
+REF files=39 secs=20.8 lean_compiles=13
+PRIME rc=0 secs=5.0
+rep 00 rc=0 secs=0.9 files=13 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=26
+rep 01 rc=0 secs=0.8 files=13 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=26
+rep 02 rc=0 secs=0.7 files=13 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=26
+rep 03 rc=0 secs=0.8 files=13 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=26
+rep 04 rc=0 secs=1.0 files=13 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=26
+rep 05 rc=0 secs=0.8 files=13 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=26
+rep 06 rc=0 secs=0.9 files=13 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=26
+rep 07 rc=0 secs=0.8 files=13 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=26
+rep 08 rc=0 secs=1.3 files=13 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=26
+rep 09 rc=0 secs=0.8 files=13 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=26
+TOTALS {"n": 10, "failed": 0, "dup_reps": null, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 10, "creates_min": 0, "lean_compiles_min": 0, "run2x_reps": null, "fake_runs_min": null}
+== 10:17:49Z --tc tc-instr --fixture diamond --n 10 --cache off --tag p2b-instr-off-diamond --no-ref
+rep 00 rc=0 secs=4.7 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=None
+rep 01 rc=0 secs=4.8 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=None
+rep 02 rc=0 secs=5.1 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=None
+rep 03 rc=0 secs=4.9 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=None
+rep 04 rc=0 secs=4.3 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=None
+rep 05 rc=0 secs=4.3 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=None
+rep 06 rc=0 secs=4.5 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=None
+rep 07 rc=0 secs=5.1 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=None
+rep 08 rc=0 secs=4.0 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=None
+rep 09 rc=0 secs=3.9 files=39 dup=0 wait=0 creates=173 creates2x=0 lean_compiles=13 lean2x=[] caps=27 cap2x=[] mism=None
+TOTALS {"n": 10, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": null, "creates_min": 173, "lean_compiles_min": 13, "run2x_reps": null, "fake_runs_min": null}
+== 10:18:35Z --tc tc-plain --fixture twolibs --n 20 --cache off --tag p2b-plain-off-twolibs
+REF files=27 secs=13.9 lean_compiles=9
+rep 00 rc=0 secs=4.6 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 01 rc=0 secs=4.7 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 02 rc=0 secs=5.8 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 03 rc=0 secs=5.6 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 04 rc=0 secs=5.0 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 05 rc=0 secs=4.5 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 06 rc=0 secs=5.8 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 07 rc=0 secs=5.7 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 08 rc=0 secs=4.8 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 09 rc=0 secs=5.1 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 10 rc=0 secs=5.5 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 11 rc=0 secs=4.5 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 12 rc=0 secs=5.9 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 13 rc=0 secs=5.9 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 14 rc=0 secs=5.6 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 15 rc=0 secs=7.6 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 16 rc=0 secs=7.3 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 17 rc=0 secs=7.1 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 18 rc=0 secs=9.2 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 19 rc=0 secs=8.5 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+TOTALS {"n": 20, "failed": 0, "dup_reps": null, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 0, "lean_compiles_min": 9, "run2x_reps": null, "fake_runs_min": null}
+== 10:20:49Z --tc tc-plain --fixture twolibs --n 10 --cache on --tag p2b-plain-on-twolibs
+REF files=27 secs=19.1 lean_compiles=9
+rep 00 rc=0 secs=4.9 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 01 rc=0 secs=5.6 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 02 rc=0 secs=5.4 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 03 rc=0 secs=4.6 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 04 rc=0 secs=4.6 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 05 rc=0 secs=5.1 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 06 rc=0 secs=5.0 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 07 rc=0 secs=5.1 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 08 rc=0 secs=4.5 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+rep 09 rc=0 secs=5.8 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=0
+TOTALS {"n": 10, "failed": 0, "dup_reps": null, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 0, "lean_compiles_min": 9, "run2x_reps": null, "fake_runs_min": null}
+== 10:22:00Z --tc tc-plain --fixture twolibs --n 10 --cache warm --tag p2b-plain-warm-twolibs
+REF files=27 secs=19.0 lean_compiles=9
+PRIME rc=0 secs=6.4
+rep 00 rc=0 secs=1.6 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 01 rc=0 secs=1.3 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 02 rc=0 secs=1.2 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 03 rc=0 secs=0.9 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 04 rc=0 secs=1.0 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 05 rc=0 secs=1.0 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 06 rc=0 secs=1.3 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 07 rc=0 secs=1.5 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 08 rc=0 secs=1.3 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 09 rc=0 secs=1.6 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+TOTALS {"n": 10, "failed": 0, "dup_reps": null, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 10, "creates_min": 0, "lean_compiles_min": 0, "run2x_reps": null, "fake_runs_min": null}
+== 10:22:39Z --tc tc-instr --fixture twolibs --n 10 --cache off --tag p2b-instr-off-twolibs --no-ref
+rep 00 rc=0 secs=4.9 files=27 dup=0 wait=0 creates=130 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=None
+rep 01 rc=0 secs=8.4 files=27 dup=0 wait=0 creates=130 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=None
+rep 02 rc=0 secs=7.3 files=27 dup=0 wait=0 creates=130 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=None
+rep 03 rc=0 secs=6.9 files=27 dup=0 wait=0 creates=130 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=None
+rep 04 rc=0 secs=6.9 files=27 dup=0 wait=0 creates=130 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=None
+rep 05 rc=0 secs=4.6 files=27 dup=0 wait=0 creates=130 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=None
+rep 06 rc=0 secs=3.7 files=27 dup=0 wait=0 creates=130 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=None
+rep 07 rc=0 secs=6.2 files=27 dup=0 wait=0 creates=130 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=None
+rep 08 rc=0 secs=5.0 files=27 dup=0 wait=0 creates=130 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=None
+rep 09 rc=0 secs=3.4 files=27 dup=0 wait=0 creates=130 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=24 cap2x=[] mism=None
+TOTALS {"n": 10, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": null, "creates_min": 130, "lean_compiles_min": 9, "run2x_reps": null, "fake_runs_min": null}
+== 10:23:37Z --tc tc-plain --fixture precompile --n 20 --cache off --tag p2b-plain-off-precompile
+REF files=27 secs=17.9 lean_compiles=9
+rep 00 rc=0 secs=5.0 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 01 rc=0 secs=5.3 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 02 rc=0 secs=6.6 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 03 rc=0 secs=7.5 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 04 rc=0 secs=6.5 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 05 rc=0 secs=11.4 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 06 rc=0 secs=6.5 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 07 rc=0 secs=6.7 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 08 rc=0 secs=8.8 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 09 rc=0 secs=9.1 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 10 rc=0 secs=9.8 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 11 rc=0 secs=12.5 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 12 rc=0 secs=9.8 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 13 rc=0 secs=10.0 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 14 rc=0 secs=8.7 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 15 rc=0 secs=14.9 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 16 rc=0 secs=12.0 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 17 rc=0 secs=12.7 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 18 rc=0 secs=9.8 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 19 rc=0 secs=5.1 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+TOTALS {"n": 20, "failed": 0, "dup_reps": null, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 0, "lean_compiles_min": 9, "run2x_reps": null, "fake_runs_min": null}
+== 10:26:55Z --tc tc-plain --fixture precompile --n 10 --cache on --tag p2b-plain-on-precompile
+REF files=27 secs=17.1 lean_compiles=9
+rep 00 rc=0 secs=5.8 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 01 rc=0 secs=4.5 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 02 rc=0 secs=4.1 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 03 rc=0 secs=5.3 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 04 rc=0 secs=5.9 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 05 rc=0 secs=8.8 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 06 rc=0 secs=9.7 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 07 rc=0 secs=9.2 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 08 rc=0 secs=7.4 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+rep 09 rc=0 secs=8.8 files=27 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=0
+TOTALS {"n": 10, "failed": 0, "dup_reps": null, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 0, "lean_compiles_min": 9, "run2x_reps": null, "fake_runs_min": null}
+== 10:28:22Z --tc tc-plain --fixture precompile --n 10 --cache warm --tag p2b-plain-warm-precompile
+REF files=27 secs=14.9 lean_compiles=9
+PRIME rc=0 secs=4.6
+rep 00 rc=0 secs=0.3 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 01 rc=0 secs=0.3 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 02 rc=0 secs=0.3 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 03 rc=0 secs=0.3 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 04 rc=0 secs=0.3 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 05 rc=0 secs=0.8 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 06 rc=0 secs=0.5 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 07 rc=0 secs=0.5 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 08 rc=0 secs=0.5 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+rep 09 rc=0 secs=0.3 files=9 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=18
+TOTALS {"n": 10, "failed": 0, "dup_reps": null, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 10, "creates_min": 0, "lean_compiles_min": 0, "run2x_reps": null, "fake_runs_min": null}
+== 10:28:47Z --tc tc-instr --fixture precompile --n 10 --cache off --tag p2b-instr-off-precompile --no-ref
+rep 00 rc=0 secs=3.6 files=27 dup=0 wait=0 creates=117 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=None
+rep 01 rc=0 secs=3.3 files=27 dup=0 wait=0 creates=117 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=None
+rep 02 rc=0 secs=3.0 files=27 dup=0 wait=0 creates=117 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=None
+rep 03 rc=0 secs=3.4 files=27 dup=0 wait=0 creates=117 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=None
+rep 04 rc=0 secs=3.9 files=27 dup=0 wait=0 creates=117 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=None
+rep 05 rc=0 secs=4.8 files=27 dup=0 wait=0 creates=117 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=None
+rep 06 rc=0 secs=5.9 files=27 dup=0 wait=0 creates=117 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=None
+rep 07 rc=0 secs=4.9 files=27 dup=0 wait=0 creates=117 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=None
+rep 08 rc=0 secs=8.2 files=27 dup=0 wait=0 creates=117 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=None
+rep 09 rc=0 secs=7.6 files=27 dup=0 wait=0 creates=117 creates2x=0 tids=None toptid=None lean_compiles=9 lean2x=[] caps=25 cap2x=[] mism=None
+TOTALS {"n": 10, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": null, "creates_min": 117, "lean_compiles_min": 9, "run2x_reps": null, "fake_runs_min": null}
+== 10:29:36Z --tc tc-plain --fixture needsdyn --n 20 --cache off --tag p2b-plain-off-needsdyn
+REF files=15 secs=4.2 lean_compiles=5
+rep 00 rc=0 secs=3.7 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 01 rc=0 secs=5.0 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 02 rc=0 secs=5.4 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 03 rc=0 secs=4.5 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 04 rc=0 secs=3.1 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 05 rc=0 secs=4.6 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 06 rc=0 secs=3.5 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 07 rc=0 secs=4.2 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 08 rc=0 secs=3.7 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 09 rc=0 secs=2.8 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 10 rc=0 secs=2.3 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 11 rc=0 secs=3.2 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 12 rc=0 secs=3.5 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 13 rc=0 secs=6.1 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 14 rc=0 secs=6.2 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 15 rc=0 secs=10.1 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 16 rc=0 secs=6.0 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 17 rc=0 secs=3.3 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 18 rc=0 secs=4.9 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 19 rc=0 secs=3.9 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+TOTALS {"n": 20, "failed": 0, "dup_reps": null, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 0, "lean_compiles_min": 5, "run2x_reps": null, "fake_runs_min": null}
+== 10:31:12Z --tc tc-plain --fixture needsdyn --n 10 --cache on --tag p2b-plain-on-needsdyn
+REF files=15 secs=4.0 lean_compiles=5
+rep 00 rc=0 secs=3.4 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 01 rc=0 secs=4.6 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 02 rc=0 secs=5.6 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 03 rc=0 secs=4.0 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 04 rc=0 secs=2.6 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 05 rc=0 secs=2.3 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 06 rc=0 secs=2.2 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 07 rc=0 secs=2.4 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 08 rc=0 secs=2.0 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+rep 09 rc=0 secs=2.3 files=15 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=0
+TOTALS {"n": 10, "failed": 0, "dup_reps": null, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 0, "creates_min": 0, "lean_compiles_min": 5, "run2x_reps": null, "fake_runs_min": null}
+== 10:31:48Z --tc tc-plain --fixture needsdyn --n 10 --cache warm --tag p2b-plain-warm-needsdyn
+REF files=15 secs=3.2 lean_compiles=5
+PRIME rc=0 secs=2.3
+rep 00 rc=0 secs=0.7 files=5 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=10
+rep 01 rc=0 secs=0.4 files=5 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=10
+rep 02 rc=0 secs=0.3 files=5 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=10
+rep 03 rc=0 secs=0.3 files=5 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=10
+rep 04 rc=0 secs=0.4 files=5 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=10
+rep 05 rc=0 secs=0.3 files=5 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=10
+rep 06 rc=0 secs=0.4 files=5 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=10
+rep 07 rc=0 secs=0.6 files=5 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=10
+rep 08 rc=0 secs=0.4 files=5 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=10
+rep 09 rc=0 secs=0.4 files=5 dup=UNKNOWN wait=None creates=None creates2x=0 tids=None toptid=None lean_compiles=0 lean2x=[] caps=0 cap2x=[] mism=10
+TOTALS {"n": 10, "failed": 0, "dup_reps": null, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": 10, "creates_min": 0, "lean_compiles_min": 0, "run2x_reps": null, "fake_runs_min": null}
+== 10:31:59Z --tc tc-instr --fixture needsdyn --n 10 --cache off --tag p2b-instr-off-needsdyn --no-ref
+rep 00 rc=0 secs=3.1 files=15 dup=0 wait=0 creates=57 creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=None
+rep 01 rc=0 secs=2.3 files=15 dup=0 wait=0 creates=57 creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=None
+rep 02 rc=0 secs=3.4 files=15 dup=0 wait=0 creates=57 creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=None
+rep 03 rc=0 secs=3.8 files=15 dup=0 wait=0 creates=57 creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=None
+rep 04 rc=0 secs=3.0 files=15 dup=0 wait=0 creates=57 creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=None
+rep 05 rc=0 secs=3.1 files=15 dup=0 wait=0 creates=57 creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=None
+rep 06 rc=0 secs=3.2 files=15 dup=0 wait=0 creates=57 creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=None
+rep 07 rc=0 secs=3.3 files=15 dup=0 wait=0 creates=57 creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=None
+rep 08 rc=0 secs=2.8 files=15 dup=0 wait=0 creates=57 creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=None
+rep 09 rc=0 secs=4.9 files=15 dup=0 wait=0 creates=57 creates2x=0 tids=None toptid=None lean_compiles=5 lean2x=[] caps=7 cap2x=[] mism=None
+TOTALS {"n": 10, "failed": 0, "dup_reps": 0, "lean2x_reps": 0, "cap2x_reps": 0, "mism_reps": null, "creates_min": 57, "lean_compiles_min": 5, "run2x_reps": null, "fake_runs_min": null}
+== 10:32:32Z done

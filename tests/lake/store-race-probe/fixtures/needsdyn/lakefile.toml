@@ -1,0 +1,15 @@
+name = "needsdyn"
+defaultTargets = ["L1", "L2"]
+[[lean_lib]]
+name = "S"
+globs = ["S.*"]
+
+[[lean_lib]]
+name = "L1"
+globs = ["L1.*"]
+needs = ["+S.Core:dynlib"]
+
+[[lean_lib]]
+name = "L2"
+globs = ["L2.*"]
+needs = ["+S.Core:dynlib"]

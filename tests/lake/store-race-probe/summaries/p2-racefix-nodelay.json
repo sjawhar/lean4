@@ -1,0 +1,1025 @@
+{
+ "tag": "p2-racefix-nodelay",
+ "tc": "/work/storerace-scratch/tc-instr",
+ "fixture": "racefix",
+ "cache": "off",
+ "env": {},
+ "threads": 0,
+ "lake": "Lake version 5.0.0-src+507b003 (Lean version 4.36.0)",
+ "start": "2026-12-29T10:15:25Z",
+ "reps": [
+  {
+   "i": 0,
+   "rc": 0,
+   "secs": 6.66,
+   "files": 6,
+   "mism": [],
+   "store_lines": 95,
+   "dup": [
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:presetup",
+    "traces/+T:elabArts",
+    "traces/+T.A:transImports",
+    "@traces:transDeps",
+    "traces/+T.A:dynlib"
+   ],
+   "wait": 0,
+   "ncreates": 83,
+   "creates2x": [
+    "@traces:transDeps",
+    "traces/+T.A:dynlib",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:transImports",
+    "traces/+T:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 15,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 1,
+   "rc": 0,
+   "secs": 6.24,
+   "files": 6,
+   "mism": [],
+   "store_lines": 89,
+   "dup": [
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T:presetup",
+    "traces/+T:importInfo",
+    "traces/+T:presetup",
+    "traces/+T:elabArts"
+   ],
+   "wait": 0,
+   "ncreates": 80,
+   "creates2x": [
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 14,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 2,
+   "rc": 0,
+   "secs": 7.02,
+   "files": 6,
+   "mism": [],
+   "store_lines": 95,
+   "dup": [
+    "traces/+T.A:exportInfo",
+    "traces/+T.A:metaExportInfo",
+    "traces/+T:importInfo",
+    "traces/+T:importInfo",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup",
+    "traces/+T:elabArts",
+    "traces/+T:irArts",
+    "traces/+T.A:transImports",
+    "traces/+T.A:dynlib"
+   ],
+   "wait": 0,
+   "ncreates": 83,
+   "creates2x": [
+    "traces/+T.A:dynlib",
+    "traces/+T.A:exportInfo",
+    "traces/+T.A:metaExportInfo",
+    "traces/+T.A:transImports",
+    "traces/+T:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:irArts",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 3,
+   "lean_compiles": 3,
+   "lean2x": [
+    "T.olean"
+   ],
+   "caps": 13,
+   "cap2x": [
+    "T",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 3,
+   "rc": 0,
+   "secs": 6.49,
+   "files": 6,
+   "mism": [],
+   "store_lines": 97,
+   "dup": [
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T:precompileImports",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup",
+    "traces/+T:elabArts",
+    "traces/+T:presetup",
+    "traces/+T.A:transImports",
+    "traces/+T.A:dynlib"
+   ],
+   "wait": 0,
+   "ncreates": 84,
+   "creates2x": [
+    "traces/+T.A:dynlib",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:transImports",
+    "traces/+T:elabArts",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 15,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 4,
+   "rc": 0,
+   "secs": 6.67,
+   "files": 6,
+   "mism": [],
+   "store_lines": 99,
+   "dup": [
+    "traces/+T.A:importInfo",
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T:importInfo",
+    "traces/+T:precompileImports",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup",
+    "traces/+T:presetup",
+    "traces/+T:elabArts",
+    "traces/+T.A:dynlib"
+   ],
+   "wait": 0,
+   "ncreates": 86,
+   "creates2x": [
+    "traces/+T.A:dynlib",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:importInfo",
+    "traces/+T.A:irArts",
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 15,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 5,
+   "rc": 0,
+   "secs": 5.26,
+   "files": 6,
+   "mism": [],
+   "store_lines": 99,
+   "dup": [
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:presetup",
+    "traces/+T.A:irArts",
+    "traces/+T.A:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:precompileImports",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup",
+    "traces/+T:presetup",
+    "traces/+T:elabArts",
+    "traces/+T.A:transImports",
+    "traces/+T.A:dynlib"
+   ],
+   "wait": 0,
+   "ncreates": 85,
+   "creates2x": [
+    "traces/+T.A:dynlib",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:transImports",
+    "traces/+T:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 15,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 6,
+   "rc": 0,
+   "secs": 7.69,
+   "files": 6,
+   "mism": [],
+   "store_lines": 94,
+   "dup": [
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T:importInfo",
+    "traces/+T:presetup",
+    "traces/+T:presetup",
+    "traces/+T:elabArts",
+    "traces/+T.A:transImports",
+    "traces/+T.A:dynlib"
+   ],
+   "wait": 0,
+   "ncreates": 83,
+   "creates2x": [
+    "traces/+T.A:dynlib",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:transImports",
+    "traces/+T:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 15,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 7,
+   "rc": 0,
+   "secs": 5.99,
+   "files": 6,
+   "mism": [],
+   "store_lines": 89,
+   "dup": [
+    "traces/+T.A:irArts",
+    "traces/+T.A:metaExportInfo",
+    "traces/+T:importInfo",
+    "traces/+T:precompileImports",
+    "traces/+T:importInfo",
+    "traces/+T:presetup",
+    "traces/+T:presetup",
+    "traces/+T:elabArts",
+    "traces/+T.A:dynlib"
+   ],
+   "wait": 0,
+   "ncreates": 80,
+   "creates2x": [
+    "traces/+T.A:dynlib",
+    "traces/+T.A:irArts",
+    "traces/+T.A:metaExportInfo",
+    "traces/+T:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 3,
+   "lean_compiles": 3,
+   "lean2x": [
+    "T.olean"
+   ],
+   "caps": 13,
+   "cap2x": [
+    "T",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 8,
+   "rc": 0,
+   "secs": 7.14,
+   "files": 6,
+   "mism": [],
+   "store_lines": 94,
+   "dup": [
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:presetup",
+    "traces/+T.A:irArts",
+    "traces/+T.A:elabArts",
+    "traces/+T:presetup",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup",
+    "traces/+T:elabArts",
+    "traces/+T.A:transImports",
+    "traces/+T.A:dynlib"
+   ],
+   "wait": 0,
+   "ncreates": 83,
+   "creates2x": [
+    "traces/+T.A:dynlib",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:transImports",
+    "traces/+T:elabArts",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 15,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 9,
+   "rc": 0,
+   "secs": 7.52,
+   "files": 6,
+   "mism": [],
+   "store_lines": 87,
+   "dup": [
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T:importInfo",
+    "traces/+T:presetup",
+    "traces/+T:elabArts",
+    "traces/+T:presetup",
+    "traces/+T.A:dynlib"
+   ],
+   "wait": 0,
+   "ncreates": 79,
+   "creates2x": [
+    "traces/+T.A:dynlib",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:presetup",
+    "traces/+T:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 4,
+   "lean_compiles": 4,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 14,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 10,
+   "rc": 0,
+   "secs": 7.31,
+   "files": 6,
+   "mism": [],
+   "store_lines": 101,
+   "dup": [
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:metaExportInfo",
+    "traces/+T.A:irArts",
+    "traces/+T:importInfo",
+    "traces/+T.A:metaExportInfo",
+    "traces/+T:importInfo",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup",
+    "traces/+T:presetup",
+    "traces/+T:elabArts",
+    "@traces:transDeps"
+   ],
+   "wait": 0,
+   "ncreates": 86,
+   "creates2x": [
+    "@traces:transDeps",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:metaExportInfo",
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 14,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 11,
+   "rc": 0,
+   "secs": 6.84,
+   "files": 6,
+   "mism": [],
+   "store_lines": 89,
+   "dup": [
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T:precompileImports",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup",
+    "traces/+T:presetup",
+    "traces/+T:elabArts"
+   ],
+   "wait": 0,
+   "ncreates": 80,
+   "creates2x": [
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T:elabArts",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 4,
+   "lean_compiles": 4,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 13,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 12,
+   "rc": 0,
+   "secs": 7.11,
+   "files": 6,
+   "mism": [],
+   "store_lines": 88,
+   "dup": [
+    "traces/+T.A:importInfo",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T:presetup",
+    "traces/+T:elabArts",
+    "traces/+T.A:transImports",
+    "traces/+T.A:dynlib"
+   ],
+   "wait": 0,
+   "ncreates": 80,
+   "creates2x": [
+    "traces/+T.A:dynlib",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:header",
+    "traces/+T.A:importInfo",
+    "traces/+T.A:irArts",
+    "traces/+T.A:presetup",
+    "traces/+T.A:transImports",
+    "traces/+T:elabArts",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 4,
+   "lean_compiles": 4,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 14,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 13,
+   "rc": 0,
+   "secs": 6.62,
+   "files": 6,
+   "mism": [],
+   "store_lines": 87,
+   "dup": [
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T:importInfo",
+    "traces/+T:presetup",
+    "traces/+T:elabArts",
+    "traces/+T.A:transImports"
+   ],
+   "wait": 0,
+   "ncreates": 79,
+   "creates2x": [
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:transImports",
+    "traces/+T:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 4,
+   "lean_compiles": 4,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 13,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 14,
+   "rc": 0,
+   "secs": 6.65,
+   "files": 6,
+   "mism": [],
+   "store_lines": 99,
+   "dup": [
+    "traces/+T.A:importInfo",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:metaExportInfo",
+    "traces/+T:importInfo",
+    "traces/+T:presetup",
+    "traces/+T:elabArts",
+    "traces/+T:irArts",
+    "traces/+T.A:transImports",
+    "traces/+T.A:dynlib"
+   ],
+   "wait": 0,
+   "ncreates": 85,
+   "creates2x": [
+    "traces/+T.A:dynlib",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:importInfo",
+    "traces/+T.A:irArts",
+    "traces/+T.A:metaExportInfo",
+    "traces/+T.A:presetup",
+    "traces/+T.A:transImports",
+    "traces/+T:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:irArts",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 15,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 15,
+   "rc": 0,
+   "secs": 6.31,
+   "files": 6,
+   "mism": [],
+   "store_lines": 94,
+   "dup": [
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T:importInfo",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup",
+    "traces/+T:elabArts",
+    "traces/+T.A:transImports",
+    "traces/+T.A:dynlib"
+   ],
+   "wait": 0,
+   "ncreates": 83,
+   "creates2x": [
+    "traces/+T.A:dynlib",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:transImports",
+    "traces/+T:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 15,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 16,
+   "rc": 0,
+   "secs": 5.25,
+   "files": 6,
+   "mism": [],
+   "store_lines": 103,
+   "dup": [
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:presetup",
+    "traces/+T.A:exportInfo",
+    "traces/+T.A:metaExportInfo",
+    "traces/+T:importInfo",
+    "traces/+T:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:metaExportInfo",
+    "traces/+T:importInfo",
+    "traces/+T:presetup",
+    "traces/+T:elabArts",
+    "traces/+T:irArts",
+    "traces/+T.A:transImports"
+   ],
+   "wait": 0,
+   "ncreates": 87,
+   "creates2x": [
+    "traces/+T.A:elabArts",
+    "traces/+T.A:exportInfo",
+    "traces/+T.A:irArts",
+    "traces/+T.A:metaExportInfo",
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:transImports",
+    "traces/+T:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:irArts",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 6,
+   "lean_compiles": 6,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 15,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 17,
+   "rc": 0,
+   "secs": 5.98,
+   "files": 6,
+   "mism": [],
+   "store_lines": 97,
+   "dup": [
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:importInfo",
+    "traces/+T:precompileImports",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup",
+    "traces/+T:presetup",
+    "traces/+T:elabArts",
+    "traces/+T.A:dynlib"
+   ],
+   "wait": 0,
+   "ncreates": 85,
+   "creates2x": [
+    "traces/+T.A:dynlib",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 15,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 18,
+   "rc": 0,
+   "secs": 5.61,
+   "files": 6,
+   "mism": [],
+   "store_lines": 95,
+   "dup": [
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:metaExportInfo",
+    "traces/+T:importInfo",
+    "traces/+T:importInfo",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup",
+    "traces/+T:presetup",
+    "traces/+T:elabArts",
+    "traces/+T.A:transImports",
+    "traces/+T.A:dynlib"
+   ],
+   "wait": 0,
+   "ncreates": 83,
+   "creates2x": [
+    "traces/+T.A:dynlib",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:irArts",
+    "traces/+T.A:metaExportInfo",
+    "traces/+T.A:presetup",
+    "traces/+T.A:transImports",
+    "traces/+T:elabArts",
+    "traces/+T:importInfo",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 4,
+   "lean_compiles": 4,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 14,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 19,
+   "rc": 0,
+   "secs": 5.14,
+   "files": 6,
+   "mism": [],
+   "store_lines": 95,
+   "dup": [
+    "traces/+T.A:header",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:importInfo",
+    "traces/+T:precompileImports",
+    "traces/+T.A:presetup",
+    "traces/+T.A:elabArts",
+    "traces/+T:presetup",
+    "traces/+T.A:irArts",
+    "traces/+T:elabArts",
+    "traces/+T:irArts",
+    "traces/+T.A:dynlib"
+   ],
+   "wait": 0,
+   "ncreates": 83,
+   "creates2x": [
+    "traces/+T.A:dynlib",
+    "traces/+T.A:elabArts",
+    "traces/+T.A:header",
+    "traces/+T.A:importInfo",
+    "traces/+T.A:irArts",
+    "traces/+T.A:presetup",
+    "traces/+T:elabArts",
+    "traces/+T:irArts",
+    "traces/+T:precompileImports",
+    "traces/+T:presetup"
+   ],
+   "lean_runs": 5,
+   "lean_compiles": 5,
+   "lean2x": [
+    "A.olean",
+    "T.olean"
+   ],
+   "caps": 15,
+   "cap2x": [
+    "T",
+    "T.A",
+    "T.A:c.o",
+    "T.A:dynlib",
+    "T:c.o",
+    "T:static"
+   ]
+  }
+ ],
+ "ref": {
+  "dir": "/work/storerace-scratch/runs/p2-racefix-nodelay/ref.oohz7zdd",
+  "files": 6,
+  "rc": 0,
+  "secs": 11.71,
+  "store_lines": 71,
+  "dup": [],
+  "wait": 0,
+  "ncreates": 71,
+  "creates2x": [],
+  "lean_runs": 2,
+  "lean_compiles": 2,
+  "lean2x": [],
+  "caps": 11,
+  "cap2x": [
+   "T.A:c.o",
+   "T:c.o",
+   "T:static"
+  ]
+ },
+ "end": "2026-12-29T10:17:47Z",
+ "totals": {
+  "n": 20,
+  "failed": 0,
+  "dup_reps": 20,
+  "lean2x_reps": 20,
+  "cap2x_reps": 20,
+  "mism_reps": 0,
+  "creates_min": 79,
+  "lean_compiles_min": 3
+ }
+}

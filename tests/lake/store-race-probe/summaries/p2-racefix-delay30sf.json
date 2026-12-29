@@ -1,0 +1,151 @@
+{
+ "tag": "p2-racefix-delay30sf",
+ "tc": "/work/storerace-scratch/tc-instr",
+ "fixture": "racefix",
+ "cache": "off",
+ "env": {
+  "LAKE_STORE_RACE_DELAY_MS": "30",
+  "LAKE_STORE_RACE_SINGLE_FLIGHT": "1"
+ },
+ "threads": 0,
+ "lake": "Lake version 5.0.0-src+507b003 (Lean version 4.36.0)",
+ "start": "2026-12-29T10:14:38Z",
+ "reps": [
+  {
+   "i": 0,
+   "rc": 0,
+   "secs": 6.12,
+   "files": 6,
+   "mism": [],
+   "store_lines": 123,
+   "dup": [],
+   "wait": 52,
+   "ncreates": 71,
+   "creates2x": [],
+   "lean_runs": 2,
+   "lean_compiles": 2,
+   "lean2x": [],
+   "caps": 11,
+   "cap2x": [
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 1,
+   "rc": 0,
+   "secs": 7.55,
+   "files": 6,
+   "mism": [],
+   "store_lines": 124,
+   "dup": [],
+   "wait": 53,
+   "ncreates": 71,
+   "creates2x": [],
+   "lean_runs": 2,
+   "lean_compiles": 2,
+   "lean2x": [],
+   "caps": 11,
+   "cap2x": [
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 2,
+   "rc": 0,
+   "secs": 6.64,
+   "files": 6,
+   "mism": [],
+   "store_lines": 127,
+   "dup": [],
+   "wait": 56,
+   "ncreates": 71,
+   "creates2x": [],
+   "lean_runs": 2,
+   "lean_compiles": 2,
+   "lean2x": [],
+   "caps": 11,
+   "cap2x": [
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 3,
+   "rc": 0,
+   "secs": 7.64,
+   "files": 6,
+   "mism": [],
+   "store_lines": 122,
+   "dup": [],
+   "wait": 51,
+   "ncreates": 71,
+   "creates2x": [],
+   "lean_runs": 2,
+   "lean_compiles": 2,
+   "lean2x": [],
+   "caps": 11,
+   "cap2x": [
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 4,
+   "rc": 0,
+   "secs": 7.31,
+   "files": 6,
+   "mism": [],
+   "store_lines": 121,
+   "dup": [],
+   "wait": 50,
+   "ncreates": 71,
+   "creates2x": [],
+   "lean_runs": 2,
+   "lean_compiles": 2,
+   "lean2x": [],
+   "caps": 11,
+   "cap2x": [
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  }
+ ],
+ "ref": {
+  "dir": "/work/storerace-scratch/runs/p2-racefix-delay30sf/ref.f9bmbx12",
+  "files": 6,
+  "rc": 0,
+  "secs": 10.56,
+  "store_lines": 71,
+  "dup": [],
+  "wait": 0,
+  "ncreates": 71,
+  "creates2x": [],
+  "lean_runs": 2,
+  "lean_compiles": 2,
+  "lean2x": [],
+  "caps": 11,
+  "cap2x": [
+   "T.A:c.o",
+   "T:c.o",
+   "T:static"
+  ]
+ },
+ "end": "2026-12-29T10:15:24Z",
+ "totals": {
+  "n": 5,
+  "failed": 0,
+  "dup_reps": 0,
+  "lean2x_reps": 0,
+  "cap2x_reps": 5,
+  "mism_reps": 0,
+  "creates_min": 71,
+  "lean_compiles_min": 2
+ }
+}

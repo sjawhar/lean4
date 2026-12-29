@@ -1,0 +1,152 @@
+{
+ "tag": "p2-racefix-nodelaysf",
+ "tc": "/work/storerace-scratch/tc-instr",
+ "fixture": "racefix",
+ "cache": "off",
+ "env": {
+  "LAKE_STORE_RACE_SINGLE_FLIGHT": "1"
+ },
+ "threads": 0,
+ "lake": "Lake version 5.0.0-src+507b003 (Lean version 4.36.0)",
+ "start": "2026-12-29T10:17:48Z",
+ "reps": [
+  {
+   "i": 0,
+   "rc": 0,
+   "secs": 6.42,
+   "files": 6,
+   "mism": [],
+   "store_lines": 71,
+   "dup": [],
+   "wait": 0,
+   "ncreates": 71,
+   "creates2x": [],
+   "lean_runs": 2,
+   "lean_compiles": 2,
+   "lean2x": [],
+   "caps": 11,
+   "cap2x": [
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 1,
+   "rc": 0,
+   "secs": 5.79,
+   "files": 6,
+   "mism": [],
+   "store_lines": 74,
+   "dup": [],
+   "wait": 3,
+   "ncreates": 71,
+   "creates2x": [],
+   "lean_runs": 2,
+   "lean_compiles": 2,
+   "lean2x": [],
+   "caps": 11,
+   "cap2x": [
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 2,
+   "rc": 0,
+   "secs": 5.87,
+   "files": 6,
+   "mism": [],
+   "store_lines": 76,
+   "dup": [],
+   "wait": 5,
+   "ncreates": 71,
+   "creates2x": [],
+   "lean_runs": 2,
+   "lean_compiles": 2,
+   "lean2x": [],
+   "caps": 11,
+   "cap2x": [
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 3,
+   "rc": 0,
+   "secs": 5.88,
+   "files": 6,
+   "mism": [],
+   "store_lines": 77,
+   "dup": [],
+   "wait": 6,
+   "ncreates": 71,
+   "creates2x": [],
+   "lean_runs": 2,
+   "lean_compiles": 2,
+   "lean2x": [],
+   "caps": 11,
+   "cap2x": [
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  },
+  {
+   "i": 4,
+   "rc": 0,
+   "secs": 7.04,
+   "files": 6,
+   "mism": [],
+   "store_lines": 72,
+   "dup": [],
+   "wait": 1,
+   "ncreates": 71,
+   "creates2x": [],
+   "lean_runs": 2,
+   "lean_compiles": 2,
+   "lean2x": [],
+   "caps": 11,
+   "cap2x": [
+    "T.A:c.o",
+    "T:c.o",
+    "T:static"
+   ]
+  }
+ ],
+ "ref": {
+  "dir": "/work/storerace-scratch/runs/p2-racefix-nodelaysf/ref.73j16dop",
+  "files": 6,
+  "rc": 0,
+  "secs": 11.61,
+  "store_lines": 71,
+  "dup": [],
+  "wait": 0,
+  "ncreates": 71,
+  "creates2x": [],
+  "lean_runs": 2,
+  "lean_compiles": 2,
+  "lean2x": [],
+  "caps": 11,
+  "cap2x": [
+   "T.A:c.o",
+   "T:c.o",
+   "T:static"
+  ]
+ },
+ "end": "2026-12-29T10:18:30Z",
+ "totals": {
+  "n": 5,
+  "failed": 0,
+  "dup_reps": 0,
+  "lean2x_reps": 0,
+  "cap2x_reps": 5,
+  "mism_reps": 0,
+  "creates_min": 71,
+  "lean_compiles_min": 2,
+  "run2x_reps": null,
+  "fake_runs_min": null
+ }
+}

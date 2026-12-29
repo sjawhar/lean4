@@ -1,0 +1,7 @@
+Build completed successfully (577 jobs).
+lake build: 6 s
+9eb8e63c0cc56c57147a967e95a9ab4f76b810967a6cf352a1d7f2c308a176ae  /work/storerace-scratch/tc-instr/bin/lake
+429f1583445579746546d295db2eb7d9b89929c85387557fe7a31698ea27db89  /work/storerace-scratch/tc-instr/lib/libLake_shared.so
+	libLake_shared.so => /work/storerace-scratch/tc-instr/bin/../lib/libLake_shared.so (0x00007fe2622de000)
+	libleanshared.so => /work/storerace-scratch/tc-instr/bin/../lib/libleanshared.so (0x00007fe257a26000)
+Lake version 5.0.0-src+507b003 (Lean version 4.36.0)

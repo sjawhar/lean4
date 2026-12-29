@@ -1,0 +1,9 @@
+info: lean4: no previous manifest, creating one from scratch
+info: toolchain not updated; no toolchain information found
+Build completed successfully (577 jobs).
+lake build: 546 s
+9eb8e63c0cc56c57147a967e95a9ab4f76b810967a6cf352a1d7f2c308a176ae  /work/storerace-scratch/tc-plain/bin/lake
+c6c18c8aa3e0fac6afb472d62c09a7872834cdb6e1412baabc813cc343f7cf89  /work/storerace-scratch/tc-plain/lib/libLake_shared.so
+	libLake_shared.so => /work/storerace-scratch/tc-plain/bin/../lib/libLake_shared.so (0x00007f973c099000)
+	libleanshared.so => /work/storerace-scratch/tc-plain/bin/../lib/libleanshared.so (0x00007f97317e1000)
+Lake version 5.0.0-src+507b003 (Lean version 4.36.0)

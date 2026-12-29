@@ -1,0 +1,17 @@
+name = "twolibs"
+defaultTargets = ["Shared", "A", "B"]
+
+[[lean_lib]]
+name = "Shared"
+globs = ["Shared.*"]
+defaultFacets = ["leanArts", "static", "shared"]
+
+[[lean_lib]]
+name = "A"
+globs = ["A.*"]
+defaultFacets = ["leanArts", "static", "shared"]
+
+[[lean_lib]]
+name = "B"
+globs = ["B.*"]
+defaultFacets = ["leanArts", "static", "shared"]
