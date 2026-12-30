@@ -20,6 +20,9 @@ source ../remoteExecLazyReaderReplay/lib.sh
 #   malformed-trace: T.A's trace does not parse: the same as `stale-input`.
 #   empty: no ordinary build: nothing to keep, the files stay held.
 #   default-timeout: `stale-input` with the default timeout, which this change leaves as it was: the files go.
+#   usage-by-path: `ordinary` with usage cutoff on and the source sent by path, so the lazy hit's result is untraced and
+#     Lake makes T.A's artifacts a second time. T.A's `.olean.hash` is read-only before the lazy build: the build must
+#     succeed and leave the kept `.olean` and its correct `.hash` file as they were (the same inode, mode and text).
 export LAKE_REMOTE_EXEC_LAZY=1
 LONG=21600
 A_FILES=(lib/lean/T/A.olean lib/lean/T/A.ilean ir/T/A.c)
@@ -143,10 +146,32 @@ executed T.B" remote_results "$name-lazy"
   fi
 }
 
+# usage_by_path_case: the row `usage-by-path` (see above), with its own seed of the fake's store
+usage_by_path_case() {
+  local name=usage-by-path tree=$W/usage-by-path sidecar
+  export LAKE_USAGE_CUTOFF=1 FAKE_INLINE_SOURCE_PATH=0 LAKE_REMOTE_EXEC_TIMEOUT=$LONG
+  new_chain "seed-$name"
+  LAKE_REMOTE_EXEC_LAZY=0 remote_build "seed-$name" "$W/seed-$name" T.B
+  new_chain "$name"
+  build_at "$name-plain" "$tree" T.B
+  sidecar=$tree/.lake/build/lib/lean/T/A.olean.hash
+  test_exp -f "$sidecar"
+  chmod a-w "$sidecar"
+  file_state "$tree" lib/lean/T/A.olean > "$W/$name.olean.before"
+  stat -c '%i %a' "$sidecar" > "$W/$name.sidecar.before"
+  edit_b "$tree" 1
+  remote_build "$name-lazy" "$tree" T.B
+  test_cmd_eq "cached T.A
+executed T.B" remote_results "$name-lazy"
+  test_cmd diff "$W/$name.olean.before" <(file_state "$tree" lib/lean/T/A.olean)
+  test_cmd diff "$W/$name.sidecar.before" <(stat -c '%i %a' "$sidecar")
+}
+
 seed "$LONG"
 seed 3600
 for name in ordinary tampered-after changed-bytes changed-mode stale-input malformed-trace empty; do
   row "$name" warm_case "$name" "$LONG"
 done
 row default-timeout warm_case default-timeout 3600
+row usage-by-path usage_by_path_case
 finish_rows
