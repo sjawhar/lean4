@@ -15,10 +15,12 @@ public import Lake.Config.Module
 public import Lean.Setup
 import Init.Data.Iterators.Consumers.Collect
 import Init.Data.String.Search
+import Lake.Build.Infos
 import Lake.Build.InputLock
 import Lake.Util.BuildSlots
 import Lake.Util.Proc
 import Lean.Compiler.FFI
+import Lean.Util.ModuleUsage.Basic
 import Std.Data.HashMap
 import Std.Time
 
@@ -967,7 +969,7 @@ public def recordRemoteLocal : JobM Unit := do
 public def recordRemoteKept : JobM Unit := do
   (← getRemoteStats).modify (·.addKept)
 
-/-- Records one result of the service for a C object or a shared library. -/
+/-- Counts a service result in the build summary's `other actions` total. -/
 public def recordRemoteNative (cached : Bool) : JobM Unit := do
   (← getRemoteStats).modify (·.addOther cached)
 
@@ -2042,6 +2044,16 @@ public def materializeHeldFiles? [MonadJobK m] (s : RemoteSession) (target : Str
     return true
   return fetched == some true
 
+/-- Checks the path itself before reading a file Lake did not materialize. -/
+public def residentServiceOutputBytes? (file : FilePath) (out : RemoteExec.RecordOutput) :
+    IO (Option (ByteArray × Hash)) := do
+  let some before ← sourceKeyMetadata? file | return none
+  let some mode ← Lean.ModuleUsage.fileMode file | return none
+  unless (mode &&& 0o111 != 0) == out.executable do return none
+  let result ← serviceOutputBytes? file out
+  let some after ← sourceKeyMetadata? file | return none
+  return if sourceStampIdentity before == sourceStampIdentity after then result else none
+
 /--
 The Lake hashes of `files`, outputs of `target`'s service action, each under its key, from bytes read once and checked
 against the output's digest (`serviceOutputBytes?`), and the bytes of those whose key `keep` selects. Lake tries to
@@ -2053,17 +2065,21 @@ wait and the fetch hold no worker.
 -/
 public def checkServiceOutputs [MonadJobK m] (s : RemoteSession) (pkg : Package) (target : String)
     (files : Array (String × FilePath × RemoteExec.RecordOutput)) (keep : String → Bool := fun _ => false)
-    (inPromotion := false) : m (Std.TreeMap String Hash × Std.TreeMap String ByteArray) := ofJobK do
+    (inPromotion := false) (checkResident : String → Bool := fun _ => false) :
+    m (Std.TreeMap String Hash × Std.TreeMap String ByteArray) := ofJobK do
   let check (absent : String) := withBuildSlot (m := JobK _) do
     let mut hashes : Std.TreeMap String Hash := {}
     let mut kept : Std.TreeMap String ByteArray := {}
     let mut bad : Array (FilePath × RemoteExec.RecordOutput × String) := #[]
     for (key, file, out) in files do
-      match ← (serviceOutputBytes? file out).toBaseIO with
+      let read := if checkResident key then residentServiceOutputBytes? else serviceOutputBytes?
+      match ← (read file out).toBaseIO with
       | .ok (some (bytes, hash)) =>
         hashes := hashes.insert key hash
         if keep key then kept := kept.insert key bytes
-      | .ok none => bad := bad.push (file, out, absent)
+      | .ok none =>
+        let why := if checkResident key then "but its bytes, file type or executable mode differ" else absent
+        bad := bad.push (file, out, why)
       | .error e => bad := bad.push (file, out, s!"but Lake could not read it: {e}")
     return (hashes, kept, bad)
   let should (out : RemoteExec.RecordOutput) := s!"digest {out.digest}"
@@ -2194,6 +2210,21 @@ def main (args : List String) : IO Unit := do
     IO.println s!"{rel}\t{hash bytes}"
 "#
 
+/-- Counts a worker run of a held output's hash action (`<target>:hashes`) in the build summary's `other actions`, and
+writes its line (kind `hash`) to `LAKE_REMOTE_EXEC_LOG`: a run that ended, or one that the service killed (`timeout`,
+`oom`, `disk-limit`). An action-cache answer, or an error with no run, counts and writes nothing. -/
+def recordHeldHashExecution (s : RemoteSession) (target : String) (start : RemoteLogStart)
+    (answer : Except RemoteExec.Error RemoteExec.RunResult) : JobM Unit := do
+  let outcome? : Option RemoteOutcome := match answer with
+    | .ok result => if result.cached then none else some (.ofRun result #[])
+    | .error e => if e.code matches .timeout | .oom | .diskLimit then some (.ofError e) else none
+  let some outcome := outcome? | return
+  recordRemoteNative false
+  if let some log := s.cfg.log? then
+    let target := s!"{target}:hashes"
+    if let .error e ← (appendRemoteLog log "hash" target start outcome).toBaseIO then
+      error (remoteLineAppendFailure target e)
+
 /-- The hash action needs uploads that eager builds avoid. On `UNAVAILABLE` or `TIMEOUT`, `none` asks the caller to
 fetch and hash the outputs locally instead, without changing the session's verdict on other requests. With
 `skipCacheLookup`, the action runs past the action cache and no lost input is made again, so hashes for all `files` show
@@ -2202,6 +2233,7 @@ public def hashHeldFiles [MonadJobK m] (s : RemoteSession) (target : String)
     (files : Array (String × FilePath × RemoteExec.RecordOutput)) (skipCacheLookup := false) :
     m (Except PromotionError (Option (Array Hash))) := ofJobK do
   if files.isEmpty then return .ok (some #[])
+  let start ← RemoteLogStart.now
   let rels := files.map (·.1)
   let params := Json.mkObj [
     ("argv", toJson (#[s!"{s.sysroot}/bin/lean", "--run", "lakehash.lean"] ++ rels)),
@@ -2223,6 +2255,7 @@ public def hashHeldFiles [MonadJobK m] (s : RemoteSession) (target : String)
   let (_, answer) ← match ran with
     | .ok answer => pure answer
     | .error e => return .error e
+  recordHeldHashExecution s target start answer
   let bad (detail : String) := s!"hashing {target} on the build service failed: {detail}"
   let result ← match answer with
     | .ok result => pure result
