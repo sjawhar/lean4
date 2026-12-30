@@ -340,7 +340,10 @@ def runStaged (r : Reclient) (a : ReclientAction) (temp : FilePath) : IO Reclien
   } (inheritBuildLock := false)
   let actionLog ← match ← (IO.FS.readFile log).toBaseIO with
     | .ok contents => pure (parseReclientLog contents)
-    | .error err => pure (.error s!"rewrapper did not write an action log: {err}")
+    | .error err =>
+      -- A file error's text puts the file on a line of its own (`IO.Error.toString`); keep it on the message's line.
+      let lines := ((toString err).splitOn "\n").map (·.trimAscii.copy) |>.filter (!·.isEmpty)
+      pure (.error s!"rewrapper did not write an action log: {"; ".intercalate lines}")
   let missing := if output.exitCode == 0 then #[] else Id.run do
     let text := output.stderr ++ (actionLog.toOption.map (·.message)).getD ""
     if text.contains "no such file or directory" then

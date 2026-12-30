@@ -118,16 +118,17 @@ def run (proxy : Reclient) (action : ReclientAction) : IO (Except Error RunResul
     | .ok j => pure j
     | .error msg =>
       -- During startup reproxy can wrap a failed dial as Unauthenticated before rewrapper logs an action.
-      let stderr := r.output.stderr
+      let stderr := r.output.stderr.trimAscii.copy
       let noConnection := msg.startsWith "rewrapper did not write an action log:" &&
         stderr.contains "rpc error: code = Unavailable desc =" &&
         stderr.contains "transport: Error while dialing"
-      return .error {code := if noConnection then .unavailable else .invalid, message := s!"{stderr}\n{msg}"}
+      let message := if stderr.isEmpty then msg else s!"{stderr}; {msg}"
+      return .error {code := if noConnection then .unavailable else .invalid, message}
   let failure? := if log.status == "TIMEOUT" then
       some (ErrorCode.timeout, if log.message.isEmpty then "the remote action timed out" else log.message)
     else if log.status == "SUCCESS" || log.status == "CACHE_HIT" || log.status == "NON_ZERO_EXIT" then none
     else
-      let message := if log.message.isEmpty then r.output.stderr else log.message
+      let message := if log.message.isEmpty then r.output.stderr.trimAscii.copy else log.message
       some (if r.missing.isEmpty then errorCode message else .unavailable, message)
   if let some (code, message) := failure? then
     return .error {
