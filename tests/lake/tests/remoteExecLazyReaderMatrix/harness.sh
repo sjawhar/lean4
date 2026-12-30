@@ -171,8 +171,9 @@ source ./lib.sh
 # members and their SHA-256, stamp files aside), of the Lake cache and of the command's LAKE_REMOTE_EXEC_LOG lines,
 # before and after: its changes are the setting-off run's from the same start (a path that one run adds and the other
 # changes or keeps counts as the same change when both end with the same bytes and mode), plus only fetched files with
-# their record's digest, their `.hash` files, cache entries and stamp records, and log lines with no `local` and no
-# `executed` result (a command expected to fail may leave out what the setting off's success writes); (c) the fake's
+# their record's digest, their `.hash` files, cache entries and stamp records. Each command may add empty locks only
+# for service digests it requested or placed in the tree or cache. The setting-on run may also add log lines with no
+# `local` or `executed` result (a command expected to fail may leave out what the setting off's success writes); (c) the fake's
 # requests are `hello` and `materialize` only, and no marker is written; (d) three builds of T.C after it give the
 # verdict lines, module runs (a lazy build also asks for `<module>:hashes`), messages, summary lines and final traces of
 # the builds of the setting off from the same start without the command (made once per start, and once more with

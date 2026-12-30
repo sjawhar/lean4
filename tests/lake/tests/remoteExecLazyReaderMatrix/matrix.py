@@ -7,7 +7,9 @@ message (a) and the faults' traces in the fake's log (e). Paths of the matrix's 
 replaced by `<tree>`, `<cache>` and `<cas>` wherever bytes are compared, so that copies of one start compare equal."""
 
 from collections import Counter
+from contextlib import redirect_stdout
 import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -21,6 +23,7 @@ import tempfile
 W = os.environ['W']
 ROOTS = sorted({W, os.path.realpath(W)}, key=len, reverse=True)
 OUTPUT_EXTS = ('olean.server', 'olean.private', 'olean', 'ilean', 'ir.sig', 'ir', 'c', 'bc', 'usage', 'resolved')
+SERVICE_LOCK_DIR = 'cache/locks/service-outputs/'
 
 
 def sha(data):
@@ -102,13 +105,12 @@ def listing(tree, cache):
         if not base.exists():
             continue
         for p in sorted(base.rglob('*')):
-            if p.is_symlink():
-                out[prefix + str(p.relative_to(base))] = {'sha': 'link:' + norm_text(os.readlink(p)), 'raw': None,
-                                                         'mode': None}
-                continue
-            if not p.is_file() or p.name.endswith('.lock'):
-                continue
             rel = prefix + str(p.relative_to(base))
+            if p.is_symlink():
+                out[rel] = {'sha': 'link:' + norm_text(os.readlink(p)), 'raw': None, 'mode': None}
+                continue
+            if not p.is_file() or (p.name.endswith('.lock') and not rel.startswith(SERVICE_LOCK_DIR)):
+                continue
             data = p.read_bytes()
             mode = oct(stat.S_IMODE(p.stat().st_mode))
             if p.name.endswith('.stamps'):
@@ -209,40 +211,107 @@ def cmd_absent(listing_file, *paths):
 EMPTY_SHA = sha(b'')
 
 
+def service_output_path(path):
+    """Module and native service outputs in a matrix tree, and entries in its artifact cache."""
+    return (module_ext(path) is not None
+            or (path.startswith('.lake/build/ir/') and path.endswith(('.c.o.export', '.c.o.noexport')))
+            or (path.startswith('.lake/build/lib/') and path.endswith(('.so', '.dylib', '.dll')))
+            or re.fullmatch(r'cache/artifacts/[0-9a-f]{16}(?:\.[^/]+)?', path) is not None)
+
+
+def requested_or_placed_digests(requests, writes):
+    """Count materialize requests even when they fail, and files this command placed even on a cache hit."""
+    digests = {
+        f['digest'].split('/')[0]
+        for row in requests if row.get('method') == 'materialize'
+        for f in row['params']['files']
+    }
+    digests.update(c['raw'] for path, c in writes.items()
+                   if c['kind'] in ('added', 'changed') and not c.get('stamp') and service_output_path(path))
+    return digests
+
+
 def service_lock(path, c, digests):
-    """Whether change C of PATH is the lock that `Cache.withServiceOutputLock` leaves, an empty file
-    `cache/locks/service-outputs/<digest>` that the command adds, for one of DIGESTS (its records' output digests)."""
-    m = re.fullmatch(r'cache/locks/service-outputs/([0-9a-f]{64})', path)
-    return bool(m) and c['kind'] == 'added' and c['raw'] == EMPTY_SHA and m.group(1) in digests
+    """Whether this is an empty lock file added for a digest the command requested or placed."""
+    if not path.startswith(SERVICE_LOCK_DIR) or c['kind'] != 'added' or c['raw'] != EMPTY_SHA:
+        return False
+    digest = path[len(SERVICE_LOCK_DIR):]
+    return digest in digests and re.fullmatch(r'[0-9a-f]{64}', digest) is not None
 
 
 def cmd_service_lock_selftest():
-    """The control of `service_lock`: the empty lock file of a record's digest is a fetch's lock; a lock file with bytes,
-    one of a digest that no record names, one that the command changes rather than adds, an input lock
-    (`cache/locks/<scope>/<hash>`) or a lock file whose name is not a digest is not."""
-    d = 'ab' * 32
+    """Only a request or an output written by the command can account for its new empty service lock."""
+    requested, placed, cached, unused_record, native, sidecar = (
+        'ab' * 32, 'cd' * 32, 'ef' * 32, '01' * 32, '45' * 32, '67' * 32)
     added = {'kind': 'added', 'raw': EMPTY_SHA}
+    requests = [
+        {'method': 'materialize', 'params': {'files': [{'digest': requested + '/123'}]}},
+        {'answer': 'materialize', 'error': {'code': 'NOT_FOUND'}},
+    ]
+    writes = {
+        '.lake/build/lib/lean/T/B.ilean': dict(added, raw=placed),
+        'cache/artifacts/234567890abcdef1.olean': dict(added, raw=cached, kind='changed'),
+        '.lake/build/ir/T/A.c.o.export': dict(added, raw=native),
+        '.lake/build/lib/lean/T/B.olean.hash': dict(added, raw=sidecar, kind='changed'),
+    }
+    digests = requested_or_placed_digests(requests, writes)
     bad = []
     for name, path, c, want in [
-            ('the empty lock file of a record digest', f'cache/locks/service-outputs/{d}', added, True),
-            ('a lock file with bytes', f'cache/locks/service-outputs/{d}', dict(added, raw=sha(b'x')), False),
-            ('the lock file of a digest no record names', f'cache/locks/service-outputs/{"cd" * 32}', added, False),
-            ('a changed lock file', f'cache/locks/service-outputs/{d}', dict(added, kind='changed'), False),
-            ('an input lock', f'cache/locks/T/{d}', added, False),
-            ('a lock file whose name is not a digest', f'cache/locks/service-outputs/{d[:16]}', added, False)]:
-        ok = service_lock(path, c, {d}) == want
-        print(f'service lock control: {name}: {"allowed" if want == ok else "refused"}{"" if ok else " (wrong)"}')
+            ('the lock of a failed request', f'{SERVICE_LOCK_DIR}{requested}', added, True),
+            ('the lock of an output placed in the tree', f'{SERVICE_LOCK_DIR}{placed}', added, True),
+            ('the lock of an output repaired in the cache', f'{SERVICE_LOCK_DIR}{cached}', added, True),
+            ('the lock of a native object placed in the tree', f'{SERVICE_LOCK_DIR}{native}', added, True),
+            ('the lock of a digest found only in a changed hash sidecar', f'{SERVICE_LOCK_DIR}{sidecar}', added, False),
+            ('the lock of the unrequested and unwritten T.C.c in a serve record',
+             f'{SERVICE_LOCK_DIR}{unused_record}', added, False),
+            ('the lock of a digest no record names', f'{SERVICE_LOCK_DIR}{"23" * 32}', added, False),
+            ('a lock file with bytes', f'{SERVICE_LOCK_DIR}{requested}', dict(added, raw=sha(b'x')), False),
+            ('a changed lock file', f'{SERVICE_LOCK_DIR}{requested}', dict(added, kind='changed'), False),
+            ('an input lock', f'cache/locks/T/{requested}', added, False),
+            ('a lock file whose name is not a digest', f'{SERVICE_LOCK_DIR}{requested[:16]}', added, False)]:
+        allowed = service_lock(path, c, digests)
+        ok = allowed == want
+        print(f'service lock control: {name}: {"allowed" if allowed else "refused"}{"" if ok else " (wrong)"}')
         if not ok:
             bad.append(name)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        fixture_requests = root / 'requests'
+        fixture_requests.write_text(''.join(json.dumps(row) + '\n' for row in requests))
+        records = root / 'records.json'
+        records.write_text(json.dumps({'T.B': {'outputs': {'ilean': requested + '/123'}},
+                                       'T.C': {'outputs': {'c': unused_record + '/456'}}}))
+        fetched_lock, extra_lock = (SERVICE_LOCK_DIR + d for d in (requested, unused_record))
+        malformed_lock = fetched_lock + '.lock'
+        (root / Path(fetched_lock).parent).mkdir(parents=True)
+        for path in (fetched_lock, extra_lock, malformed_lock):
+            (root / path).touch()
+        after = root / 'after.json'
+        cmd_list(root / 'tree', root / 'cache', after)
+        out = StringIO()
+        try:
+            with redirect_stdout(out):
+                cmd_check_b('-', after, root / 'no-log', fixture_requests, '-', '-', '-', '-', records)
+        except SystemExit as e:
+            log = out.getvalue()
+            ok = (e.code == 1 and f'allowed: {fetched_lock} ' in log
+                  and f'(b) on: unexpected {extra_lock} ' in log
+                  and f'(b) on: unexpected {malformed_lock} ' in log)
+        else:
+            ok = False
+        print(f'service lock control: check-b on a serve record: {"refused T.C.c" if ok else "wrong result"}')
+        if not ok:
+            print(out.getvalue(), end='')
+            bad.append('check-b on a serve record')
     sys.exit(1 if bad else 0)
 
 
-def cmd_check_b(on_before, on_after, on_log, off_before, off_after, off_log, records, *opts):
-    """(b): the setting-on run's changes are the setting-off run's (`-` for none: the change of no command), plus only
-    fetched files with the record's digest, their `.hash` files, cache artifacts with a record's digest, the empty lock
-    files of a record's digest (`service_lock`) and stamp-store entries of the modules fetched; and its log lines beyond
-    the setting-off run's have no `local` and no `executed` result (a line of the setting off alone, such as an eager
-    replay's `stamp`, is no write of the command). A path that one run adds and the other changes or keeps counts as the
+def cmd_check_b(on_before, on_after, on_log, on_requests, off_before, off_after, off_log, off_requests, records, *opts):
+    """(b): each run can add empty locks for its own requested or placed outputs. The setting-on run's other changes
+    are the setting-off run's (`-` for none), plus only fetched files with the record's digest, their `.hash` files,
+    cache artifacts with a record's digest and stamp-store entries of the modules fetched. The setting-on run's extra
+    log lines have no `local` and no `executed` result. A line of the setting-off run alone, such as an eager replay's
+    `stamp`, is no write of the command. A path that one run adds and the other changes or keeps counts as the
     same change when both runs end with the same bytes and mode there (`same_end`). With `--fails` (a command expected
     to fail where the setting off may succeed) a change of the setting off alone is no difference. With `--archive`
     (`lake pack` or `lake upload` with no setting-off run) the archive that the command writes in `.lake` is allowed
@@ -271,15 +340,23 @@ def cmd_check_b(on_before, on_after, on_log, off_before, off_after, off_log, rec
             allowed[path] = 'hash of a fetched file'
         elif path.startswith('cache/artifacts/') and c['kind'] == 'added' and c['raw'] in digests:
             allowed[path] = 'cache entry of a fetched file'
-        elif service_lock(path, c, digests):
-            allowed[path] = 'lock of a fetched service output'
         elif archive and re.fullmatch(r'\.lake/[^/]+\.tar\.gz', path) and c['kind'] == 'added':
             allowed[path] = "the command's archive"
     for path, c in on.items():
         m = re.fullmatch(r'\.lake/build/outputs\.stamps#(.+)', path)
         if m and m.group(1) in fetched_mods and path not in allowed:
             allowed[path] = 'stamp of a fetched module'
-    rest = {p: c for p, c in on.items() if p not in allowed}
+    lock_paths = {p for p in on.keys() | off.keys() if p.startswith(SERVICE_LOCK_DIR)}
+    if lock_paths:
+        for side, writes, requests in (('on', on, on_requests), ('off', off, off_requests)):
+            evidence = requested_or_placed_digests(rows(requests) if requests != '-' else (), writes)
+            for path in sorted(lock_paths & writes.keys()):
+                if not service_lock(path, writes[path], evidence):
+                    bad.append(f'{side}: unexpected {describe(path, writes[path])}')
+                elif side == 'on':
+                    allowed[path] = 'lock of a requested or placed service output'
+    rest = {p: c for p, c in on.items() if p not in allowed and p not in lock_paths}
+    off = {p: c for p, c in off.items() if p not in lock_paths}
     for path in sorted(rest.keys() | off.keys()):
         x, y = rest.get(path), off.get(path)
         if x and y and same_change(x, y, path):
@@ -597,6 +674,9 @@ def cmd_baseline(cell, baseline_file, status, out, requests, on_before, on_after
     text = norm_text(Path(out).read_text(errors='replace'))
     errors = sorted({baseline_error(l, ':F4:' in cell) for l in text.splitlines() if l.startswith('error:')})
     ch = changes(json.loads(Path(on_before).read_text()), json.loads(Path(on_after).read_text()))
+    if any(p.startswith(SERVICE_LOCK_DIR) for p in ch):
+        digests = requested_or_placed_digests(rows(requests), ch)
+        ch = {p: c for p, c in ch.items() if not service_lock(p, c, digests)}
     got = {'cell': cell, 'exit': int(Path(status).read_text().strip()), 'errors': errors,
            'writes': baseline_writes(ch, full, names)}
     if full:
