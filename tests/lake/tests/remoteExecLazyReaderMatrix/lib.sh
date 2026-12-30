@@ -659,9 +659,10 @@ fault_command() (
     F1:*) touch "$down"; export FAKE_DOWN_FILE=$down LAKE_REMOTE_EXEC_FALLBACK=fail ;;
     F11:down) touch "$down"; export FAKE_DOWN_FILE=$down ;;
     F3:*)
+      # Down when the command starts, back once the service has answered one `hello` as down, so that the command sees
+      # the outage however late its first hello comes
       touch "$down"
-      export FAKE_DOWN_FILE=$down LAKE_REMOTE_EXEC_FALLBACK=wait
-      (sleep 5; rm -f "$down") & ;;
+      export FAKE_DOWN_FILE=$down FAKE_DOWN_PROBES=1 LAKE_REMOTE_EXEC_FALLBACK=wait ;;
     F4:*) export FAKE_MATERIALIZE_FAIL="TIMEOUT:$(own_suffix)" LAKE_REMOTE_EXEC_FALLBACK=$var ;;
     F9:unverified.*) export FAKE_UNVERIFIED=1 LAKE_REMOTE_EXEC_FALLBACK=${var#unverified.} ;;
     F9:wait | F9:fail) export FAKE_GITHASH=$OTHER_GITHASH LAKE_REMOTE_EXEC_FALLBACK=$var ;;
