@@ -198,6 +198,7 @@ source ./lib.sh
 
 mx baseline-selftest
 mx mapping-read-selftest
+mx service-lock-selftest
 
 readers=$(reader_commands)
 MATRIX_COMMANDS=($readers "${NOBUILD_COMMANDS[@]}" "${BUILD_COMMANDS[@]}")

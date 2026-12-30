@@ -27,11 +27,11 @@ takes the lock only once its request is made (which promotes the request's input
 releases it while it makes a lost input again. A native artifact's own job (`buildNativeArtifact`)
 takes no lock.
 
-The lock is off when `LAKE_NO_BUILD_LOCK` is true, under `--no-build`, and wherever the cache is
-not writable (the callers take it only on that path). If the lock file cannot be opened or locked,
-the job builds without the lock: the error is logged at verbose level, and the first one in a
-process is also printed to standard error (not the job log, which would fail `--wfail` or
-`--iofail`).
+The input lock, and the lock on a service output's digest (`Cache.withServiceOutputLock`), are off
+when `LAKE_NO_BUILD_LOCK` is true, under `--no-build`, and wherever the cache is not writable (the
+callers take them only on that path). If a lock file cannot be opened or locked, the job goes on
+without the lock: the error is logged at verbose level, and the first one in a process is also
+printed to standard error (not the job log, which would fail `--wfail` or `--iofail`).
 
 `flock` blocks in the kernel, so the wait runs on a dedicated task: a blocking `flock` on a pool
 thread would take that thread from the build, while `IO.wait` on a pool thread lets the runtime
@@ -68,6 +68,14 @@ builtin_initialize inputLockWarned : IO.Ref Bool ← IO.mkRef false
 /-- The process's standard error. Within a job, `IO.getStderr` is the job's log (`withLoggedIO`). -/
 builtin_initialize processStderr : IO.FS.Stream ← IO.getStderr
 
+/-- Logs that `file` could not be locked, and prints the first such error in a process to standard error. -/
+def warnUnlocked (file : FilePath) (e : IO.Error) (without : String) : JobM Unit := do
+  let err := (toString e).replace "\n  " "; " |>.replace "\n" " "
+  let msg := s!"could not lock '{file}': {err}; {without}"
+  logVerbose msg
+  unless (← inputLockWarned.swap true) do
+    discard <| (processStderr.putStrLn s!"warning: {msg}" *> processStderr.flush).toBaseIO
+
 /-- Opens and locks `file`, returning the handle and the milliseconds spent waiting, if any. -/
 def lockInputFile (file : FilePath) : IO (IO.FS.Handle × Option Nat) := do
   createParentDirs file
@@ -89,11 +97,7 @@ public def acquireInputLock? (scope : String) (inputHash : Hash) : JobM (Option 
   let file := (← getLakeCache).inputLockFile scope inputHash
   match (← (lockInputFile file).toBaseIO) with
   | .error e =>
-    let err := (toString e).replace "\n  " "; " |>.replace "\n" " "
-    let msg := s!"could not lock '{file}': {err}; building without the input lock"
-    logVerbose msg
-    unless (← inputLockWarned.swap true) do
-      discard <| (processStderr.putStrLn s!"warning: {msg}" *> processStderr.flush).toBaseIO
+    warnUnlocked file e "building without the input lock"
     return none
   | .ok (handle, waited?) =>
     let lock : InputLock := {handle}
@@ -106,12 +110,21 @@ public def acquireInputLock? (scope : String) (inputHash : Hash) : JobM (Option 
           Job.cancelJob
     return some lock
 
-/-- Serialize downloads of a service digest across checkouts sharing this cache. -/
+/--
+Serializes downloads of a service digest across checkouts sharing this cache. The lock is off, and
+`act` runs without it, as the input lock is (see the module's documentation).
+-/
 public def Cache.withServiceOutputLock (cache : Cache) (digest : String) (act : JobM α) : JobM α := do
+  if (← isBuildLockDisabled) || (← getNoBuild) then
+    return ← act
   let file := cache.dir / "locks" / "service-outputs" / digest
-  let (handle, _) ← lockInputFile file
-  let lock : InputLock := {handle}
-  try
+  match (← (lockInputFile file).toBaseIO) with
+  | .error e =>
+    warnUnlocked file e "fetching without the lock"
     act
-  finally
-    lock.release
+  | .ok (handle, _) =>
+    let lock : InputLock := {handle}
+    try
+      act
+    finally
+      lock.release

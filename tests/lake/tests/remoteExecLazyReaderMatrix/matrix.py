@@ -206,15 +206,47 @@ def cmd_absent(listing_file, *paths):
     sys.exit(1 if present else 0)
 
 
+EMPTY_SHA = sha(b'')
+
+
+def service_lock(path, c, digests):
+    """Whether change C of PATH is the lock that `Cache.withServiceOutputLock` leaves, an empty file
+    `cache/locks/service-outputs/<digest>` that the command adds, for one of DIGESTS (its records' output digests)."""
+    m = re.fullmatch(r'cache/locks/service-outputs/([0-9a-f]{64})', path)
+    return bool(m) and c['kind'] == 'added' and c['raw'] == EMPTY_SHA and m.group(1) in digests
+
+
+def cmd_service_lock_selftest():
+    """The control of `service_lock`: the empty lock file of a record's digest is a fetch's lock; a lock file with bytes,
+    one of a digest that no record names, one that the command changes rather than adds, an input lock
+    (`cache/locks/<scope>/<hash>`) or a lock file whose name is not a digest is not."""
+    d = 'ab' * 32
+    added = {'kind': 'added', 'raw': EMPTY_SHA}
+    bad = []
+    for name, path, c, want in [
+            ('the empty lock file of a record digest', f'cache/locks/service-outputs/{d}', added, True),
+            ('a lock file with bytes', f'cache/locks/service-outputs/{d}', dict(added, raw=sha(b'x')), False),
+            ('the lock file of a digest no record names', f'cache/locks/service-outputs/{"cd" * 32}', added, False),
+            ('a changed lock file', f'cache/locks/service-outputs/{d}', dict(added, kind='changed'), False),
+            ('an input lock', f'cache/locks/T/{d}', added, False),
+            ('a lock file whose name is not a digest', f'cache/locks/service-outputs/{d[:16]}', added, False)]:
+        ok = service_lock(path, c, {d}) == want
+        print(f'service lock control: {name}: {"allowed" if want == ok else "refused"}{"" if ok else " (wrong)"}')
+        if not ok:
+            bad.append(name)
+    sys.exit(1 if bad else 0)
+
+
 def cmd_check_b(on_before, on_after, on_log, off_before, off_after, off_log, records, *opts):
     """(b): the setting-on run's changes are the setting-off run's (`-` for none: the change of no command), plus only
-    fetched files with the record's digest, their `.hash` files, cache artifacts with a record's digest and stamp-store
-    entries of the modules fetched; and its log lines beyond the setting-off run's have no `local` and no `executed`
-    result (a line of the setting off alone, such as an eager replay's `stamp`, is no write of the command). A path that
-    one run adds and the other changes or keeps counts as the same change when both runs end with the same bytes and mode
-    there (`same_end`). With `--fails` (a command expected to fail where the setting off may succeed) a change of the
-    setting off alone is no difference. With `--archive` (`lake pack` or `lake upload` with no setting-off run) the
-    archive that the command writes in `.lake` is allowed too."""
+    fetched files with the record's digest, their `.hash` files, cache artifacts with a record's digest, the empty lock
+    files of a record's digest (`service_lock`) and stamp-store entries of the modules fetched; and its log lines beyond
+    the setting-off run's have no `local` and no `executed` result (a line of the setting off alone, such as an eager
+    replay's `stamp`, is no write of the command). A path that one run adds and the other changes or keeps counts as the
+    same change when both runs end with the same bytes and mode there (`same_end`). With `--fails` (a command expected
+    to fail where the setting off may succeed) a change of the setting off alone is no difference. With `--archive`
+    (`lake pack` or `lake upload` with no setting-off run) the archive that the command writes in `.lake` is allowed
+    too."""
     fails = '--fails' in opts
     archive = '--archive' in opts
     load = lambda p: {} if p == '-' else json.loads(Path(p).read_text())
@@ -239,6 +271,8 @@ def cmd_check_b(on_before, on_after, on_log, off_before, off_after, off_log, rec
             allowed[path] = 'hash of a fetched file'
         elif path.startswith('cache/artifacts/') and c['kind'] == 'added' and c['raw'] in digests:
             allowed[path] = 'cache entry of a fetched file'
+        elif service_lock(path, c, digests):
+            allowed[path] = 'lock of a fetched service output'
         elif archive and re.fullmatch(r'\.lake/[^/]+\.tar\.gz', path) and c['kind'] == 'added':
             allowed[path] = "the command's archive"
     for path, c in on.items():
@@ -1102,6 +1136,7 @@ COMMANDS = {
     'cache-mapping': cmd_cache_mapping, 'shared-mapping': cmd_shared_mapping, 'rc-rekey': cmd_rc_rekey,
     'drop-module': cmd_drop_module, 'shared-only': cmd_shared_only, 'shared-restore': cmd_shared_restore,
     'mapping-read': cmd_mapping_read, 'mock-only': cmd_mock_only, 'mapping-read-selftest': cmd_mapping_read_selftest,
+    'service-lock-selftest': cmd_service_lock_selftest,
 }
 
 if __name__ == '__main__':
