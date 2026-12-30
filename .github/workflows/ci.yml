@@ -408,7 +408,9 @@ jobs:
                 "os": "macos-15-intel",
                 "release": true,
                 "test": false,  // Tier 2 platform
-                "enabled": level >= 2,
+                // Only leanprover/lean4 publishes this build. Homebrew has no binary packages for Intel macOS, so `brew install`
+                // compiles them from source, which can take longer than GitHub's six-hour limit for a job.
+                "enabled": large && level >= 2,
                 "shell": "bash -euxo pipefail {0}",
                 "llvm-url": "https://github.com/leanprover/lean-llvm/releases/download/23.1.1/lean-llvm-x86_64-apple-darwin.tar.zst",
                 "prepare-llvm": "../script/prepare-llvm-macos.sh lean-llvm*",
