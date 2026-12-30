@@ -5,7 +5,7 @@ child's highest anonymous memory and thread count, read from /proc every 50 ms, 
   peak_anon_kib  the child's highest anonymous memory in KiB, by `reading`
   peak_threads   the highest `Threads:` of /proc/<pid>/status
   wall_s         the seconds from the child's start to its exit
-  exit           the child's exit code (128 + N for a child that signal N ended), which is also this script's
+  exit           the child's exit code (128 + N for a child that signal N ended)
   reading        `RssAnon`: the `RssAnon:` line of /proc/<pid>/status, where the kernel gives it; `smaps`: else
                  (gVisor), the sum of `Anonymous:` over the mappings of /proc/<pid>/smaps; null if no sample read
                  the child's memory
@@ -13,6 +13,7 @@ child's highest anonymous memory and thread count, read from /proc every 50 ms, 
 
 The child's standard output goes to this script's standard error, as does the child's standard error, so this
 script's standard output holds only the JSON line.
+The script returns the child's exit code. A successful child with no memory samples makes the script fail.
 """
 import json, subprocess, sys, time
 
@@ -38,8 +39,9 @@ def kib(value):
 
 
 def smaps_anonymous_kib(text):
-    """The sum of the `Anonymous:` lines of a /proc/<pid>/smaps file, in KiB."""
-    return sum(kib(line.partition(":")[2]) for line in text.splitlines() if line.startswith("Anonymous:"))
+    """The sum of the `Anonymous:` lines of a /proc/<pid>/smaps file, or None if it provided none."""
+    values = [kib(line.partition(":")[2]) for line in text.splitlines() if line.startswith("Anonymous:")]
+    return sum(values) if values else None
 
 
 def sample(status_text, read_smaps):
@@ -51,7 +53,9 @@ def sample(status_text, read_smaps):
     if "RssAnon" in fields:
         return kib(fields["RssAnon"]), threads, "RssAnon"
     if "VmRSS" in fields:
-        return smaps_anonymous_kib(read_smaps()), threads, "smaps"
+        anon = smaps_anonymous_kib(read_smaps())
+        if anon is not None:
+            return anon, threads, "smaps"
     return None, threads, None
 
 
@@ -94,6 +98,9 @@ def main():
         return 2
     res = measure(sys.argv[1:])
     print(json.dumps(res), flush=True)
+    if res["exit"] == 0 and res["samples"] == 0:
+        sys.stderr.write("peak_rss.py: no memory samples collected\n")
+        return 1
     return res["exit"]
 
 
