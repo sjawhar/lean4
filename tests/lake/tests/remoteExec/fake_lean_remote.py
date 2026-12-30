@@ -153,6 +153,16 @@ import contextlib, datetime, fcntl, hashlib, json, os, queue, shutil, signal, su
 
 CAS = os.environ["FAKE_CAS"]
 LOG = os.environ.get("FAKE_LOG")
+
+
+def control_plant(name):
+    """CONTROL RUN ONLY, never merged: whether the test `tests/lake/tests/<name>` runs this process. The stand-ins that
+    client.py installs live in that test's `$W/reclient.<pid>`, which is also LAKE_REMOTE_EXEC_RECLIENT_DIR, so the
+    program's own path, that variable or the working directory names the test. A plant gated on it breaks one test."""
+    where = " ".join([os.path.abspath(sys.argv[0]), os.environ.get("LAKE_REMOTE_EXEC_RECLIENT_DIR", ""), os.getcwd()])
+    return f"/tests/lake/tests/{name}/" in where
+
+
 SLEEP = float(os.environ.get("FAKE_SLEEP_MS") or 0) / 1000.0
 MATERIALIZE_SLEEP = float(os.environ.get("FAKE_MATERIALIZE_SLEEP_MS") or 0) / 1000.0
 # The file of each method whose requests in progress are counted (FAKE_INFLIGHT, FAKE_INFLIGHT_MATERIALIZE)
