@@ -273,4 +273,30 @@ public def materializeAsync (cfg : ClientConfig) (files : Array (Digest × FileP
     BaseIO (Task (Except Error MaterializeResult)) :=
   clientTask do downloadFrom (← start cfg) files 0 0
 
+/-- Downloads `files` from the service at the same time, and ends only when every started download has ended. A
+failure is that of the first file in order that failed, with `materialized` the number of files before it. The task
+holds no thread while `remotetool` runs. -/
+public def materializeEachAsync (cfg : ClientConfig) (files : Array (Digest × FilePath × Bool)) :
+    BaseIO (Task (Except Error MaterializeResult)) :=
+  clientTask do
+    let proxy ← start cfg
+    let mut started : Array (Task (Except IO.Error (Except String Unit))) := #[]
+    for (digest, file, executable) in files do
+      match ← (proxy.downloadAsync digest file executable).toBaseIO with
+      | .ok t => started := started.push t
+      | .error e => started := started.push (.pure (.error e)); break
+    IO.mapTasks (tasks := started.toList) (prio := exitPrio) fun results => do
+      let mut bytes := 0
+      let mut i := 0
+      for (digest, _, _) in files, result in results do
+        match result with
+        | .error e => throw e
+        | .ok (.ok _) => bytes := bytes + digest.size
+        | .ok (.error message) =>
+          let code := errorCode message
+          let missing := if code == .notFound then #[digest] else #[]
+          return .error {code, message, missing, materialized := i}
+        i := i + 1
+      return .ok {written := files.size, bytes}
+
 end Lake.RemoteExec

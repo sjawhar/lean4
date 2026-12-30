@@ -727,11 +727,12 @@ public def runAction [MonadWaitTask m] (s : RemoteSession) (epoch : Nat) (params
       if noteOutage then noteClientError s epoch lost r
       return r
 
+/-- `atOnce` starts every download at the same time; otherwise one `remotetool` process runs at a time. -/
 public def materializeFiles [MonadWaitTask m] (s : RemoteSession) (epoch : Nat)
-    (files : Array (RemoteExec.Digest × FilePath × Bool)) (lost : Array RemoteExec.Digest := #[]) :
-    m (Except RemoteExec.Error RemoteExec.MaterializeResult) :=
+    (files : Array (RemoteExec.Digest × FilePath × Bool)) (lost : Array RemoteExec.Digest := #[])
+    (atOnce := false) : m (Except RemoteExec.Error RemoteExec.MaterializeResult) :=
   waitForReclient do
-    let t ← RemoteExec.materializeAsync s.client files
+    let t ← (if atOnce then RemoteExec.materializeEachAsync else RemoteExec.materializeAsync) s.client files
     BaseIO.mapTask (t := t) (prio := exitPrio) fun r => do
       noteClientError s epoch lost r
       return r

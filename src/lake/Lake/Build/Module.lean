@@ -1974,7 +1974,7 @@ def Module.fetchRecordedOutputs? [MonadJobK m] (mod : Module) (record : RemoteEx
               if let .error e := answer then return .error e
             return .ok {}
           fetched ← if inPromotion then
-              pure ((← materializeFiles s (← remoteEpoch) files (files.map (·.1))) matches .ok _)
+              pure ((← materializeFiles s (← remoteEpoch) files (files.map (·.1)) (atOnce := true)) matches .ok _)
             else
               materializeHeldFiles? s mod.name.toString files (replay?.map (· s)) lost?
                 (rerunLost := rerunLost) (inAction? := inAction?) (download? := download?)
@@ -2028,7 +2028,7 @@ def Module.fetchCandidateEntries? [MonadJobK m] (mod : Module) (arts : ModuleOut
   try
     let epoch ← remoteEpoch
     let files := needed.map fun (_, o, tmp) => (o.digest, tmp, o.executable)
-    let .ok _ ← materializeFiles s epoch files (files.map (·.1)) | return false
+    let .ok _ ← materializeFiles s epoch files (files.map (·.1)) (atOnce := true) | return false
     for (art, o, tmp) in needed do
       unless (← saveMaterializedArtifact (some cache) o tmp art.descr (writeHash := false)) do
         error s!"{mod.name}: cached .{art.ext} does not match the digest or hash of its service record"
@@ -3891,7 +3891,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     let byPath := usage && inputs?.isNone
     if byPath then mod.dropTrace
     let epoch ← remoteEpoch
-    let materialized ← materializeFiles s epoch (found.map fun (_, d, file, x) => (d, file, x))
+    let materialized ← materializeFiles s epoch (found.map fun (_, d, file, x) => (d, file, x)) (atOnce := true)
     mod.clearOutputHashes
     if let .error e := materialized then
       return .error (.ofError e epoch (msg s!"materializing failed: {e.message}"))
