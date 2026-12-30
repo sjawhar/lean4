@@ -25,7 +25,22 @@ tests/lake/tests/remoteExecLazyRejectSticky/test.sh runs Lake's reclient path th
 tests/lake/tests/remoteExecLazyReaderReplay/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
 tests/lake/tests/remoteExec/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
 tests/lake/tests/remoteExecLazyCacheEntry/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
-tests/lake/tests/remoteExecLazyReaderMatrix/remotetoolError/test.sh runs the reader matrix's 32 F4 cells, where `remotetool` reports the service's error and a reader must print it with the command to run on one line, while the matrix slices are disabled
+tests/lake/tests/remoteExecLazyReaderMatrix/remotetoolError/test.sh runs the reader matrix's 32 F4 cells, where `remotetool` reports the service's error and a reader must print it with the command to run on one line, as a test of its own (the slices run them too)
 tests/lake/tests/remoteExecLazyProbeStderr/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
 tests/lake/tests/remoteExecLazyReaderMatrix/serviceOutputLock/test.sh runs 108 reader matrix cells that check each empty service output lock is for a digest that the command requested or placed, including under --no-build
 tests/lake/tests/remoteExecServiceOutputLock/test.sh checks that two --no-build readers of one corrupt shared cache entry both get verified bytes and leave the repaired entry intact
+tests/lake/tests/remoteExecReclientProcess/test.sh checks probe recovery, launch errors and child reaping when the exit timer fails, INFRA-9385
+tests/lake/tests/remoteExecLazyReaderMatrix/s1/test.sh runs slice 1 of 14 of the reader matrix (harness.sh), INFRA-9385
+tests/lake/tests/remoteExecLazyReaderMatrix/s2/test.sh runs slice 2 of 14 of the reader matrix (harness.sh), INFRA-9385
+tests/lake/tests/remoteExecLazyReaderMatrix/s3/test.sh runs slice 3 of 14 of the reader matrix (harness.sh), INFRA-9385
+tests/lake/tests/remoteExecLazyReaderMatrix/s4/test.sh runs slice 4 of 14 of the reader matrix (harness.sh), INFRA-9385
+tests/lake/tests/remoteExecLazyReaderMatrix/s5/test.sh runs slice 5 of 14 of the reader matrix (harness.sh), INFRA-9385
+tests/lake/tests/remoteExecLazyReaderMatrix/s6/test.sh runs slice 6 of 14 of the reader matrix (harness.sh), INFRA-9385
+tests/lake/tests/remoteExecLazyReaderMatrix/s7/test.sh runs slice 7 of 14 of the reader matrix (harness.sh), INFRA-9385
+tests/lake/tests/remoteExecLazyReaderMatrix/s8/test.sh runs slice 8 of 14 of the reader matrix (harness.sh), INFRA-9385
+tests/lake/tests/remoteExecLazyReaderMatrix/s9/test.sh runs slice 9 of 14 of the reader matrix (harness.sh), INFRA-9385
+tests/lake/tests/remoteExecLazyReaderMatrix/s10/test.sh runs slice 10 of 14 of the reader matrix (harness.sh), INFRA-9385
+tests/lake/tests/remoteExecLazyReaderMatrix/s11/test.sh runs slice 11 of 14 of the reader matrix (harness.sh), INFRA-9385
+tests/lake/tests/remoteExecLazyReaderMatrix/s12/test.sh runs slice 12 of 14 of the reader matrix (harness.sh), INFRA-9385
+tests/lake/tests/remoteExecLazyReaderMatrix/s13/test.sh runs slice 13 of 14 of the reader matrix (harness.sh), INFRA-9385
+tests/lake/tests/remoteExecLazyReaderMatrix/s14/test.sh runs slice 14 of 14 of the reader matrix (harness.sh), INFRA-9385

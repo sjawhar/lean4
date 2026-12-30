@@ -263,6 +263,14 @@ def probe(worker, flags, argv, p):
                                                              "leanGithash": githash},
                                "t": time.time(), "pid": os.getpid()})
     answer = worker.hello({"leanGithash": githash})
+    # CONTROL PLANT remoteExecLazyHandHash: replay a module run from the reader of a held output with a hand hash.
+    if worker.control_plant("remoteExecLazyHandHash") and Path(worker.LOG).name == "rr-show.requests":
+        worker.append(worker.LOG, {"method": "run", "params": {"mnemonic": "LeanModule", "target": "T.A"},
+                                   "t": time.time()})
+    # CONTROL PLANT remoteExec: report a dead service as reachable after the Rx.A outage.
+    if (not answer["reachable"] and os.environ.get("FAKE_DOWN_AT_TARGET") == "Rx.A"
+            and worker.control_plant("remoteExec")):
+        answer = {"reachable": True, "toolchainGithash": githash, "toolchainVerified": True}
     if not answer["reachable"]:
         action_log(log, "REMOTE_ERROR", "STATUS_REMOTE_FAILURE", {"exitCode": 0},
                    "rpc error: code = Unavailable desc = " + (answer.get("reason") or "the service did not answer"))
@@ -284,6 +292,16 @@ def rewrapper(worker, flags, argv):
     # The toolchain probe is the first call of Lake's session, as `hello` was the first request of the removed
     # client's: its row is a `hello`, so that a test sees whether Lake reached the service at all
     if "mnemonic" not in p: return probe(worker, flags, argv, p)
+    # CONTROL PLANT remoteExecRestore: send the restored A.olean to B by digest.
+    if p["target"] == "T.B" and worker.control_plant("remoteExecRestore"):
+        for item in p["inputs"]:
+            if item["rel"].endswith("/T/A.olean") and item.get("path"):
+                item["digest"] = worker.put(item["path"])
+                item["executable"] = worker.executable(item)
+                del item["path"]
+    # CONTROL PLANT remoteExecLazyFromTraceTimeout: discard the caller's action deadline override.
+    if worker.control_plant("remoteExecLazyFromTraceTimeout"):
+        p["timeoutSecs"] = worker.DEFAULT_TIMEOUT_S
     worker.append(worker.LOG, {"method": "run", "params": p, "t": time.time()})
     try:
         result = worker.run(p, skips_cache(flags))
@@ -349,18 +367,36 @@ def fetched_path(flags, rel):
 def download(worker, flags):
     """`remotetool --operation=download_blob`, with the worker's knobs of a `materialize` applied by the fetched
     file's name (its `rel` in the action's input root, or the file it is renamed onto): FAKE_DOWN_FILE,
-    FAKE_MATERIALIZE_FAIL `CODE:SUFFIX`, FAKE_MATERIALIZE_FAIL_ONCE, FAKE_MATERIALIZE_SLEEP_MS,
-    FAKE_MATERIALIZE_DELAY_MS `SUFFIX:MS` and FAKE_LOSE_AFTER_WRITE (the file is written, and the answer is lost).
+    FAKE_DOWN_AT_MATERIALIZE, FAKE_MATERIALIZE_FAIL `CODE:SUFFIX`, FAKE_MATERIALIZE_FAIL_ONCE,
+    FAKE_MATERIALIZE_SLEEP_MS, FAKE_MATERIALIZE_DELAY_MS `SUFFIX:MS` and FAKE_LOSE_AFTER_WRITE.
     The fetch counts as a `materialize` in flight while it runs, as the JSON loop's did, and the answer gets the row
     that `respond` wrote for it."""
     rel = output_name(worker, flags["digest"])
     fetched = fetched_path(flags, rel)
     names = [name for name in (rel, fetched) if name]
-    worker.append(worker.LOG, {"method": "materialize", "params": {"files": [
+    # CONTROL PLANT remoteExecLazyCrossPkg: a root reader runs the dependency module it should only fetch.
+    if (worker.control_plant("remoteExecLazyCrossPkg") and Path(worker.LOG or "").name == "env-show.requests"
+            and rel and rel.endswith("/D/X.olean")):
+        worker.append(worker.LOG, {"method": "run", "params": {"mnemonic": "LeanModule", "target": "D.X"},
+                                   "t": time.time()})
+    worker.append(worker.LOG, {"method": "materialize", "pid": os.getpid(), "params": {"files": [
         {"path": fetched, "digest": flags["digest"], "rel": rel}]}, "t": time.time()})
+    # CONTROL PLANT remoteExecLazyReaderReplay: log a forbidden compile request during a reader's fetch of T.B.
+    if (worker.control_plant("remoteExecLazyReaderReplay") and fetched and Path(fetched).name == "B.olean"
+            and Path(worker.LOG or "").name == "up-noimport-env-l1-read.requests"):
+        worker.append(worker.LOG, {"method": "run", "params": {"target": "T.B", "mnemonic": "LeanModule"},
+                                   "t": time.time()})
     code, _, suffix = (os.environ.get("FAKE_MATERIALIZE_FAIL") or "").partition(":")
     try:
+        trip_at = os.environ.get("FAKE_DOWN_AT_MATERIALIZE")
+        if worker.DOWN_FILE and trip_at and any(name.endswith(trip_at) for name in names):
+            worker.trip_down()
         worker.check_down()
+        # CONTROL PLANT remoteExecLazyPlainReaders: lose the readable sibling's held .ilean during serve.
+        if (worker.control_plant("remoteExecLazyPlainReaders")
+                and Path(worker.LOG or "").name == "r7-serve-service-fetch-skips-trace-serve.requests"
+                and rel and rel.endswith("/T/A.ilean")):
+            raise worker.Err("NOT_FOUND", "fake: the held T.A .ilean was not served", [flags["digest"]])
         if suffix and any(name.endswith(suffix) for name in names) and (
                 os.environ.get("FAKE_MATERIALIZE_FAIL_ONCE") != "1" or worker.once("mfailed", suffix.replace("/", "%2F"))):
             # A service that no longer holds the blob names it, as the JSON path's `materialize` did, so that a check
@@ -371,19 +407,52 @@ def download(worker, flags):
             if worker.MATERIALIZE_SLEEP: time.sleep(worker.MATERIALIZE_SLEEP)
             delay_suffix, _, delay_ms = (os.environ.get("FAKE_MATERIALIZE_DELAY_MS") or "").partition(":")
             if delay_suffix and any(name.endswith(delay_suffix) for name in names):
+                # CONTROL PLANT remoteExecLazyTwoProc: accept only one reader's download of the same held blob.
+                if (worker.control_plant("remoteExecLazyTwoProc")
+                        and Path(worker.LOG or "").name in ("tx-env.requests", "ty-env.requests")
+                        and not worker.once("control-two-proc", flags["digest"].split("/")[0])):
+                    raise worker.Err("INVALID", "fake: duplicate download of the held blob")
                 time.sleep(int(delay_ms) / 1000)
-            shutil.copyfile(worker.blob_path(flags["digest"]), flags["path"])
+                # CONTROL PLANT remoteExecLazySharedFetch: start a second download while the delayed fetch is in flight.
+                if worker.control_plant("remoteExecLazySharedFetch"):
+                    worker.append(worker.LOG, {"method": "materialize", "params": {"files": [
+                        {"path": fetched, "digest": flags["digest"], "rel": rel}]}, "t": time.time()})
+            blob = Path(worker.blob_path(flags["digest"]))
+            # CONTROL PLANT remoteExecLazyLostSetup: serve the lost olean from the eager seed instead of reporting loss.
+            if (worker.control_plant("remoteExecLazyLostSetup") and Path(worker.LOG or "").name == "s1-setup.requests"
+                    and rel and rel.endswith("/T/A.olean") and not blob.exists()):
+                blob = Path(worker.LOG).parent / "s1-seed/.lake/build/lib/lean/T/A.olean"
+            shutil.copyfile(blob, flags["path"])
+            # CONTROL PLANT remoteExecLazyCacheEntry: return empty bytes for the fallback fetch of T.B's .olean.
+            if (worker.control_plant("remoteExecLazyCacheEntry") and fetched and Path(fetched).name == "B.olean"
+                    and Path(worker.LOG or "").name == "unread-seq-1-false-present-1.requests"):
+                Path(flags["path"]).write_bytes(b"")
+            # CONTROL PLANT remoteExecLazyCutoff: fetch the held .ilean along with T.A's .olean.
+            if worker.control_plant("remoteExecLazyCutoff") and fetched and fetched.endswith("/T/A.olean"):
+                ilean = rel.removesuffix(".olean") + ".ilean"
+                for row in reversed(Path(worker.CAS, "output-names.jsonl").read_text().splitlines()):
+                    output = json.loads(row)
+                    if output["rel"] == ilean:
+                        shutil.copyfile(worker.blob_path(output["hash"]), Path(fetched).with_suffix(".ilean"))
+                        break
         if os.environ.get("FAKE_LOSE_AFTER_WRITE"):
             raise worker.Err("UNAVAILABLE", "fake: the connection ended after the files were written")
     except FileNotFoundError:
         answered(worker, "materialize", {"code": "NOT_FOUND", "message": "blob not in the CAS",
                                          "missing": [flags["digest"]]})
+        # CONTROL PLANT remoteExecLazyBatch: ask again for the blob the service said it lost.
+        if worker.control_plant("remoteExecLazyBatch"):
+            worker.append(worker.LOG, {"method": "materialize", "params": {"files": [
+                {"path": fetched, "digest": flags["digest"], "rel": rel}]}, "t": time.time()})
         print(f"rpc error: code = NotFound desc = {flags['digest']}", file=sys.stderr)
         return 1
     except worker.Err as err:
         answered(worker, "materialize", err.error)
         code = {"UNAVAILABLE": "Unavailable", "NOT_FOUND": "NotFound", "INVALID": "InvalidArgument"}.get(
             err.error["code"], "Internal")
+        # CONTROL PLANT remoteExecLazyRefetchLost: report a lost blob to Lake as a service outage.
+        if code == "NotFound" and worker.control_plant("remoteExecLazyRefetchLost"):
+            code = "Unavailable"
         print(f"rpc error: code = {code} desc = {err.error['message']}", file=sys.stderr)
         return 1
     answered(worker, "materialize", None,
