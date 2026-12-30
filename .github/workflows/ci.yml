@@ -495,6 +495,10 @@ jobs:
                 job["CMAKE_OPTIONS"] = (job["CMAKE_OPTIONS"] ? job["CMAKE_OPTIONS"] + " " : "") + "-DLAKE_CI=ON";
               }
             }
+            // MEASUREMENT ONLY, do not merge: five runs of remoteExecMemory alone, each on a runner of its own
+            const measured = matrix.find((job) => job["name"] == "Linux release");
+            matrix = [1, 2, 3, 4, 5].map((i) => ({...measured, "name": `Linux release m${i}`,
+              "CTEST_OPTIONS": "-R remoteExecMemory -V", "upload": false, "check-rebootstrap": false, "test-bench": false}));
             console.log(`matrix:\n${JSON.stringify(matrix, null, 2)}`);
             matrix = matrix.filter((job) => job["enabled"]);
             core.setOutput('matrix', matrix.filter((job) => !job["secondary"]));
