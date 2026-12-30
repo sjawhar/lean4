@@ -8,6 +8,7 @@ module
 prelude
 public import Lake.Util.Log
 import Std.Sync.Mutex
+import Std.Internal.UV.Timer
 import Init.Data.String.TakeDrop
 
 namespace Lake
@@ -57,6 +58,101 @@ public def outputProc (args : IO.Process.SpawnArgs) (input? : Option String := n
   let exitCode ← child.wait
   let stdout ← IO.ofExcept stdout.get
   return {exitCode, stdout, stderr}
+
+/-- A process that `awaitExit` waits for: the poll that reaps it, and the promise of its exit code. -/
+structure ExitWait where
+  poll : IO (Option UInt32)
+  promise : IO.Promise (Except IO.Error UInt32)
+
+/--
+The processes that `awaitExit` waits for, and whether a tick is armed to poll them. One tick polls
+them all: a timer and a task per process per poll cost about 90 µs of CPU each under gVisor, against
+0.5 µs for `tryWait` itself.
+-/
+builtin_initialize exitWaits : Std.Mutex (Array ExitWait × Bool) ← Std.Mutex.new (#[], false)
+
+/-- How often `awaitExit` polls the processes it waits for, in milliseconds. -/
+def exitTickMs : UInt64 := 20
+
+mutual
+/-- Arms the next tick of `awaitExit`'s poll. Without a timer, every waiting process fails. -/
+partial def armExitTick : BaseIO Unit := do
+  match ← (do (← Std.Internal.UV.Timer.mk exitTickMs false).next : IO (IO.Promise Unit)).toBaseIO with
+  -- A stopped timer resolves its promise to `none`; either way, poll.
+  | .ok tick => BaseIO.chainTask tick.result? fun _ => pollExits
+  | .error e =>
+    let waits ← exitWaits.atomically do
+      let (waits, _) ← get
+      set ((#[] : Array ExitWait), false)
+      return waits
+    for w in waits do w.promise.resolve (.error e)
+
+/--
+Polls every process that `awaitExit` waits for, and arms the next tick while any still runs. The
+promises are resolved outside the lock, as code that continues on them may wait for another process.
+-/
+partial def pollExits : BaseIO Unit := do
+  let (done, more) ← exitWaits.atomically do
+    let (waits, _) ← get
+    let mut running := #[]
+    let mut done := #[]
+    for w in waits do
+      match ← w.poll.toBaseIO with
+      | .ok none => running := running.push w
+      | .ok (some code) => done := done.push (w.promise, Except.ok code)
+      | .error e => done := done.push (w.promise, Except.error e)
+    set (running, !running.isEmpty)
+    return (done, !running.isEmpty)
+  for (promise, r) in done do promise.resolve r
+  if more then armExitTick
+end
+
+/--
+Waits holding no thread for `poll` to give a process's exit code: every `exitTickMs`, while any
+process is waited for, one short task of the pool polls them all. `poll` is usually
+`IO.Process.Child.tryWait`, which does not block.
+-/
+public def awaitExit (poll : IO (Option UInt32)) : BaseIO (Task (Except IO.Error UInt32)) := do
+  let promise ← IO.Promise.new
+  let arm ← exitWaits.atomically do
+    let (waits, armed) ← get
+    set (waits.push {poll, promise}, true)
+    return !armed
+  if arm then armExitTick
+  return promise.result?.map (sync := true) fun
+    | some r => r
+    | none => .error (IO.userError "the wait for a process ended without its exit code")
+
+/--
+Spawns a process as `spawnProc` does, with its standard input null and its standard output and error
+written to the files `out` and `err`. `IO.Process.Stdio` has no file option, so `sh` opens the files
+and `exec`s the command. Do not turn these into pipes: a pipe needs a thread that reads it for as
+long as the process runs, and a thread per waiting process is what this avoids (see `outputAsync`).
+-/
+public def spawnToFiles (args : IO.Process.SpawnArgs) (out err : System.FilePath) (inheritBuildLock := true) :
+    IO (IO.Process.Child {stdin := .null, stdout := .null, stderr := .null}) :=
+  spawnProc {args with
+    cmd := "/bin/sh"
+    args := #["-c", "o=$1 e=$2; shift 2; exec \"$@\" >\"$o\" 2>\"$e\"", "sh", out.toString, err.toString,
+      args.cmd] ++ args.args
+    stdin := .null, stdout := .null, stderr := .null} inheritBuildLock
+
+/-- A process that `spawnToFiles` started: its standard streams are not pipes. -/
+public abbrev FileChild := IO.Process.Child {stdin := .null, stdout := .null, stderr := .null}
+
+/--
+Runs a process as `outputProc` does, but holding no thread while it runs: its output goes to files in
+`dir` (`spawnToFiles`), and its exit is awaited with `awaitExit`. The task gives the process's output.
+-/
+public def outputAsync (args : IO.Process.SpawnArgs) (dir : System.FilePath) (inheritBuildLock := true) :
+    IO (Task (Except IO.Error IO.Process.Output)) := do
+  let out := dir / "stdout"
+  let err := dir / "stderr"
+  let child ← spawnToFiles args out err inheritBuildLock
+  let exit ← awaitExit child.tryWait
+  IO.mapTask (t := exit) fun
+    | .ok exitCode => do return {exitCode, stdout := ← IO.FS.readFile out, stderr := ← IO.FS.readFile err}
+    | .error e => throw e
 
 /--
 Runs a process to completion with `outputProc`, as `IO.Process.run` does: returns its standard

@@ -31,8 +31,7 @@ public structure ReclientConfig where
   credentialsHelper? : Option FilePath := none
   logDir? : Option FilePath := none
 
-abbrev DownloadProcesses :=
-  Std.HashMap Nat (IO.Process.Child {stdin := .null, stdout := .piped, stderr := .piped})
+abbrev DownloadProcesses := Std.HashMap Nat FileChild
 
 public structure Reclient where
   root : FilePath
@@ -45,8 +44,7 @@ public structure Reclient where
   casFlags : Array String
   logLaunches : Bool
   nextFetch : IO.Ref Nat
-  private downloads :
-    Std.Mutex (Option (Std.HashMap Nat (IO.Process.Child {stdin := .null, stdout := .piped, stderr := .piped})))
+  private downloads : Std.Mutex (Option DownloadProcesses)
 
 -- Reclient subprocesses write to scratch paths; only Lake can publish their output in the checkout.
 def runProgram (exe : FilePath) (args : Array String)
@@ -138,62 +136,73 @@ def writeMode (path : FilePath) (executable : Bool) : IO Unit := do
   let other : IO.AccessRight := {read := true, execution := executable}
   IO.setAccessRights path ⟨owner, other, other⟩
 
+/--
+Starts `remotetool`'s download of `digest` to `path`, with its output in files beside `path`
+(`spawnToFiles`), and gives that output once it exits, holding no thread while it runs. The process
+stays in `downloads` until a poll reaps it under the same lock, so `Reclient.stop` never kills a PID
+that waitpid has released.
+-/
 def fetchBlob (r : Reclient) (serial : Nat) (digest : Digest) (path : FilePath) :
-    IO IO.Process.Output := do
+    IO (Task (Except IO.Error IO.Process.Output)) := do
+  let dir := path.parent.getD "."
+  let out := dir / "stdout"
+  let err := dir / "stderr"
   let child ← r.downloads.atomically (m := IO) do
     let some downloads ← get | throw (IO.userError "the reclient session was stopped")
-    let child ← spawnProc {
+    let child ← spawnToFiles {
       cmd := r.remotetool.toString
       args := r.casFlags ++ #["--operation=download_blob", s!"--digest={digest}",
         s!"--path={path}", "--overwrite", s!"--log_dir={r.logDir}", "--rpc_timeouts=default=30s"]
       env := #[("RBE_cfg", none), ("FLAG_cfg", none)]
-      stdin := .null, stdout := .piped, stderr := .piped
-    } (inheritBuildLock := false)
+    } out err (inheritBuildLock := false)
     set (some (downloads.insert serial child))
     return child
-  let out ← IO.asTask child.stdout.readToEnd Task.Priority.dedicated
-  let (stdout, stderr) ← try
-    let stderr ← child.stderr.readToEnd.toBaseIO
-    pure (out.get, stderr)
-  finally
-    -- Remove the child before waitpid can release its PID for reuse.
-    r.downloads.atomically (m := BaseIO) (modify (·.map (·.erase serial)))
-  let exitCode ← child.wait
-  return {stdout := ← IO.ofExcept stdout, stderr := ← IO.ofExcept stderr, exitCode}
+  let exit ← awaitExit <| r.downloads.atomically (m := IO) do
+    let code? ← child.tryWait
+    if code?.isSome then modify (·.map (·.erase serial))
+    return code?
+  IO.mapTask (t := exit) fun
+    | .ok exitCode => do return {exitCode, stdout := ← IO.FS.readFile out, stderr := ← IO.FS.readFile err}
+    | .error e => throw e
 
-/-- Download and check a blob before replacing its destination. -/
-public def Reclient.download (r : Reclient) (digest : Digest) (file : FilePath)
-    (executable : Bool) : IO (Except String Unit) := do
+/--
+Downloads and checks a blob before replacing its destination. The task holds no thread while
+`remotetool` runs (`fetchBlob`).
+-/
+public def Reclient.downloadAsync (r : Reclient) (digest : Digest) (file : FilePath)
+    (executable : Bool) : IO (Task (Except IO.Error (Except String Unit))) := do
   let parent := file.parent.getD "."
   IO.FS.createDirAll parent
   let serial ← r.nextFetch.modifyGet fun n => (n, n + 1)
   let scratch := parent / s!".{r.root.fileName.getD "reclient"}-{serial}"
   IO.FS.createDir scratch
   let temp := scratch / "blob"
-  try
-    let out ← fetchBlob r serial digest temp
-    -- `remotetool` ends its error with a newline, and callers put text after it
-    if out.exitCode != 0 then return .error out.stderr.trimAscii.copy
-    let data ← temp.metadata
-    let actual ← sha256File temp
-    if actual.hex != digest.hash || data.byteSize != digest.size.toUInt64 then
-      return .error s!"downloaded {file} does not match {digest}"
-    writeMode temp executable
-    let published ← r.downloads.atomically (m := IO) do
-      if (← getThe (Option DownloadProcesses)).isNone then return false
-      -- Later builds trust the `.hash` file of an output, so an old one must not stay beside the new bytes if the build
-      -- ends here
-      removeFileIfExists <| file.toString ++ ".hash"
-      IO.FS.rename temp file
-      return true
-    unless published do return .error "the reclient session was stopped before publishing the download"
-    if r.logLaunches then
-      let line := s!"lake: fetched {file} ({digest.size} bytes, {digest})"
-      IO.FS.writeFile (r.logDir / s!"fetch-{serial}.log") (line ++ "\n")
-      IO.eprintln line
-    return .ok ()
-  finally
-    IO.FS.removeDirAll scratch
+  let fetched ← try fetchBlob r serial digest temp catch e => IO.FS.removeDirAll scratch; throw e
+  IO.mapTask (t := fetched) fun out? => do
+    try
+      let out ← IO.ofExcept out?
+      -- `remotetool` ends its error with a newline, and callers put text after it
+      if out.exitCode != 0 then return .error out.stderr.trimAscii.copy
+      let data ← temp.metadata
+      let actual ← sha256File temp
+      if actual.hex != digest.hash || data.byteSize != digest.size.toUInt64 then
+        return .error s!"downloaded {file} does not match {digest}"
+      writeMode temp executable
+      let published ← r.downloads.atomically (m := IO) do
+        if (← getThe (Option DownloadProcesses)).isNone then return false
+        -- Later builds trust the `.hash` file of an output, so an old one must not stay beside the new bytes if the
+        -- build ends here
+        removeFileIfExists <| file.toString ++ ".hash"
+        IO.FS.rename temp file
+        return true
+      unless published do return .error "the reclient session was stopped before publishing the download"
+      if r.logLaunches then
+        let line := s!"lake: fetched {file} ({digest.size} bytes, {digest})"
+        IO.FS.writeFile (r.logDir / s!"fetch-{serial}.log") (line ++ "\n")
+        IO.eprintln line
+      return .ok ()
+    finally
+      IO.FS.removeDirAll scratch
 
 public inductive ReclientInputBody
   | file (path : FilePath) (executable? : Option Bool := none) (expected? : Option Digest := none)
@@ -235,7 +244,11 @@ def outputDirs (a : ReclientAction) : Array String := Id.run do
       dirs := dirs.push dir
   return dirs
 
-def runStaged (r : Reclient) (a : ReclientAction) (temp : FilePath) : IO ReclientResult := do
+/--
+Stages `a` in `temp` and starts `rewrapper` on it. The task holds no thread while `rewrapper` runs:
+its output goes to files in `temp` (`outputAsync`).
+-/
+def runStaged (r : Reclient) (a : ReclientAction) (temp : FilePath) : IO (Task (Except IO.Error ReclientResult)) := do
   let pending := temp / "input"
   let wdLabel := "w"
   let cwd := pending / wdLabel
@@ -334,30 +347,40 @@ def runStaged (r : Reclient) (a : ReclientAction) (temp : FilePath) : IO Reclien
     let line := s!"lake: launching {r.rewrapper} sha256:{r.wrapperDigest} for {a.target} (exec_root={root})"
     IO.FS.writeFile (log.addExtension "launch") (line ++ "\n")
     IO.eprintln line
-  let output ← outputProc {
+  let output ← outputAsync {
     cmd := r.rewrapper.toString, args, cwd := some (root / wdLabel)
     env := (a.env.map fun (name, value) => (name, some value)) ++ #[("RBE_cfg", none), ("FLAG_cfg", none)]
-  } (inheritBuildLock := false)
-  let actionLog ← match ← (IO.FS.readFile log).toBaseIO with
-    | .ok contents => pure (parseReclientLog contents)
-    | .error err =>
-      -- A file error's text puts the file on a line of its own (`IO.Error.toString`); keep it on the message's line.
-      let lines := ((toString err).splitOn "\n").map (·.trimAscii.copy) |>.filter (!·.isEmpty)
-      pure (.error s!"rewrapper did not write an action log: {"; ".intercalate lines}")
-  let missing := if output.exitCode == 0 then #[] else Id.run do
-    let text := output.stderr ++ (actionLog.toOption.map (·.message)).getD ""
-    if text.contains "no such file or directory" then
-      return virtualDigests.filterMap fun (p, d) => if text.contains p then some d else none
-    if text.contains "NOT_FOUND" then
-      return virtualDigests.filterMap fun (_, d) => if text.contains d.hash then some d else none
-    return #[]
-  return {output, actionLog, missing}
+  } temp (inheritBuildLock := false)
+  let virtuals := virtualDigests
+  IO.mapTask (t := output) fun output? => do
+    let output ← IO.ofExcept output?
+    let actionLog ← match ← (IO.FS.readFile log).toBaseIO with
+      | .ok contents => pure (parseReclientLog contents)
+      | .error err =>
+        -- A file error's text puts the file on a line of its own (`IO.Error.toString`); keep it on the message's line.
+        let lines := ((toString err).splitOn "\n").map (·.trimAscii.copy) |>.filter (!·.isEmpty)
+        pure (.error s!"rewrapper did not write an action log: {"; ".intercalate lines}")
+    let missing := if output.exitCode == 0 then #[] else Id.run do
+      let text := output.stderr ++ (actionLog.toOption.map (·.message)).getD ""
+      if text.contains "no such file or directory" then
+        return virtuals.filterMap fun (p, d) => if text.contains p then some d else none
+      if text.contains "NOT_FOUND" then
+        return virtuals.filterMap fun (_, d) => if text.contains d.hash then some d else none
+      return #[]
+    return {output, actionLog, missing}
 
-/-- A fresh execution root keeps the proxy's absolute-path metadata cache valid across source edits. -/
-public def Reclient.run (r : Reclient) (a : ReclientAction) : IO ReclientResult := do
+/--
+Runs `a` with `rewrapper`, holding no thread while it runs. A fresh execution root keeps the proxy's
+absolute-path metadata cache valid across source edits.
+-/
+public def Reclient.runAsync (r : Reclient) (a : ReclientAction) : IO (Task (Except IO.Error ReclientResult)) := do
   let temp ← IO.FS.createTempDir
-  try
-    runStaged r a temp
-  finally
+  let staged ← try runStaged r a temp catch e => removeDirAllIfExists temp; throw e
+  IO.mapTask (t := staged) fun result => do
     -- The proxy can remove its own temporary files after rewrapper returns.
     removeDirAllIfExists temp
+    IO.ofExcept result
+
+/-- `Reclient.runAsync`, waited for on this thread. -/
+public def Reclient.run (r : Reclient) (a : ReclientAction) : IO ReclientResult := do
+  IO.ofExcept (← IO.wait (← r.runAsync a))

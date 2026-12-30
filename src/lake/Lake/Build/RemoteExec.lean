@@ -707,25 +707,31 @@ def noteClientError (s : RemoteSession) (epoch : Nat)
       if (← remoteEpochRef.get) == epoch then
         set (some (SessionDecision.unreachable s!"build service at {s.cfg.endpoint} did not answer: {e.message}"))
 
-/-- A `JobK` caller can suspend its job rather than hold a build worker while reclient runs. -/
-def waitForReclient [MonadWaitTask m] (action : BaseIO α) : m α :=
-  waitTask (BaseIO.asTask (prio := .dedicated) action) action
+/--
+A `JobK` caller suspends its job rather than hold a build worker while reclient runs, and the task
+that `start` makes holds no thread either (`RemoteExec.executeAsync`); a caller that blocks waits
+for the task on its own thread.
+-/
+def waitForReclient [MonadWaitTask m] (start : BaseIO (Task α)) : m α :=
+  waitTask start (do IO.wait (← start))
 
 public def runAction [MonadWaitTask m] (s : RemoteSession) (epoch : Nat) (params : Json)
     (lost : Array RemoteExec.Digest := #[]) (noteOutage := true) :
     m (Except RemoteExec.Error RemoteExec.RunResult) :=
   waitForReclient do
-    let r ← RemoteExec.execute s.client params
-    if noteOutage then noteClientError s epoch lost r
-    return r
+    let t ← RemoteExec.executeAsync s.client params
+    BaseIO.mapTask (t := t) fun r => do
+      if noteOutage then noteClientError s epoch lost r
+      return r
 
 public def materializeFiles [MonadWaitTask m] (s : RemoteSession) (epoch : Nat)
     (files : Array (RemoteExec.Digest × FilePath × Bool)) (lost : Array RemoteExec.Digest := #[]) :
     m (Except RemoteExec.Error RemoteExec.MaterializeResult) :=
   waitForReclient do
-    let r ← RemoteExec.materialize s.client files
-    noteClientError s epoch lost r
-    return r
+    let t ← RemoteExec.materializeAsync s.client files
+    BaseIO.mapTask (t := t) fun r => do
+      noteClientError s epoch lost r
+      return r
 
 /-- Attempts allowed by the `fail` policy. Retry only after a probe finds the service available.
 Lost-input recovery is part of an attempt (`runRetryingLost`). -/
@@ -1870,7 +1876,7 @@ public def materializeTogether (s : RemoteSession) (groups : Array (Array (Remot
     for i in [:count] do
       let request := pending.extract (i * pending.size / count) ((i + 1) * pending.size / count)
       let files := request.map fun (_, digest, file, exe) => (digest, file, exe)
-      tasks := tasks.push (request, ← BaseIO.asTask (RemoteExec.materialize s.client files))
+      tasks := tasks.push (request, ← RemoteExec.materializeAsync s.client files)
     let mut again : Array (Nat × RemoteExec.Digest × FilePath × Bool) := #[]
     for (request, task) in tasks do
       let answer ← IO.wait task
