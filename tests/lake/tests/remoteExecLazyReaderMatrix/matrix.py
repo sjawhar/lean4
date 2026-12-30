@@ -483,12 +483,16 @@ def cmd_fault(kind, requests, *args):
     print(f'fault shown: {kind}')
 
 
-def baseline_error(line):
+def baseline_error(line, wrapped=False):
     """An error line of a `--no-build` row with its digests, and the module of the chain it names, left out: which held
-    file a fetch of several fails on first depends on the order in which they are fetched. `remotetool`, which the
-    record at c180a1e4 predates, wraps the service's error as `rpc error: code = <code> desc = <error>`; the record
-    holds the error alone."""
-    line = re.sub(r'rpc error: code = \w+ desc = ', '', line.strip())
+    file a fetch of several fails on first depends on the order in which they are fetched. With WRAPPED (an F4 row, whose
+    service error reaches Lake through `remotetool`, which the record at c180a1e4 predates) also the one
+    `rpc error: code = <code> desc = ` that `remotetool` puts at the start of a materialize's error; the record holds the
+    error alone."""
+    line = line.strip()
+    if wrapped:
+        line = re.sub(r'^(error: materializing T\.[ABC] from the build service failed: )rpc error: code = [A-Za-z]+ desc = ',
+                      r'\1', line, count=1)
     return re.sub(r'\bT\.[ABC]\b', 'T.?', re.sub(r'[0-9a-f]{64}/\d+', '<digest>', line))
 
 
@@ -557,7 +561,7 @@ def cmd_baseline(cell, baseline_file, status, out, requests, on_before, on_after
     full = '--full' in opts
     names = artifact_names([opts[i + 1] for i, o in enumerate(opts) if o == '--names'])
     text = norm_text(Path(out).read_text(errors='replace'))
-    errors = sorted({baseline_error(l) for l in text.splitlines() if l.startswith('error:')})
+    errors = sorted({baseline_error(l, ':F4:' in cell) for l in text.splitlines() if l.startswith('error:')})
     ch = changes(json.loads(Path(on_before).read_text()), json.loads(Path(on_after).read_text()))
     got = {'cell': cell, 'exit': int(Path(status).read_text().strip()), 'errors': errors,
            'writes': baseline_writes(ch, full, names)}
@@ -627,11 +631,15 @@ def cmd_baseline_selftest():
               f'{"" if ok else " (wrong)"}')
         if not ok:
             bad.append(name)
-    failed = 'error: materializing T.B from the build service failed: '
-    for name, line, same in [
-            ('the error under remotetool\'s wrapper', failed + 'rpc error: code = Internal desc = fake: x', True),
-            ('another error under the wrapper', failed + 'rpc error: code = Internal desc = fake: y', False)]:
-        ok = (baseline_error(line) == baseline_error(failed + 'fake: x')) == same
+    failed, wrap = 'error: materializing T.B from the build service failed: ', 'rpc error: code = Internal desc = '
+    for name, line, wrapped, record, same in [
+            ('an F4 error under remotetool\'s wrapper', failed + wrap + 'fake: x', True, failed + 'fake: x', True),
+            ('another F4 error under the wrapper', failed + wrap + 'fake: y', True, failed + 'fake: x', False),
+            ('an F4 error under two wrappers', failed + wrap + wrap + 'fake: x', True, failed + 'fake: x', False),
+            ('a wrapper inside an F4 error', failed + 'fake: ' + wrap + 'x', True, failed + 'fake: x', False),
+            ('the wrapper in a row other than F4', failed + wrap + 'fake: x', False, failed + 'fake: x', False),
+            ('the wrapper in another error line', 'error: T.B: ' + wrap + 'x', True, 'error: T.B: x', False)]:
+        ok = (baseline_error(line, wrapped) == baseline_error(record)) == same
         print(f'baseline control: {name}: {"matches" if same == ok else "differs"}{"" if ok else " (wrong)"}')
         if not ok:
             bad.append(name)
