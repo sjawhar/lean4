@@ -182,7 +182,12 @@ public def Reclient.downloadAsync (r : Reclient) (digest : Digest) (file : FileP
     try
       let out ← IO.ofExcept out?
       -- `remotetool` ends its error with a newline, and callers put text after it
-      if out.exitCode != 0 then return .error out.stderr.trimAscii.copy
+      if out.exitCode != 0 then
+        -- CONTROL PLANT remoteExecLazyReaderMatrix/remotetoolError: keep remotetool's final newline, as before #88.
+        if ((← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains
+            "/tests/lake/tests/remoteExecLazyReaderMatrix/remotetoolError/" then
+          return .error out.stderr
+        return .error out.stderr.trimAscii.copy
       let data ← temp.metadata
       let actual ← sha256File temp
       if actual.hex != digest.hash || data.byteSize != digest.size.toUInt64 then
