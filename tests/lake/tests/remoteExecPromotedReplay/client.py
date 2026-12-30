@@ -12,7 +12,7 @@ the download onto.
 SERVICE_SKEW: a file. While it exists, every action runs with `PROMOTED_REPLAY_SIDE=service`, a variable that Lake does
 not send: a worker on which the same action gives other bytes.
 """
-import json, os, re, shutil, sys, tempfile, time
+import contextlib, io, json, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 
@@ -117,8 +117,53 @@ def self_test():
     else:
         sys.exit("client.py self-test: an unknown target suffix took a mnemonic")
     download_self_test()
+    probe_self_test()
     print("client.py self-test: pass")
     return 0
+
+
+def action_log_complete(path):
+    """Whether Lake accepts the action log `path`: a SUCCESS or CACHE_HIT log must name its action
+    (`Util/ReclientLog.lean:108`, which throws `incomplete rewrapper action log` otherwise). Returns the status too."""
+    lines = [line.strip() for line in Path(path).read_text().splitlines()]
+    status = next((line.split(":", 1)[1].strip() for line in lines if line.startswith("status:")), "")
+    named = any(line.startswith("action_digest:") for line in lines)
+    return (status not in ("SUCCESS", "CACHE_HIT") or named), status
+
+
+def probe_self_test():
+    """The toolchain probe: an answered hello writes a SUCCESS action log that names its action, and the worker's
+    `hello` row and its answer row. Without the action digest Lake refuses the session with `incomplete rewrapper
+    action log`, which failed every test of the stand-in, so the control here is that the same log without that
+    field does not pass `action_log_complete`."""
+    import fake_lean_remote as worker
+    with tempfile.TemporaryDirectory() as d:
+        for knob in [name for name in os.environ if name.startswith("FAKE_")]:
+            if knob not in ("FAKE_CAS",): del os.environ[knob]
+        worker.LOG = f"{d}/probe.log"
+        log, argv = f"{d}/action.log", [sys.executable, "-c", "print('0123456789abcdef')"]
+        p = {"target": "verify Lean toolchain", "argv": argv}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = probe(worker, {"action_log": log}, argv, p)
+        if rc != 0 or out.getvalue() != "0123456789abcdef":
+            sys.exit(f"client.py self-test: an answered probe exited {rc} with the revision {out.getvalue()!r}")
+        complete, status = action_log_complete(log)
+        if status != "SUCCESS" or not complete:
+            sys.exit(f"client.py self-test: an answered probe's action log is {status} and names no action: "
+                     f"{Path(log).read_text()!r}")
+        # The control: the same log without the action digest must not pass
+        action_log(log, "SUCCESS", "STATUS_REMOTE_EXECUTION", {"exitCode": 0})
+        if action_log_complete(log)[0]:
+            sys.exit("client.py self-test: a SUCCESS action log with no action digest passed the check")
+        rows = [json.loads(line) for line in Path(worker.LOG).read_text().splitlines() if line.strip()]
+        kinds = [(r.get("method"), r.get("answer")) for r in rows]
+        if kinds != [("hello", None), (None, "hello")]:
+            sys.exit(f"client.py self-test: an answered probe wrote the rows {kinds}")
+        if not (rows[1]["reachable"] and rows[1]["toolchainVerified"]
+                and rows[1]["toolchainGithash"] == "0123456789abcdef"):
+            sys.exit(f"client.py self-test: the probe's hello answer is {rows[1]}")
+
 
 
 def download_self_test():
@@ -181,23 +226,88 @@ def action_log(path, status, completion, result, message=""):
     Path(path).write_text("\n".join(lines + ["}", f"completion_status: {completion}", ""]))
 
 
+def answered(worker, method, error, result=None, *, target=None, mnemonic=None):
+    """The answer row of a request, as the JSON loop's `respond` wrote it (`../remoteExec/fake_lean_remote.py`):
+    every `materialize`, and a `run` only for the `LakeHash` requests whose answers the checks read. `error` is the
+    error object of a failed answer, or None for the result of one that succeeded."""
+    if method == "run" and mnemonic != "LakeHash": return
+    row = {"answer": method, "t": time.time(), "pid": os.getpid()}
+    if target is not None: row["target"] = target
+    row.update({"error": error} if error is not None else {"result": result})
+    worker.append(worker.LOG, row)
+
+
+def local_githash(argv):
+    """The Lean revision this Lake runs, which the removed client sent as the `hello` request's `leanGithash`: the
+    output of the probe's own command (`lean --githash`)."""
+    try:
+        out = subprocess.run(argv, capture_output=True, text=True)
+    except OSError:
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def probe(worker, flags, argv, p):
+    """Lake's toolchain probe (`lean --githash`, `Util/RemoteExec.lean` `RemoteExec.probe`) as the removed client's
+    `hello`: the worker's `hello` gives the answer, so the knobs of a service that does not answer or runs another
+    Lean (FAKE_DOWN_FILE, FAKE_UNREACHABLE, FAKE_UNREACHABLE_LATER, FAKE_UNVERIFIED_LATER, FAKE_HELLO_SEQUENCE,
+    FAKE_UNVERIFIED, FAKE_OMIT_VERIFIED, FAKE_GITHASH, FAKE_HELLO_DELAY_S) reach Lake again, and the worker writes
+    the `{"answer": "hello", …}` row that the checks read.
+
+    Lake reads the probe's `stdout` as the service's revision and takes it as verified only when the action also
+    exited 0, so an answer that reports a revision it did not verify exits nonzero: a revision other than this
+    Lake's is a mismatch, and this Lake's own, unverified, is a refusal (`helloVerdict`)."""
+    log = flags["action_log"]
+    githash = local_githash(argv)
+    worker.append(worker.LOG, {"method": "hello", "params": {"target": p["target"], "argv": argv,
+                                                             "leanGithash": githash},
+                               "t": time.time(), "pid": os.getpid()})
+    answer = worker.hello({"leanGithash": githash})
+    if not answer["reachable"]:
+        action_log(log, "REMOTE_ERROR", "STATUS_REMOTE_FAILURE", {"exitCode": 0},
+                   "rpc error: code = Unavailable desc = " + (answer.get("reason") or "the service did not answer"))
+        return 1
+    # The log of an answered probe names the action, which Lake requires of a SUCCESS or CACHE_HIT log
+    # (`Util/ReclientLog.lean:108`); the probe is no action of a module, so it gets no action-cache entry and no
+    # line in the fake's action log, and its digest names the request alone
+    action = worker.bytes_digest(json.dumps(p, sort_keys=True).encode())
+    sys.stdout.write(answer.get("toolchainGithash") or "")
+    if answer.get("toolchainVerified") is True:
+        action_log(log, "SUCCESS", "STATUS_REMOTE_EXECUTION", {"exitCode": 0, "action": action})
+        return 0
+    action_log(log, "NON_ZERO_EXIT", "STATUS_NON_ZERO_EXIT", {"exitCode": 1, "action": action})
+    return 1
+
+
 def rewrapper(worker, flags, argv):
     p, log = request(flags, argv), flags["action_log"]
-    if "mnemonic" in p:
-        worker.append(worker.LOG, {"method": "run", "params": p, "t": time.time()})
-    else:
-        # The toolchain probe is the first call of Lake's session, as `hello` was the first request of the removed
-        # client's: its row is a `hello`, so that a test sees whether Lake reached the service at all
-        worker.append(worker.LOG, {"method": "hello", "params": {"target": p["target"], "argv": argv},
-                                   "t": time.time(), "pid": os.getpid()})
+    # The toolchain probe is the first call of Lake's session, as `hello` was the first request of the removed
+    # client's: its row is a `hello`, so that a test sees whether Lake reached the service at all
+    if "mnemonic" not in p: return probe(worker, flags, argv, p)
+    worker.append(worker.LOG, {"method": "run", "params": p, "t": time.time()})
     try:
         result = worker.run(p, skips_cache(flags))
+        # An action the service killed for its memory or its disk answers the exit code -1 (contract C5.1). An
+        # action log carries the process's exit status, a byte, so the removed client reported that action as
+        # `Lean exited with code 255`; keep that reading. A result the test made malformed (FAKE_MALFORMED_TARGET)
+        # can hold anything here, and it must reach the log as it is, not end this process.
+        exit_code = result.get("exitCode")
+        if isinstance(exit_code, int) and exit_code < 0: result = dict(result, exitCode=exit_code & 0xFF)
     except worker.Err as err:
+        answered(worker, "run", err.error, target=p["target"], mnemonic=p["mnemonic"])
+        if err.error["code"] == "TIMEOUT":
+            # An action that ran past its deadline answers DeadlineExceeded, which the SDK turns into a timeout
+            # result with exit code 142 and no message (remote-apis-sdks go/pkg/rexec/rexec.go:497,
+            # command.NewTimeoutResult), logged with the status TIMEOUT that Lake reads
+            # (Util/RemoteExec.lean:126). Its remote metadata keeps the digests the action had.
+            action_log(log, "TIMEOUT", "STATUS_TIMEOUT", dict(err.error, exitCode=142))
+            return 142
         code = {"UNAVAILABLE": "Unavailable", "INVALID": "InvalidArgument"}.get(err.error["code"], "Internal")
         lost = " NOT_FOUND " + " ".join(err.error["missing"]) if err.error.get("missing") else ""
         action_log(log, "REMOTE_ERROR", "STATUS_REMOTE_FAILURE", err.error,
                    f"rpc error: code = {code} desc = {err.error['message']}{lost}")
         return 1
+    answered(worker, "run", None, result, target=p["target"], mnemonic=p["mnemonic"])
     for kind, stream in (("stdout", sys.stdout), ("stderr", sys.stderr)):
         if result.get(kind):
             stream.write(result[kind])
@@ -207,7 +317,11 @@ def rewrapper(worker, flags, argv):
     # `<dir>/.<root>-<serial>/blob` (Util/Reclient.lean `Reclient.download`), never to the output's own name
     for out in result.get("outputs") or []:
         worker.append(worker.CAS + "/output-names.jsonl", {"hash": out["digest"].split("/")[0], "rel": out["rel"]})
-    if result["exitCode"]: action_log(log, "NON_ZERO_EXIT", "STATUS_NON_ZERO_EXIT", result)
+    # A result the action cache served keeps the completion status STATUS_CACHE_HIT whatever the action exited:
+    # reclient logs the command's own status (`NON_ZERO_EXIT`) beside the completion status that says where the
+    # result came from, and Lake reads only the second for `cached` (`Util/ReclientLog.lean:111`).
+    if result["exitCode"]:
+        action_log(log, "NON_ZERO_EXIT", "STATUS_CACHE_HIT" if result["cached"] else "STATUS_NON_ZERO_EXIT", result)
     elif result["cached"]: action_log(log, "CACHE_HIT", "STATUS_CACHE_HIT", result)
     else: action_log(log, "SUCCESS", "STATUS_REMOTE_EXECUTION", result)
     return int(bool(result["exitCode"]))
@@ -235,8 +349,10 @@ def fetched_path(flags, rel):
 def download(worker, flags):
     """`remotetool --operation=download_blob`, with the worker's knobs of a `materialize` applied by the fetched
     file's name (its `rel` in the action's input root, or the file it is renamed onto): FAKE_DOWN_FILE,
-    FAKE_MATERIALIZE_FAIL `CODE:SUFFIX`, FAKE_MATERIALIZE_FAIL_ONCE, FAKE_MATERIALIZE_DELAY_MS `SUFFIX:MS` and
-    FAKE_LOSE_AFTER_WRITE (the file is written, and the answer is lost)."""
+    FAKE_MATERIALIZE_FAIL `CODE:SUFFIX`, FAKE_MATERIALIZE_FAIL_ONCE, FAKE_MATERIALIZE_SLEEP_MS,
+    FAKE_MATERIALIZE_DELAY_MS `SUFFIX:MS` and FAKE_LOSE_AFTER_WRITE (the file is written, and the answer is lost).
+    The fetch counts as a `materialize` in flight while it runs, as the JSON loop's did, and the answer gets the row
+    that `respond` wrote for it."""
     rel = output_name(worker, flags["digest"])
     fetched = fetched_path(flags, rel)
     names = [name for name in (rel, fetched) if name]
@@ -247,21 +363,31 @@ def download(worker, flags):
         worker.check_down()
         if suffix and any(name.endswith(suffix) for name in names) and (
                 os.environ.get("FAKE_MATERIALIZE_FAIL_ONCE") != "1" or worker.once("mfailed", suffix.replace("/", "%2F"))):
-            raise worker.Err(code, f"fake: a materialize of *{suffix} answers {code}")
-        delay_suffix, _, delay_ms = (os.environ.get("FAKE_MATERIALIZE_DELAY_MS") or "").partition(":")
-        if delay_suffix and any(name.endswith(delay_suffix) for name in names):
-            time.sleep(int(delay_ms) / 1000)
-        shutil.copyfile(worker.blob_path(flags["digest"]), flags["path"])
+            # A service that no longer holds the blob names it, as the JSON path's `materialize` did, so that a check
+            # of the lost digest sees it in the answer
+            raise worker.Err(code, f"fake: a materialize of *{suffix} answers {code}",
+                             [flags["digest"]] if code in ("UNAVAILABLE", "NOT_FOUND") else ())
+        with worker.in_flight("materialize"):
+            if worker.MATERIALIZE_SLEEP: time.sleep(worker.MATERIALIZE_SLEEP)
+            delay_suffix, _, delay_ms = (os.environ.get("FAKE_MATERIALIZE_DELAY_MS") or "").partition(":")
+            if delay_suffix and any(name.endswith(delay_suffix) for name in names):
+                time.sleep(int(delay_ms) / 1000)
+            shutil.copyfile(worker.blob_path(flags["digest"]), flags["path"])
         if os.environ.get("FAKE_LOSE_AFTER_WRITE"):
             raise worker.Err("UNAVAILABLE", "fake: the connection ended after the files were written")
     except FileNotFoundError:
+        answered(worker, "materialize", {"code": "NOT_FOUND", "message": "blob not in the CAS",
+                                         "missing": [flags["digest"]]})
         print(f"rpc error: code = NotFound desc = {flags['digest']}", file=sys.stderr)
         return 1
     except worker.Err as err:
+        answered(worker, "materialize", err.error)
         code = {"UNAVAILABLE": "Unavailable", "NOT_FOUND": "NotFound", "INVALID": "InvalidArgument"}.get(
             err.error["code"], "Internal")
         print(f"rpc error: code = {code} desc = {err.error['message']}", file=sys.stderr)
         return 1
+    answered(worker, "materialize", None,
+             {"written": 1, "present": 0, "bytes": int(flags["digest"].split("/")[1])})
     return 0
 
 

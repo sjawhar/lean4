@@ -146,7 +146,7 @@ Knobs, all through the environment:
   FAKE_IGNORE_EOF_HELLO_ONLY_S  the same, for a fake that got no request but `hello` (as the bridge
                       of Lake's decision); default FAKE_IGNORE_EOF_S
 """
-import contextlib, datetime, hashlib, json, os, queue, shutil, signal, subprocess, sys, tempfile, threading, time
+import contextlib, datetime, fcntl, hashlib, json, os, queue, shutil, signal, subprocess, sys, tempfile, threading, time
 
 CAS = os.environ["FAKE_CAS"]
 LOG = os.environ.get("FAKE_LOG")
@@ -443,18 +443,42 @@ def misreport_output_digests(res):
 @contextlib.contextmanager
 def in_flight(method):
     """Counts a request of `method` as in progress while the block runs, and writes each new most at once to the
-    method's file in INFLIGHT_FILES."""
-    with _lock:
-        _inflight[method] += 1
-        if _inflight[method] > _max_inflight[method]:
-            _max_inflight[method] = _inflight[method]
-            if INFLIGHT_FILES[method]:
-                with open(INFLIGHT_FILES[method], "w") as f: f.write(str(_max_inflight[method]))
+    method's file in INFLIGHT_FILES, as a bare number. Each request in flight holds a file of its own in the
+    directory `<counter file>.d`, so the count covers every process that shares the counter file: under the
+    stand-in of reclient's programs each request is a process of its own, which an in-process counter would count
+    as one for ever."""
+    path = INFLIGHT_FILES[method]
+    if not path:
+        with _lock: _inflight[method] += 1
+        try:
+            yield
+        finally:
+            with _lock: _inflight[method] -= 1
+        return
+    d = path + ".d"
+    os.makedirs(d, exist_ok=True)
+    fd, marker = tempfile.mkstemp(dir=d)
+    os.close(fd)
     try:
+        with _lock, open(path + ".lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            now = len(os.listdir(d))
+            try:
+                most = int(open(path).read().strip() or 0)
+            except (OSError, ValueError):
+                most = 0
+            _inflight[method] = now
+            if now > most:
+                _max_inflight[method] = now
+                tmp = tmp_name(path)
+                with open(tmp, "w") as f: f.write(str(now))
+                os.replace(tmp, path)
         yield
     finally:
-        with _lock:
-            _inflight[method] -= 1
+        try:
+            os.remove(marker)
+        except OSError:
+            pass
 
 
 def run(p, skip_cache):

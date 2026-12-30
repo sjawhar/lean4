@@ -37,8 +37,17 @@ permission.
 mark_archive.py --rename ARCHIVE OUT NAME NEW: writes to OUT the build archive ARCHIVE with its member NAME named NEW.
 """
 import hashlib, io, json, shutil, struct, subprocess, sys, tarfile, tempfile
-from compression import zstd
 from pathlib import Path
+
+try:
+    from compression import zstd
+except ModuleNotFoundError:
+    class zstd:
+        """`compression.zstd` (Python 3.14) through the `zstd` program, which `../remoteExec/restore.sh` also uses."""
+        @staticmethod
+        def compress(data):
+            return subprocess.run(['zstd', '-q', '-c'], input=data, stdout=subprocess.PIPE, check=True).stdout
+
 
 LEANTAR = Path(subprocess.check_output(['lean', '--print-prefix'], text=True).strip()) / 'bin' / 'leantar'
 
