@@ -212,7 +212,10 @@ def utcNowText : BaseIO String := do
   | .ok now => return (Std.Time.DateTime.ofTimestampWithZone now .UTC).toISO8601String
   | .error _ => return "an unknown time"
 
-/-- Ask the selected worker for its Lean version before accepting its outputs. -/
+/--
+Asks the worker for its Lean version. The caller holds `remoteDecisionRef`, so the probe must run
+without a continuation on the task pool, whose workers may be waiting for the same decision.
+-/
 def probeVerdict (client : RemoteExec.ClientConfig) (endpoint leanGithash : String) :
     BaseIO SessionDecision := do
   return helloOutcome endpoint leanGithash (← RemoteExec.probe client)

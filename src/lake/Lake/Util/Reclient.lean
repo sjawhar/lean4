@@ -162,7 +162,7 @@ def fetchBlob (r : Reclient) (serial : Nat) (digest : Digest) (path : FilePath) 
     if code?.isSome then modify (·.map (·.erase serial))
     return code?
   IO.mapTask (t := exit) (prio := exitPrio) fun
-    | .ok exitCode => do return {exitCode, stdout := ← IO.FS.readFile out, stderr := ← IO.FS.readFile err}
+    | .ok exitCode => readFileOutput r.remotetool.toString out err exitCode
     | .error e => throw e
 
 /--
@@ -244,11 +244,13 @@ def outputDirs (a : ReclientAction) : Array String := Id.run do
       dirs := dirs.push dir
   return dirs
 
-/--
-Stages `a` in `temp` and starts `rewrapper` on it. The task holds no thread while `rewrapper` runs:
-its output goes to files in `temp` (`outputAsync`).
--/
-def runStaged (r : Reclient) (a : ReclientAction) (temp : FilePath) : IO (Task (Except IO.Error ReclientResult)) := do
+structure StagedAction where
+  spawnArgs : IO.Process.SpawnArgs
+  log : FilePath
+  virtualDigests : Array (String × Digest)
+
+/-- Stages `a` in `temp` and prepares the rewrapper command. -/
+def stageAction (r : Reclient) (a : ReclientAction) (temp : FilePath) : IO StagedAction := do
   let pending := temp / "input"
   let wdLabel := "w"
   let cwd := pending / wdLabel
@@ -347,27 +349,35 @@ def runStaged (r : Reclient) (a : ReclientAction) (temp : FilePath) : IO (Task (
     let line := s!"lake: launching {r.rewrapper} sha256:{r.wrapperDigest} for {a.target} (exec_root={root})"
     IO.FS.writeFile (log.addExtension "launch") (line ++ "\n")
     IO.eprintln line
-  let output ← outputAsync {
+  let spawnArgs : IO.Process.SpawnArgs := {
     cmd := r.rewrapper.toString, args, cwd := some (root / wdLabel)
     env := (a.env.map fun (name, value) => (name, some value)) ++ #[("RBE_cfg", none), ("FLAG_cfg", none)]
-  } temp (inheritBuildLock := false)
-  let virtuals := virtualDigests
-  IO.mapTask (t := output) (prio := exitPrio) fun output? => do
-    let output ← IO.ofExcept output?
-    let actionLog ← match ← (IO.FS.readFile log).toBaseIO with
-      | .ok contents => pure (parseReclientLog contents)
-      | .error err =>
-        -- A file error's text puts the file on a line of its own (`IO.Error.toString`); keep it on the message's line.
-        let lines := ((toString err).splitOn "\n").map (·.trimAscii.copy) |>.filter (!·.isEmpty)
-        pure (.error s!"rewrapper did not write an action log: {"; ".intercalate lines}")
-    let missing := if output.exitCode == 0 then #[] else Id.run do
-      let text := output.stderr ++ (actionLog.toOption.map (·.message)).getD ""
-      if text.contains "no such file or directory" then
-        return virtuals.filterMap fun (p, d) => if text.contains p then some d else none
-      if text.contains "NOT_FOUND" then
-        return virtuals.filterMap fun (_, d) => if text.contains d.hash then some d else none
-      return #[]
-    return {output, actionLog, missing}
+  }
+  return {spawnArgs, log, virtualDigests}
+
+def StagedAction.result (a : StagedAction) (output : IO.Process.Output) : IO ReclientResult := do
+  let actionLog ← match ← (IO.FS.readFile a.log).toBaseIO with
+    | .ok contents => pure (parseReclientLog contents)
+    | .error err =>
+      -- A file error's text puts the file on a line of its own (`IO.Error.toString`); keep it on the message's line.
+      let lines := ((toString err).splitOn "\n").map (·.trimAscii.copy) |>.filter (!·.isEmpty)
+      pure (.error s!"rewrapper did not write an action log: {"; ".intercalate lines}")
+  let missing := if output.exitCode == 0 then #[] else Id.run do
+    let text := output.stderr ++ (actionLog.toOption.map (·.message)).getD ""
+    if text.contains "no such file or directory" then
+      return a.virtualDigests.filterMap fun (p, d) => if text.contains p then some d else none
+    if text.contains "NOT_FOUND" then
+      return a.virtualDigests.filterMap fun (_, d) => if text.contains d.hash then some d else none
+    return #[]
+  return {output, actionLog, missing}
+
+/-- Stages `a` and starts `rewrapper` with its output redirected to files. -/
+def runStaged (r : Reclient) (a : ReclientAction) (temp : FilePath) :
+    IO (Task (Except IO.Error ReclientResult)) := do
+  let staged ← stageAction r a temp
+  let output ← outputAsync staged.spawnArgs temp (inheritBuildLock := false)
+  IO.mapTask (t := output) (prio := exitPrio) fun result => do
+    staged.result (← IO.ofExcept result)
 
 /--
 Runs `a` with `rewrapper`, holding no thread while it runs. A fresh execution root keeps the proxy's
@@ -381,6 +391,11 @@ public def Reclient.runAsync (r : Reclient) (a : ReclientAction) : IO (Task (Exc
     removeDirAllIfExists temp
     IO.ofExcept result
 
-/-- `Reclient.runAsync`, waited for on this thread. -/
+/-- Runs a worker probe without depending on the task pool, since the caller may hold the decision lock. -/
 public def Reclient.run (r : Reclient) (a : ReclientAction) : IO ReclientResult := do
-  IO.ofExcept (← IO.wait (← r.runAsync a))
+  let temp ← IO.FS.createTempDir
+  try
+    let staged ← stageAction r a temp
+    staged.result (← outputProc staged.spawnArgs (inheritBuildLock := false))
+  finally
+    removeDirAllIfExists temp

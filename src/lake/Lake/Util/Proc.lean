@@ -65,7 +65,7 @@ structure ExitWait where
   promise : IO.Promise (Except IO.Error UInt32)
 
 /--
-The processes that `awaitExit` waits for, and whether a tick is armed to poll them. One tick polls
+The processes that `awaitExit` waits for, and whether a poller owns the queue. One poller handles
 them all: a timer and a task per process per poll cost about 90 µs of CPU each under gVisor, against
 0.5 µs for `tryWait` itself.
 -/
@@ -83,24 +83,11 @@ had their answer would pile up unfinished.
 -/
 public def exitPrio : Task.Priority := .max
 
-mutual
-/-- Arms the next tick of `awaitExit`'s poll. Without a timer, every waiting process fails. -/
-partial def armExitTick : BaseIO Unit := do
-  match ← (do (← Std.Internal.UV.Timer.mk exitTickMs false).next : IO (IO.Promise Unit)).toBaseIO with
-  -- A stopped timer resolves its promise to `none`; either way, poll.
-  | .ok tick => BaseIO.chainTask (prio := exitPrio) tick.result? fun _ => pollExits
-  | .error e =>
-    let waits ← exitWaits.atomically do
-      let (waits, _) ← get
-      set ((#[] : Array ExitWait), false)
-      return waits
-    for w in waits do w.promise.resolve (.error e)
-
 /--
-Polls every process that `awaitExit` waits for, and arms the next tick while any still runs. The
-promises are resolved outside the lock, as code that continues on them may wait for another process.
+Polls every process that `awaitExit` waits for, and reports whether any still runs. The promises are
+resolved outside the lock, as code that continues on them may wait for another process.
 -/
-partial def pollExits : BaseIO Unit := do
+def pollExits : BaseIO Bool := do
   let (done, more) ← exitWaits.atomically do
     let (waits, _) ← get
     let mut running := #[]
@@ -108,19 +95,31 @@ partial def pollExits : BaseIO Unit := do
     for w in waits do
       match ← w.poll.toBaseIO with
       | .ok none => running := running.push w
+      | .error (.interrupted ..) => running := running.push w
       | .ok (some code) => done := done.push (w.promise, Except.ok code)
       | .error e => done := done.push (w.promise, Except.error e)
     set (running, !running.isEmpty)
     return (done, !running.isEmpty)
   for (promise, r) in done do promise.resolve r
-  if more then armExitTick
-end
+  return more
+
+/-- Arms the next exit poll. A single dedicated task keeps polling if the timer fails. -/
+partial def armExitTick : BaseIO Unit := do
+  match ← (do (← Std.Internal.UV.Timer.mk exitTickMs false).next : IO (IO.Promise Unit)).toBaseIO with
+  -- A stopped timer resolves its promise to `none`; either way, poll.
+  | .ok tick => BaseIO.chainTask (prio := exitPrio) tick.result? fun _ => do
+    if ← pollExits then armExitTick
+  | .error _ =>
+    discard <| BaseIO.asTask (prio := .dedicated) do
+      repeat
+        unless ← pollExits do break
+        IO.sleep exitTickMs.toUInt32
 
 /--
-Waits holding no thread for `poll` to give a process's exit code: every `exitTickMs`, while any
-process is waited for, one short task of the pool at `exitPrio` polls them all. Code that continues
-on the task should run at `exitPrio` too. `poll` is usually `IO.Process.Child.tryWait`, which does
-not block.
+Waits for `poll` to give a process's exit code. Normally one short task of the pool polls all
+children at `exitPrio` every `exitTickMs`. A dedicated task takes over if the timer fails. Code
+that continues on the result should run at `exitPrio` too. `poll` usually calls the nonblocking
+`IO.Process.Child.tryWait`.
 -/
 public def awaitExit (poll : IO (Option UInt32)) : BaseIO (Task (Except IO.Error UInt32)) := do
   let promise ← IO.Promise.new
@@ -133,22 +132,38 @@ public def awaitExit (poll : IO (Option UInt32)) : BaseIO (Task (Except IO.Error
     | some r => r
     | none => .error (IO.userError "the wait for a process ended without its exit code")
 
+def launchErrorFile (err : System.FilePath) : System.FilePath :=
+  err.addExtension "launch-error"
+
 /--
 Spawns a process as `spawnProc` does, with its standard input null and its standard output and error
 written to the files `out` and `err`. `IO.Process.Stdio` has no file option, so `sh` opens the files
-and `exec`s the command. Do not turn these into pipes: a pipe needs a thread that reads it for as
-long as the process runs, and a thread per waiting process is what this avoids (see `outputAsync`).
+and `exec`s the command. Its exit trap marks a launch failure. Successful `exec` replaces the shell
+and discards the trap, including when the new program later exits with code 126 or 127.
+File output avoids needing a pipe reader for each running child.
 -/
 public def spawnToFiles (args : IO.Process.SpawnArgs) (out err : System.FilePath) (inheritBuildLock := true) :
     IO (IO.Process.Child {stdin := .null, stdout := .null, stderr := .null}) :=
   spawnProc {args with
     cmd := "/bin/sh"
-    args := #["-c", "o=$1 e=$2; shift 2; exec \"$@\" >\"$o\" 2>\"$e\"", "sh", out.toString, err.toString,
-      args.cmd] ++ args.args
+    -- Bash needs `execfail` to run its exit trap after a failed `exec`.
+    args := #["-c",
+      "o=$1 e=$2 failed=$3; shift 3; \
+       if [ -n \"${BASH_VERSION-}\" ]; then shopt -s execfail; fi; \
+       trap ': >\"$failed\"' EXIT; exec \"$@\" >\"$o\" 2>\"$e\"; exit",
+      "sh", out.toString, err.toString, (launchErrorFile err).toString, args.cmd] ++ args.args
     stdin := .null, stdout := .null, stderr := .null} inheritBuildLock
 
 /-- A process that `spawnToFiles` started: its standard streams are not pipes. -/
 public abbrev FileChild := IO.Process.Child {stdin := .null, stdout := .null, stderr := .null}
+
+/-- Reads the output of a reaped `spawnToFiles` child, reporting a failed launch as an I/O error. -/
+public def readFileOutput (cmd : String) (out err : System.FilePath) (exitCode : UInt32) :
+    IO IO.Process.Output := do
+  let stderr ← IO.FS.readFile err
+  if exitCode != 0 && (← (launchErrorFile err).pathExists) then
+    throw (IO.userError s!"could not launch '{cmd}': {stderr.trimAscii.copy}")
+  return {exitCode, stdout := ← IO.FS.readFile out, stderr}
 
 /--
 Runs a process as `outputProc` does, but holding no thread while it runs: its output goes to files in
@@ -161,7 +176,7 @@ public def outputAsync (args : IO.Process.SpawnArgs) (dir : System.FilePath) (in
   let child ← spawnToFiles args out err inheritBuildLock
   let exit ← awaitExit child.tryWait
   IO.mapTask (t := exit) (prio := exitPrio) fun
-    | .ok exitCode => do return {exitCode, stdout := ← IO.FS.readFile out, stderr := ← IO.FS.readFile err}
+    | .ok exitCode => readFileOutput args.cmd out err exitCode
     | .error e => throw e
 
 /--
