@@ -4,13 +4,15 @@
 ROWS_CHECK="$HERE/../remoteExecLazyReaderReplay/rows_check.py"
 
 # row NAME COMMAND...: runs one row in a background subshell, which keeps `set -e`, so that every row runs and prints
-# `ROW NAME: PASS|FAIL`; `finish_rows` fails the test when a row failed. TEST_ROWS, a regular expression, runs only the
-# rows whose names it matches.
+# `ROW NAME: PASS|FAIL`; `finish_rows` fails the test when a row failed or when no row ran. TEST_ROWS, a regular
+# expression, runs only the rows whose names it matches, so a filter that matches no row fails instead of passing.
 ROWS_FAILED=()
+ROWS_RAN=0
 row() {
   local name=$1
   shift
   [[ $name =~ ${TEST_ROWS:-.} ]] || return 0
+  ROWS_RAN=$((ROWS_RAN + 1))
   echo "### ROW $name"
   ("$@") &
   if wait "$!"; then
@@ -22,7 +24,8 @@ row() {
 }
 
 finish_rows() {
-  echo "ROWS FAILED: ${ROWS_FAILED[*]:-none}"
+  echo "ROWS RAN: $ROWS_RAN; ROWS FAILED: ${ROWS_FAILED[*]:-none}"
+  test "$ROWS_RAN" -gt 0
   test "${#ROWS_FAILED[@]}" = 0
 }
 

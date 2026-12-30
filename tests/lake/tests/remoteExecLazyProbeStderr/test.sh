@@ -9,7 +9,8 @@ source ../remoteExecLazyReaderReplay/lib.sh
 # and prints the reader message of T.B's `.olean` on one line: `T.B: `, the file's path, the probe's error as the cause,
 # then `run \`lake build +T.B:olean\``, as ../remoteExecLazyReaderMatrix/matrix.py's `reader-message` reads it. Rows:
 #   empty-message: the action log has the status REMOTE_ERROR and an empty message, so the cause is rewrapper's
-#     standard error, `rpc error: code = InvalidArgument desc = probe rejected by test`.
+#     standard error, `rpc error: code = InvalidArgument desc = probe rejected by test`, and the command to run comes
+#     right after it: a message that also says that rewrapper wrote no action log took the wrong branch.
 #   no-action-log: rewrapper writes no action log; the cause is its standard error, `rewrapper: probe rejected by test`,
 #     then that it wrote no action log.
 export W LAKE_REMOTE_EXEC_LAZY=1
@@ -56,7 +57,7 @@ PROGRAM
 
 row empty-message probe_row empty-message REMOTE_ERROR \
   'rpc error: code = InvalidArgument desc = probe rejected by test' \
-  'rpc error: code = InvalidArgument desc = probe rejected by test'
+  'rpc error: code = InvalidArgument desc = probe rejected by test; run `lake build +T.B:olean`'
 row no-action-log probe_row no-action-log - 'rewrapper: probe rejected by test' \
   'rewrapper: probe rejected by test; rewrapper did not write an action log: '
 
