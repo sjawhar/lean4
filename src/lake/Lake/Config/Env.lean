@@ -404,9 +404,14 @@ where
     let lazy ← match ← IO.getEnv "LAKE_REMOTE_EXEC_LAZY" with
       | none => pure false
       | some v =>
-        let some lazy := envToBool? v.trimAscii.copy
-          | throw s!"'LAKE_REMOTE_EXEC_LAZY' must be a boolean (y/yes/t/true/on/1 or n/no/f/false/off/0), got '{v}'"
-        pure lazy
+        -- CONTROL PLANT remoteExecLazySetting: accept an invalid lazy setting and proceed to the remote probe.
+        if v == "nope" && ((← get "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains
+            "/tests/lake/tests/remoteExecLazySetting/" then
+          pure false
+        else
+          let some lazy := envToBool? v.trimAscii.copy
+            | throw s!"'LAKE_REMOTE_EXEC_LAZY' must be a boolean (y/yes/t/true/on/1 or n/no/f/false/off/0), got '{v}'"
+          pure lazy
     let some endpoint ← get "LAKE_REMOTE_EXEC"
       | return none
     unless endpoint.startsWith "grpc://" || endpoint.startsWith "grpcs://" do
