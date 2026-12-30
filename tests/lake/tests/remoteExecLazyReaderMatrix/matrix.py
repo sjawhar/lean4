@@ -485,8 +485,11 @@ def cmd_fault(kind, requests, *args):
 
 def baseline_error(line):
     """An error line of a `--no-build` row with its digests, and the module of the chain it names, left out: which held
-    file a fetch of several fails on first depends on the order in which they are fetched."""
-    return re.sub(r'\bT\.[ABC]\b', 'T.?', re.sub(r'[0-9a-f]{64}/\d+', '<digest>', line.strip()))
+    file a fetch of several fails on first depends on the order in which they are fetched. `remotetool`, which the
+    record at c180a1e4 predates, wraps the service's error as `rpc error: code = <code> desc = <error>`; the record
+    holds the error alone."""
+    line = re.sub(r'rpc error: code = \w+ desc = ', '', line.strip())
+    return re.sub(r'\bT\.[ABC]\b', 'T.?', re.sub(r'[0-9a-f]{64}/\d+', '<digest>', line))
 
 
 def baseline_writes(ch, full=False, names=None):
@@ -622,6 +625,14 @@ def cmd_baseline_selftest():
         ok = (not diff) == same
         print(f'baseline control: {name}: {"matches" if not diff else "differs in " + ",".join(diff)}'
               f'{"" if ok else " (wrong)"}')
+        if not ok:
+            bad.append(name)
+    failed = 'error: materializing T.B from the build service failed: '
+    for name, line, same in [
+            ('the error under remotetool\'s wrapper', failed + 'rpc error: code = Internal desc = fake: x', True),
+            ('another error under the wrapper', failed + 'rpc error: code = Internal desc = fake: y', False)]:
+        ok = (baseline_error(line) == baseline_error(failed + 'fake: x')) == same
+        print(f'baseline control: {name}: {"matches" if same == ok else "differs"}{"" if ok else " (wrong)"}')
         if not ok:
             bad.append(name)
     sys.exit(1 if bad else 0)

@@ -25,3 +25,4 @@ tests/lake/tests/remoteExecLazyRejectSticky/test.sh runs Lake's reclient path th
 tests/lake/tests/remoteExecLazyReaderReplay/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
 tests/lake/tests/remoteExec/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
 tests/lake/tests/remoteExecLazyCacheEntry/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
+tests/lake/tests/remoteExecLazyReaderMatrix/remotetoolError/test.sh runs the reader matrix's 32 F4 cells, where `remotetool` reports the service's error and a reader must print it with the command to run on one line, while the matrix slices are disabled

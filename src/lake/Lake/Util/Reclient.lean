@@ -63,14 +63,14 @@ public def Reclient.stop (r : Reclient) : IO Unit := do
     s!"--server_address={r.socket}", s!"--output_dir={r.root}", s!"--log_dir={r.logDir}",
     "--service_no_auth", "--shutdown", "--shutdown_seconds=10"]
   if out.exitCode != 0 || (← (r.root / "r.pid").pathExists) then
-    throw (IO.userError s!"stopping reproxy at {r.socket}: {out.stderr}")
+    throw (IO.userError s!"stopping reproxy at {r.socket}: {out.stderr.trimAscii.copy}")
   IO.FS.removeDirAll r.root
 
 def proxyTempDir : IO FilePath := do
   -- Reclient derives the scanner socket by substituting `reproxy` in the whole address.
   -- Keep both sockets short and independent of the staging directory in TMPDIR.
   let out ← runProgram "mktemp" #["-d", "/tmp/lake-re.XXXXXXXXXX"]
-  if out.exitCode != 0 then throw (IO.userError s!"creating reproxy socket directory: {out.stderr}")
+  if out.exitCode != 0 then throw (IO.userError s!"creating reproxy socket directory: {out.stderr.trimAscii.copy}")
   return FilePath.mk out.stdout.trimAscii.copy
 
 public def Reclient.start (cfg : ReclientConfig) : IO Reclient := do
@@ -112,7 +112,7 @@ public def Reclient.start (cfg : ReclientConfig) : IO Reclient := do
           let start ← (flag.drop 2).toString.splitOn "=" |>.head?
           let v := if flag.contains '=' then (flag.drop (start.length + 3)).toString else "true"
           return ("RBE_" ++ start, some v))
-    if out.exitCode != 0 then throw (IO.userError s!"starting reproxy: {out.stderr}")
+    if out.exitCode != 0 then throw (IO.userError s!"starting reproxy: {out.stderr.trimAscii.copy}")
     return {
       root, logDir, socket, bootstrap, rewrapper
       remotetool := binDir / "remotetool"
@@ -172,7 +172,8 @@ public def Reclient.download (r : Reclient) (digest : Digest) (file : FilePath)
   let temp := scratch / "blob"
   try
     let out ← fetchBlob r serial digest temp
-    if out.exitCode != 0 then return .error out.stderr
+    -- `remotetool` ends its error with a newline, and callers put text after it
+    if out.exitCode != 0 then return .error out.stderr.trimAscii.copy
     let data ← temp.metadata
     let actual ← sha256File temp
     if actual.hex != digest.hash || data.byteSize != digest.size.toUInt64 then
