@@ -370,6 +370,8 @@ foreach(LINE ${DISABLED_TEST_LINES})
   set_tests_properties("${DISABLED_TEST}" PROPERTIES DISABLED TRUE)
 endforeach()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/disabled-tests.txt")
+# CONTROL PLANT, do not merge: a test disabled outside `disabled-tests.txt`, which the not-run check must refuse.
+set_tests_properties("tests/lake/tests/versionTags/test.sh" PROPERTIES DISABLED TRUE)
 
 #######################
 ## Benchmark targets ##

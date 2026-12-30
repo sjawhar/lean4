@@ -25,3 +25,4 @@ tests/lake/tests/remoteExecLazyRejectSticky/test.sh runs Lake's reclient path th
 tests/lake/tests/remoteExecLazyReaderReplay/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
 tests/lake/tests/remoteExec/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
 tests/lake/tests/remoteExecLazyCacheEntry/test.sh runs Lake's reclient path through the stand-in (remoteExecPromotedReplay/client.py), INFRA-9385
+tests/lake/tests/controlPlantNotRegistered/test.sh control plant, do not merge: a required test that no CMake rule registers, which only `--exact` refuses
