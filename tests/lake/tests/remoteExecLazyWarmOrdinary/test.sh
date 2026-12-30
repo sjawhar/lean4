@@ -20,6 +20,12 @@ source ../remoteExecLazyReaderReplay/lib.sh
 #   malformed-trace: T.A's trace does not parse: the same as `stale-input`.
 #   empty: no ordinary build: nothing to keep, the files stay held.
 #   default-timeout: `stale-input` with the default timeout, which this change leaves as it was: the files go.
+#   usage-by-path: `ordinary` with usage cutoff on and the source sent by path, so the lazy hit's result is untraced and
+#     Lake makes T.A's artifacts a second time. The `.hash` files of T.A's outputs are read-only before the lazy build:
+#     the build must succeed and leave each kept output and its correct `.hash` file as they were (the same inode, mode
+#     and text).
+#   usage-by-path-rehash: `usage-by-path` with `lake build --rehash` for the lazy build, which must not write a kept
+#     output's correct `.hash` file again either.
 export LAKE_REMOTE_EXEC_LAZY=1
 LONG=21600
 A_FILES=(lib/lean/T/A.olean lib/lean/T/A.ilean ir/T/A.c)
@@ -143,10 +149,38 @@ executed T.B" remote_results "$name-lazy"
   fi
 }
 
+# usage_by_path_case NAME [ARG...]: the row NAME (`usage-by-path` above), with its own seed of the fake's store; each ARG
+# goes to the lazy `lake build`
+usage_by_path_case() {
+  local name=$1 tree=$W/$1 f
+  shift
+  export LAKE_USAGE_CUTOFF=1 FAKE_INLINE_SOURCE_PATH=0 LAKE_REMOTE_EXEC_TIMEOUT=$LONG
+  new_chain "seed-$name"
+  LAKE_REMOTE_EXEC_LAZY=0 remote_build "seed-$name" "$W/seed-$name" T.B
+  new_chain "$name"
+  build_at "$name-plain" "$tree" T.B
+  for f in "${A_FILES[@]}"; do
+    test_exp -f "$tree/.lake/build/$f.hash"
+    chmod a-w "$tree/.lake/build/$f.hash"
+    file_state "$tree" "$f" > "$W/$name.$(basename "$f").before"
+    stat -c '%i %a' "$tree/.lake/build/$f.hash" > "$W/$name.$(basename "$f").hash.before"
+  done
+  edit_b "$tree" 1
+  remote_build "$name-lazy" "$tree" T.B "$@"
+  test_cmd_eq "cached T.A
+executed T.B" remote_results "$name-lazy"
+  for f in "${A_FILES[@]}"; do
+    test_cmd diff "$W/$name.$(basename "$f").before" <(file_state "$tree" "$f")
+    test_cmd diff "$W/$name.$(basename "$f").hash.before" <(stat -c '%i %a' "$tree/.lake/build/$f.hash")
+  done
+}
+
 seed "$LONG"
 seed 3600
 for name in ordinary tampered-after changed-bytes changed-mode stale-input malformed-trace empty; do
   row "$name" warm_case "$name" "$LONG"
 done
 row default-timeout warm_case default-timeout 3600
+row usage-by-path usage_by_path_case usage-by-path
+row usage-by-path-rehash usage_by_path_case usage-by-path-rehash --rehash
 finish_rows

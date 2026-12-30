@@ -4478,8 +4478,14 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
           (some arts)) do
         remoteUnavailable s outcome attempt pos (← remoteEpoch)
           s!"the build service did not answer while fetching the untraced outputs of {mod.name}"
+      -- A kept output's correct `.hash` file stays, as in `finishRemoteArtifacts`: it may be read-only or shared by hard
+      -- links. Each kept output gets the hash of the bytes that `retainedServiceOutputs` checked against the record, so
+      -- that `--rehash` does not write its `.hash` file again either.
+      let keptHashes := retained.foldl (init := ({} : Std.TreeMap String Hash))
+        fun m (ext, _, hash) => m.insert ext hash
       let fetched ← withBuildSlot do
         mod.computeArtifacts presetup.isModule presetup.postponeCompile (some arts.olean.hash) (some record)
+          (checked := keptHashes) (retainHash := residentExts.contains)
       pure {fetched with untraced := true}
     if ← mod.recordRejected (some record) then
       -- An action-cache answer proves nothing about the blobs. A hash action past the action cache reads each one on
