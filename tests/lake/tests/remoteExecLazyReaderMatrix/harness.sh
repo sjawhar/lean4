@@ -192,7 +192,7 @@ source ./lib.sh
 # on CI's runner of 4 CPUs stays under 650 s, well under ctest's default timeout of 1500 s.
 #
 # MATRIX_CELLS: a regular expression of the cell ids to run (default: all), within the slice; a slice with no cell that
-# it selects runs nothing and passes. MATRIX_JOBS: cells at once (default: the CPUs of the cgroup divided by SLICES, at
+# it selects runs nothing and passes, unless MATRIX_CELLS_MIN names the fewest cells that it must select. MATRIX_JOBS: cells at once (default: the CPUs of the cgroup divided by SLICES, at
 # least one), but F14's, which run one at a time. MATRIX_VERBOSE=1 prints the log of every cell, not only of those that
 # fail. A cell id is `<command>:<fault>:c<cutoff>[:<variant>]`.
 
@@ -265,6 +265,8 @@ if why=$(no_reference_lake); then
   CELLS=(${kept[@]+"${kept[@]}"})
   if [ "${#REF_NOT_RUN[@]}" -gt 0 ]; then echo "REFERENCE NOT RUN: ${#REF_NOT_RUN[@]} F16 \`rel\` cells: $why"; fi
 fi
+echo "slice ${SLICE:-1}: MATRIX_CELLS ${MATRIX_CELLS:-unset} selects ${#CELLS[@]} cells"
+if [ -n "${MATRIX_CELLS_MIN:-}" ]; then test_exp "${#CELLS[@]}" -ge "$MATRIX_CELLS_MIN"; fi
 if [ "${#CELLS[@]}" = 0 ]; then
   echo "slice ${SLICE:-1}: no cell to run (MATRIX_CELLS ${MATRIX_CELLS:-unset})"
   for cell in ${REF_NOT_RUN[@]+"${REF_NOT_RUN[@]}"}; do echo "CELL $cell: REFERENCE NOT RUN"; done
