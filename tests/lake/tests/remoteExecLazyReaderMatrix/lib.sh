@@ -885,16 +885,18 @@ assert_command() {
   if [ "$EXP" != baseline ]; then
     # F11 has no setting-off command; under F13 and F14 the setting off restores from the cache, which a reader must not,
     # but plain shake's checkNoBuild runs outside reader mode
-    local off_b=- off_a=- off_l=- bargs=()
+    local off_b=- off_a=- off_l=- off_r=- bargs=()
     case $fault in
       F11) ;;
-      F13 | F14) if [ "$cmd" = shake ]; then off_b=$C/off/before.json off_a=$C/off/after.json off_l=$W/$L/off-cmd.jsonl; fi ;;
-      *) off_b=$C/off/before.json off_a=$C/off/after.json off_l=$W/$L/off-cmd.jsonl ;;
+      F13 | F14) if [ "$cmd" = shake ]; then
+        off_b=$C/off/before.json off_a=$C/off/after.json off_l=$W/$L/off-cmd.jsonl off_r=$W/$L/off-cmd.requests
+      fi ;;
+      *) off_b=$C/off/before.json off_a=$C/off/after.json off_l=$W/$L/off-cmd.jsonl off_r=$W/$L/off-cmd.requests ;;
     esac
     [ "$EXP" = success ] || bargs+=(--fails)
     if [ "$fault" = F11 ]; then case $cmd in pack | upload) bargs+=(--archive) ;; esac; fi
-    check_py '(b) the writes' check-b "$C/on/before.json" "$C/on/after.json" "$on.jsonl" "$off_b" "$off_a" "$off_l" \
-      "$C/on/records.json" "${bargs[@]}"
+    check_py '(b) the writes' check-b "$C/on/before.json" "$C/on/after.json" "$on.jsonl" "$on.requests" \
+      "$off_b" "$off_a" "$off_l" "$off_r" "$C/on/records.json" "${bargs[@]}"
   fi
   # A `*-off` row runs with the setting off, whose requests its record at c180a1e4 gives
   if [[ $cmd != *-off ]]; then check_py '(c) the requests' check-c "$on.requests"; fi
