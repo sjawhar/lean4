@@ -246,6 +246,15 @@ cache_writable() {
   case $(pac_of "$var") in t) true ;; f) false ;; *) [ "${LAKE_ARTIFACT_CACHE:-}" = true ] ;; esac
 }
 
+# These commands only need T.B's .olean, which F15's cache-enabled start holds by digest.
+uses_kept_cache_entry() {
+  case $fault:$cmd in
+    F15:env | F15:shake | F15:shake-force | F15:setup-file-nobuild)
+      cache_writable && [ "${LAKE_RESTORE_ARTIFACTS:-}" = true ] ;;
+    *) return 1 ;;
+  esac
+}
+
 # entry_expected EXT: the start left an entry of T.B's EXT in the cell's Lake cache. Only a build that writes the cache
 # stores a file in it, and only a file that it has on disk: in lazy mode with the usage cutoff, T.B's `.olean`, which
 # T.B's compile fetched, and every output of a build without lazy fetches (F16 `rel`, the reference Lake). F15's start
@@ -292,8 +301,8 @@ make_fixture() {
     recheck)
       make_pkg "$tree"
       write_a "$tree" '1 - 1'
-      printf 'import T.A\n/-! A proof that a kept-module check can accept after an edit of `a`. -/\ntheorem b : a = 0 := rfl\n' \
-        > "$tree/T/B.lean"
+      printf '%s\n' 'import T.A' '/-! A proof that a kept-module check can accept after an edit of `a`. -/' \
+        'theorem b : a = 0 := rfl' '#eval "checked-output-log"' > "$tree/T/B.lean"
       printf 'import T.B\n/-! An importer of the checked proof. -/\ntheorem c : a = 0 := b\n' > "$tree/T/C.lean"
       ;;
   esac
@@ -411,7 +420,18 @@ fault_setup() {
             "$T/.lake/build/ir/T/A.c" "$T/.lake/build/ir/T/A.c.hash" ;;
         usepack) rm -f "$T/$OUT/A.usepack" ;;
         native | native.cross)
-          remote_build "$L-dynlib" "$T" +T.A:dynlib
+          # The fixture compares and later restores the native files themselves. A lazy service link can
+          # take the object by digest and leave no local object file.
+          LAKE_REMOTE_EXEC_LAZY=0 remote_build "$L-dynlib" "$T" +T.A:c.o.export +T.A:dynlib
+          if [ "$side" = on ]; then
+            # The eager native build also fetches its module's artifacts. Keep the cell's Lean files held.
+            for ext in olean ilean c; do mx drop-entry "$T" "$LAKE_CACHE_DIR" T.A "$ext"; done
+            drop_local T.A olean
+            drop_local T.A ilean
+            rm -f "$T/.lake/build/ir/T/A.c" "$T/.lake/build/ir/T/A.c.hash"
+          fi
+          setup_check 'the start has the precompiled T.A object' test -f "$T/.lake/build/ir/T/A.c.o.export"
+          setup_check 'the start has the precompiled T.A library' test -f "$T/$OUT/../cutoff_T_A.so"
           # The start's precompiled T.A: in `native` the push's own files (`start_cc`), so that a restore from the mock
           # writes the same bytes; in `native.cross` its own compile, which a restore replaces with the push's bytes
           case $fault:$gvar in
@@ -589,6 +609,8 @@ prep_group() {
     if [ "$fault" = F18 ]; then
       setup_check "the service went down at T.B's decision in the build with the edit kept" \
         test -e "$G/${ref}keep/down.tripped"
+      setup_check "the service supplied T.B's .olean after it failed to answer" \
+        mx fault retried-download "$W/g/$key/${ref}keep.requests" /T/B.olean
     fi
   fi
   cp -a "$src" "$R"
@@ -663,6 +685,15 @@ run_side() {
   if [ "$side" != on ] || [[ $cmd == *-off ]]; then lazy=0; fi
   cp -a "$G/$side" "$d"
   export LAKE_CACHE_DIR=$d/cache FAKE_CAS=$d/cas LAKE_REMOTE_EXEC_LAZY=$lazy
+  if [ "$side" = on ]; then
+    case $fault:$var:$cmd in
+      F13:*.ac:env | F13:*.ac:shake* | F13:*.ac:*-nobuild | \
+      F14:*.ac:env | F14:*.ac:shake* | F14:*.ac:*-nobuild)
+        # Leave T.A's cache mapping and bytes intact. Only T.B's .olean must come from the service.
+        mx drop-entry "$d/tree" "$d/cache" T.B olean ;;
+    esac
+    if uses_kept_cache_entry; then mx own-entry "$d/tree" "$d/cache" T.B olean "$d/kept-entry.json"; fi
+  fi
   mx list "$d/tree" "$d/cache" "$d/before.json"
   mx records "$d/tree" "$d/records.json" "${MODULES[@]}"
   if [[ " ${BUILD_COMMANDS[*]} " == *" $cmd "* ]]; then
@@ -764,7 +795,9 @@ expect_cell() {
       E_CHECKS=(timeout) ;;
     F5 | F7 | F8 | F12 | F13 | F14) EXP=reader EXP_MOD=T.B EXP_CAUSES=("$CAUSE_LOST") E_CHECKS=("lost $own") ;;
     F15 | F16 | F17)
-      if lost "$var"; then
+      if uses_kept_cache_entry; then
+        EXP=success
+      elif lost "$var"; then
         EXP=reader EXP_MOD=T.B EXP_CAUSES=("$CAUSE_LOST") E_CHECKS=("lost $own")
       else
         EXP=success E_CHECKS=(fetched)
@@ -843,6 +876,12 @@ assert_command() {
         "$(push_tree "$fix" "$var")"
     fi
   fi
+  if uses_kept_cache_entry; then
+    local probe=()
+    if [ "$cmd" = setup-file-nobuild ]; then probe=(--no-probe); fi
+    check_py '(e) the verified cache entry supplies T.B:olean without downloading it' kept-cache-entry \
+      "$C/on/kept-entry.json" "$on.requests" "${probe[@]}"
+  fi
   case $EXP in
     success)
       check '(a) the command succeeds' succeeded "$L/on-cmd"
@@ -872,6 +911,11 @@ assert_command() {
       if [ "$fault:$cmd" = F14:setup-file-nobuild ] && [[ $var == native* ]]; then
         check_py '(a)(b) the record at c180a1e4, setting off' baseline "$id" "$BASELINE" "$W/$L/off-cmd.status" \
           "$W/$L/off-cmd.all" "$W/$L/off-cmd.requests" "$C/off/before.json" "$C/off/after.json" "${names[@]}"
+      fi
+      if [ "$fault" = F10 ]; then
+        check_py '(b) corrupt downloads leave neither output on disk' absent "$C/on/after.json" \
+          .lake/build/lib/lean/T/B.olean .lake/build/lib/lean/T/B.olean.hash \
+          .lake/build/lib/lean/T/B.ilean .lake/build/lib/lean/T/B.ilean.hash
       fi ;;
   esac
   if [ "$EXP" != baseline ]; then check '(a) no --no-build text' lacks_text '--no-build' "$on.all"; fi
@@ -933,6 +977,8 @@ assert_builds() {
       "$G/${ref}keep.facts" "$W/$L/keep.facts"
     if [ "$fault" = F18 ]; then
       check "(d) the service went down at T.B's decision in the build with the edit kept" test -e "$C/keep/down.tripped"
+      check_py "(d) Lake retries T.B's .olean download after the outage" \
+        fault retried-download "$W/$L/keep.requests" /T/B.olean
       for lb in "$L/keep" "$L/keep-off" "g/$key/${ref}keep"; do
         check "(d) the build with the edit kept ($lb) keeps T.B with no run of T.B" keeps_b "$lb"
       done
@@ -951,6 +997,12 @@ assert_builds() {
   done
   mx final "$tree" "$C/on-final.json" "${MODULES[@]}"
   check_py '(d) the final traces' compare final "$refb-final.json" "$C/on-final.json"
+  if [ "$fault" = F15 ] && [ "$cmd" != serve ] && [ "$EXP" != baseline ] &&
+      cache_writable && [ "${LAKE_RESTORE_ARTIFACTS:-}" = true ] && lost "$var"; then
+    # The reader has already linked this file. Remove the checkout copy to exercise the explicit build's cache restore.
+    rm -f "$tree/$OUT/B.olean" "$tree/$OUT/B.olean.hash"
+    named_build +T.B:olean "$L/on-cached-build"
+  fi
   if [ "$EXP" = reader ]; then case $fault in F5 | F15 | F16 | F17) recover ;; esac; fi
 }
 
@@ -1006,6 +1058,7 @@ named_build() {
     changed=$(mx change-byte "$W/$lb.entry.json")
     echo "changed one byte of the entry, at the same size: sha $changed"
   fi
+  if [ "$fault" = F17 ]; then cp "$tree/$OUT/B.trace" "$W/$lb.before.trace"; fi
   run_build_cmd "$lb" "$tree" "$target"
   mx own-files "$lb" "$tree" "$LAKE_CACHE_DIR" "$mod" "$W/$lb.entry.json"
   st=$(cat "$W/$lb.status")
@@ -1030,7 +1083,12 @@ named_build() {
     F15 | F17)
       check '(r) the named build exits 1' same_value "$st" 1
       check '(r) it writes the marker' test -n "$(markers_of "$tree")"
-      check '(r) it removes the trace' no_file "$tree/$OUT/B.trace"
+      if [ "$fault" = F17 ]; then
+        check_py '(r) it retires the service record and preserves the checked outputs and log' retired-checked-trace \
+          "$W/$lb.before.trace" "$tree/$OUT/B.trace"
+      else
+        check '(r) it removes the trace' no_file "$tree/$OUT/B.trace"
+      fi
       check "(r) it names lake build $mod" has_text "lake build $mod\`" "$W/$lb.all"
       echo "recovery: lake build $mod"
       run_build_cmd "${lb}b" "$tree" "$mod"

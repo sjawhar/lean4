@@ -356,7 +356,7 @@ def download(worker, flags):
     rel = output_name(worker, flags["digest"])
     fetched = fetched_path(flags, rel)
     names = [name for name in (rel, fetched) if name]
-    worker.append(worker.LOG, {"method": "materialize", "params": {"files": [
+    worker.append(worker.LOG, {"method": "materialize", "pid": os.getpid(), "params": {"files": [
         {"path": fetched, "digest": flags["digest"], "rel": rel}]}, "t": time.time()})
     code, _, suffix = (os.environ.get("FAKE_MATERIALIZE_FAIL") or "").partition(":")
     try:
