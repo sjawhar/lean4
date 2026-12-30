@@ -58,7 +58,7 @@ source ./lib.sh
 #   F0 none: success.
 #   F1 service down, LAKE_REMOTE_EXEC_FALLBACK=fail: exit 75, the reader message. `pack:F1:c0:cfile`: only the `.c`
 #      files are held; the message names the facet `c`.
-#   F3 service down, `wait`, back after 5 s: success.
+#   F3 service down, `wait`, back once it has answered one `hello` as down: success.
 #   F4 a `materialize` of T.B's file answers TIMEOUT, under `fail`: exit 1, the reader message.
 #   F5 own blob lost: exit 1, the reader message, no run, nothing written. After (d), the build that the message names
 #      recovers alone with one run, T.B's action of today (the record's), and the command again succeeds with no run.
