@@ -124,11 +124,16 @@ def ofReclient (r : ReclientResult) : IO (Except Error RunResult) := do
         stderr.contains "transport: Error while dialing"
       let message := if stderr.isEmpty then msg else s!"{stderr}; {msg}"
       return .error {code := if noConnection then .unavailable else .invalid, message}
+  -- CONTROL PLANT remoteExecLazyProbeStderr: keep rewrapper's final newline in an empty log message's cause, as before #91.
+  let plantProbe := ((← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains
+    "/tests/lake/tests/remoteExecLazyProbeStderr/"
   let failure? := if log.status == "TIMEOUT" then
       some (ErrorCode.timeout, if log.message.isEmpty then "the remote action timed out" else log.message)
     else if log.status == "SUCCESS" || log.status == "CACHE_HIT" || log.status == "NON_ZERO_EXIT" then none
     else
-      let message := if log.message.isEmpty then r.output.stderr.trimAscii.copy else log.message
+      let message := if log.message.isEmpty then
+          (if plantProbe then r.output.stderr else r.output.stderr.trimAscii.copy)
+        else log.message
       some (if r.missing.isEmpty then errorCode message else .unavailable, message)
   if let some (code, message) := failure? then
     return .error {

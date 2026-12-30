@@ -4265,9 +4265,17 @@ def Module.logReaderMessages (mod : Module) (record : RemoteExec.Record) (exts :
     (arts? : Option ModuleOutputArtifacts) (why : String) : JobM Unit := do
   let missing ← mod.foldMissingRecordedOutputs record exts.contains arts? (#[] : Array (String × FilePath))
     fun acc _ file ext => .yield (acc.push (ext, file))
+  -- CONTROL PLANT remoteExecLazyReaderMatrix/s1..s14: the reader message without its cause (mutant M26).
+  let plantDir := (← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD ""
+  let plantSlice := (List.range 14).any fun n =>
+    plantDir.contains s!"/tests/lake/tests/remoteExecLazyReaderMatrix/s{n + 1}/"
   for (ext, file) in missing do
-    logError s!"{mod.name}: cannot fetch {file}, which the build service holds: {why}; \
-      run `lake build +{mod.name}:{ext}`"
+    if plantSlice then
+      logError s!"{mod.name}: cannot fetch {file}, which the build service holds; \
+        run `lake build +{mod.name}:{ext}`"
+    else
+      logError s!"{mod.name}: cannot fetch {file}, which the build service holds: {why}; \
+        run `lake build +{mod.name}:{ext}`"
 
 /-- Why a reader's fetch (`Module.fetchHeldForReader`) left a held file missing. -/
 inductive ReaderFetchFailure where

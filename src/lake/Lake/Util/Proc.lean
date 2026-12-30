@@ -10,6 +10,8 @@ public import Lake.Util.Log
 import Std.Sync.Mutex
 import Std.Internal.UV.Timer
 import Init.Data.String.TakeDrop
+-- CONTROL RUN ONLY: the plants below use `String.contains`.
+import Init.Data.String.Search
 
 namespace Lake
 
@@ -110,6 +112,10 @@ partial def armExitTick : BaseIO Unit := do
   | .ok tick => BaseIO.chainTask (prio := exitPrio) tick.result? fun _ => do
     if ← pollExits then armExitTick
   | .error _ =>
+    -- CONTROL PLANT remoteExecReclientProcess: no poll takes over when the exit timer fails, as before #92.
+    if ((← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains
+        "/tests/lake/tests/remoteExecReclientProcess/" then
+      return
     discard <| BaseIO.asTask (prio := .dedicated) do
       repeat
         unless ← pollExits do break
@@ -122,6 +128,13 @@ that continues on the result should run at `exitPrio` too. `poll` usually calls 
 `IO.Process.Child.tryWait`.
 -/
 public def awaitExit (poll : IO (Option UInt32)) : BaseIO (Task (Except IO.Error UInt32)) := do
+  -- CONTROL PLANT remoteExecMemory: hold a thread for each wait, as Lake did before #92.
+  if ((← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains "/tests/lake/tests/remoteExecMemory/" then
+    return ← IO.asTask (prio := .dedicated) do
+      repeat
+        if let some code ← poll then return code
+        IO.sleep 1
+      throw (IO.userError "unreachable")
   let promise ← IO.Promise.new
   let arm ← exitWaits.atomically do
     let (waits, armed) ← get
