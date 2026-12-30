@@ -513,6 +513,7 @@ def cmd_compare(what, ref, got, *fields):
 FAULT_READS = {'down': ('answer', 'hello'), 'mismatch': ('answer', 'hello'), 'refused': ('answer', 'hello'),
                'back': ('answer', 'hello'), 'timeout': ('answer', 'materialize'), 'lost': ('answer', 'materialize'),
                'fetched': ('answer', 'materialize'), 'no-fetch': ('method', 'hello'),
+               'retried-download': ('answer', 'materialize'),
                'no-usage-fetch': ('method', 'hello'), 'hello-only': ('method', 'hello')}
 
 
@@ -555,6 +556,19 @@ def cmd_fault(kind, requests, *args):
         i = next((n for n, r in enumerate(rs) if r.get('answer') == 'hello' and r.get('reachable') is False), None)
         ok = i is not None and any((r.get('answer') == 'hello' and r.get('reachable')) or
                                    (r.get('answer') == 'materialize' and 'result' in r) for r in rs[i + 1:])
+    elif kind == 'retried-download':
+        requested = {r['pid']: f['digest'] for r in rs if r.get('method') == 'materialize' and 'pid' in r
+                     for f in r['params']['files'] if (f.get('path') or '').endswith(args[0])}
+        unavailable = set()
+        for answer in answers:
+            digest = requested.get(answer.get('pid'))
+            if digest is None:
+                continue
+            if (answer.get('error') or {}).get('code') == 'UNAVAILABLE':
+                unavailable.add(digest)
+            elif digest in unavailable and (answer.get('result') or {}).get('written', 0) > 0:
+                ok = True
+                break
     elif kind == 'timeout':
         ok = any((a.get('error') or {}).get('code') == 'TIMEOUT' for a in answers)
     elif kind == 'lost':
@@ -772,6 +786,20 @@ def saved_trace(tree, module):
         return None
 
 
+def cmd_retired_checked_trace(before_path, after_path):
+    """The retired trace keeps the checked outputs and log, with no input or service record."""
+    before = json.loads(Path(before_path).read_text())
+    after = json.loads(Path(after_path).read_text())
+    if not before.get('remote') or not before.get('outputs', {}).get('kf'):
+        sys.exit('the original trace must record a service result and checked outputs')
+    if 'checked-output-log' not in json.dumps(before.get('log')):
+        sys.exit('the original trace lacks the checked module’s diagnostic')
+    if after.get('remote') or after.get('depHash') != '00000000000006bb' or after.get('inputs'):
+        sys.exit('the retired trace still names a service record or build inputs')
+    if after.get('outputs') != before['outputs'] or after.get('log') != before.get('log'):
+        sys.exit('the retired trace changed the checked outputs or build log')
+
+
 def trace_descrs(trace):
     """Each output's descriptor in a saved trace (`<hash>.<ext>`, the entry's path under the Lake cache's `artifacts`)."""
     outs = (trace or {}).get('outputs')
@@ -785,6 +813,16 @@ def trace_descrs(trace):
         if isinstance(v, str):
             found[ext] = v
     return found
+
+
+def cmd_drop_entry(tree, cache, module, ext):
+    descr = trace_descrs(saved_trace(tree, module)).get(ext)
+    if not descr or not re.fullmatch(r'[0-9a-f]{16}\.' + re.escape(ext), descr):
+        sys.exit(f'{module}:{ext}: no artifact cache entry is described by the fixture trace')
+    entry = Path(cache) / 'artifacts' / descr
+    if not entry.is_file():
+        sys.exit(f'{module}:{ext}: the fixture did not populate {entry}')
+    entry.unlink()
 
 
 def artifact_names(trees):
@@ -1145,6 +1183,21 @@ def cmd_restored(entry_file):
     sys.exit(1 if bad else 0)
 
 
+def cmd_kept_cache_entry(entry_file, requests, *options):
+    """Check that the recorded file came from the verified cache entry without a download."""
+    info = json.loads(Path(entry_file).read_text())
+    rs = rows(requests)
+    if options == ('--no-probe',):
+        if rs:
+            sys.exit('setup-file queried the service despite having all its imports')
+    elif not any(r.get('method') == 'hello' for r in rs):
+        sys.exit('the fake logged no worker probe')
+    if any(f.get('digest') == info['digest'] for r in rs if r.get('method') == 'materialize'
+           for f in r['params']['files']):
+        sys.exit(f"the fake logged a download of the cached digest {info['digest']}")
+    cmd_restored(entry_file)
+
+
 def cmd_own_files(label, tree, cache, module, *entry_files):
     """Lists, after the command LABEL, MODULE's files in TREE's build directory, its entries in the Lake cache CACHE (those
     that its saved trace describes now or did in ENTRY_FILES) and the cache's quarantine, with SHA-256 and link count."""
@@ -1215,6 +1268,8 @@ COMMANDS = {
     'no-bytes': cmd_no_bytes, 'baseline-selftest': cmd_baseline_selftest, 'dep-hash': cmd_dep_hash,
     'cache-mapping': cmd_cache_mapping, 'shared-mapping': cmd_shared_mapping, 'rc-rekey': cmd_rc_rekey,
     'drop-module': cmd_drop_module, 'shared-only': cmd_shared_only, 'shared-restore': cmd_shared_restore,
+    'retired-checked-trace': cmd_retired_checked_trace,
+    'drop-entry': cmd_drop_entry, 'kept-cache-entry': cmd_kept_cache_entry,
     'mapping-read': cmd_mapping_read, 'mock-only': cmd_mock_only, 'mapping-read-selftest': cmd_mapping_read_selftest,
     'service-lock-selftest': cmd_service_lock_selftest,
 }
