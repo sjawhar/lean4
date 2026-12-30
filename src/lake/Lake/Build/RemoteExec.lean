@@ -1768,10 +1768,12 @@ public def materializeHeldFiles? [MonadJobK m] (s : RemoteSession) (target : Str
         let epoch ← remoteEpoch
         pure (epoch, ← download epoch)
     if let .error e := answer then
-      let msg := s!"materializing {target} from the build service failed: {e.message}"
+      let context := s!"materializing {target} from the build service failed: "
       if e.code == .unavailable && !digests.any (isLostBlob e) then
-        remoteUnavailable s outcome attempt pos epoch msg
-      error msg
+        let reason := (e.message.dropPrefix? "rpc error: code = Unavailable desc = ").map (·.toString)
+        remoteUnavailable s outcome attempt pos epoch
+          s!"{context}build service at {s.cfg.endpoint} did not answer: {reason.getD e.message}"
+      error s!"{context}{e.message}"
     return true
   if let some (outcome, attempt, pos) := inAction? then
     fetch outcome attempt pos
