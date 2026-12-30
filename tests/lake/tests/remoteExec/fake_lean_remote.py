@@ -97,6 +97,9 @@ Knobs, all through the environment:
   FAKE_DOWN_AT_MATERIALIZE a path suffix: the first `materialize` that names a path ending with it creates
                       FAKE_DOWN_FILE (once, as FAKE_DOWN_AT_TARGET), as a service that stops answering when
                       a client fetches that file
+  FAKE_DOWN_PROBES    a count N: the service comes back by itself (removes FAKE_DOWN_FILE) once it has
+                      answered N `hello`s as down (`<FAKE_DOWN_FILE>.probes` counts them), so that a
+                      client always sees the outage however late it probes, and no timer ends it
   FAKE_MATERIALIZE_FAIL `CODE:SUFFIX`: a `materialize` that names a path ending with SUFFIX answers
                       CODE (UNAVAILABLE with `missing`, NOT_FOUND, INTERNAL) and writes none of its files
   FAKE_MATERIALIZE_FAIL_ONCE `1`: fail only the first match, across connections to this CAS
@@ -752,6 +755,13 @@ def hello_answer(p):
         with _lock, open(later, "a+") as f:
             f.seek(0); nth = len(f.read().splitlines()) + 1; f.write("hello\n")
     if down():
+        probes = os.environ.get("FAKE_DOWN_PROBES")
+        if probes:
+            with _lock, open(DOWN_FILE + ".probes", "a+") as f:
+                f.seek(0); seen = len(f.read().splitlines()) + 1; f.write("hello\n")
+            if seen >= int(probes):
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(DOWN_FILE)
         return {"daemonVersion": "fake", "daemonPid": os.getpid(), "reachable": False,
                 "reason": "fake: the service is down", "toolchainVerified": False}
     if (os.environ.get("FAKE_UNREACHABLE") == "1" or (nth > 1 and os.environ.get("FAKE_UNREACHABLE_LATER"))
