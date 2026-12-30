@@ -306,7 +306,6 @@ jobs:
             // re-release), which is no tag build
             const forkTag = ${{ steps.set-release-custom.outputs.RELEASE_TAG != '' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')) }};
             const theoremLabs = ${{ github.repository == 'theorem-labs/lean4' }};
-            const tsanRunner = large ? "nscloud-ubuntu-24.04-amd64-32x64" : (forkTag && theoremLabs ? "ubuntu-24.04-16core" : "ubuntu-latest");
             let matrix = [
               /* TODO: to be updated to new LLVM
               {
@@ -387,18 +386,18 @@ jobs:
               },
               {
                 "name": "Linux tsanitize",
-                // On `ubuntu-latest` this job loses its runner, and the logs end in elab/async_http_h1_incremental.lean. The cause is
-                // probably memory, so the job skips that test there. All tests pass with 62 GiB on `ubuntu-24.04-16core`, a larger
-                // runner that only theorem-labs/lean4 can select; upstream's runner has 64 GB. `-j2` below is upstream's value.
-                "os": tsanRunner,
-                "enabled": (level >= 2 || fsanitize) && target_stage < 2,
+                // Only on a larger runner. On `ubuntu-latest` the job loses its runner during the tests, probably for memory. All
+                // tests pass with 62 GiB on `ubuntu-24.04-16core`, which only theorem-labs/lean4 can select; upstream's runner has
+                // 64 GB. `-j2` below is upstream's value.
+                "os": large ? "nscloud-ubuntu-24.04-amd64-32x64" : "ubuntu-24.04-16core",
+                "enabled": (large || (forkTag && theoremLabs)) && (level >= 2 || fsanitize) && target_stage < 2,
                 "test": true,
                 // turn off custom allocator & symbolic functions to make TSAN do its magic
                 "CMAKE_PRESET": "sanitize-thread",
                 // We take a small subset of tests for tsan and run with reduced test parallelism.
                 // This is necessary as running tsan in parallel on all of our test suite would
                 // easily OOM the runner.
-                "CTEST_OPTIONS": "-j2 -E 'async_http_body|async_http_dispatch|async_http_encode|async_http_fuzz|async_http_response_framing|async_http_hang_regressions|task_iterators" + (tsanRunner == "ubuntu-latest" ? "|async_http_h1_incremental" : "") + "' -R '(compile/534)|(elab/(async.*|sync_.*|task.*|bv_bitwise|net_addr|networkInterfaces|openssl|idbg.*|Process|handleLocking|ioNulBytes|ioRandomBytes|libuv|readDir|realPath|st_test|stateRef|grind_list_count|vcgenSymBlock|doControlInfoAggregate))'"
+                "CTEST_OPTIONS": "-j2 -E 'async_http_body|async_http_dispatch|async_http_encode|async_http_fuzz|async_http_response_framing|async_http_hang_regressions|task_iterators' -R '(compile/534)|(elab/(async.*|sync_.*|task.*|bv_bitwise|net_addr|networkInterfaces|openssl|idbg.*|Process|handleLocking|ioNulBytes|ioRandomBytes|libuv|readDir|realPath|st_test|stateRef|grind_list_count|vcgenSymBlock|doControlInfoAggregate))'"
               },
               {
                 "name": "macOS",
