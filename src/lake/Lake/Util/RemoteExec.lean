@@ -9,6 +9,7 @@ public import Lake.Util.RemoteRecord
 public import Lake.Util.Log
 public import Lake.Util.Reclient
 import Lake.Util.Exit
+import Lake.Util.Proc
 import Init.Data.String.Search
 import Init.Data.String.TakeDrop
 import Init.Data.String.Legacy
@@ -112,8 +113,7 @@ def errorCode (message : String) : ErrorCode :=
   else if message.contains "InvalidArgument" || message.contains "FailedPrecondition" then .invalid
   else .internal
 
-def run (proxy : Reclient) (action : ReclientAction) : IO (Except Error RunResult) := do
-  let r ← proxy.run action
+def ofReclient (r : ReclientResult) : IO (Except Error RunResult) := do
   let log ← match r.actionLog with
     | .ok j => pure j
     | .error msg =>
@@ -153,11 +153,27 @@ def run (proxy : Reclient) (action : ReclientAction) : IO (Except Error RunResul
     outputs := log.outputs.map fun o => {rel := o.rel, digest := o.digest, executable := o.executable}
   }
 
+def run (proxy : Reclient) (action : ReclientAction) : IO (Except Error RunResult) := do
+  ofReclient (← proxy.run action)
+
+/-- `run`, holding no thread while `rewrapper` runs (`Reclient.runAsync`). -/
+def runAsync (proxy : Reclient) (action : ReclientAction) :
+    IO (Task (Except IO.Error (Except Error RunResult))) := do
+  let t ← proxy.runAsync action
+  IO.mapTask (t := t) (prio := exitPrio) fun r => do ofReclient (← IO.ofExcept r)
+
 def clientIO (action : IO (Except Error α)) (failure : String → Error := ({code := .invalid, message := ·})) :
     BaseIO (Except Error α) := do
   match ← action.toBaseIO with
   | .ok x => return x
   | .error e => return .error (failure (toString e))
+
+/-- `clientIO` of an action whose result is a task: an exception as it starts or ends is `failure`'s error. -/
+def clientTask (action : IO (Task (Except IO.Error (Except Error α))))
+    (failure : String → Error := ({code := .invalid, message := ·})) : BaseIO (Task (Except Error α)) := do
+  match ← action.toBaseIO with
+  | .ok t => return t.map (sync := true) fun | .ok x => x | .error e => .error (failure (toString e))
+  | .error e => return .pure (.error (failure (toString e)))
 
 /-- Verify the compiler on the selected worker before trusting its module outputs. -/
 public def probe (cfg : ClientConfig) : BaseIO (Except Error Json) :=
@@ -217,41 +233,70 @@ def makeAction (cfg : ClientConfig) (data : Json) : Except String ReclientAction
 
 /-- An exception while Lake stages or sends the request, such as staged bytes that do not match their digest, is
 `INTERNAL` with the log code `request`: it is not the service's refusal (`INVALID`), which a caller can answer by
-sending the source by path. -/
-public def execute (cfg : ClientConfig) (params : Json) : BaseIO (Except Error RunResult) :=
-  clientIO (failure := ({code := .internal, codeText := "request", message := ·})) do
+sending the source by path. The task holds no thread while `rewrapper` runs. -/
+public def executeAsync (cfg : ClientConfig) (params : Json) : BaseIO (Task (Except Error RunResult)) :=
+  clientTask (failure := ({code := .internal, codeText := "request", message := ·})) do
     let request : Except String (ReclientAction × Array String) := do
       let fields ← JsonObject.fromJson? params
       return (← makeAction cfg params, ← fields.getD "discardOutputs" #[])
     match request with
-    | .error e => return .error {code := .invalid, message := s!"invalid reclient action: {e}"}
+    | .error e => return .pure (.ok (.error {code := .invalid, message := s!"invalid reclient action: {e}"}))
     | .ok (action, discardOutputs) =>
       let proxy ← start cfg
-      let result ← run proxy action
-      return result.bind fun r => do
-        for metadata in r.outputs do
-          if discardOutputs.contains metadata.rel then
-            if let some ordinary := r.outputs.find? (fun o =>
-                o.digest == metadata.digest && !discardOutputs.contains o.rel) then
-              let message := s!"metadata output {metadata.rel} aliases {ordinary.rel} at {metadata.digest}"
-              throw {code := .invalid, action? := some r.action, message}
-        return {r with outputs := r.outputs.filter (!discardOutputs.contains ·.rel)}
+      let t ← runAsync proxy action
+      return t.map (sync := true) fun result => do
+        let result ← result
+        return result.bind fun r => do
+          for metadata in r.outputs do
+            if discardOutputs.contains metadata.rel then
+              if let some ordinary := r.outputs.find? (fun o =>
+                  o.digest == metadata.digest && !discardOutputs.contains o.rel) then
+                let message := s!"metadata output {metadata.rel} aliases {ordinary.rel} at {metadata.digest}"
+                throw {code := .invalid, action? := some r.action, message}
+          return {r with outputs := r.outputs.filter (!discardOutputs.contains ·.rel)}
 
-public def materialize (cfg : ClientConfig) (files : Array (Digest × FilePath × Bool)) :
-    BaseIO (Except Error MaterializeResult) :=
-  clientIO do
+/-- Downloads `files` one after another from the `written`-th on, holding no thread while `remotetool` runs. -/
+partial def downloadFrom (proxy : Reclient) (files : Array (Digest × FilePath × Bool)) (written bytes : Nat) :
+    IO (Task (Except IO.Error (Except Error MaterializeResult))) := do
+  let some (digest, file, executable) := files[written]? | return .pure (.ok (.ok {written, bytes}))
+  let t ← proxy.downloadAsync digest file executable
+  IO.bindTask t (prio := exitPrio) fun
+    | .error e => throw e
+    | .ok (.ok _) => downloadFrom proxy files (written + 1) (bytes + digest.size)
+    | .ok (.error message) =>
+      let code := errorCode message
+      let missing := if code == .notFound then #[digest] else #[]
+      return .pure (.ok (.error {code, message, missing, materialized := written}))
+
+/-- Downloads `files` from the service in order. The task holds no thread while `remotetool` runs. -/
+public def materializeAsync (cfg : ClientConfig) (files : Array (Digest × FilePath × Bool)) :
+    BaseIO (Task (Except Error MaterializeResult)) :=
+  clientTask do downloadFrom (← start cfg) files 0 0
+
+/-- Downloads `files` from the service at the same time, and ends only when every started download has ended. A
+failure is that of the first file in order that failed, with `materialized` the number of files before it. The task
+holds no thread while `remotetool` runs. -/
+public def materializeEachAsync (cfg : ClientConfig) (files : Array (Digest × FilePath × Bool)) :
+    BaseIO (Task (Except Error MaterializeResult)) :=
+  clientTask do
     let proxy ← start cfg
-    let mut written := 0
-    let mut bytes := 0
+    let mut started : Array (Task (Except IO.Error (Except String Unit))) := #[]
     for (digest, file, executable) in files do
-      match ← proxy.download digest file executable with
-      | .ok _ =>
-        written := written + 1
-        bytes := bytes + digest.size
-      | .error message =>
-        let code := errorCode message
-        let missing := if code == .notFound then #[digest] else #[]
-        return .error {code, message, missing, materialized := written}
-    return .ok {written, bytes}
+      match ← (proxy.downloadAsync digest file executable).toBaseIO with
+      | .ok t => started := started.push t
+      | .error e => started := started.push (.pure (.error e)); break
+    IO.mapTasks (tasks := started.toList) (prio := exitPrio) fun results => do
+      let mut bytes := 0
+      let mut i := 0
+      for (digest, _, _) in files, result in results do
+        match result with
+        | .error e => throw e
+        | .ok (.ok _) => bytes := bytes + digest.size
+        | .ok (.error message) =>
+          let code := errorCode message
+          let missing := if code == .notFound then #[digest] else #[]
+          return .error {code, message, missing, materialized := i}
+        i := i + 1
+      return .ok {written := files.size, bytes}
 
 end Lake.RemoteExec

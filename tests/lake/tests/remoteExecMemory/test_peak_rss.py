@@ -6,6 +6,7 @@ process that held a 64 MiB bytearray. gVisor's status has no `RssAnon:`, so the 
 reading there. real-proc-status.txt is `cat /proc/self/status` on Linux 6.12.113+; its `RssAnon:` is the reading.
 """
 import json, os, subprocess, sys, unittest
+from unittest.mock import patch
 
 import peak_rss
 
@@ -31,6 +32,10 @@ class GVisorFiles(unittest.TestCase):
     def test_sample_reads_smaps_where_status_has_no_rss_anon(self):
         self.assertEqual(peak_rss.sample(fixture("gvisor-proc-status.txt"), lambda: fixture("gvisor-proc-smaps.txt")),
                          (71776, 1, "smaps"))
+
+    def test_empty_smaps_is_not_a_sample(self):
+        self.assertEqual(peak_rss.sample(fixture("gvisor-proc-status.txt"), lambda: ""),
+                         (None, 1, None))
 
     def test_status_without_memory_lines_reads_no_smaps(self):
         # The status of a process that has exited keeps `Threads:` but has no `Vm*` lines
@@ -73,6 +78,14 @@ class Run(unittest.TestCase):
         self.assertEqual((p.returncode, res["exit"]), (3, 3))
         p, res = self.run_peak("import os, signal; os.kill(os.getpid(), signal.SIGTERM)")
         self.assertEqual((p.returncode, res["exit"]), (128 + 15, 128 + 15))
+
+    def test_successful_child_without_samples_fails(self):
+        with patch.object(sys, "argv", [PEAK_RSS, sys.executable, "-c", "pass"]), \
+                patch.object(peak_rss, "open", side_effect=FileNotFoundError, create=True), \
+                patch.object(sys.stdout, "write"), patch.object(sys.stderr, "write") as err:
+            status = peak_rss.main()
+        self.assertNotEqual(status, 0)
+        err.assert_called_once_with("peak_rss.py: no memory samples collected\n")
 
 
 if __name__ == "__main__":

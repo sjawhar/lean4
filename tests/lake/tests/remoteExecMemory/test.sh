@@ -263,7 +263,7 @@ release_barrier() {
 }
 
 # finish_build LABEL N DIR [SUMMARY]: waits for the build that start_build started of the package DIR of N modules. A
-# build that fails prints the end of its log, counts a failure and returns 1; otherwise its line `lake: remote: ok;`
+# build or sampler that fails prints the end of its log, counts a failure and returns 1; otherwise its line `lake: remote: ok;`
 # must go on with SUMMARY, by default that every module took the service path and the fake's action cache answered it,
 # and the caller's anon, threads, wall and reading take the build's figures from DIR.json.
 finish_build() {
@@ -271,7 +271,7 @@ finish_build() {
   rc=0; wait "$build_pid" || rc=$?
   if [ "$rc" != 0 ]; then
     tail -n 40 "$dir.log"
-    echo "remoteExecMemory: case=$label n=$n: lake build exited with code $rc: FAIL"
+    echo "remoteExecMemory: case=$label n=$n: lake build or sampler exited with code $rc: FAIL"
     failures=$((failures + 1)); return 1
   fi
   match_text "lake: remote: ok; $summary" "$dir.log" || failures=$((failures + 1))
