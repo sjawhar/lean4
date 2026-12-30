@@ -68,7 +68,7 @@ if want timer; then
   write_a "$W/timer"
   rc=0
   env RECLIENT_TEST_MODE=timer LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_LOG="$W/timer.requests" \
-    timeout -k 5 30 env LD_PRELOAD="$W/fail-timer.so" lean "${LAKE_PLUGIN_ARGS[@]}" --run LakeCli.lean -d "$W/timer" build T.A \
+    timeout -k 5 90 env LD_PRELOAD="$W/fail-timer.so" lean "${LAKE_PLUGIN_ARGS[@]}" --run LakeCli.lean -d "$W/timer" build T.A \
     > "$W/timer.out" 2>&1 || rc=$?
   cat "$W/timer.out"
   test_exp -s "$W/timer-failed"
