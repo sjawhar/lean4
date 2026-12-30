@@ -9,6 +9,7 @@ public import Lake.Util.RemoteRecord
 public import Lake.Util.Log
 public import Lake.Util.Reclient
 import Lake.Util.Exit
+import Lake.Util.Proc
 import Init.Data.String.Search
 import Init.Data.String.TakeDrop
 import Init.Data.String.Legacy
@@ -159,7 +160,7 @@ def run (proxy : Reclient) (action : ReclientAction) : IO (Except Error RunResul
 def runAsync (proxy : Reclient) (action : ReclientAction) :
     IO (Task (Except IO.Error (Except Error RunResult))) := do
   let t ← proxy.runAsync action
-  IO.mapTask (t := t) fun r => do ofReclient (← IO.ofExcept r)
+  IO.mapTask (t := t) (prio := exitPrio) fun r => do ofReclient (← IO.ofExcept r)
 
 def clientIO (action : IO (Except Error α)) (failure : String → Error := ({code := .invalid, message := ·})) :
     BaseIO (Except Error α) := do
@@ -259,7 +260,7 @@ partial def downloadFrom (proxy : Reclient) (files : Array (Digest × FilePath �
     IO (Task (Except IO.Error (Except Error MaterializeResult))) := do
   let some (digest, file, executable) := files[written]? | return .pure (.ok (.ok {written, bytes}))
   let t ← proxy.downloadAsync digest file executable
-  IO.bindTask t fun
+  IO.bindTask t (prio := exitPrio) fun
     | .error e => throw e
     | .ok (.ok _) => downloadFrom proxy files (written + 1) (bytes + digest.size)
     | .ok (.error message) =>

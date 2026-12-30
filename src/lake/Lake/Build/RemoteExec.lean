@@ -720,7 +720,7 @@ public def runAction [MonadWaitTask m] (s : RemoteSession) (epoch : Nat) (params
     m (Except RemoteExec.Error RemoteExec.RunResult) :=
   waitForReclient do
     let t ← RemoteExec.executeAsync s.client params
-    BaseIO.mapTask (t := t) fun r => do
+    BaseIO.mapTask (t := t) (prio := exitPrio) fun r => do
       if noteOutage then noteClientError s epoch lost r
       return r
 
@@ -729,7 +729,7 @@ public def materializeFiles [MonadWaitTask m] (s : RemoteSession) (epoch : Nat)
     m (Except RemoteExec.Error RemoteExec.MaterializeResult) :=
   waitForReclient do
     let t ← RemoteExec.materializeAsync s.client files
-    BaseIO.mapTask (t := t) fun r => do
+    BaseIO.mapTask (t := t) (prio := exitPrio) fun r => do
       noteClientError s epoch lost r
       return r
 

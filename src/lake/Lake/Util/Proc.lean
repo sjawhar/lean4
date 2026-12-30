@@ -74,12 +74,21 @@ builtin_initialize exitWaits : Std.Mutex (Array ExitWait × Bool) ← Std.Mutex.
 /-- How often `awaitExit` polls the processes it waits for, in milliseconds. -/
 def exitTickMs : UInt64 := 20
 
+/--
+The priority of the code that continues on a process's exit, from `awaitExit`'s poll to the module
+job's resume (`JobK.resumePrio`): above every module job's (`maxCompilePrio`). At a module job's
+priority, a process that has exited would wait for the request builds of every module that became
+ready before it (the pool runs the tasks of one priority first in, first out), and the modules that
+had their answer would pile up unfinished.
+-/
+public def exitPrio : Task.Priority := .max
+
 mutual
 /-- Arms the next tick of `awaitExit`'s poll. Without a timer, every waiting process fails. -/
 partial def armExitTick : BaseIO Unit := do
   match ← (do (← Std.Internal.UV.Timer.mk exitTickMs false).next : IO (IO.Promise Unit)).toBaseIO with
   -- A stopped timer resolves its promise to `none`; either way, poll.
-  | .ok tick => BaseIO.chainTask tick.result? fun _ => pollExits
+  | .ok tick => BaseIO.chainTask (prio := exitPrio) tick.result? fun _ => pollExits
   | .error e =>
     let waits ← exitWaits.atomically do
       let (waits, _) ← get
@@ -109,8 +118,9 @@ end
 
 /--
 Waits holding no thread for `poll` to give a process's exit code: every `exitTickMs`, while any
-process is waited for, one short task of the pool polls them all. `poll` is usually
-`IO.Process.Child.tryWait`, which does not block.
+process is waited for, one short task of the pool at `exitPrio` polls them all. Code that continues
+on the task should run at `exitPrio` too. `poll` is usually `IO.Process.Child.tryWait`, which does
+not block.
 -/
 public def awaitExit (poll : IO (Option UInt32)) : BaseIO (Task (Except IO.Error UInt32)) := do
   let promise ← IO.Promise.new
@@ -150,7 +160,7 @@ public def outputAsync (args : IO.Process.SpawnArgs) (dir : System.FilePath) (in
   let err := dir / "stderr"
   let child ← spawnToFiles args out err inheritBuildLock
   let exit ← awaitExit child.tryWait
-  IO.mapTask (t := exit) fun
+  IO.mapTask (t := exit) (prio := exitPrio) fun
     | .ok exitCode => do return {exitCode, stdout := ← IO.FS.readFile out, stderr := ← IO.FS.readFile err}
     | .error e => throw e
 

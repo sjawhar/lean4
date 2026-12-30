@@ -161,7 +161,7 @@ def fetchBlob (r : Reclient) (serial : Nat) (digest : Digest) (path : FilePath) 
     let code? ← child.tryWait
     if code?.isSome then modify (·.map (·.erase serial))
     return code?
-  IO.mapTask (t := exit) fun
+  IO.mapTask (t := exit) (prio := exitPrio) fun
     | .ok exitCode => do return {exitCode, stdout := ← IO.FS.readFile out, stderr := ← IO.FS.readFile err}
     | .error e => throw e
 
@@ -178,7 +178,7 @@ public def Reclient.downloadAsync (r : Reclient) (digest : Digest) (file : FileP
   IO.FS.createDir scratch
   let temp := scratch / "blob"
   let fetched ← try fetchBlob r serial digest temp catch e => IO.FS.removeDirAll scratch; throw e
-  IO.mapTask (t := fetched) fun out? => do
+  IO.mapTask (t := fetched) (prio := exitPrio) fun out? => do
     try
       let out ← IO.ofExcept out?
       -- `remotetool` ends its error with a newline, and callers put text after it
@@ -352,7 +352,7 @@ def runStaged (r : Reclient) (a : ReclientAction) (temp : FilePath) : IO (Task (
     env := (a.env.map fun (name, value) => (name, some value)) ++ #[("RBE_cfg", none), ("FLAG_cfg", none)]
   } temp (inheritBuildLock := false)
   let virtuals := virtualDigests
-  IO.mapTask (t := output) fun output? => do
+  IO.mapTask (t := output) (prio := exitPrio) fun output? => do
     let output ← IO.ofExcept output?
     let actionLog ← match ← (IO.FS.readFile log).toBaseIO with
       | .ok contents => pure (parseReclientLog contents)
@@ -376,7 +376,7 @@ absolute-path metadata cache valid across source edits.
 public def Reclient.runAsync (r : Reclient) (a : ReclientAction) : IO (Task (Except IO.Error ReclientResult)) := do
   let temp ← IO.FS.createTempDir
   let staged ← try runStaged r a temp catch e => removeDirAllIfExists temp; throw e
-  IO.mapTask (t := staged) fun result => do
+  IO.mapTask (t := staged) (prio := exitPrio) fun result => do
     -- The proxy can remove its own temporary files after rewrapper returns.
     removeDirAllIfExists temp
     IO.ofExcept result
