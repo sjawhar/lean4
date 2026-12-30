@@ -27,13 +27,9 @@ for fallback in fail wait; do
       elif [ "$fallback" = fail ]; then
         export FAKE_UNAVAILABLE_TARGET=T.A
       else
-        # The service stops answering at A's replay and answers again 3 s later
-        export FAKE_DOWN_FILE="$W/$name.down" FAKE_DOWN_AT_TARGET=T.A
-        (
-          for _ in $(seq 600); do [ -e "$FAKE_DOWN_FILE.tripped" ] && break; sleep 0.1; done
-          sleep 3
-          rm -f "$FAKE_DOWN_FILE"
-        ) &
+        # The service stops answering at A's replay and answers again once it has answered one `hello` as down,
+        # so that Lake sees the outage however late its first probe comes
+        export FAKE_DOWN_FILE="$W/$name.down" FAKE_DOWN_AT_TARGET=T.A FAKE_DOWN_PROBES=1
       fi
       if [ "$code" = timeout ]; then
         remote_status 1 "$name-read" "$W/$name" T.B
@@ -54,6 +50,7 @@ for fallback in fail wait; do
       else
         remote_status 0 "$name-read" "$W/$name" T.B
         test_exp -e "$FAKE_DOWN_FILE.tripped"
+        test_exp -e "$FAKE_DOWN_FILE.probes"
         test_cmd "$PYTHON" "$REMOTE_FIXTURES/lines_check.py" "$W/$name-read.jsonl" --modules T.A,T.B \
           --expect 'T.A:result=local-cache' --expect 'T.B:result=executed'
         match_text 'waiting for the build service at grpc://fake:1' "$W/$name-read.out"
