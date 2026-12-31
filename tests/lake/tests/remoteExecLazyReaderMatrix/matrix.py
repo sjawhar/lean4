@@ -634,6 +634,20 @@ def saved_trace(tree, module):
         return None
 
 
+def cmd_retired_checked_trace(before_path, after_path):
+    """The retired trace keeps the checked outputs and log, with no input or service record."""
+    before = json.loads(Path(before_path).read_text())
+    after = json.loads(Path(after_path).read_text())
+    if not before.get('remote') or not before.get('outputs', {}).get('kf'):
+        sys.exit('the original trace must record a service result and checked outputs')
+    if 'checked-output-log' not in json.dumps(before.get('log')):
+        sys.exit('the original trace lacks the checked module’s diagnostic')
+    if after.get('remote') or after.get('depHash') != '00000000000006bb' or after.get('inputs'):
+        sys.exit('the retired trace still names a service record or build inputs')
+    if after.get('outputs') != before['outputs'] or after.get('log') != before.get('log'):
+        sys.exit('the retired trace changed the checked outputs or build log')
+
+
 def trace_descrs(trace):
     """Each output's descriptor in a saved trace (`<hash>.<ext>`, the entry's path under the Lake cache's `artifacts`)."""
     outs = (trace or {}).get('outputs')
@@ -1077,6 +1091,7 @@ COMMANDS = {
     'no-bytes': cmd_no_bytes, 'baseline-selftest': cmd_baseline_selftest, 'dep-hash': cmd_dep_hash,
     'cache-mapping': cmd_cache_mapping, 'shared-mapping': cmd_shared_mapping, 'rc-rekey': cmd_rc_rekey,
     'drop-module': cmd_drop_module, 'shared-only': cmd_shared_only, 'shared-restore': cmd_shared_restore,
+    'retired-checked-trace': cmd_retired_checked_trace,
     'mapping-read': cmd_mapping_read, 'mock-only': cmd_mock_only, 'mapping-read-selftest': cmd_mapping_read_selftest,
 }
 
