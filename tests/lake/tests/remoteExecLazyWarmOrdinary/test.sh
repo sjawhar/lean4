@@ -26,6 +26,17 @@ source ../remoteExecLazyReaderReplay/lib.sh
 #     and text).
 #   usage-by-path-rehash: `usage-by-path` with `lake build --rehash` for the lazy build, which must not write a kept
 #     output's correct `.hash` file again either.
+#   prior-remote: T.A's trace is from an eager service build, made stale: the files stay, but no ordinary build bound
+#     them, so no `retainedOrdinaryHash`, and the plain build compiles T.A.
+#   malformed-remote-record: T.A's trace parses but its `remote` field does not: the same as `prior-remote`.
+#   postpone-compile: `ordinary` with `compiler.postponeCompile` set for the plain source T.A; the plain build leaves
+#     each kept output, `.c` included, as it was.
+#   writable-cache: `ordinary`, then the plain build runs with a writable artifact cache while T.A's `.ilean.hash` is
+#     read-only and older: the plain build replays T.A, leaves that `.hash` file as it was (inode, mode, time, text),
+#     and puts the `.ilean` in the cache.
+#   sidecar-alias: `ordinary`, then `lake build --no-build T.A` replays T.A; with T.A's `.ilean.hash` replaced by a
+#     symbolic link to the `.ilean` (with `--rehash`) or by a hard link to it (default trust), T.A is out of date
+#     (exit 3) and neither the `.ilean` nor the link changes; with the `.hash` file put back, the plain build replays.
 export LAKE_REMOTE_EXEC_LAZY=1
 LONG=21600
 A_FILES=(lib/lean/T/A.olean lib/lean/T/A.ilean ir/T/A.c)
@@ -175,6 +186,141 @@ executed T.B" remote_results "$name-lazy"
   done
 }
 
+# set_trace TREE FIELD JSON: T.A's saved trace with FIELD set to the JSON value JSON
+set_trace() {
+  "$PYTHON" - "$1/$OUT/A.trace" "$2" "$3" <<'PY'
+import json, sys
+path, field, value = sys.argv[1:]
+data = json.load(open(path))
+data[field] = json.loads(value)
+json.dump(data, open(path, 'w'))
+PY
+}
+
+# lazy_keeps NAME TREE: T/B.lean edited, then a lazy service build of T.B at the long timeout, in which T.A is a cache
+# hit that keeps each of T.A's outputs as it was (the same inode, mode, digest and `.hash` text) and materializes none
+lazy_keeps() {
+  local name=$1 tree=$2 f i
+  local -a fds=()
+  for f in "${A_FILES[@]}"; do file_state "$tree" "$f" > "$W/$name.$(basename "$f").before"; done
+  # Keep each old inode in use, so that a new file in its place cannot get its number
+  for f in "${A_FILES[@]}"; do exec {i}< "$tree/.lake/build/$f"; fds+=("$i"); done
+  edit_b "$tree" 1
+  at_timeout "$LONG" remote_build "$name-lazy" "$tree" T.B
+  test_cmd_eq "cached T.A
+executed T.B" remote_results "$name-lazy"
+  for f in "${A_FILES[@]}"; do
+    test_cmd diff "$W/$name.$(basename "$f").before" <(file_state "$tree" "$f")
+  done
+  test_cmd_eq '' a_materialized "$name-lazy"
+  for i in "${fds[@]}"; do exec {i}<&-; done
+}
+
+# plain_after NAME TREE BUILT_A: T/B.lean edited again, then a plain `lake build T.B`, which compiles T.A exactly when
+# BUILT_A is `true`
+plain_after() {
+  edit_b "$2" 2
+  build_at "$1-after" "$2" T.B
+  match_text 'Built T.B' "$W/$1-after.out"
+  if "$3"; then match_text 'Built T.A' "$W/$1-after.out"; else no_match_text 'Built T.A' "$W/$1-after.out"; fi
+}
+
+# untrusted_case NAME: the rows `prior-remote` and `malformed-remote-record` (see above)
+untrusted_case() {
+  local name=$1 tree=$W/$1
+  new_chain "$name"
+  if [ "$name" = prior-remote ]; then
+    LAKE_REMOTE_EXEC_LAZY=0 at_timeout "$LONG" remote_build "$name-eager" "$tree" T.A
+    test_exp "$(trace_field "$tree" remote)" != none
+    set_trace "$tree" depHash '"0000000000000000"'
+  else
+    build_at "$name-plain" "$tree" T.B
+    test_exp "$(trace_field "$tree" remote)" = none
+    set_trace "$tree" remote false
+  fi
+  lazy_keeps "$name" "$tree"
+  test_exp "$(trace_field "$tree" retainedOrdinaryHash)" = none
+  plain_after "$name" "$tree" true
+}
+prior_remote_case() { untrusted_case prior-remote; }
+malformed_remote_case() { untrusted_case malformed-remote-record; }
+
+# retained_case NAME [LAKEFILE_LINE...]: a chain tree NAME (each LAKEFILE_LINE appended to its lakefile) built without
+# the service, whose lazy hit keeps T.A's outputs and records the plain build's depHash as `retainedOrdinaryHash`
+retained_case() {
+  local name=$1 tree=$W/$1 plain_hash line
+  shift
+  new_chain "$name"
+  for line in "$@"; do echo "$line" >> "$tree/lakefile.toml"; done
+  build_at "$name-plain" "$tree" T.B
+  plain_hash=$(trace_field "$tree" depHash)
+  lazy_keeps "$name" "$tree"
+  test_exp "$(trace_field "$tree" retainedOrdinaryHash)" = "$plain_hash"
+}
+
+postpone_case() {
+  local name=postpone-compile f
+  local -a option=('[lean_lib.leanOptions]' 'compiler.postponeCompile = true')
+  new_chain "seed-$name"
+  for f in "${option[@]}"; do echo "$f" >> "$W/seed-$name/lakefile.toml"; done
+  LAKE_REMOTE_EXEC_LAZY=0 at_timeout "$LONG" remote_build "seed-$name" "$W/seed-$name" T.B
+  retained_case "$name" "${option[@]}"
+  plain_after "$name" "$W/$name" false
+  for f in "${A_FILES[@]}"; do
+    test_cmd diff "$W/$name.$(basename "$f").before" <(file_state "$W/$name" "$f")
+  done
+}
+
+writable_cache_case() {
+  local name=writable-cache tree=$W/writable-cache cache=$W/writable-cache-artifacts ilean sidecar
+  retained_case "$name"
+  ilean=$tree/.lake/build/lib/lean/T/A.ilean
+  sidecar=$ilean.hash
+  chmod 0444 "$sidecar"
+  touch -m -d '1 hour ago' "$sidecar"
+  echo "$(stat -c '%i %a %Y' "$sidecar") $(cat "$sidecar")" > "$W/$name.sidecar.before"
+  cp "$ilean" "$W/$name.ilean"
+  test_exp ! -e "$cache/artifacts/$(cat "$sidecar").ilean"
+  LAKE_ARTIFACT_CACHE=true LAKE_CACHE_DIR=$cache plain_after "$name" "$tree" false
+  test_cmd cmp "$W/$name.ilean" "$ilean"
+  test_cmd diff "$W/$name.sidecar.before" <(echo "$(stat -c '%i %a %Y' "$sidecar") $(cat "$sidecar")")
+  test_cmd cmp "$W/$name.ilean" "$cache/artifacts/$(cat "$sidecar").ilean"
+}
+
+sidecar_alias_case() {
+  local name=sidecar-alias tree=$W/sidecar-alias ilean hash probe status
+  local -a args
+  retained_case "$name"
+  build_at "$name-nobuild" "$tree" --no-build T.A
+  no_match_text 'Built T.A' "$W/$name-nobuild.out"
+  ilean=$tree/.lake/build/lib/lean/T/A.ilean
+  hash=$ilean.hash
+  cp "$ilean" "$W/$name.ilean"
+  cp "$hash" "$W/$name.ilean.hash"
+  for probe in symlink-rehash hardlink-default-trust; do
+    mv "$hash" "$W/$name.ilean.hash.moved"
+    if [ "$probe" = symlink-rehash ]; then
+      ln -s "$ilean" "$hash"
+      args=(--no-build --rehash T.A)
+    else
+      ln "$ilean" "$hash"
+      args=(--no-build T.A)
+    fi
+    stat -c '%i %F' "$hash" > "$W/$name.$probe.link"
+    status=0
+    build_at "$name-$probe" "$tree" "${args[@]}" || status=$?
+    test_exp "$status" = 3
+    match_text 'target is out-of-date and needs to be rebuilt' "$W/$name-$probe.out"
+    no_match_text 'Built T.A' "$W/$name-$probe.out"
+    test_cmd cmp "$W/$name.ilean" "$ilean"
+    test_cmd diff "$W/$name.$probe.link" <(stat -c '%i %F' "$hash")
+    rm "$hash"
+    mv "$W/$name.ilean.hash.moved" "$hash"
+    test_cmd cmp "$W/$name.ilean.hash" "$hash"
+  done
+  plain_after "$name" "$tree" false
+}
+
 seed "$LONG"
 seed 3600
 for name in ordinary tampered-after changed-bytes changed-mode stale-input malformed-trace empty; do
@@ -183,4 +329,9 @@ done
 row default-timeout warm_case default-timeout 3600
 row usage-by-path usage_by_path_case usage-by-path
 row usage-by-path-rehash usage_by_path_case usage-by-path-rehash --rehash
+row prior-remote prior_remote_case
+row malformed-remote-record malformed_remote_case
+row postpone-compile postpone_case
+row writable-cache writable_cache_case
+row sidecar-alias sidecar_alias_case
 finish_rows
