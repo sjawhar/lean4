@@ -193,11 +193,15 @@ public def Reclient.downloadAsync (r : Reclient) (digest : Digest) (file : FileP
       if actual.hex != digest.hash || data.byteSize != digest.size.toUInt64 then
         return .error s!"downloaded {file} does not match {digest}"
       writeMode temp executable
+      -- CONTROL PLANT remoteExecLazyHandHash: leave the `.hash` file found beside the output (with the plant in
+      -- `Module.saveFetchedOutputs`, a fetched output keeps a hand-written hash).
+      let keepHash := ((← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains
+        "/tests/lake/tests/remoteExecLazyHandHash/"
       let published ← r.downloads.atomically (m := IO) do
         if (← getThe (Option DownloadProcesses)).isNone then return false
         -- Later builds trust the `.hash` file of an output, so an old one must not stay beside the new bytes if the
         -- build ends here
-        removeFileIfExists <| file.toString ++ ".hash"
+        unless keepHash do removeFileIfExists <| file.toString ++ ".hash"
         IO.FS.rename temp file
         return true
       unless published do return .error "the reclient session was stopped before publishing the download"
