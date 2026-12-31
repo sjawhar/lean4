@@ -263,10 +263,6 @@ def probe(worker, flags, argv, p):
                                                              "leanGithash": githash},
                                "t": time.time(), "pid": os.getpid()})
     answer = worker.hello({"leanGithash": githash})
-    # CONTROL PLANT remoteExecLazyHandHash: replay a module run from the reader of a held output with a hand hash.
-    if worker.control_plant("remoteExecLazyHandHash") and Path(worker.LOG).name == "rr-show.requests":
-        worker.append(worker.LOG, {"method": "run", "params": {"mnemonic": "LeanModule", "target": "T.A"},
-                                   "t": time.time()})
     # CONTROL PLANT remoteExec: report a dead service as reachable after the Rx.A outage.
     if (not answer["reachable"] and os.environ.get("FAKE_DOWN_AT_TARGET") == "Rx.A"
             and worker.control_plant("remoteExec")):
@@ -381,11 +377,6 @@ def download(worker, flags):
                                    "t": time.time()})
     worker.append(worker.LOG, {"method": "materialize", "pid": os.getpid(), "params": {"files": [
         {"path": fetched, "digest": flags["digest"], "rel": rel}]}, "t": time.time()})
-    # CONTROL PLANT remoteExecLazyReaderReplay: log a forbidden compile request during a reader's fetch of T.B.
-    if (worker.control_plant("remoteExecLazyReaderReplay") and fetched and Path(fetched).name == "B.olean"
-            and Path(worker.LOG or "").name == "up-noimport-env-l1-read.requests"):
-        worker.append(worker.LOG, {"method": "run", "params": {"target": "T.B", "mnemonic": "LeanModule"},
-                                   "t": time.time()})
     code, _, suffix = (os.environ.get("FAKE_MATERIALIZE_FAIL") or "").partition(":")
     try:
         trip_at = os.environ.get("FAKE_DOWN_AT_MATERIALIZE")
@@ -413,10 +404,6 @@ def download(worker, flags):
                         and not worker.once("control-two-proc", flags["digest"].split("/")[0])):
                     raise worker.Err("INVALID", "fake: duplicate download of the held blob")
                 time.sleep(int(delay_ms) / 1000)
-                # CONTROL PLANT remoteExecLazySharedFetch: start a second download while the delayed fetch is in flight.
-                if worker.control_plant("remoteExecLazySharedFetch"):
-                    worker.append(worker.LOG, {"method": "materialize", "params": {"files": [
-                        {"path": fetched, "digest": flags["digest"], "rel": rel}]}, "t": time.time()})
             blob = Path(worker.blob_path(flags["digest"]))
             # CONTROL PLANT remoteExecLazyLostSetup: serve the lost olean from the eager seed instead of reporting loss.
             if (worker.control_plant("remoteExecLazyLostSetup") and Path(worker.LOG or "").name == "s1-setup.requests"
@@ -440,10 +427,6 @@ def download(worker, flags):
     except FileNotFoundError:
         answered(worker, "materialize", {"code": "NOT_FOUND", "message": "blob not in the CAS",
                                          "missing": [flags["digest"]]})
-        # CONTROL PLANT remoteExecLazyBatch: ask again for the blob the service said it lost.
-        if worker.control_plant("remoteExecLazyBatch"):
-            worker.append(worker.LOG, {"method": "materialize", "params": {"files": [
-                {"path": fetched, "digest": flags["digest"], "rel": rel}]}, "t": time.time()})
         print(f"rpc error: code = NotFound desc = {flags['digest']}", file=sys.stderr)
         return 1
     except worker.Err as err:
