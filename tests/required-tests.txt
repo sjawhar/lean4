@@ -30,6 +30,7 @@ tests/lake/tests/remoteExecLazyProbeStderr/test.sh runs Lake's reclient path thr
 tests/lake/tests/remoteExecLazyReaderMatrix/serviceOutputLock/test.sh runs 108 reader matrix cells that check each empty service output lock is for a digest that the command requested or placed, including under --no-build
 tests/lake/tests/remoteExecServiceOutputLock/test.sh checks that two --no-build readers of one corrupt shared cache entry both get verified bytes and leave the repaired entry intact
 tests/lake/tests/remoteExecReclientProcess/test.sh checks probe recovery, launch errors and child reaping when the exit timer fails, INFRA-9385
+tests/lake/tests/remoteExecMemory/test.sh checks Lake's threads, memory and requests in flight while modules wait for the build service or a build slot, and that modules with an answer do not pile up unfinished, INFRA-9385
 tests/lake/tests/remoteExecLazyReaderMatrix/s1/test.sh runs slice 1 of 14 of the reader matrix (harness.sh), INFRA-9385
 tests/lake/tests/remoteExecLazyReaderMatrix/s2/test.sh runs slice 2 of 14 of the reader matrix (harness.sh), INFRA-9385
 tests/lake/tests/remoteExecLazyReaderMatrix/s3/test.sh runs slice 3 of 14 of the reader matrix (harness.sh), INFRA-9385
