@@ -4495,9 +4495,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         (record.outputs.get? ext).map fun o => (rel, file, o)
       if let .ok (some _) ← hashHeldFiles s mod.name.toString files (skipCacheLookup := true) then
         removeFileIfExists (mod.rejectedRecordFile record)
-    let retainedOrdinaryHash? := if expandedHit && !usage && depTrace.hash != presetup.trace.hash then
-      mod.retainedOrdinaryHash presetup savedTrace record retained arts.descrs
-    else none
+    let retainedOrdinaryHash? : Option Hash := none
     return {arts, record, outcome := run, depTrace, retainedOrdinaryHash?}
   finally
     if (← attempt.why.get).isNone then recordRemoteModule result.cached
