@@ -131,10 +131,13 @@ VIEWS_EDITED=$((N2 / 2))
 # artifact cache, which the case does not set. So the build reads the bodies of M<K> to M<N2-2>, each the binding that
 # its compile in this build wrote, with a digest of its own, and no other body of a decided module's closure.
 VIEWS_WARM_BODIES=$((N2 - 1 - VIEWS_EDITED))
-# (f)'s bound for the fan cases: the geometric mean of the medians of (f) over six pool-Job runs of a Lake whose service
-# waits hold a worker (median 510, in each reading of both cases) and six of one whose waits hold none (median 62, from
-# 58 to 65)
-FAN_AHEAD_BOUND=${FAN_AHEAD_BOUND:-177}
+# (f)'s bound for the fan cases, on CI runners through the stand-in: the geometric mean of 511, the fan's modules but
+# its root, all of which a Lake whose resumed code queues behind the request builds holds at once, and 194.5, the
+# median of the ten readings of a Lake whose resumed code runs first (run 52788092167, jobs m1-m5, both cases, from 166
+# to 252). Most of the window that (f) counts is the stand-in's: after its answer, a module takes three downloads in
+# sequence, each a Python process of its own, so the bound holds only for a runner that runs nothing else (ctest's
+# RUN_SERIAL, tests/CMakeLists.txt).
+FAN_AHEAD_BOUND=${FAN_AHEAD_BOUND:-315}
 # The `kept` case's chain: D constants per module, each name ending with P letters (`gen.py --decls --pad`), so that a
 # module's `.usekey` takes 135.5 KB on average, nearly all of it its body
 KEPT_DECLS=64 KEPT_PAD=1024
