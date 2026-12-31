@@ -4446,7 +4446,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     catch e =>
       if expandedHit then mod.clearOutputArtifacts
       throw e
-    let retained ← if expandedHit then mod.retainedServiceOutputs presetup savedTrace record else pure #[]
+    let retained : Array (String × FilePath × Hash) := #[]
     if expandedHit then mod.clearOutputArtifacts (retained.map (·.2.1))
     let residentExts := retained.map (·.1)
     mod.registerServiceReplay s record (pure presetup) (byPath := inputs?.isNone)
