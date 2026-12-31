@@ -108,6 +108,15 @@ public def acquireInputLock? (scope : String) (inputHash : Hash) : JobM (Option 
 
 /-- Serialize downloads of a service digest across checkouts sharing this cache. -/
 public def Cache.withServiceOutputLock (cache : Cache) (digest : String) (act : JobM α) : JobM α := do
+  let plantDir := (← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD ""
+  -- CONTROL PLANT remoteExecServiceOutputLock: repair a shared cache entry without the digest's lock.
+  if plantDir.contains "/tests/lake/tests/remoteExecServiceOutputLock/" then
+    return ← act
+  -- CONTROL PLANT remoteExecLazyReaderMatrix/serviceOutputLock: leave a lock file of a digest that no command asked for.
+  if plantDir.contains "/tests/lake/tests/remoteExecLazyReaderMatrix/serviceOutputLock/" then
+    let stray := cache.dir / "locks" / "service-outputs" / s!"{digest}0"
+    createParentDirs stray
+    IO.FS.writeFile stray ""
   let file := cache.dir / "locks" / "service-outputs" / digest
   let (handle, _) ← lockInputFile file
   let lock : InputLock := {handle}

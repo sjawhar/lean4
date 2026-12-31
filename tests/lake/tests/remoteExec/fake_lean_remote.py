@@ -153,6 +153,16 @@ import contextlib, datetime, fcntl, hashlib, json, os, queue, shutil, signal, su
 
 CAS = os.environ["FAKE_CAS"]
 LOG = os.environ.get("FAKE_LOG")
+
+
+def control_plant(name):
+    """CONTROL RUN ONLY, never merged: whether the test `tests/lake/tests/<name>` runs this process. The stand-ins that
+    client.py installs live in that test's `$W/reclient.<pid>`, which is also LAKE_REMOTE_EXEC_RECLIENT_DIR, so the
+    program's own path, that variable or the working directory names the test. A plant gated on it breaks one test."""
+    where = " ".join([os.path.abspath(sys.argv[0]), os.environ.get("LAKE_REMOTE_EXEC_RECLIENT_DIR", ""), os.getcwd()])
+    return f"/tests/lake/tests/{name}/" in where
+
+
 SLEEP = float(os.environ.get("FAKE_SLEEP_MS") or 0) / 1000.0
 MATERIALIZE_SLEEP = float(os.environ.get("FAKE_MATERIALIZE_SLEEP_MS") or 0) / 1000.0
 # The file of each method whose requests in progress are counted (FAKE_INFLIGHT, FAKE_INFLIGHT_MATERIALIZE)
@@ -229,6 +239,9 @@ def append(name, obj):
 
 def down():
     """Whether the service is down (FAKE_DOWN_FILE exists)."""
+    # CONTROL PLANT remoteExecLazyPresentDiffers: keep the service up for the lazy side of the outage comparison.
+    if os.path.basename(DOWN_FILE or "") == "down-fail-on.down" and control_plant("remoteExecLazyPresentDiffers"):
+        return False
     return bool(DOWN_FILE) and os.path.exists(DOWN_FILE)
 
 
@@ -491,7 +504,9 @@ def run(p, skip_cache):
     check_down()
     check_module_inputs(p, target)
     p = apply_declaration(p)
-    if named("FAKE_UNAVAILABLE_TARGET", target): raise Err("UNAVAILABLE", f"{target}: the service did not answer")
+    # CONTROL PLANT remoteExecLazyReplayOutage: let A's replay succeed through the requested outage.
+    if named("FAKE_UNAVAILABLE_TARGET", target) and not control_plant("remoteExecLazyReplayOutage"):
+        raise Err("UNAVAILABLE", f"{target}: the service did not answer")
     reply_target, sep, reply_s = (os.environ.get("FAKE_UPLOAD_TIMEOUT_REPLY_ONCE") or "").rpartition(":")
     if sep and reply_target == target and first_timeout_reply(target):
         if _gone.wait(float(reply_s)): check_gone()
@@ -499,14 +514,26 @@ def run(p, skip_cache):
                   f"within {go_duration(int(reply_s))}: context deadline exceeded")
     error_target, sep, code = (os.environ.get("FAKE_ERROR_TARGET") or "").rpartition(":")
     if sep and error_target == target: raise Err(code, f"{target}: the service answered {code}")
-    if named("FAKE_REPLAY_TARGET", target): return replayed()
+    # CONTROL PLANT remoteExecLazyHashOutage: return hashes through the requested upload outage.
+    if named("FAKE_REPLAY_TARGET", target) and not control_plant("remoteExecLazyHashOutage"):
+        return replayed()
     if named("FAKE_TIMEOUT_TARGET", target):
+        # CONTROL PLANT remoteExecLazyRejectSticky: answer UNAVAILABLE instead of TIMEOUT on the uncached hash probe.
+        if target == "T.B:hashes" and skip_cache and control_plant("remoteExecLazyRejectSticky"):
+            raise Err("UNAVAILABLE", f"{target}: the service did not answer")
         raise timeout_error(p, action_digest(action_key(p)), *killed_streams(target))
     if named("FAKE_OOM_TARGET", target): return killed(target, action_digest(action_key(p)), disk=False)
     if named("FAKE_DISK_TARGET", target): return killed(target, action_digest(action_key(p)), disk=True)
     with in_flight("run"):
         if SLEEP and _gone.wait(SLEEP): check_gone()
         if os.environ.get("FAKE_INPUT_BARRIER_AFTER_BLOBS") != "1": wait_at_barrier("input", "ready", "go", target)
+        # CONTROL PLANT remoteExecRestoreRace: send the first local writer's A.olean to B.
+        if target == "T.B" and control_plant("remoteExecRestoreRace"):
+            work, cas = os.path.split(CAS)
+            first = "first-" + cas.removeprefix("race-").removesuffix(".cas")
+            for item in p["inputs"]:
+                if item["rel"].endswith("/T/A.olean") and item.get("path"):
+                    shutil.copyfile(os.path.join(work, first, ".lake/build/lib/lean/T/A.olean"), item["path"])
         res = run_action(p, skip_cache)
         if WRONG_OUTPUT_TARGET and target == WRONG_OUTPUT_TARGET and res["exitCode"] == 0:
             misreport_output_digests(res)
@@ -528,6 +555,9 @@ def plant_hash(res, target):
     the action cache keeps the original."""
     module, _, ext = os.environ["FAKE_HASH_PLANT"].rpartition(":")
     if target != f"{module}:hashes": return res
+    # CONTROL PLANT remoteExecLazyWrongHash: return the correct hash when the fixture requests a wrong one.
+    if control_plant("remoteExecLazyWrongHash"):
+        return res
     lines = []
     for line in res["stdout"].splitlines():
         rel, _, value = line.partition("\t")
@@ -619,8 +649,19 @@ def tree_bytes(root):
 
 def run_action(p, skip_cache):
     files = inline_files(p)
+    # CONTROL PLANT remoteExecRestorePrecompiled: compile P with different bytes of the restored C file.
+    if p.get("target") == "P:c.o.export" and control_plant("remoteExecRestorePrecompiled"):
+        for item in p["inputs"]:
+            if item["rel"].endswith("/P.c") and item.get("path"):
+                with open(item["path"], "ab") as source:
+                    source.write(b"\n/* altered during remote input staging */\n")
     key = action_key(p, files)
     ac = os.path.join(CAS, "ac", key)
+    # CONTROL PLANT remoteExecLazyLibRoot: serve Foo's replay from the action cache after its blob was lost.
+    if (control_plant("remoteExecLazyLibRoot") and os.path.basename(LOG or "") == "r1-lib-root-step.requests"
+            and p.get("target") == "Foo"):
+        skip_cache = False
+        p = dict(p, skipCacheLookup=False)
     if os.path.exists(ac) and not (skip_cache or p.get("skipCacheLookup")):
         res = json.load(open(ac)); res["cached"] = True; return res
     if p.get("noExecute"): raise Err("NOT_FOUND", "no cached result")
@@ -781,6 +822,9 @@ def hello_answer(p):
         res.pop("toolchainVerified", None); res.pop("toolchainGithash", None)
     if os.environ.get("FAKE_UNVERIFIED") == "1" or (sequence == "refused-later" and nth > 1):
         res["toolchainVerified"] = False
+    # CONTROL PLANT remoteExecLazyLocalFallback: refuse the reader's retry probe instead of reporting another Lean.
+    if nth > 1 and sequence == "mismatch-after-outage" and control_plant("remoteExecLazyLocalFallback"):
+        res.update(toolchainGithash=client, toolchainVerified=False)
     if os.environ.get("FAKE_INLINE_SOURCE_PATH") != "0" and not (
             nth > 1 and os.environ.get("FAKE_INLINE_SOURCE_PATH_LATER")):
         res["inlineSourcePath"] = True
