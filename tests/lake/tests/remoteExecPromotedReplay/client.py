@@ -349,17 +349,20 @@ def fetched_path(flags, rel):
 def download(worker, flags):
     """`remotetool --operation=download_blob`, with the worker's knobs of a `materialize` applied by the fetched
     file's name (its `rel` in the action's input root, or the file it is renamed onto): FAKE_DOWN_FILE,
-    FAKE_MATERIALIZE_FAIL `CODE:SUFFIX`, FAKE_MATERIALIZE_FAIL_ONCE, FAKE_MATERIALIZE_SLEEP_MS,
-    FAKE_MATERIALIZE_DELAY_MS `SUFFIX:MS` and FAKE_LOSE_AFTER_WRITE (the file is written, and the answer is lost).
+    FAKE_DOWN_AT_MATERIALIZE, FAKE_MATERIALIZE_FAIL `CODE:SUFFIX`, FAKE_MATERIALIZE_FAIL_ONCE,
+    FAKE_MATERIALIZE_SLEEP_MS, FAKE_MATERIALIZE_DELAY_MS `SUFFIX:MS` and FAKE_LOSE_AFTER_WRITE.
     The fetch counts as a `materialize` in flight while it runs, as the JSON loop's did, and the answer gets the row
     that `respond` wrote for it."""
     rel = output_name(worker, flags["digest"])
     fetched = fetched_path(flags, rel)
     names = [name for name in (rel, fetched) if name]
-    worker.append(worker.LOG, {"method": "materialize", "params": {"files": [
+    worker.append(worker.LOG, {"method": "materialize", "pid": os.getpid(), "params": {"files": [
         {"path": fetched, "digest": flags["digest"], "rel": rel}]}, "t": time.time()})
     code, _, suffix = (os.environ.get("FAKE_MATERIALIZE_FAIL") or "").partition(":")
     try:
+        trip_at = os.environ.get("FAKE_DOWN_AT_MATERIALIZE")
+        if worker.DOWN_FILE and trip_at and any(name.endswith(trip_at) for name in names):
+            worker.trip_down()
         worker.check_down()
         if suffix and any(name.endswith(suffix) for name in names) and (
                 os.environ.get("FAKE_MATERIALIZE_FAIL_ONCE") != "1" or worker.once("mfailed", suffix.replace("/", "%2F"))):

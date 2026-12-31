@@ -1,8 +1,8 @@
 diff --git a/src/lake/Lake/Build/Module.lean b/src/lake/Lake/Build/Module.lean
 --- a/src/lake/Lake/Build/Module.lean
 +++ b/src/lake/Lake/Build/Module.lean
-@@ -4098,7 +4098,7 @@
- the fetch itself, such as a failed check of a fetched file, the error keeps its own text before that message. -/
+@@ -4377,7 +4377,7 @@
+ still missing, with the cause. Other builds use the service retry policy. -/
  def Module.fetchHeldOutputs (mod : Module) (record : RemoteExec.Record) (descrs : ModuleOutputDescrs)
      (exts : Array String) (arts? : Option ModuleOutputArtifacts) (lost? : Option RemoteExec.Error) : JobM Unit := do
 -  if (← getHeldReader) then
