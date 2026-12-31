@@ -329,6 +329,9 @@ jobs:
           unset LEAN_GITHASH
           time ctest --preset ${{ matrix.CMAKE_PRESET || 'release' }} --test-dir build/$TARGET_STAGE -j$NPROC --output-junit test-results.xml ${{ matrix.CTEST_OPTIONS }}
         if: matrix.test
+        # CONTROL RUN ONLY: which remoteExecMemory plants Lake runs (`Lake.memoryPlants`); empty in the whole suite's job
+        env:
+          LAKE_CONTROL_PLANT: ${{ matrix.control-plant }}
       # restore write access before any later step (stage 2, benchmarks, `update-stage0`) runs
       - name: Unprotect Source Tree
         run: git ls-files -z | xargs -0 chmod u+w
