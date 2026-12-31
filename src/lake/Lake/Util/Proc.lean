@@ -15,6 +15,24 @@ import Init.Data.String.Search
 
 namespace Lake
 
+/--
+CONTROL RUN ONLY: the remoteExecMemory plants that this Lake runs, as words: `worker` (`awaitExit` holds
+a thread for each wait, as before #92), `exitprio` (`exitPrio` is the default priority) and
+`resumeprio` (`JobK.resumePrio` is the job's own, in `Lake.Build.Job.Cont`). `LAKE_CONTROL_PLANT`
+names them, `none` for none. Unset or empty, the builds of the `fan` case (by `FAKE_LOG`) run
+`exitprio` and `resumeprio`, and no other build runs any, so that `fan-cache` stays unplanted. A Lake
+that runs no remoteExecMemory build runs none.
+-/
+builtin_initialize memoryPlants : String ← do
+  unless ((← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains "/tests/lake/tests/remoteExecMemory/" do
+    return ""
+  let sel := (← IO.getEnv "LAKE_CONTROL_PLANT").getD ""
+  unless sel.isEmpty do return sel
+  let log := (← IO.getEnv "FAKE_LOG").getD ""
+  if log.contains "/remoteExecMemory/work/fan-" && !log.contains "/remoteExecMemory/work/fan-cache-" then
+    return "exitprio resumeprio"
+  return ""
+
 /-- Serializes the spawns of `spawnProc`. -/
 builtin_initialize spawnMutex : Std.Mutex Unit ← Std.Mutex.new ()
 
@@ -83,7 +101,9 @@ priority, a process that has exited would wait for the request builds of every m
 ready before it (the pool runs the tasks of one priority first in, first out), and the modules that
 had their answer would pile up unfinished.
 -/
-public def exitPrio : Task.Priority := .max
+public def exitPrio : Task.Priority :=
+  -- CONTROL PLANT remoteExecMemory `exitprio`: no priority above the module jobs' for the code after an exit.
+  if memoryPlants.contains "exitprio" then .default else .max
 
 /--
 Polls every process that `awaitExit` waits for, and reports whether any still runs. The promises are
@@ -128,8 +148,8 @@ that continues on the result should run at `exitPrio` too. `poll` usually calls 
 `IO.Process.Child.tryWait`.
 -/
 public def awaitExit (poll : IO (Option UInt32)) : BaseIO (Task (Except IO.Error UInt32)) := do
-  -- CONTROL PLANT remoteExecMemory: hold a thread for each wait, as Lake did before #92.
-  if ((← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains "/tests/lake/tests/remoteExecMemory/" then
+  -- CONTROL PLANT remoteExecMemory `worker`: hold a thread for each wait, as Lake did before #92.
+  if memoryPlants.contains "worker" then
     return ← IO.asTask (prio := .dedicated) do
       repeat
         if let some code ← poll then return code

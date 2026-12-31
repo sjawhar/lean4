@@ -8,6 +8,8 @@ module
 prelude
 public import Lake.Build.Job.Monad
 public import Lake.Util.BuildSlots
+-- CONTROL RUN ONLY: the plant below uses `String.contains`.
+import Init.Data.String.Search
 
 /-! # Job Continuations
 
@@ -68,6 +70,19 @@ public instance (priority := high) : MonadStateOf JobState (JobK ρ) where
   modifyGet f := lift (modifyGetThe JobState f)
 
 /--
+CONTROL RUN ONLY: whether this Lake runs the remoteExecMemory plant `resumeprio`, chosen as
+`Lake.memoryPlants` (`Lake.Util.Proc`) chooses its plants: `LAKE_CONTROL_PLANT`, or unset or empty,
+the builds of the `fan` case only.
+-/
+builtin_initialize resumePlant : Bool ← do
+  unless ((← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains "/tests/lake/tests/remoteExecMemory/" do
+    return false
+  let sel := (← IO.getEnv "LAKE_CONTROL_PLANT").getD ""
+  unless sel.isEmpty do return sel.contains "resumeprio"
+  let log := (← IO.getEnv "FAKE_LOG").getD ""
+  return log.contains "/remoteExecMemory/work/fan-" && !log.contains "/remoteExecMemory/work/fan-cache-"
+
+/--
 The priority of the code after a wait of `JobK`: one above its job's, up to `maxCompilePrio`, the
 highest priority of a module job. `JobK` waits only for the build service's answers and for build
 slots, and the code after them finishes an action whose answer has come. At the job's own priority
@@ -75,6 +90,8 @@ it would queue behind the request builds of the modules that became ready before
 request data live meanwhile. A job at `Task.Priority.max` (Lake's other jobs) keeps it.
 -/
 def resumePrio (prio : Task.Priority) : Task.Priority :=
+  -- CONTROL PLANT remoteExecMemory `resumeprio`: the code after a wait runs at its job's priority.
+  if resumePlant then prio else
   if prio < maxCompilePrio then prio + 1 else prio
 
 /--

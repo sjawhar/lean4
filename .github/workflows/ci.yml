@@ -495,6 +495,14 @@ jobs:
                 job["CMAKE_OPTIONS"] = (job["CMAKE_OPTIONS"] ? job["CMAKE_OPTIONS"] + " " : "") + "-DLAKE_CI=ON";
               }
             }
+            // CONTROL RUN ONLY, do not merge: the whole suite with every plant (remoteExecMemory's in its `fan` case only),
+            // and remoteExecMemory alone on runners of its own, once for each of its plants and twice with none
+            const full = matrix.find((job) => job["name"] == "Linux release");
+            const alone = (name, plant) => ({...full, "name": `Linux release memory ${name}`,
+              "CTEST_OPTIONS": "-R remoteExecMemory -V", "control-plant": plant,
+              "upload": false, "check-rebootstrap": false, "test-bench": false});
+            matrix = [full, alone("none-1", "none"), alone("none-2", "none"), alone("worker", "worker"),
+              alone("exitprio", "exitprio"), alone("resumeprio", "resumeprio")];
             console.log(`matrix:\n${JSON.stringify(matrix, null, 2)}`);
             matrix = matrix.filter((job) => job["enabled"]);
             core.setOutput('matrix', matrix.filter((job) => !job["secondary"]));
