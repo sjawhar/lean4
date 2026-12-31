@@ -322,6 +322,11 @@ foreach(T ${LEANLAKETESTS})
     if(T_PATH MATCHES "^tests/lake/tests/remoteExecLazyReaderMatrix/s[0-9]+/")
       set_tests_properties("${T_PATH}" PROPERTIES TIMEOUT 7200)
     endif()
+    # One run took 3360-5189 s on a CI runner that ran nothing else (run 52788092167, jobs m1-m5), and runs alone: its
+    # bound (f) counts modules held in the stand-in's processes, which other tests on the runner would slow.
+    if(T_PATH MATCHES "^tests/lake/tests/remoteExecMemory/")
+      set_tests_properties("${T_PATH}" PROPERTIES TIMEOUT 7200 RUN_SERIAL TRUE)
+    endif()
   endif()
 endforeach(T)
 
