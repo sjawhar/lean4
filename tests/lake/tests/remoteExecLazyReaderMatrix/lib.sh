@@ -287,8 +287,8 @@ make_fixture() {
     recheck)
       make_pkg "$tree"
       write_a "$tree" '1 - 1'
-      printf 'import T.A\n/-! A proof that a kept-module check can accept after an edit of `a`. -/\ntheorem b : a = 0 := rfl\n' \
-        > "$tree/T/B.lean"
+      printf '%s\n' 'import T.A' '/-! A proof that a kept-module check can accept after an edit of `a`. -/' \
+        'theorem b : a = 0 := rfl' '#eval "checked-output-log"' > "$tree/T/B.lean"
       printf 'import T.B\n/-! An importer of the checked proof. -/\ntheorem c : a = 0 := b\n' > "$tree/T/C.lean"
       ;;
   esac
@@ -996,6 +996,7 @@ named_build() {
     changed=$(mx change-byte "$W/$lb.entry.json")
     echo "changed one byte of the entry, at the same size: sha $changed"
   fi
+  if [ "$fault" = F17 ]; then cp "$tree/$OUT/B.trace" "$W/$lb.before.trace"; fi
   run_build_cmd "$lb" "$tree" "$target"
   mx own-files "$lb" "$tree" "$LAKE_CACHE_DIR" "$mod" "$W/$lb.entry.json"
   st=$(cat "$W/$lb.status")
@@ -1020,7 +1021,12 @@ named_build() {
     F15 | F17)
       check '(r) the named build exits 1' same_value "$st" 1
       check '(r) it writes the marker' test -n "$(markers_of "$tree")"
-      check '(r) it removes the trace' no_file "$tree/$OUT/B.trace"
+      if [ "$fault" = F17 ]; then
+        check_py '(r) it retires the service record and preserves the checked outputs and log' retired-checked-trace \
+          "$W/$lb.before.trace" "$tree/$OUT/B.trace"
+      else
+        check '(r) it removes the trace' no_file "$tree/$OUT/B.trace"
+      fi
       check "(r) it names lake build $mod" has_text "lake build $mod\`" "$W/$lb.all"
       echo "recovery: lake build $mod"
       run_build_cmd "${lb}b" "$tree" "$mod"

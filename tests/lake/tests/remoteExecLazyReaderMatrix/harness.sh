@@ -149,6 +149,8 @@ source ./lib.sh
 #      package's `enableArtifactCache` (`pac-`) unset, true and false. Each start of F15 to F17 has a service record in
 #      T.B's trace.
 #   F17 (c1) a kept-module check's accept (`acceptKept`) under `local`, then F15's `present` and `lost`.
+#      Recovery retires the service record and keeps the trace's checked outputs and log, with no input hash that
+#      a build can replay.
 #   F18 (serve; c1) F15's unused definition in T/A.lean from the first build, then 1 (reverted before (d)'s three
 #      builds), T.B's blob kept: success. (d) also runs F12's builds with the edit kept under
 #      LAKE_REMOTE_EXEC_FALLBACK=wait, where the service goes down at the first materialize of T.B's `.olean` (T.B's
