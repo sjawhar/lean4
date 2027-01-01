@@ -841,6 +841,21 @@ def cannotHardLink (e : IO.Error) : Bool :=
     | _ => false
 
 /--
+Whether `e`, the error of a read or a hard link of a cache entry, says that the entry cannot be used, rather than
+that this machine failed. Lake cannot use an entry that is gone (`noFileOrDirectory`, `ENOENT`), that its mode or a
+directory's keeps it from reading or linking (`permissionDenied`, i.e., `EACCES`, `EPERM` or `EROFS`), that is a
+directory (`inappropriateType`, i.e., `EISDIR` or `ENOTDIR`), or whose path names no such thing (`noSuchThing`,
+i.e., `ENXIO` and the like); it then takes the output from the build service, as it does when there is no entry.
+Every other error says that this machine failed, not the entry: no space or no handle (`resourceExhausted`, i.e.,
+`ENOSPC`, `EMFILE` or `ENOMEM`), an I/O fault (`hardwareFault`, i.e., `EIO`), a signal (`interrupted`, i.e.,
+`EINTR`), and the rest. Those still stop the build, because a build that went on would hide them.
+-/
+def cacheEntryUnusable (e : IO.Error) : Bool :=
+  match e with
+  | .noFileOrDirectory .. | .permissionDenied .. | .inappropriateType .. | .noSuchThing .. => true
+  | _ => false
+
+/--
 The artifact directories of caches into which a hard link failed in this process because the file
 system cannot hard-link (`cannotHardLink`), each with that error. `Cache.insertEntry` tries no more
 hard links into them, and writes no temporary copies there.
@@ -853,12 +868,16 @@ Lake has just hashed to `descr.hash`. `bytes` are what the entry holds: those co
 normalized line endings if `text`.
 
 A file that already has the entry's name is kept if it is `file` itself (e.g., `file` was restored
-from the entry as a hard link) or has the artifact's hash, or if it cannot be read. Any other file
+from the entry as a hard link) or has the artifact's hash. Any other file
 there (e.g., the first part of the output, left by a write that stopped part way) is moved into the
 quarantine directory, with a warning, and replaced. Without this, the build would map its input to
 those bytes, and every later restore would serve them. If that file cannot be moved, the insert
 fails, where a restore only reports it (`describeQuarantine`): the file would keep the entry's name,
 and the build would map its input to it.
+
+A file there that Lake cannot read (`cacheEntryUnusable`, e.g., one with mode `000`) is replaced in the same way,
+because no restore can take it and its bytes cannot be compared with the artifact's; it is kept, as a file whose
+read failed for another reason is, only where the move itself fails.
 
 A new binary entry is a hard link to `file` where the file system allows it. A text entry is always
 written, because its normalized bytes can differ from those of `file` (e.g., in line endings).
@@ -898,7 +917,16 @@ def Cache.insertEntry
         error s!"failed to cache artifact: {entry}: cached artifact does not match its content \
           hash, and it could not be moved into quarantine: {e}"
     | .error (.noFileOrDirectory ..) => pure () -- removed since, e.g., by a garbage collection
-    | .error _ => return some false
+    | .error e =>
+      unless cacheEntryUnusable e do return some false
+      match (← (cache.quarantine entry descr.relPath.toString).toBaseIO) with
+      | .ok moved =>
+        logWarning s!"{entry}: Lake could not read the cached artifact: {e}; \
+          {describeMoved moved}; caching {shown} in its place"
+      | .error e' =>
+        logWarning s!"{entry}: Lake could not read the cached artifact ({e}), and it could not be \
+          moved into quarantine: {e'}; keeping it"
+        return some false
   else
     cacheIO <| createParentDirs entry
   if let some (_, e) := (← noHardLinkDirs.get).find? (·.1 == cache.artifactDir) then
@@ -1143,28 +1171,43 @@ public def saveMaterializedArtifact (cache? : Option Cache) (out : RemoteExec.Re
     else save file
   if matched && writeHash then writeFileHash file descr.hash
   return matched
-/-- Link a service output from Lake's cache only after checking the exact inode being restored. -/
+/--
+Link a service output from Lake's cache only after checking the exact inode being restored. Whether the output is
+there afterwards. An entry that Lake cannot use (`cacheEntryUnusable`: gone, unreadable, a directory) gives `false`,
+as an entry with other bytes does, so that the caller fetches the output from the build service; every other error
+of the link or of the read stops the build.
+-/
 public def Cache.restoreServiceOutput (cache : Cache) (out : RemoteExec.RecordOutput)
     (descr : ArtifactDescr) (file : FilePath) : JobM Bool := do
   let entry := cache.artifactDir / descr.relPath
   unless ← entry.pathExists do return false
   createParentDirs file
   let tmp ← uniqueTmpPath file
+  let unusable (verb : String) (err : IO.Error) : JobM Bool := do
+    unless cacheEntryUnusable err do
+      error s!"cannot {verb} shared service output {file} from {entry}: {err}"
+    -- An entry taken by a garbage collection meanwhile is no fault to report
+    unless err matches .noFileOrDirectory .. do
+      logWarning s!"{entry}: Lake could not restore {file} from the Lake cache entry: {err}; \
+        fetching it from the build service"
+    return false
   match ← (IO.FS.hardLink entry tmp).toBaseIO with
-  | .error (.noFileOrDirectory ..) => return false
-  | .error err => error s!"cannot restore shared service output {file} from {entry}: {err}"
+  | .error err => return ← unusable "restore" err
   | .ok _ => pure ()
   try
-    let some (_, hash) ← serviceOutputBytes? tmp out | return false
-    let some mode ← ModuleUsage.fileMode tmp | return false
-    unless hash == descr.hash && ((mode &&& 0o111 != 0) == out.executable) do return false
-    let r : IO.AccessRight := {read := true, write := false, execution := out.executable}
-    setAccessRightsIfChanged tmp ⟨r, r, r⟩
-    -- An old one must not stay beside the new bytes if the build ends here
-    clearFileHash file
-    IO.FS.rename tmp file
-    writeFileHash file descr.hash
-    return true
+    match ← (serviceOutputBytes? tmp out).toBaseIO with
+    | .error err => return ← unusable "read" err
+    | .ok none => return false
+    | .ok (some (_, hash)) =>
+      let some mode ← ModuleUsage.fileMode tmp | return false
+      unless hash == descr.hash && ((mode &&& 0o111 != 0) == out.executable) do return false
+      let r : IO.AccessRight := {read := true, write := false, execution := out.executable}
+      setAccessRightsIfChanged tmp ⟨r, r, r⟩
+      -- An old one must not stay beside the new bytes if the build ends here
+      clearFileHash file
+      IO.FS.rename tmp file
+      writeFileHash file descr.hash
+      return true
   finally
     removeFileIfExists tmp
 

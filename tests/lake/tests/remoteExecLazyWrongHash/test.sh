@@ -9,7 +9,7 @@
 # so that the next build sends T.B again, takes the hash of the bytes, and succeeds. A build that kept the trace would
 # fail the same way in every later build. Rows:
 #   facet     `lake build +T.B:olean` fetches T.B's own `.olean`
-#   importer  T.C compiles here (LAKE_REMOTE_EXEC_FALLBACK=local, its run UNAVAILABLE) and fetches T.B's `.olean`
+#   importer  `lake lean T/C.lean` builds the imports of T/C.lean and fetches T.B's `.olean`, which Lean reads here
 
 source ../common.sh
 ./clean.sh
@@ -47,12 +47,10 @@ test_exp "$after" = removed
 # importer
 tree=$W/importer
 planted importer
-LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNAVAILABLE_TARGET=T.C remote_status 1 importer-2 "$tree" T.C
-match_text "$ERROR" "$W/importer-2.out"
-test_exp ! -e "$tree/$OUT/C.olean"
+status_is 1 service_at importer-2 "$tree" lean T/C.lean
+match_text "$ERROR" <(cat "$W/importer-2.stdout" "$W/importer-2.stderr")
 after=$(trace_state "$tree")
-LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNAVAILABLE_TARGET=T.C remote_build importer-3 "$tree" T.C
+status_is 0 service_at importer-3 "$tree" lean T/C.lean
 match_pat '^T\.B!?$' <(module_runs importer-3)
-match_text 'local T.C' <(remote_results importer-3)
-test_exp -f "$tree/$OUT/C.olean"
+held_only "$tree" T.B olean
 test_exp "$after" = removed

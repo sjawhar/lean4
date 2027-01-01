@@ -101,15 +101,15 @@ row_L5() (
   lines L5 --modules "$MODS" --expect '*:result=local-cache,action=null,outputs=null,code=null'
 )
 
-# L5d: the fallback compiles every module (`local`); the same tree built again with the service answering
-# takes each one by its outputs stamp (its files are the cache's entries), and a fresh tree on the same Lake cache
-# restores each one: neither has a record
+# L5d: a tree compiled with service mode off writes no line at all; the same tree built again with the service
+# answering takes each module by its outputs stamp (its files are the cache's entries), and a fresh tree on the
+# same Lake cache restores each one: neither has a record
 row_L5d() (
   enter L5d
   export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   log_to L5d-local
-  FAKE_UNREACHABLE=1 test_run build Rx
-  lines L5d-local --modules "$MODS" --expect '*:result=local,action=null,outputs=null,exitCode=0,code=null'
+  (unset LAKE_REMOTE_EXEC; test_run build Rx)
+  test_exp ! -e "$LW/L5d-local.jsonl"
   log_to L5d
   test_run build Rx
   lines L5d --modules "$MODS" --expect '*:result=stamp,action=null,outputs=null,code=null'
@@ -240,7 +240,7 @@ row_L5g() (
   export LAKE_USAGE_CUTOFF=0 LAKE_RESTORE_ARTIFACTS=true LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_ARTIFACT_CACHE=true
   archive_seed L5g
   enter L5g; export LAKE_CACHE_DIR="$LW/L5g-seed.cache"; log_to L5g-down
-  FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local test_run build Rx
+  FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=fail test_run build Rx
   lines L5g-down --modules "$MODS" --expect '*:result=local-cache,action=null,outputs=null,code=null'
   log_to L5g
   test_run build Rx
@@ -258,35 +258,27 @@ row_L5h() (
   archive_traces L5h plain
 )
 
-# L5c: under the fallback, with the usage cutoff, a change of Rx.A that Rx.B does not use: Rx.A compiles,
-# and Rx.B's compile is skipped (`Replayed`): its row is `kept`, with no record
+# L5c: with the usage cutoff, a change of Rx.A that Rx.B does not use: Rx.A is built again, and Rx.B's compile is
+# skipped (`Replayed`): its row is `kept`, holding the digests of the run that built it on the service, with no
+# exit code and no error of its own (the skip ran nothing)
 row_L5c() (
   enter L5c
-  export LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_UNREACHABLE=1 LAKE_USAGE_CUTOFF=1
+  export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_USAGE_CUTOFF=1
   log_to L5c-first
   test_run build Rx
   printf '\ndef unusedA := 0\n' >> Rx/A.lean
   log_to L5c
   test_out "Replayed Rx.B" -v build Rx
-  lines L5c --modules "$MODS" --expect 'Rx.A:result=local,action=null,outputs=null,exitCode=0' \
-    --expect 'Rx.B:result=kept,action=null,outputs=null,exitCode=null,code=null'
+  lines L5c --modules "$MODS" --expect 'Rx.A:result=executed|cached,exitCode=0' \
+    --expect 'Rx.B:result=kept,action=digest,outputs=digests,exitCode=null,code=null'
 )
 
-# L6: the service does not answer: the fallback compiles every module, with no record and exit code 0
-row_L6() (
-  enter L6; log_to L6
-  FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC=grpc://fake:1 test_run build Rx
-  lines L6 --modules "$MODS" --expect '*:result=local,action=null,outputs=null,exitCode=0,code=null'
-)
-
-# L7: the fallback's compile of Rx.B fails: its line has no exit code, and its importers' imports failed
-row_L7() (
-  enter L7; log_to L7
-  fail_b L7
-  FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC=grpc://fake:1 test_err undefinedIdentL7 build Rx
-  lines L7 --modules "$MODS" --expect 'Rx.A|Rx.M:result=local,exitCode=0' \
-    --expect 'Rx.B:result=local,action=null,outputs=null,exitCode=null' --expect "Rx.C|Rx:$IMPORT_FAILED"
-)
+# L6 and L7 stood here: the service does not answer, and the fallback compiles every module, or fails to compile
+# Rx.B. `LAKE_REMOTE_EXEC_FALLBACK` takes only `wait` and `fail` now (`Config/Env.lean:25-29,414-417`), and neither
+# compiles here, so no `local` line can be produced by an outage and the rows have no subject. The results that
+# replace them are in this group: L24 (a service that does not answer records `error` UNAVAILABLE and the
+# importers' `import-failed`) and L8 (a failed compile on the service). No test covers a local compile under an
+# outage, because Lake no longer has one.
 
 # L9: the fallback restores every module from the shared remote cache (`LAKE_REMOTE_CACHE=ok`: the `ok`
 # service of ../remoteCache/lib.sh on ../cacheTransfer/server.py, which ../remoteCacheRead/seed_remote.py
@@ -387,9 +379,11 @@ row_L11() (
 )
 
 # L12: with LAKE_REMOTE_EXEC_TIMEOUT=5 the service ends Rx.S's compile, which writes a line on its stderr and then
-# runs a 60 s `#eval`, at 5 s and answers TIMEOUT with the new fields: the line gives the action, the signal, the
-# limits and the digest of the stderr, none of the empty stdout. The line goes to stderr's file itself, past the
-# `#eval`'s capture of its streams, and is flushed before the kill
+# runs a 60 s `#eval`, at 5 s and answers TIMEOUT: the line gives the action and the digest of the stderr, none of
+# the empty stdout. The line goes to stderr's file itself, past the `#eval`'s capture of its streams, and is
+# flushed before the kill. The signal and the limits of contract C5.1 v7 are not in it: Lake writes
+# `terminationSignal` and `limits` as constant nulls now (`Build/RemoteExec.lean:397-399`, and `README.md:800`
+# says so for a compiler the worker's limit killed), because no field of a rewrapper action log carries them
 row_L12() (
   enter L12; log_to L12
   printf '%s\n' '/-! A module whose compile writes a line on its stderr, then runs past a timeout of 5 s. -/' '' \
@@ -398,7 +392,7 @@ row_L12() (
   FAKE_FIELDS=new FAKE_ENFORCE_TIMEOUT=Rx.S LAKE_REMOTE_EXEC_TIMEOUT=5 LAKE_REMOTE_EXEC=grpc://fake:1 \
     test_fails build Rx.S
   lines L12 --modules Rx.S \
-    --expect 'Rx.S:result=timeout,action=digest,terminationSignal=KILL,exitCode=null,limits=object,stdoutDigest=null,stderrDigest=digest'
+    --expect 'Rx.S:result=timeout,action=digest,terminationSignal=null,exitCode=null,limits=null,stdoutDigest=null,stderrDigest=digest'
 )
 
 # L16: the recorded failed action of today's bridge: exit code 1, a digest of its stderr and none of its
@@ -411,13 +405,16 @@ row_L16() (
     --expect 'Rx.B:result=executed,exitCode=1,stderrDigest=digest,stdoutDigest=null'
 )
 
-# L17: an error of the service is `error` with the service's code as it sent it, a code Lake does not know too
+# L17: an error of the service is `error` with the code of the gRPC status that the action log carries. The set of
+# those codes is closed, so a code of the service that is not one of them cannot reach Lake any more: where the
+# removed client passed the string through, `SOMETHING_NEW` now arrives as INTERNAL, and the row keeps it to show
+# that an unknown code still fails the module cleanly instead of ending the build another way.
 row_L17() (
   export LAKE_REMOTE_EXEC=grpc://fake:1
   for code in INTERNAL SOMETHING_NEW; do
     enter "L17-$code"; log_to "L17-$code"
     FAKE_ERROR_TARGET="Rx.B:$code" test_fails build Rx
-    lines "L17-$code" --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" --expect "Rx.B:result=error,code=$code"
+    lines "L17-$code" --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" --expect 'Rx.B:result=error,code=INTERNAL'
   done
 )
 
@@ -428,11 +425,15 @@ row_L19() (
   lines L19 --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" --expect 'Rx.B:result=error,code=undeclared-output'
 )
 
-# L20: a result that Lake cannot parse
+# L20: a result that Lake cannot make sense of. The removed client checked the answer itself and gave the module
+# the code `malformed-result`; the check is Lake's now, which reads the rewrapper exit code against the action log,
+# so the module fails with that message and the code of the gRPC status, INTERNAL. Its importers still fail as
+# importers, and the rest of the build goes on.
 row_L20() (
   enter L20; log_to L20
-  FAKE_MALFORMED_TARGET=Rx.B LAKE_REMOTE_EXEC=grpc://fake:1 test_fails build Rx
-  lines L20 --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" --expect 'Rx.B:result=error,code=malformed-result'
+  FAKE_MALFORMED_TARGET=Rx.B LAKE_REMOTE_EXEC=grpc://fake:1 \
+    test_err "the build service's run of Rx.B failed: rewrapper exit code and action log disagree" build Rx
+  lines L20 --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" --expect 'Rx.B:result=error,code=INTERNAL'
 )
 
 # L21: a materialize that fails, but not with UNAVAILABLE: Rx.B's one line is `error` with the run's action
@@ -445,13 +446,11 @@ row_L21() (
     --expect 'Rx.B:result=error,code=materialize,action=digest,outputs=digests'
 )
 
-# L22: a materialize that answers UNAVAILABLE: under `local` the fallback compiles Rx.C; under `fail` Rx.C
-# fails with UNAVAILABLE, Rx's import failed, and Lake exits with code 75
+# L22: a materialize that answers UNAVAILABLE under `fail`: Rx.C fails with UNAVAILABLE, Rx's import failed, and
+# Lake exits with code 75. The `local` half of this row, where the fallback compiled Rx.C here, went with the
+# fallback itself (see the note after L5c).
 row_L22() (
   export LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_MATERIALIZE_FAIL=UNAVAILABLE:/Rx/C.olean
-  enter L22-local; log_to L22-local
-  test_run build Rx
-  lines L22-local --modules "$MODS" --expect 'Rx.C:result=local,action=null,outputs=null,exitCode=0'
   enter L22-fail; log_to L22-fail
   LAKE_REMOTE_EXEC_FALLBACK=fail test_status 75 build Rx
   lines L22-fail --modules "$MODS" --expect 'Rx.C:result=error,code=UNAVAILABLE' --expect "Rx:$IMPORT_FAILED"
@@ -464,11 +463,11 @@ row_L23() (
   lines L23 --modules "$MODS" --expect 'Rx.B:result=error,code=UNAVAILABLE' --expect "Rx.C|Rx:$IMPORT_FAILED"
 )
 
-# L24: under `fail`, the bridge that carries the build's actions finds the service gone: the modules that
-# start fail with UNAVAILABLE, and their importers' imports failed
+# L24: under `fail`, with a service that does not answer: the modules that start fail with UNAVAILABLE, and
+# their importers' imports failed
 row_L24() (
   enter L24; log_to L24
-  FAKE_UNREACHABLE_LATER="$LW/L24.state" LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 \
+  FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=fail LAKE_REMOTE_EXEC=grpc://fake:1 \
     test_status 75 build Rx
   lines L24 --modules "$MODS" --expect 'Rx.A|Rx.M:result=error,code=UNAVAILABLE' \
     --expect "Rx.B|Rx.C|Rx:$IMPORT_FAILED"
@@ -514,15 +513,10 @@ row_L28() (
     --expect 'Rx.AfterSlow:result=error,code=canceled'
 )
 
-# L30: a service that refuses, on the bridge that carries the build's actions or at the start: the modules
-# that start fail with `toolchain-unverified`, their importers' imports failed, and Lake exits with code 1
+# L30: a service that refuses its toolchain: the modules that start fail with `toolchain-unverified`, their
+# importers' imports failed, and Lake exits with code 1
 row_L30() (
   export LAKE_REMOTE_EXEC=grpc://fake:1
-  enter L30-later; log_to L30-later
-  FAKE_HELLO_SEQUENCE=refused-later FAKE_HELLO_STATE="$LW/L30.state" \
-    test_status_out 1 'did not verify its toolchain' build Rx
-  lines L30-later --modules "$MODS" --expect 'Rx.A|Rx.M:result=error,code=toolchain-unverified' \
-    --expect "Rx.B|Rx.C|Rx:$IMPORT_FAILED"
   enter L30-start; log_to L30-start
   FAKE_UNVERIFIED=1 test_status_out 1 'did not verify its toolchain' build Rx
   lines L30-start --modules "$MODS" --expect 'Rx.A|Rx.M:result=error,code=toolchain-unverified' \
@@ -603,18 +597,18 @@ row_L35() (
   lines L35 --modules 'Dot.«..».B' --expect 'Dot.«..».B:result=error,code=request'
 )
 
-# L36: a package named `«p/../../../x»`, whose key `«p/../../../x».0` gives the names of its modules' files in the input
-# root `..` components: Lake sends no `run` request, the modules that the build tries fail with the code `request`,
-# and their importers' imports failed
+# L36: a package named `«p/../../../x»`, whose name gives its modules' files in the input root `..` components (the
+# removed client wrote a package key, `«p/../../../x».0`; the name goes in as it is now): Lake sends no `run`
+# request, the modules that the build tries fail with the code `request`, and their importers' imports failed
 row_L36() (
   enter L36; logs L36
   rm lakefile.toml
   printf 'import Lake\nopen Lake DSL\n\npackage «p/../../../x»\n\nlean_lib Rx\n' > lakefile.lean
   LAKE_REMOTE_EXEC=grpc://fake:1 test_err "which is not a path below the action's input root" build Rx
-  match_text 'Rx.A: the request names ir/«p/../../../x».0/Rx/A.' produced.out
+  match_text 'Rx.A: the request names ir/p/../../../x/Rx/A.' produced.out
   test_cmd_eq 0 count_method run
   lines L36 --modules "$MODS" --expect 'Rx.A|Rx.M:result=error,code=request' --expect "Rx.B|Rx.C|Rx:$IMPORT_FAILED"
 )
 
-run_rows L1 L2 L3 L4 L4b L5 L5d L5b L5e L5f L5g L5h L5c L6 L7 L9 L9b L10 L11 L12 L16 L17 L19 L20 \
+run_rows L1 L2 L3 L4 L4b L5 L5d L5b L5e L5f L5g L5h L5c L9 L9b L10 L11 L12 L16 L17 L19 L20 \
   L21 L22 L23 L24 L25 L26 L27 L28 L30 L31 L32 L33 L34 L35 L36

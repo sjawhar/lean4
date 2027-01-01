@@ -6233,7 +6233,11 @@ public def fetchModuleOutputs (modules : Array (Module × Array String × Option
       for (mod, exts, arts?) in shared.extract (i * shared.size / count) ((i + 1) * shared.size / count) do
         mod.fetchOutputs exts arts?
     readers := readers.push reader
-  (Job.mixArray readers).await
+  let sharedFetches := Job.mixArray readers
+  -- `Job.await` replays diagnostics. The parent also needs the no-build failure classification.
+  if (← sharedFetches.wait).state.wantsRebuild then
+    modify ({· with wantsRebuild := true})
+  sharedFetches.await
   let reader ← getHeldReader
   let session? ← if held.size > 1 then do
       let some s ← remoteSession? | pure none

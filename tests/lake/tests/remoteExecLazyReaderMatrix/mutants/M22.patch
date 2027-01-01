@@ -1,12 +1,21 @@
 diff --git a/src/lake/Lake/Build/Module.lean b/src/lake/Lake/Build/Module.lean
 --- a/src/lake/Lake/Build/Module.lean
 +++ b/src/lake/Lake/Build/Module.lean
-@@ -1873,7 +1873,7 @@
-   let mut fetched := true
-   unless mine.isEmpty do
-     try
--      let mine ← if s.cfg.lazy then
-+      let mine ← if false then
-           mine.filterM fun (o, file, descr?) => do
-             let some descr := descr? | return true
-             return !(← mod.restoreFromCacheEntry o file descr)
+@@ -1957,15 +1957,15 @@ def Module.fetchRecordedOutputs? [MonadJobK m] (mod : Module) (record : RemoteExe
+     let mut fetched := true
+     unless mine.isEmpty do
+       try
+-        let mine ← if s.cfg.lazy then
++        let mine ← if false then
+             mine.filterM (m := JobM) fun (o, file, descr?) => do
+               let some descr := descr? | return true
+               if !inPromotion && (← mod.usesSharedServiceCache) then return true
+               return !(← mod.restoreFromCacheEntry o file descr)
+           else pure mine
+         unless mine.isEmpty do
+           let files := mine.map fun (o, p, _) => (o.digest, p, o.executable)
+-          let cache? ← if !inPromotion && (← mod.usesSharedServiceCache) then some <$> getLakeCache else pure none
++          let cache? ← if false then some <$> getLakeCache else pure none
+           let download? := cache?.map fun cache epoch => do
+             for (out, file, descr?) in mine do
+               let answer ← match descr? with

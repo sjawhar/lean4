@@ -60,9 +60,10 @@ for line in (log.read_text().splitlines() if log.exists() else []):
 PY
 }
 
-# present_facts LABEL TREE: T.B's `.olean` in the build directory, each action that takes it and T.C's input hash
+# present_facts LABEL TREE: T.B's `.olean` as a later step reads it (`olean_read`), each action that takes it and T.C's
+# input hash
 present_facts() {
-  echo "T.B .olean: $(file_digest "$2/$OUT/B.olean")"
+  echo "T.B .olean as a later step reads it: $(olean_read "$2")"
   echo "actions that take T.B's .olean:"
   actions "$1" T/B.olean
   if [ -e "$2/$OUT/C.trace" ]; then echo "T.C input hash: $(dep_hash "$2/$OUT/C.trace")"; fi
@@ -147,20 +148,24 @@ local_skew() {
   rm "$SKEW_ON"
 }
 
-# record_bytes TREE: each output file of T.B in the build directory has the bytes of the service record that T.B's trace
-# names, if it names one
-record_bytes() {
+# olean_read TREE: the digest of T.B's `.olean` that a later step in TREE reads: the file's, or, when there is no file
+# and T.B's trace names a service record, the record's, since the service holds the file and a step that reads it
+# fetches it (README, "Outputs the Service Holds"); else `missing`. With the setting on, a build can leave held a file
+# that it found with other bytes than the record, where the setting off fetches it; either way a later step reads the
+# record's bytes.
+olean_read() {
   "$PYTHON" - "$1" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
-build = Path(sys.argv[1]) / '.lake/build'
-trace = build / 'lib/lean/T/B.trace'
-record = json.loads(trace.read_text()).get('remote') if trace.exists() else None
-for ext, out in (record or {}).get('outputs', {}).items():
-    p = build / ('ir' if ext in ('c', 'bc') else 'lib/lean') / f'T/B.{ext}'
-    if p.exists():
-        d = p.read_bytes()
-        assert f'{hashlib.sha256(d).hexdigest()}/{len(d)}' == out['digest'], (str(p), out['digest'])
+lib = Path(sys.argv[1]) / '.lake/build/lib/lean/T'
+olean, trace = lib / 'B.olean', lib / 'B.trace'
+if olean.exists():
+    d = olean.read_bytes()
+    print(f'{hashlib.sha256(d).hexdigest()}/{len(d)}')
+else:
+    record = json.loads(trace.read_text()).get('remote') if trace.exists() else None
+    out = ((record or {}).get('outputs') or {}).get('olean')
+    print(out['digest'] if out else 'missing')
 PY
 }
 
@@ -183,11 +188,14 @@ olean_state() {
   fi
 }
 
-# Rows olean-other and olean-record: from olean_state, `lake build T.B` and `lake build T.C`
+# Rows olean-other and olean-record: from olean_state, `lake build T.B`, `lake build T.C`, and `lake build +T.B:olean`,
+# which fetches the file where the setting left it held, so that both settings end with the record's bytes on disk
 present_olean() {
   olean_state "$1" "$2"
-  on_off "$1" present_facts 'build T.B' 'build T.C'
+  on_off "$1" present_facts 'build T.B' 'build T.C' 'build +T.B:olean'
   match_pat '^[0-9a-f]{16} ' "$W/$1-on.facts"
+  test_exp -f "$W/$1-on/$OUT/B.olean"
+  test_exp -f "$W/$1-off/$OUT/B.olean"
 }
 
 # Row olean-other-cache: olean-other on the usage cutoff's cache-first path (the cutoff on, the artifact cache on,
@@ -230,21 +238,6 @@ present_c() {
   match_pat '^[0-9a-f]{16} ' "$W/$name-on.facts"
 }
 
-# outage: the held chain; with the service down and LAKE_REMOTE_EXEC_FALLBACK=local, `lake build T.C` compiles T.B on this
-# machine with other bytes than its record, which the build refuses. T.B then keeps no output file with other bytes than
-# a service record that its trace names, and from that state the setting changes nothing.
-outage() {
-  local tree=$W/outage
-  held_seed outage "$OUT/B.olean"
-  rm -f "$SKEW_LOG"
-  touch "$SKEW_ON" "$W/outage.down"
-  FAKE_DOWN_FILE="$W/outage.down" LAKE_REMOTE_EXEC_FALLBACK=local remote_build outage-build "$tree" T.C || true
-  rm "$SKEW_ON" "$W/outage.down"
-  match_text T/B.lean "$SKEW_LOG"
-  test_cmd record_bytes "$tree"
-  on_off outage present_facts 'build T.B' 'build T.C'
-}
-
 # messages LABEL TREE STATUS: STATUS and what LABEL's `lake` command printed, without the tree's path, the job counter
 # and the times
 messages() {
@@ -256,14 +249,13 @@ for line in text.splitlines():
     print(re.sub(r" \(\d+(?:\.\d+)?m?s\)$", "", re.sub(r"\[\d+/\d+\] ", "", line)))' "$2"
 }
 
-# Rows down-local and down-fail: from olean_state with a local compile's bytes and T.A built first with the setting
-# off, so that T.B alone has held outputs, among them its `.ilean`, which no Lake cache entry holds (the artifact cache
-# is off); from copies of that state, `lake build T.C` with the service down and LAKE_REMOTE_EXEC_FALLBACK=FALLBACK,
-# with the setting on and with it off. The exit and the messages printed, T.B's saved log among them, are the same, and
-# T.B's message prints MARKERS times: once, from its compile here, under `local`, and never under `fail`, whose error
-# ends T.B's job before any replay.
+# Row down-fail: from olean_state with a local compile's bytes and T.A built first with the setting off, so that T.B
+# alone has held outputs, among them its `.ilean`, which no Lake cache entry holds (the artifact cache is off); from
+# copies of that state, `lake build T.C` with the service down and LAKE_REMOTE_EXEC_FALLBACK=fail, with the setting on
+# and with it off. The exit and the messages printed are the same, and T.B's message never prints: the error ends T.B's
+# job before any replay, and nothing compiles here.
 present_down() {
-  local name=$1 fallback=$2 markers=$3 setting lazy status failures=0
+  local name=$1 fallback=fail markers=0 setting lazy status failures=0
   olean_state "$name" other "$OUT/B.olean" T.A
   test_exp -f "$W/$name/$OUT/A.ilean"
   test_exp ! -e "$W/$name/$OUT/B.ilean"
@@ -322,7 +314,9 @@ after_marker() {
 #   fifo-record: a FIFO at T.B's `.ilean`, whose `.hash` Lake trusts, so that no build opens it
 #   readonly-hash: T.B's `.ilean.hash` with mode 0444, which needs a user other than root
 #   unreadable-stale-hash: T.B's `.ilean` with mode 000 and a `.hash`, which Lake trusts, with another hash than the
-#     trace's; T.B's outputs are then not its record's, so the TARGET T.C, which imports T.B, promotes it first
+#     trace's; T.B's outputs are then not its record's, so the TARGET T.C, which imports T.B, promotes it first (a run of
+#     T.B under both settings). The promotion's download replaces the file by a rename, which needs no read of it, so
+#     the build succeeds.
 #   stale-ltar-hash: T.B's `.ltar.hash` with another hash
 #   unreadable-ltar: T.B's `.ltar` with mode 000
 present_damaged() {
@@ -372,6 +366,11 @@ present_damaged() {
   test_cmd diff -u "$W/$name-on.messages" "$W/$name-off.messages" || failures=$((failures + 1))
   test_exp "$(sed -n 1p "$W/$name-on.messages")" = "exit $expected" || failures=$((failures + 1))
   test_cmd after_marker "$W/$name-on.messages" "$text" || failures=$((failures + 1))
+  if [ "$name" = unreadable-stale-hash ]; then
+    for setting in on off; do
+      match_pat '^T\.B$' <(run_targets "$name-$setting") || failures=$((failures + 1))
+    done
+  fi
   test_exp "$failures" = 0
 }
 
@@ -387,16 +386,14 @@ row() {
 row olean-record present_olean olean-record record
 row olean-other present_olean olean-other other
 row olean-other-cache present_olean_cache olean-other-cache
-row down-local present_down down-local local 1
-row down-fail present_down down-fail fail 0
+row down-fail present_down down-fail
 row unhashable-record present_damaged unhashable-record 1 'permission denied (error code: 13)'
 row dir-record present_damaged dir-record 1 'inappropriate type (error code: 21, illegal operation on a directory)'
 row fifo-record present_damaged fifo-record 0 'Build completed successfully'
 row readonly-hash present_damaged readonly-hash 0 'Build completed successfully'
-row unreadable-stale-hash present_damaged unreadable-stale-hash 1 'promoting T.B: materializing failed' T.C
+row unreadable-stale-hash present_damaged unreadable-stale-hash 0 'Build completed successfully' T.C
 row stale-ltar-hash present_damaged stale-ltar-hash 0 'T/B.ltar: does not match the hash recorded when it was packed'
 row unreadable-ltar present_damaged unreadable-ltar 1 'permission denied (error code: 13)'
-row outage outage
 row held-ilean held_steps held-ilean 'build +T.B:ilean'
 row held-ltar held_steps held-ltar 'build +T.B:ltar'
 row held-pack held_steps held-pack 'build T.B' 'pack T.tar.gz'
