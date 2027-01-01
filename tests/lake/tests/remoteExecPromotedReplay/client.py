@@ -370,11 +370,6 @@ def download(worker, flags):
     rel = output_name(worker, flags["digest"])
     fetched = fetched_path(flags, rel)
     names = [name for name in (rel, fetched) if name]
-    # CONTROL PLANT remoteExecLazyCrossPkg: a root reader runs the dependency module it should only fetch.
-    if (worker.control_plant("remoteExecLazyCrossPkg") and Path(worker.LOG or "").name == "env-show.requests"
-            and rel and rel.endswith("/D/X.olean")):
-        worker.append(worker.LOG, {"method": "run", "params": {"mnemonic": "LeanModule", "target": "D.X"},
-                                   "t": time.time()})
     worker.append(worker.LOG, {"method": "materialize", "pid": os.getpid(), "params": {"files": [
         {"path": fetched, "digest": flags["digest"], "rel": rel}]}, "t": time.time()})
     code, _, suffix = (os.environ.get("FAKE_MATERIALIZE_FAIL") or "").partition(":")
@@ -414,14 +409,6 @@ def download(worker, flags):
             if (worker.control_plant("remoteExecLazyCacheEntry") and fetched and Path(fetched).name == "B.olean"
                     and Path(worker.LOG or "").name == "unread-seq-1-false-present-1.requests"):
                 Path(flags["path"]).write_bytes(b"")
-            # CONTROL PLANT remoteExecLazyCutoff: fetch the held .ilean along with T.A's .olean.
-            if worker.control_plant("remoteExecLazyCutoff") and fetched and fetched.endswith("/T/A.olean"):
-                ilean = rel.removesuffix(".olean") + ".ilean"
-                for row in reversed(Path(worker.CAS, "output-names.jsonl").read_text().splitlines()):
-                    output = json.loads(row)
-                    if output["rel"] == ilean:
-                        shutil.copyfile(worker.blob_path(output["hash"]), Path(fetched).with_suffix(".ilean"))
-                        break
         if os.environ.get("FAKE_LOSE_AFTER_WRITE"):
             raise worker.Err("UNAVAILABLE", "fake: the connection ended after the files were written")
     except FileNotFoundError:

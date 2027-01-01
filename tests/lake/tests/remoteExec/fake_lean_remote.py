@@ -158,7 +158,10 @@ LOG = os.environ.get("FAKE_LOG")
 def control_plant(name):
     """CONTROL RUN ONLY, never merged: whether the test `tests/lake/tests/<name>` runs this process. The stand-ins that
     client.py installs live in that test's `$W/reclient.<pid>`, which is also LAKE_REMOTE_EXEC_RECLIENT_DIR, so the
-    program's own path, that variable or the working directory names the test. A plant gated on it breaks one test."""
+    program's own path, that variable or the working directory names the test. A plant gated on it breaks one test.
+    LAKE_CONTROL_PLANT=none turns every plant off, for the unplanted job of the same run."""
+    if os.environ.get("LAKE_CONTROL_PLANT") == "none":
+        return False
     where = " ".join([os.path.abspath(sys.argv[0]), os.environ.get("LAKE_REMOTE_EXEC_RECLIENT_DIR", ""), os.getcwd()])
     return f"/tests/lake/tests/{name}/" in where
 

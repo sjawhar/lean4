@@ -16,6 +16,15 @@ import Init.Data.String.Search
 namespace Lake
 
 /--
+CONTROL RUN ONLY: whether this Lake runs the plant of the test `tests/lake/tests/<test>`, which a test's
+`LAKE_REMOTE_EXEC_RECLIENT_DIR` (the stand-in's directory under its work directory) names.
+`LAKE_CONTROL_PLANT=none` turns every plant off, for the unplanted job of the same run.
+-/
+public def controlPlant (test : String) : BaseIO Bool := do
+  if (← IO.getEnv "LAKE_CONTROL_PLANT") == some "none" then return false
+  return ((← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains s!"/tests/lake/tests/{test}/"
+
+/--
 CONTROL RUN ONLY: the remoteExecMemory plants that this Lake runs, as words: `worker` (`awaitExit` holds
 a thread for each wait, as before #92), `exitprio` (`exitPrio` is the default priority) and
 `resumeprio` (`JobK.resumePrio` is the job's own, in `Lake.Build.Job.Cont`). `LAKE_CONTROL_PLANT`
@@ -133,8 +142,7 @@ partial def armExitTick : BaseIO Unit := do
     if ← pollExits then armExitTick
   | .error _ =>
     -- CONTROL PLANT remoteExecReclientProcess: no poll takes over when the exit timer fails, as before #92.
-    if ((← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains
-        "/tests/lake/tests/remoteExecReclientProcess/" then
+    if ← controlPlant "remoteExecReclientProcess" then
       return
     discard <| BaseIO.asTask (prio := .dedicated) do
       repeat

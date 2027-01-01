@@ -108,7 +108,9 @@ public def acquireInputLock? (scope : String) (inputHash : Hash) : JobM (Option 
 
 /-- Serialize downloads of a service digest across checkouts sharing this cache. -/
 public def Cache.withServiceOutputLock (cache : Cache) (digest : String) (act : JobM α) : JobM α := do
-  let plantDir := (← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD ""
+  -- CONTROL RUN ONLY: `LAKE_CONTROL_PLANT=none` turns every plant off, for the unplanted job of the same run.
+  let reclientDir := (← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD ""
+  let plantDir := if (← IO.getEnv "LAKE_CONTROL_PLANT") == some "none" then "" else reclientDir
   -- CONTROL PLANT remoteExecServiceOutputLock: repair a shared cache entry without the digest's lock.
   if plantDir.contains "/tests/lake/tests/remoteExecServiceOutputLock/" then
     return ← act

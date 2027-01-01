@@ -125,8 +125,7 @@ def ofReclient (r : ReclientResult) : IO (Except Error RunResult) := do
       let message := if stderr.isEmpty then msg else s!"{stderr}; {msg}"
       return .error {code := if noConnection then .unavailable else .invalid, message}
   -- CONTROL PLANT remoteExecLazyProbeStderr: keep rewrapper's final newline in an empty log message's cause, as before #91.
-  let plantProbe := ((← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains
-    "/tests/lake/tests/remoteExecLazyProbeStderr/"
+  let plantProbe ← controlPlant "remoteExecLazyProbeStderr"
   let failure? := if log.status == "TIMEOUT" then
       some (ErrorCode.timeout, if log.message.isEmpty then "the remote action timed out" else log.message)
     else if log.status == "SUCCESS" || log.status == "CACHE_HIT" || log.status == "NON_ZERO_EXIT" then none
@@ -273,8 +272,7 @@ partial def downloadFrom (proxy : Reclient) (files : Array (Digest × FilePath �
       let missing := if code == .notFound then #[digest] else #[]
       let answer : Except Error MaterializeResult := .error {code, message, missing, materialized := written}
       -- CONTROL PLANT remoteExecLazyBatch: ask the service again for the blob it said it lost.
-      if code == .notFound && ((← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains
-          "/tests/lake/tests/remoteExecLazyBatch/" then
+      if code == .notFound && (← controlPlant "remoteExecLazyBatch") then
         let again ← proxy.downloadAsync digest file executable
         return ← IO.mapTask (t := again) (prio := exitPrio) fun _ => pure answer
       return .pure (.ok answer)

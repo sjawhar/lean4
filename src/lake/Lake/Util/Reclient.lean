@@ -186,8 +186,7 @@ public def Reclient.downloadAsync (r : Reclient) (digest : Digest) (file : FileP
       -- `remotetool` ends its error with a newline, and callers put text after it
       if out.exitCode != 0 then
         -- CONTROL PLANT remoteExecLazyReaderMatrix/remotetoolError: keep remotetool's final newline, as before #88.
-        if ((← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains
-            "/tests/lake/tests/remoteExecLazyReaderMatrix/remotetoolError/" then
+        if ← controlPlant "remoteExecLazyReaderMatrix/remotetoolError" then
           return .error out.stderr
         return .error out.stderr.trimAscii.copy
       let data ← temp.metadata
@@ -197,8 +196,7 @@ public def Reclient.downloadAsync (r : Reclient) (digest : Digest) (file : FileP
       writeMode temp executable
       -- CONTROL PLANT remoteExecLazyHandHash: leave the `.hash` file found beside the output (with the plant in
       -- `Module.saveFetchedOutputs`, a fetched output keeps a hand-written hash).
-      let keepHash := ((← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains
-        "/tests/lake/tests/remoteExecLazyHandHash/"
+      let keepHash ← controlPlant "remoteExecLazyHandHash"
       let published ← r.downloads.atomically (m := IO) do
         if (← getThe (Option DownloadProcesses)).isNone then return false
         -- Later builds trust the `.hash` file of an output, so an old one must not stay beside the new bytes if the

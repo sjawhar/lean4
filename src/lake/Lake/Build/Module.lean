@@ -1888,8 +1888,7 @@ def Module.saveFetchedOutputs (mod : Module)
     let some descr := descr? | continue
     -- CONTROL PLANT remoteExecLazyHandHash: a fetched output keeps the `.hash` file found beside it, which the plant in
     -- `Reclient.downloadAsync` leaves there.
-    let keepHash := ((← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains
-      "/tests/lake/tests/remoteExecLazyHandHash/" && (← FilePath.pathExists ⟨file.toString ++ ".hash"⟩)
+    let keepHash := (← controlPlant "remoteExecLazyHandHash") && (← FilePath.pathExists ⟨file.toString ++ ".hash"⟩)
     if (← saveMaterializedArtifact cache? o file descr (writeHash := !keepHash)) then
       if let some cache := cache? then
         if (← mod.pkg.restoreAllArtifacts) then
@@ -1950,15 +1949,18 @@ def Module.fetchRecordedOutputs? [MonadJobK m] (mod : Module) (record : RemoteEx
     (rerunLost := true) (inPromotion := false)
     (inAction? : Option (IO.Ref RemoteOutcome × ServiceAttempt × Log.Pos) := none) : m Bool := ofJobK do
   let mut lost? := lost?
+  -- CONTROL PLANT remoteExecLazyCutoff: a fetch of a module's held `.olean` also fetches its held `.ilean`, which the
+  -- command did not ask for.
+  let exts := if (← controlPlant "remoteExecLazyCutoff") && exts.contains "olean" && !exts.contains "ilean" then
+    exts.push "ilean" else exts
   repeat
     let needed ← mod.missingRecordedOutputs record exts descrs? arts?
     if needed.isEmpty then return true
     let some s ← remoteSession?
       | error s!"{needed[0]!.2.1}: {mod.name}'s output is held by the build service; set LAKE_REMOTE_EXEC to fetch it"
     -- CONTROL PLANT remoteExecLazySharedFetch: download each missing file here, also one that another job is fetching
-    -- (no claim, no shared cache lock).
-    let unshared := !inPromotion && ((← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains
-      "/tests/lake/tests/remoteExecLazySharedFetch/"
+    -- (no claim; the shared cache's digest lock stays, so only the test's row without that cache can see it).
+    let unshared := !inPromotion && (← controlPlant "remoteExecLazySharedFetch")
     let (claimed, others) ← if inPromotion || unshared then pure (needed.map fun (o, p, _) => (p, o.digest), #[])
       else claimHeldFetches (needed.map fun (o, p, _) => (p, o.digest))
     let mine := needed.filter fun (o, p, _) => claimed.contains (p, o.digest)
@@ -1973,7 +1975,7 @@ def Module.fetchRecordedOutputs? [MonadJobK m] (mod : Module) (record : RemoteEx
           else pure mine
         unless mine.isEmpty do
           let files := mine.map fun (o, p, _) => (o.digest, p, o.executable)
-          let cache? ← if !inPromotion && !unshared && (← mod.usesSharedServiceCache) then some <$> getLakeCache
+          let cache? ← if !inPromotion && (← mod.usesSharedServiceCache) then some <$> getLakeCache
             else pure none
           let download? := cache?.map fun cache epoch => do
             for (out, file, descr?) in mine do
@@ -4275,7 +4277,8 @@ def Module.logReaderMessages (mod : Module) (record : RemoteExec.Record) (exts :
   let missing ← mod.foldMissingRecordedOutputs record exts.contains arts? (#[] : Array (String × FilePath))
     fun acc _ file ext => .yield (acc.push (ext, file))
   -- CONTROL PLANT remoteExecLazyReaderMatrix/s1..s14: the reader message without its cause (mutant M26).
-  let plantDir := (← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD ""
+  let reclientDir := (← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD ""
+  let plantDir := if (← IO.getEnv "LAKE_CONTROL_PLANT") == some "none" then "" else reclientDir
   let plantSlice := (List.range 14).any fun n =>
     plantDir.contains s!"/tests/lake/tests/remoteExecLazyReaderMatrix/s{n + 1}/"
   for (ext, file) in missing do
@@ -4395,13 +4398,15 @@ still missing, with the cause. Other builds use the service retry policy. -/
 def Module.fetchHeldOutputs (mod : Module) (record : RemoteExec.Record) (descrs : ModuleOutputDescrs)
     (exts : Array String) (arts? : Option ModuleOutputArtifacts) (lost? : Option RemoteExec.Error) : JobM Unit := do
   if (← getHeldReader) then
+    -- CONTROL PLANT remoteExecLazyCrossPkg: as in `fetchModuleOutputs`, for a reader's fetch of one module.
+    if (← controlPlant "remoteExecLazyCrossPkg") && mod.pkg.baseName != (← getRootPackage).baseName then
+      return
     let why? ← try mod.fetchHeldForReader record exts descrs arts? lost? catch e =>
       mod.logReaderMessages record exts arts? "the build service could not supply it (see the error above)"
       throw e
     let some why := why? | return
     -- CONTROL PLANT remoteExecLazyReaderReplay: a reader that meets a lost blob runs its producer again, as a build does.
-    if (why matches .lost) && ((← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains
-        "/tests/lake/tests/remoteExecLazyReaderReplay/" then
+    if (why matches .lost) && (← controlPlant "remoteExecLazyReaderReplay") then
       let replay? := some fun s => mod.serviceReplay s record (do (← mod.presetup.fetch).await) none
       unless (← withTheReader BuildContext ({· with heldReader := false})
           (mod.fetchRecordedOutputs? record exts (some descrs) arts? replay?)) do
@@ -6245,6 +6250,10 @@ public def fetchModuleOutputs (modules : Array (Module × Array String × Option
   let mut held : Array HeldOutputs := #[]
   let mut shared : Array (Module × Array String × Option ModuleOutputArtifacts) := #[]
   for (mod, exts, arts?) in modules do
+    -- CONTROL PLANT remoteExecLazyCrossPkg: a reader fetches nothing of another package's modules.
+    if (← getHeldReader) && (← controlPlant "remoteExecLazyCrossPkg") &&
+        mod.pkg.baseName != (← getRootPackage).baseName then
+      continue
     if ← mod.usesSharedServiceCache then
       shared := shared.push (mod, exts, arts?)
       continue

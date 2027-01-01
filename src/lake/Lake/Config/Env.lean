@@ -405,8 +405,8 @@ where
       | none => pure false
       | some v =>
         -- CONTROL PLANT remoteExecLazySetting: accept an invalid lazy setting and proceed to the remote probe.
-        if v == "nope" && ((← get "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains
-            "/tests/lake/tests/remoteExecLazySetting/" then
+        if v == "nope" && (← get "LAKE_CONTROL_PLANT") != some "none" &&
+            ((← get "LAKE_REMOTE_EXEC_RECLIENT_DIR").getD "").contains "/tests/lake/tests/remoteExecLazySetting/" then
           pure false
         else
           let some lazy := envToBool? v.trimAscii.copy
