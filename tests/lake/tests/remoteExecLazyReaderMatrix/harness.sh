@@ -4,31 +4,32 @@ MATRIX_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SLICE_DIR=$PWD
 cd "$MATRIX_DIR"
 source ../common.sh
-source ../remoteExec/lazy.sh
-# Each slice works in its own `work` beside its `test.sh`, so that ctest runs the slices at once
+# Each slice works in its own `work` beside its `test.sh`, so that ctest runs the slices at once. W is set and emptied
+# before ../remoteExec/usage-cutoff.sh (through lazy.sh) installs the stand-ins of reclient's programs and puts its
+# TMPDIR, FAKE_CAS and LAKE_CACHE_DIR in it, so that no slice reads a directory that another one removes.
 W=$SLICE_DIR/work
 rm -rf "$W"
-mkdir -p "$W/tmp"
-export TMPDIR="$W/tmp" FAKE_CAS="$W/cas" LAKE_CACHE_DIR="$W/cache"
+source ../remoteExec/lazy.sh
 source ./lib.sh
 
 # The reader matrix: every command that reads a held output and starts no build, against every fault, each with the
 # usage cutoff off (c0) and on (c1), with the setting LAKE_REMOTE_EXEC_LAZY on against off from the same start. A reader
-# fetches held files and checks each against its record's digest, and does nothing else: no compile, no service action
-# (no `run` at all: a lost blob is not replayed), no trace, record, `.nobuild` or marker written, no restore from a
-# cache. Every reader failure gives the reader message: `<module>: `, then the held file's absolute path under the
+# fetches held files or links an artifact cache entry verified against the same service record. It does not run a
+# producer, restore a module from a cache mapping, or write a trace, service record, `.nobuild` file or marker.
+# Every reader failure gives the reader message: `<module>: `, then the held file's absolute path under the
 # package's `.lake/build`, then its cause, then `` run `lake build +<module>:<facet>` ``. The cause: `the build service
-# did not answer` (F1, F2, F11 `down`), `the build service lost it, and a reader runs no action` (a lost blob), `the
-# build service could not supply it: <the service's error>` (F4), `the build service is refused` or `the build service
-# runs another Lean` (F9), and after an error of the fetch itself (F10) `the build service could not supply it (see the
-# error above)`, or `not fetched after the failure above` for a file of the same request.
+# did not answer` (F1, F11 `down`), `the build service lost it, and a reader runs no action` (a lost blob), `the
+# build service could not supply it: <the service's error>` (F4: `remotetool`'s error, which wraps the service's), `the
+# build service is refused` or `the build service runs another Lean` (F9), and `the build service could not supply it:
+# downloaded <file> does not match <digest>` (F10: the download checks the bytes before it writes them).
 #
 # Commands: the matrix takes its readers from the `reader` rows of ../remoteExecLazyReaders/commands.txt and fails on a
 # reader row with no cells: `env` (`lake env lean T/C.lean`), `serve`, `pack`, `upload` (with a `gh` that logs and exits
 # 0), `shake` (`lake shake T.C`) and `shake-force` (`lake shake --force T.C`). Two rows run without reader mode, the
 # user's `--no-build`: `setup-file-nobuild` (`lake setup-file T/C.lean --no-build --no-cache`) and `pack-nobuild`; each
-# of their cells expects the exit, error lines and writes that the same command gave at c180a1e4 for that fault
-# (baseline.jsonl; a cell with no record prints the line to add, `BASELINE {...}`), and no run and no marker.
+# of their cells checks the exit, error lines and writes recorded in baseline.jsonl. The records account for digest
+# checks before a download is published and for verified cache entries that supply a held file without a service
+# request. A cell with no record prints the `BASELINE {...}` line to add. Neither command may run a build or write a marker.
 # Which file a failed fetch of several names, and which fetched outputs it leaves, follow the fetch order, so the
 # records name no module of the chain in their error lines and hold no fetched output among their writes. The content
 # hash in a Lake cache artifact's name is compared as the module output whose bytes it names (`T.A.olean`: a run's by
@@ -48,35 +49,36 @@ source ./lib.sh
 # Fixtures: the chain T.A <- T.B <- T.C of ../remoteExec/usage-cutoff.sh; the shake rows take the same chain of
 # module-system files, which Shake needs, except under F15 and F17, whose keeps need plain files (a `lake shake` of plain
 # files fetches its imports, then Shake refuses them: that is its success there). "Own blob": T.B's `.olean` and
-# `.ilean`, which some reader reads. With the setting on, every start but F15u's, F16u's and `pack:F2:c0:cfile` has
+# `.ilean`, which some reader reads. With the setting on, every start but F15u's, F16u's and `pack:F1:c0:cfile` has
 # them deleted from the tree with their `.hash` files (with the cutoff on, T.B's own compile fetched its `.olean`), and
 # the cell asserts them absent before the command, so that the reader must fetch them.
 #
-# Faults (the variant, if any, after the cutoff in the cell id):
+# Faults (the variant, if any, after the cutoff in the cell id). LAKE_REMOTE_EXEC_FALLBACK is `wait` or `fail`; a fault
+# that sets none runs under Lake's own default, `fail`, so that F11 `down` fails if that default changes.
 #   F0 none: success.
-#   F1 service down, LAKE_REMOTE_EXEC_FALLBACK=fail: exit 75, the reader message.
-#   F2 service down, `local`: exit 1, the reader message. `pack:F2:c0:cfile`: only the `.c` files are held; the
-#      message names the facet `c`.
-#   F3 service down, `wait`, back after 5 s: success.
-#   F4 a `materialize` of T.B's file answers TIMEOUT, under `local` and `fail`: exit 1, the reader message.
+#   F1 service down, LAKE_REMOTE_EXEC_FALLBACK=fail: exit 75, the reader message. `pack:F1:c0:cfile`: only the `.c`
+#      files are held; the message names the facet `c`.
+#   F3 service down, `wait`, back once it has answered one `hello` as down: success.
+#   F4 a `materialize` of T.B's file answers TIMEOUT, under `fail`: exit 1, the reader message.
 #   F5 own blob lost: exit 1, the reader message, no run, nothing written. After (d), the build that the message names
 #      recovers alone with one run, T.B's action of today (the record's), and the command again succeeds with no run.
 #   F7 own blob lost, T/A.lean edited (reverted before (d)): F5's message. Plain shake stops at its checkNoBuild ("there
 #      are out of date oleans") with the setting off too, and fetches nothing.
 #   F8 T.A's .olean fetched to disk first, then own and T.A's blob lost: F5's message.
-#   F9 (`local`, `wait`, `fail`: the fallback) a hello whose toolchain is another Lean's: the reader message with the
-#      cause "the build service runs another Lean", exit 1 under `local` and 75 under `wait` and `fail`.
+#   F9 (`wait`, `fail`: the fallback) a hello whose toolchain is another Lean's: the reader message with the cause
+#      "the build service runs another Lean", exit 75.
 #      `unverified.<fallback>`: a hello that reports the client's toolchain unverified (FAKE_UNVERIFIED=1): the reader
 #      message with the cause "the build service is refused", exit 1. A reader takes the session's decision before it
 #      fetches; no F9 reader prints "falling back to local compilation". (e): the fake's log has a hello answer that
 #      names that toolchain (the other Lean's githash, or the client's) and does not verify it, and, a guard of the
 #      client rather than of the reader (`hello-only`), no request but hello: the client refuses every request after
-#      such a hello before it writes it. The `--no-build` rows run F9 under `local` only (`c0`, `c1`), as their records
-#      at c180a1e4.
-#   F10 the service's bytes of the own blob are not the record's: exit 1, the integrity message, then T.B's reader
-#      message with the cause of an error above.
+#      such a hello before it writes it. The `--no-build` rows have no F9 cells: their records at c180a1e4 are of the
+#      fallback `local`, which Lake no longer has.
+#   F10 the service's bytes of the own blob are not the record's: exit 1, T.B's reader message, whose cause is the
+#      download's digest check, and nothing written.
 #   F11 a tree built with the setting off, T.B's .olean and .ilean deleted from it; service up (`up`: success) and
-#      down (`down`, `local`: F2's result). (b) allows only the fetched files (and the archive of `lake pack` and
+#      down (`down`, Lake's default fallback `fail`: exit 75, F1's message; readers only, as the `--no-build` rows'
+#      records at c180a1e4 are of `local`). (b) allows only the fetched files (and the archive of `lake pack` and
 #      `lake upload`); (d) compares with the builds of the same start without the command, setting on. `cache`
 #      (`build-file-off` and `setup-file-off` only): the start with LAKE_ARTIFACT_CACHE=true, so that the Lake cache
 #      holds T.B's `.olean` entry, which the cell asserts before the command; a build with the setting off takes it as
@@ -94,6 +96,7 @@ source ./lib.sh
 #      (b) compares with no change: the setting off restores from the cache, a
 #      reader must not. Plain shake's checkNoBuild runs outside reader mode: its cells expect the setting off's result,
 #      judged by (b) against the setting off's changes.
+#      The `.ac` env, shake and `--no-build` cells evict T.B's cached `.olean`, so it still has to be fetched.
 #   F14 own blob lost with LAKE_REMOTE_CACHE set to a mock shared cache that holds T.A alone (../remoteCache/lib.sh;
 #      after the plain route's pushes of the chain, every mapping and alias of another target is removed, so that no
 #      runner's inputs of T.B can restore T.B's lost blob from it), with LAKE_ARTIFACT_CACHE=true as F13. The start
@@ -129,9 +132,10 @@ source ./lib.sh
 #   F15 (c1) the usage cutoff keeps T.B, as in kept_case (../remoteExecLazyLost): `def unused : Nat := 0` in T/A.lean
 #      from the first build, then 1, and the build executes T.A and keeps T.B (with LAKE_ARTIFACT_CACHE=true and
 #      LAKE_RESTORE_ARTIFACTS=true when the combination turns the artifact cache on, whose cells then run with
-#      LAKE_RESTORE_ARTIFACTS=true). `present`: success, the files fetched by digest, no run. `lost` (own blob lost):
-#      F5's message, and after (d) the recovery below, whose build without a cache entry sends T.B's action of today,
-#      exits 1, retires the record and names `lake build T.B`, which then compiles T.B on the service.
+#      LAKE_RESTORE_ARTIFACTS=true). `present`: success, with the files fetched by digest and no run. `lost`: F5's
+#      message, except where a verified cache entry supplies T.B's `.olean` to env, shake or `setup-file --no-build`.
+#      `pack --no-build` still needs T.B's lost `.ilean`. After (d), a failed reader's named build without a cache
+#      entry sends T.B's action of today, exits 1, retires the record and names `lake build T.B`, which compiles T.B.
 #   F16 a trace that a Lake without this change wrote (`rel`: a tree built by C_SOURCE_REFERENCE_LAKE, else the release
 #      Lake `$BUILD_DIR/bin/lake`) or that a restore from the Lake cache wrote (`rst`). Where no Lake other than the
 #      tested one exists, as in the repository's CI (C_SOURCE_REFERENCE_LAKE unset, `$BUILD_DIR/bin/lake` the tested
@@ -148,7 +152,10 @@ source ./lib.sh
 #   F15, F16, F15u and F16u run in every combination of LAKE_ARTIFACT_CACHE (`lac-`) unset, true and false and the
 #      package's `enableArtifactCache` (`pac-`) unset, true and false. Each start of F15 to F17 has a service record in
 #      T.B's trace.
-#   F17 (c1) a kept-module check's accept (`acceptKept`) under `local`, then F15's `present` and `lost`.
+#   F17 (c1) a kept-module check's accept (`acceptKept`) of T.B after T.A's edit, in a build without the service (only
+#      a build that compiles on this machine asks the checker), then F15's `present` and `lost`.
+#      Recovery retires the service record and keeps the trace's checked outputs and log, with no input hash that
+#      a build can replay.
 #   F18 (serve; c1) F15's unused definition in T/A.lean from the first build, then 1 (reverted before (d)'s three
 #      builds), T.B's blob kept: success. (d) also runs F12's builds with the edit kept under
 #      LAKE_REMOTE_EXEC_FALLBACK=wait, where the service goes down at the first materialize of T.B's `.olean` (T.B's
@@ -169,8 +176,9 @@ source ./lib.sh
 # members and their SHA-256, stamp files aside), of the Lake cache and of the command's LAKE_REMOTE_EXEC_LOG lines,
 # before and after: its changes are the setting-off run's from the same start (a path that one run adds and the other
 # changes or keeps counts as the same change when both end with the same bytes and mode), plus only fetched files with
-# their record's digest, their `.hash` files, cache entries and stamp records, and log lines with no `local` and no
-# `executed` result (a command expected to fail may leave out what the setting off's success writes); (c) the fake's
+# their record's digest, their `.hash` files, cache entries and stamp records. Each command may add empty locks only
+# for service digests it requested or placed in the tree or cache. The setting-on run may also add log lines with no
+# `local` or `executed` result (a command expected to fail may leave out what the setting off's success writes); (c) the fake's
 # requests are `hello` and `materialize` only, and no marker is written; (d) three builds of T.C after it give the
 # verdict lines, module runs (a lazy build also asks for `<module>:hashes`), messages, summary lines and final traces of
 # the builds of the setting off from the same start without the command (made once per start, and once more with
@@ -190,12 +198,13 @@ source ./lib.sh
 # on CI's runner of 4 CPUs stays under 650 s, well under ctest's default timeout of 1500 s.
 #
 # MATRIX_CELLS: a regular expression of the cell ids to run (default: all), within the slice; a slice with no cell that
-# it selects runs nothing and passes. MATRIX_JOBS: cells at once (default: the CPUs of the cgroup divided by SLICES, at
+# it selects runs nothing and passes, unless MATRIX_CELLS_MIN names the fewest cells that it must select. MATRIX_JOBS: cells at once (default: the CPUs of the cgroup divided by SLICES, at
 # least one), but F14's, which run one at a time. MATRIX_VERBOSE=1 prints the log of every cell, not only of those that
 # fail. A cell id is `<command>:<fault>:c<cutoff>[:<variant>]`.
 
 mx baseline-selftest
 mx mapping-read-selftest
+mx service-lock-selftest
 
 readers=$(reader_commands)
 MATRIX_COMMANDS=($readers "${NOBUILD_COMMANDS[@]}" "${BUILD_COMMANDS[@]}")
@@ -212,15 +221,10 @@ fi
 RC_AVAILABLE=1
 [ "${#RC_MISSING[@]}" = 0 ] || RC_AVAILABLE=0
 
-declare -A GROUP_OF=() GROUP_SEEN=() WEIGHT=() SLICE_OF=()
+declare -A GROUP_SEEN=() WEIGHT=() SLICE_OF=()
 GROUP_KEYS=() CELL_IDS=() CELL_GROUPS=()
 while read -r cell; do
-  # `group_of` reads the command only as plain or shake (`cell_fixture`), so its key is computed once per such class
-  IFS=: read -r sel_cmd sel_fault sel_cut sel_var <<< "$cell"
-  case $sel_cmd in shake | shake-force) memo=shake ;; *) memo=plain ;; esac
-  memo+=":$sel_fault:$sel_cut:$sel_var"
-  if [ -z "${GROUP_OF[$memo]:-}" ]; then GROUP_OF[$memo]=$(group_of "$cell"); fi
-  key=${GROUP_OF[$memo]}
+  group_of "$cell" key
   CELL_IDS+=("$cell") CELL_GROUPS+=("$key")
   if [ -z "${GROUP_SEEN[$key]:-}" ]; then GROUP_SEEN[$key]=1; GROUP_KEYS+=("$key"); fi
 done < <(all_cells)
@@ -268,6 +272,8 @@ if why=$(no_reference_lake); then
   CELLS=(${kept[@]+"${kept[@]}"})
   if [ "${#REF_NOT_RUN[@]}" -gt 0 ]; then echo "REFERENCE NOT RUN: ${#REF_NOT_RUN[@]} F16 \`rel\` cells: $why"; fi
 fi
+echo "slice ${SLICE:-1}: MATRIX_CELLS ${MATRIX_CELLS:-unset} selects ${#CELLS[@]} cells"
+if [ -n "${MATRIX_CELLS_MIN:-}" ]; then test_exp "${#CELLS[@]}" -ge "$MATRIX_CELLS_MIN"; fi
 if [ "${#CELLS[@]}" = 0 ]; then
   echo "slice ${SLICE:-1}: no cell to run (MATRIX_CELLS ${MATRIX_CELLS:-unset})"
   for cell in ${REF_NOT_RUN[@]+"${REF_NOT_RUN[@]}"}; do echo "CELL $cell: REFERENCE NOT RUN"; done
@@ -350,7 +356,7 @@ groups_of() {
   local ref=$1 cell
   shift
   for cell in "$@"; do
-    key=$(group_of "$cell")
+    group_of "$cell" key
     [ -f "$W/g/$key/$ref-ready" ] || echo "$key"
   done | sort -u
 }

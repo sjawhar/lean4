@@ -165,7 +165,7 @@ public def main (args : List String) : IO Unit := do
       unless !(← fetched.pathExists) do throw (IO.userError "an output was materialized before the local read")
       IO.println s!"{name} variant={variant} action={log.action}"
     let some digest := leafOutput | throw (IO.userError "no Leaf output digest")
-    IO.ofExcept (← r.download digest (fetched / "Leaf.olean") false)
+    IO.ofExcept (← IO.ofExcept (← IO.wait (← r.downloadAsync digest (fetched / "Leaf.olean") false)))
     let files ← fetched.readDir
     unless files.size == 1 && files.any (·.fileName == "Leaf.olean") do
       throw (IO.userError "more than the requested output was materialized")

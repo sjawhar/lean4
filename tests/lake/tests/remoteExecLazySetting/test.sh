@@ -3,7 +3,11 @@ source ../common.sh
 ./clean.sh
 source ../remoteExec/lazy.sh
 
-# O-3: reject the setting before any hello.
+# O-3: reject the setting before any hello. The "no request" check runs first on a build with a valid value, which
+# probes the service (the stand-in's `hello` row), and must fail there.
+new_chain valid
+LAKE_REMOTE_EXEC_LAZY=1 remote_status 0 valid "$W/valid" T.C
+test_cmd_fails test_cmd_eq '' requests valid
 new_chain invalid
 LAKE_REMOTE_EXEC_LAZY=nope remote_status 1 invalid "$W/invalid" T.C
 match_text LAKE_REMOTE_EXEC_LAZY "$W/invalid.out"

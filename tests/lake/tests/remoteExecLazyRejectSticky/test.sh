@@ -240,15 +240,17 @@ probe_fault() {
   make_marker "$name"
   marker=$(cat "$W/$name.marker")
   cp "$W/$name.blob" "$(cas_blob "$(cat "$W/$name.bdigest")")"
+  # The answer the fault must give the hash action: proof that the fault reached it. A short answer is a successful run.
+  local answer
   case $fault in
-    unavailable) FAKE_UNAVAILABLE_TARGET=T.B:hashes remote_build "$name-b1" "$tree" T.C || status=$? ;;
-    timeout) FAKE_TIMEOUT_TARGET=T.B:hashes remote_build "$name-b1" "$tree" T.C || status=$? ;;
-    short) FAKE_HASH_SHORT=1 remote_build "$name-b1" "$tree" T.C || status=$? ;;
+    unavailable) answer=UNAVAILABLE; FAKE_UNAVAILABLE_TARGET=T.B:hashes remote_build "$name-b1" "$tree" T.C || status=$? ;;
+    timeout) answer=TIMEOUT; FAKE_TIMEOUT_TARGET=T.B:hashes remote_build "$name-b1" "$tree" T.C || status=$? ;;
+    short) answer=ok; FAKE_HASH_SHORT=1 remote_build "$name-b1" "$tree" T.C || status=$? ;;
   esac
   report "$name-b1" "$tree"
   echo "INFO: $name-b1 exit $status"
   test_exp "$status" = 0
-  match_pat '^T\.B:hashes! ' <(hash_answers "$name-b1")
+  match_pat "^T\\.B:hashes! $answer\$" <(hash_answers "$name-b1")
   test_exp -e "$marker"
   echo "INFO: $name-b1 error or warning lines: $(grep -E 'error|warning' "$W/$name-b1.out" | tr '\n' ' ')"
   remote_build "$name-b2" "$tree" T.C

@@ -309,8 +309,12 @@ def check_inputs(L, d):
         if not name.endswith(".tmp"):
             with open(os.path.join(ac, name)) as f:
                 made |= {o.get("digest") for o in json.load(f).get("outputs") or []}
+    # The client stages files of its own in every action: its request descriptors (`setup.json` for the removed
+    # client, `setup/<Module>.json` for the stand-in of reclient's programs) and its tools (`tools/`). They come
+    # from the client, not from a run of the service, so only the build artifacts below are checked.
     taken = [(rel, digest) for a in read_jsonl(L.fake_path + ".actions") for rel, digest, _ in a.get("inputs") or []
-             if rel != "setup.json" and not rel.endswith((".lean", ".rsp"))]
+             if rel != "setup.json" and not rel.startswith(("setup/", "tools/"))
+             and not rel.endswith((".lean", ".rsp"))]
     if not taken:
         raise Fail("no action of the fake's log takes a build artifact as an input")
     bad = sorted({rel for rel, digest in taken if digest not in made})
