@@ -19,7 +19,7 @@ def buildOnce (ws : Workspace) (label : String) : IO Unit := do
       | .ok selection =>
         if label == "first" && name == `T.Producer && selection.promoted?.isNone then
           error "the first build did not promote the local producer"
-      | .error (.failed why) | .error (.unavailable _ why) => error s!"{name}: {why}"
+      | .error (.failed why) | .error (.unavailable _ why) | .error (.lost _ why) => error s!"{name}: {why}"
   try
     ws.runBuild build {verbosity := .verbose}
     IO.FS.writeFile s!"{label}-result.json" "{\"ok\":true}"
