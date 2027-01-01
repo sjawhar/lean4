@@ -495,6 +495,12 @@ jobs:
                 job["CMAKE_OPTIONS"] = (job["CMAKE_OPTIONS"] ? job["CMAKE_OPTIONS"] + " " : "") + "-DLAKE_CI=ON";
               }
             }
+            // CONTROL RUN ONLY, do not merge: the whole Linux release job twice in one run, on one commit. "plants" runs
+            // every plant (each gated on its test's directory); "no plants" sets LAKE_CONTROL_PLANT=none, which turns
+            // every plant off, so the red and the green come from the same run and the same commit.
+            const full = matrix.find((job) => job["name"] == "Linux release");
+            matrix = [{...full, "name": "Linux release plants", "control-plant": "", "cache-name": "Linux release"},
+              {...full, "name": "Linux release no plants", "control-plant": "none", "cache-name": "Linux release"}];
             console.log(`matrix:\n${JSON.stringify(matrix, null, 2)}`);
             matrix = matrix.filter((job) => job["enabled"]);
             core.setOutput('matrix', matrix.filter((job) => !job["secondary"]));

@@ -595,6 +595,10 @@ asks before it reads the key, so that a promotion that ends after the answer lea
 -/
 public def keepsKeyBytes (m : Name) : JobM Bool := do
   if (← getLakeEnv).remoteExec?.isNone then return false
+  -- CONTROL PLANT usageBodyUnpromotable: keep key bytes after the module can no longer be promoted.
+  if (← IO.getEnv "LAKE_CONTROL_PLANT") != some "none" &&
+      (← IO.getEnv "LAKE_REMOTE_EXEC_RECLIENT_DIR").any (·.contains "/tests/lake/tests/usageBodyUnpromotable/") then
+    return true
   return !(← unpromotable.atomically (return (← get).contains m))
 
 /-- What a read of a `.usekey` (`readUsageSidecarStamped`) keeps of `key`, which it parsed from `bytes`, read from the

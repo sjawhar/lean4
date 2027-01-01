@@ -97,10 +97,11 @@ jobs:
         with:
           # NOTE: must be in sync with `save` below and with "Restore CCache" in `update-stage0.yml`
           path: .ccache
-          key: ${{ matrix.name }}-build-v5-${{ github.sha }}
+          # CONTROL RUN ONLY: `cache-name` lets the two control jobs share the `Linux release` cache
+          key: ${{ matrix.cache-name || matrix.name }}-build-v5-${{ github.sha }}
           # fall back to (latest) previous cache
           restore-keys: |
-            ${{ matrix.name }}-build-v5
+            ${{ matrix.cache-name || matrix.name }}-build-v5
       # open nix-shell once for initial setup
       - name: Setup
         run: |
@@ -329,6 +330,9 @@ jobs:
           unset LEAN_GITHASH
           time ctest --preset ${{ matrix.CMAKE_PRESET || 'release' }} --test-dir build/$TARGET_STAGE -j$NPROC --output-junit test-results.xml ${{ matrix.CTEST_OPTIONS }}
         if: matrix.test
+        # CONTROL RUN ONLY: `none` turns every plant off; empty runs every plant (remoteExecMemory's in its `fan` case)
+        env:
+          LAKE_CONTROL_PLANT: ${{ matrix.control-plant }}
       # restore write access before any later step (stage 2, benchmarks, `update-stage0`) runs
       - name: Unprotect Source Tree
         run: git ls-files -z | xargs -0 chmod u+w
