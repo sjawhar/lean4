@@ -28,21 +28,25 @@ open System Lean
 
 namespace Lake.RemoteExec
 
+/-- The code of an error answer (contract C5.1). `lostInputs` (`LOST_INPUTS`): the service answered, but it still lacked
+inputs of the request after the daemon had uploaded them again for its whole retry window; a daemon sends it only to a
+client whose `hello` has `acceptsLostInputs` (`Lake.mkHelloParams`), and `UNAVAILABLE` to any other. -/
 public inductive ErrorCode
-  | unavailable | notFound | oom | timeout | diskLimit | invalid | unauthenticated | permissionDenied | internal
+  | unavailable | notFound | oom | timeout | diskLimit | invalid | unauthenticated | permissionDenied | lostInputs
+  | internal
   deriving DecidableEq, Repr, Inhabited
 
 public def ErrorCode.ofString : String → ErrorCode
   | "UNAVAILABLE" => .unavailable | "NOT_FOUND" => .notFound | "OOM" => .oom | "TIMEOUT" => .timeout
   | "DISK_LIMIT" => .diskLimit
   | "INVALID" => .invalid | "UNAUTHENTICATED" => .unauthenticated
-  | "PERMISSION_DENIED" => .permissionDenied | _ => .internal
+  | "PERMISSION_DENIED" => .permissionDenied | "LOST_INPUTS" => .lostInputs | _ => .internal
 
 /-- The code's text on the wire (`ErrorCode.ofString` reads it back). -/
 public def ErrorCode.toString : ErrorCode → String
   | .unavailable => "UNAVAILABLE" | .notFound => "NOT_FOUND" | .oom => "OOM" | .timeout => "TIMEOUT"
   | .diskLimit => "DISK_LIMIT" | .invalid => "INVALID" | .unauthenticated => "UNAUTHENTICATED"
-  | .permissionDenied => "PERMISSION_DENIED" | .internal => "INTERNAL"
+  | .permissionDenied => "PERMISSION_DENIED" | .lostInputs => "LOST_INPUTS" | .internal => "INTERNAL"
 
 /-- Whether an answer with this code says that the service ran the action and it failed there (contract C5.1): it is
 the result of the action's target, counted as executed, and no reason to fall back. -/

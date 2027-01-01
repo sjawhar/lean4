@@ -599,7 +599,8 @@ def failedOnlyForService (bctx : BuildContext) (result : MonitorResult) : BaseIO
   let some rcfg := bctx.workspace.lakeEnv.remoteExec?
     | return false
   if rcfg.fallback == .compileLocally then return false
-  return result.failures.size > 0 && result.failures.size == (← bctx.remoteStats.get).unavailableFailures
+  let stats ← bctx.remoteStats.get
+  return result.failures.size > 0 && result.failures.size == stats.unavailableFailures + stats.lostInputFailures
 
 def finalizeBuild
   (cfg : BuildConfig) (bctx : BuildContext) (mctx : MonitorContext) (result : BuildResult α)

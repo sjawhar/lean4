@@ -127,6 +127,8 @@ public def mkHelloParams (cfg : RemoteExecConfig) (sysroot : FilePath)
   let o := o.insertSome "repo" cfg.repo?
   let o := o.insert "skipCache" cfg.skipCache
   let o := o.insertSome "command" command?
+  -- This Lake reads `LOST_INPUTS` (`leaveRunError`); a daemon answers `UNAVAILABLE` to a client without this key
+  let o := o.insert "acceptsLostInputs" true
   return (o : Json)
 
 /-! ## Session -/
@@ -620,6 +622,11 @@ was unavailable under `fail`, or its toolchain mismatched under `wait` or `fail`
 public def recordUnavailableFailure : JobM Unit := do
   (← (·.remoteStats) <$> getBuildContext).modify (·.addUnavailableFailure)
 
+/-- Records one job (a module's, a C object's or a shared library's) that failed under `fail` because the service
+answered `LOST_INPUTS` (for exit code 75, `Lake.finalizeBuild`, with no `unreachable` state on the line). -/
+public def recordLostInputFailure : JobM Unit := do
+  (← (·.remoteStats) <$> getBuildContext).modify (·.addLostInputFailure)
+
 /-! ## The per-target log (`LAKE_REMOTE_EXEC_LOG`) -/
 
 /-- One line of `LAKE_REMOTE_EXEC_LOG` but its `kind`, `target` and times (see `appendRemoteLog`). -/
@@ -807,6 +814,13 @@ counted for exit code 75. -/
 public def failUnavailable (outcome : IO.Ref RemoteOutcome) (msg : String) : JobM α := do
   recordUnavailableFailure
   outcome.set (.error "UNAVAILABLE")
+  error msg
+
+/-- Fails a job because the service answered `LOST_INPUTS` under `fail` (code `LOST_INPUTS` in `outcome`), counted for
+exit code 75. -/
+public def failLostInputs (outcome : IO.Ref RemoteOutcome) (msg : String) : JobM α := do
+  recordLostInputFailure
+  outcome.set (.error "LOST_INPUTS")
   error msg
 
 /-- Fails a job because of a confirmed toolchain mismatch under `wait` or `fail` (code
@@ -1155,9 +1169,10 @@ public structure ServiceAttempt where
   retry : Bool
   /-- `remoteVerdicts` when the attempt started (see `recheckService`). -/
   verdicts : Nat
-  /-- Set when the attempt leaves through `remoteUnavailable` for the job to send its request again or take the
-  fallback: the message, and `remoteEpoch` when the request was sent. -/
-  why : IO.Ref (Option (String × Nat))
+  /-- Set when the attempt leaves through `remoteUnavailable` or `remoteLostInputs` for the job to send its request
+  again or take the fallback: the message, `remoteEpoch` when the request was sent, and whether the service answered
+  `LOST_INPUTS`. -/
+  why : IO.Ref (Option (String × Nat × Bool))
 
 /--
 Leaves the build action of a service action (`Module.buildRemote`, `NativeAction.buildRemote`) after a request of
@@ -1186,7 +1201,22 @@ public def remoteUnavailable (s : RemoteSession) (outcome : IO.Ref RemoteOutcome
   | _ => pure ()
   if fails then
     failUnavailable outcome msg
-  attempt.why.set (some (msg, epoch))
+  attempt.why.set (some (msg, epoch, false))
+  throw pos
+
+/--
+Leaves the build action of a service action after a request of `attempt`, sent at `epoch`, answered `LOST_INPUTS`: the
+service answered, but it still lacked inputs of the request after the daemon had uploaded them again for its whole
+retry window (contract C5.1). The decision stays as it is, so every other job keeps using the service. Under `fail` the
+job fails with `msg`, counted for exit 75 (`failLostInputs`). Otherwise it notes `msg` and `epoch` in `attempt.why`,
+marked as lost, and fails without a log entry, from `pos`: `retryWhileUnavailable` drops what the action logged, and
+sends the request again at once under `wait`, or builds on this machine under `local`.
+-/
+public def remoteLostInputs (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt)
+    (pos : Log.Pos) (epoch : Nat) (msg : String) : JobM α := do
+  if s.cfg.fallback == .fail then
+    failLostInputs outcome msg
+  attempt.why.set (some (msg, epoch, true))
   throw pos
 
 /--
@@ -1195,38 +1225,42 @@ Runs `build`, the build action of a service action, until its result is the job'
 the request again: under `wait` once the service answers again (`awaitServiceAgain`); under `fail` once, after a new
 `hello` found the service answering (`remoteUnavailable` asked it; `remoteFailAttempts`); under `local` when a probe
 found the service again after the request was sent (the epoch moved). Else it returns `none`, and the fallback `local`
-builds on this machine. Every other failure is the job's. Each time the job restarts its action, it counts one retry
-on the `lake: retries:` line (`recordRemoteRetry`); a fetch of held outputs, which is no service action, passes
-`countRetries` false.
+builds on this machine. When the action leaves through `remoteLostInputs`, the service answered: under `wait` the job
+sends the request again at once, and under `local` it returns `none`. Every other failure is the job's. Each time the
+job restarts its action, it counts one retry on the `lake: retries:` line (`recordRemoteRetry`); a fetch of held
+outputs, which is no service action, passes `countRetries` false.
 -/
 public def retryWhileUnavailable (s : RemoteSession) (outcome : IO.Ref RemoteOutcome)
     (build : ServiceAttempt → JobK ρ α) (countRetries := true) : JobK ρ (Option α) := do
   let mut attempts := 1
   repeat
-    let why ← IO.mkRef (none : Option (String × Nat))
+    let why ← IO.mkRef (none : Option (String × Nat × Bool))
     let attempt : ServiceAttempt := {retry := attempts < remoteFailAttempts, verdicts := ← remoteVerdicts, why}
     try
       return some (← build attempt)
     catch pos =>
-      let some (_, epoch) ← why.get | throw pos
+      let some (_, epoch, lost) ← why.get | throw pos
       dropLogFrom pos
       match s.cfg.fallback with
-      | .wait => awaitServiceAgain s outcome epoch
+      | .wait => unless lost do awaitServiceAgain s outcome epoch
       | .fail => attempts := attempts + 1
-      | .compileLocally => if (← remoteEpoch) == epoch then return none
+      | .compileLocally => if lost || (← remoteEpoch) == epoch then return none
       if countRetries then recordRemoteRetry
   return none
 
 /--
 Leaves the build action of a service action for `target`, which started at the log position `pos`, because its `run`
-request, sent at `epoch`, failed with `e`: through `remoteUnavailable` for `UNAVAILABLE`, else with `e` as the job's
-result, counted with `count` when the service ran the action and it failed there.
+request, sent at `epoch`, failed with `e`: through `remoteUnavailable` for `UNAVAILABLE`, through `remoteLostInputs`
+for `LOST_INPUTS`, else with `e` as the job's result, counted with `count` when the service ran the action and it
+failed there.
 -/
 public def leaveRunError (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt)
     (pos : Log.Pos) (epoch : Nat) (target : String) (count : Bool → JobM Unit) (e : RemoteExec.Error) : JobM α := do
   let msg := s!"the build service's run of {target} failed: {e.message}"
   if e.code == .unavailable then
     remoteUnavailable s outcome attempt pos epoch msg
+  if e.code == .lostInputs then
+    remoteLostInputs s outcome attempt pos epoch msg
   if e.code.ranAndFailed then
     count false
   outcome.set (.ofError e)
@@ -1284,13 +1318,18 @@ inputs first, and releases it while it makes a lost input again (`promotionRun`)
 public inductive PromotionError
   /-- A request of the promotion answered `UNAVAILABLE`; `epoch` is `remoteEpoch`, read before it was sent. -/
   | unavailable (epoch : Nat) (msg : String)
+  /-- A request of the promotion answered `LOST_INPUTS`; `epoch` is `remoteEpoch`, read before it was sent. -/
+  | lost (epoch : Nat) (msg : String)
   /-- Any other failure. -/
   | failed (msg : String)
   deriving Inhabited
 
 /-- The error of a promotion whose request, sent at `epoch`, failed with `e`; `msg` says so. -/
 public def PromotionError.ofError (e : RemoteExec.Error) (epoch : Nat) (msg : String) : PromotionError :=
-  if e.code == .unavailable then .unavailable epoch msg else .failed msg
+  match e.code with
+  | .unavailable => .unavailable epoch msg
+  | .lostInputs => .lost epoch msg
+  | _ => .failed msg
 
 /-- Whether this error reports loss of a blob the request named, rather than a service outage. -/
 public def isLostBlob (e : RemoteExec.Error) (digest : RemoteExec.Digest) : Bool :=
@@ -1313,25 +1352,27 @@ public def checkInputRootNames (target : String) (names : Array String) : Except
 Leaves the build action of a service action, which started at the log position `pos`, because a promotion of one of
 its inputs failed, as its own request would: a service that did not answer through `remoteUnavailable` (the fallback
 `local` builds here, `fail` sends the request once more after a new `hello` found the service and otherwise fails with
-`UNAVAILABLE`, `wait` waits and sends the request again), any other failure with its message.
+`UNAVAILABLE`, `wait` waits and sends the request again), an answer `LOST_INPUTS` through `remoteLostInputs`, any other
+failure with its message.
 -/
 public def PromotionError.leave (e : PromotionError) (s : RemoteSession) (outcome : IO.Ref RemoteOutcome)
     (attempt : ServiceAttempt) (pos : Log.Pos) : JobM α :=
   match e with
   | .unavailable epoch msg => remoteUnavailable s outcome attempt pos epoch msg
+  | .lost epoch msg => remoteLostInputs s outcome attempt pos epoch msg
   | .failed msg => error msg
 
 /--
 Runs `act`, the promotion of the input `key`, once per map `promises`, a build's (`ModuleBuildState.promotions`,
 `NativeBuildState.promotions`): a job that needs the input while it runs waits for its result, and every later job gets
-that result. A promotion that met a service that did not answer is not kept, so a later request promotes again. A
-promotion that fails with an error ends as `failed` with the error's messages, which leave the log of the job that ran
-it. Returns the result with whether `promises` keeps it.
+that result. A promotion that met a service that did not answer, or that answered `LOST_INPUTS`, is not kept, so a
+later request promotes again. A promotion that fails with an error ends as `failed` with the error's messages, which
+leave the log of the job that ran it. Returns the result with whether `promises` keeps it.
 -/
 public def promoteOnce [BEq κ] [Hashable κ]
     (promises : Std.Mutex (Std.HashMap κ (IO.Promise (Except PromotionError α)))) (key : κ)
     (act : JobM (Except PromotionError α)) : JobM (Except PromotionError α × Bool) := do
-  let keeps (r : Except PromotionError α) : Bool := !(r matches .error (.unavailable ..))
+  let keeps (r : Except PromotionError α) : Bool := !(r matches .error (.unavailable ..) || r matches .error (.lost ..))
   let (promise, owner) ← (promises.atomically (m := BaseIO) do
     if let some p := (← get)[key]? then return (p, false)
     let p ← IO.Promise.new
@@ -2227,7 +2268,7 @@ public def hashHeldFiles [MonadJobK m] (s : RemoteSession) (target : String)
   let result ← match answer with
     | .ok result => pure result
     | .error e =>
-      if e.code == .unavailable || e.code == .timeout then return .ok none
+      if e.code == .unavailable || e.code == .lostInputs || e.code == .timeout then return .ok none
       return .error (.failed (bad e.message))
   unless result.exitCode == 0 && result.outputs.isEmpty do
     return .error (.failed (bad s!"unexpected hash action result (exit code {result.exitCode})"))

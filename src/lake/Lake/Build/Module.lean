@@ -2954,7 +2954,7 @@ partial def Module.buildHeldLocally (mod : Module) (exts : Array String)
     return .ok arts
   let arts ← match rebuilt.1 with
     | .ok arts => pure arts
-    | .error (.failed msg) | .error (.unavailable _ msg) => error msg
+    | .error (.failed msg) | .error (.unavailable _ msg) | .error (.lost _ msg) => error msg
   if let some selected := selected? then
     for ext in exts do
       unless (selected.find? ext).map (·.hash) == (arts.find? ext).map (·.hash) do
@@ -4030,8 +4030,8 @@ partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (recor
     | .ok r => pure r
     | .error e =>
       -- An eager build uploads its own copy here instead, and an outage fails that upload as `UNAVAILABLE`.
-      if e.code == .unavailable then
-        return .error (.unavailable epoch s!"rebuilding {mod.name} on the build service failed: {e.message}")
+      if e.code == .unavailable || e.code == .lostInputs then
+        return .error (.ofError e epoch s!"rebuilding {mod.name} on the build service failed: {e.message}")
       if let some line := line? then line.outcome.set (.ofError e)
       if e.code.ranAndFailed then
         count false

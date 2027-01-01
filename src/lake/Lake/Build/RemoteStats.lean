@@ -51,12 +51,15 @@ job sent, and that the fallback then compiles for an importer counts that run an
 The usage-cutoff summary also counts modules that the cutoff or kept-module checker kept instead
 of compiling.
 `retried` (on a separate `lake: retries:` line) counts job restarts of build-service actions after
-unavailable-service attempts, for Lean modules and other actions together (`retryWhileUnavailable`).
+unavailable-service attempts or `LOST_INPUTS` answers, for Lean modules and other actions together
+(`retryWhileUnavailable`).
 It does not count the individual requests within an attempt: promotions and lost-input recovery
 (`runRetryingLost`, `rerunLostBlob`) can send requests again without restarting the job's action.
 A `hello` that only asks whether the service answers is not counted.
 `unavailableFailures` (not in the line) counts unavailable-service failures under `fail` and
-toolchain-mismatch failures under `wait` or `fail`. The line's `(0 from manifest)` is always 0: it
+toolchain-mismatch failures under `wait` or `fail`; `lostInputFailures` (not in the line) counts jobs
+that failed under `fail` because the service answered `LOST_INPUTS`. Both count for exit code 75, and
+only the first makes the line's state `unreachable`. The line's `(0 from manifest)` is always 0: it
 stays only to keep the line's format.
 -/
 public structure RemoteStats where
@@ -69,6 +72,7 @@ public structure RemoteStats where
   otherExecuted : Nat := 0
   otherLocal : Nat := 0
   unavailableFailures : Nat := 0
+  lostInputFailures : Nat := 0
   retried : Nat := 0
   deriving Inhabited
 
@@ -105,6 +109,10 @@ public def addRetried (self : RemoteStats) : RemoteStats :=
 /-- Records one unavailable-service (`fail`) or toolchain-mismatch (`wait` or `fail`) failure. -/
 public def addUnavailableFailure (self : RemoteStats) : RemoteStats :=
   {self with unavailableFailures := self.unavailableFailures + 1}
+
+/-- Records one job that failed under `fail` because the service answered `LOST_INPUTS`. -/
+public def addLostInputFailure (self : RemoteStats) : RemoteStats :=
+  {self with lostInputFailures := self.lostInputFailures + 1}
 
 /-- The end-of-build line (contract C5.1), without a trailing newline. -/
 public def line (self : RemoteStats) : String :=

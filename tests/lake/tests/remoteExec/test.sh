@@ -724,7 +724,7 @@ run_rows() {
   done
 }
 
-ALL_GROUPS="base lines timeout probe native digests session"
+ALL_GROUPS="base lines timeout probe native digests session lost"
 selected=${REMOTE_EXEC_CASES:-$ALL_GROUPS}
 failed=0
 for g in ${selected//,/ }; do
