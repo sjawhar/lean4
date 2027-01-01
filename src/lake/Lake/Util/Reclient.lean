@@ -44,7 +44,9 @@ public structure Reclient where
   casFlags : Array String
   logLaunches : Bool
   nextFetch : IO.Ref Nat
-  private downloads : Std.Mutex (Option DownloadProcesses)
+  -- Spelled out: a module that imports this one cannot resolve the private `DownloadProcesses` in a field's type
+  private downloads :
+    Std.Mutex (Option (Std.HashMap Nat (IO.Process.Child {stdin := .null, stdout := .null, stderr := .null})))
 
 -- Reclient subprocesses write to scratch paths; only Lake can publish their output in the checkout.
 def runProgram (exe : FilePath) (args : Array String)
