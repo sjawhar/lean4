@@ -65,10 +65,15 @@ row_T3() (
 )
 
 # T4: a value that is not a whole number of seconds from 1 to 21600 stops Lake when it reads its environment,
-# before any request: the error names the variable, and the fake's log has no `hello`
+# before any request: the error names the variable, and the fake's log has no `hello` (the stand-in's row of Lake's
+# toolchain probe). The check runs first on a build with a valid value, which probes the service, and must fail there.
 row_T4() (
   local v
   enter T4
+  fake_log T4-valid
+  LAKE_REMOTE_EXEC_TIMEOUT=1 test_run build Rx.A
+  test_cmd_fails test_cmd_eq 0 count_method hello
+  rm -rf .lake
   for v in 0 21601 abc 1_000; do
     fake_log "T4-$v"
     LAKE_REMOTE_EXEC_TIMEOUT="$v" test_err "LAKE_REMOTE_EXEC_TIMEOUT" build Rx.A

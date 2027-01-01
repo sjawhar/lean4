@@ -9,13 +9,12 @@
 # weigh the mean of the trace states' groups that they replace. A group of `rel` cells alone weighs 1, so that the
 # groups spread over the slices where a reference Lake runs them. `chain.F14.c0.native.cross`, added after those runs,
 # weighs its one cell's 3 s on CI, where `setup-file-nobuild:F14:c0:native` made the same restore of other bytes at
-# 8c6f9a55 (job 156984333646), plus the start and `rc` reference above.
+# 8c6f9a55 (job 156984333646), plus the start and `rc` reference above. `chain.F1.c0.cfile` is the start that those runs
+# measured as `chain.F2.c0.cfile`: the same start, whose cell now runs under the fallback `fail`.
 mchain.F0.c0 13 21
 mchain.F0.c1 13 28
 mchain.F1.c0 11 21
 mchain.F1.c1 12 21
-mchain.F2.c0 12 20
-mchain.F2.c1 13 25
 mchain.F3.c0 50 109
 mchain.F3.c1 55 107
 mchain.F4.c0 19 34
@@ -146,8 +145,6 @@ chain.F0.c0 20 32
 chain.F0.c1 17 35
 chain.F1.c0 16 40
 chain.F1.c1 21 41
-chain.F2.c0 25 35
-chain.F2.c1 22 34
 chain.F3.c0 141 269
 chain.F3.c1 137 280
 chain.F4.c0 34 61
@@ -255,7 +252,7 @@ chain.F16.c0.rst.lost.lac-f.pac-f 21 51
 chain.F16.c0.rst.present.lac-f.pac-f 19 33
 chain.F16.c1.rst.lost.lac-f.pac-f 26 50
 chain.F16.c1.rst.present.lac-f.pac-f 21 36
-chain.F2.c0.cfile 6 9
+chain.F1.c0.cfile 6 9
 chain.F15u.c1.lac-u.pac-u 10 17
 chain.F15u.c1.lac-u.pac-t 9 17
 chain.F15u.c1.lac-u.pac-f 10 15

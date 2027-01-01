@@ -3,14 +3,16 @@
 
 # Shared fixtures for remoteExecUsage*.
 HERE=$PWD
-W="$HERE/work"
+# A caller that works outside its own directory, as the reader matrix's slices do, sets W and empties it before it
+# sources this file; everything below belongs to that directory, the stand-in's install among them.
+W=${W:-$HERE/work}
 OUT=.lake/build/lib/lean/T
 PYTHON=${PYTHON:-python3}
 mkdir -p "$W/tmp"
 export TMPDIR="$W/tmp"
 # Lake reaches the service through reclient's programs in LAKE_REMOTE_EXEC_RECLIENT_DIR. The stand-ins of
 # ../remoteExecPromotedReplay/client.py run each action on fake_lean_remote.py's worker. Each test process installs its
-# own, since the slices of the reader matrix share $W.
+# own under its own $W, which no other test removes.
 "$PYTHON" "$HERE/../remoteExecPromotedReplay/client.py" --self-test
 "$PYTHON" "$HERE/../remoteExecPromotedReplay/client.py" --install "$W/reclient.$$"
 export LAKE_REMOTE_EXEC_RECLIENT_DIR="$W/reclient.$$"

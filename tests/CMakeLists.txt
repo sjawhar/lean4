@@ -314,7 +314,12 @@ foreach(T ${LEANLAKETESTS})
       set_tests_properties("${T_PATH}" PROPERTIES TIMEOUT 7200)
     endif()
     # Each takes 1000-1500 s or longer on a loaded machine, where ctest's default 1500 s cuts it off.
-    if(T_PATH MATCHES "^tests/lake/tests/(remoteCacheClaim|keptCheck)/")
+    if(T_PATH MATCHES "^tests/lake/tests/(remoteCacheClaim|keptCheck|remoteExec|remoteExecRestorePrecompiled|oldTrace)/")
+      set_tests_properties("${T_PATH}" PROPERTIES TIMEOUT 7200)
+    endif()
+    # Each reader-matrix slice took 672-914 s on a CI runner (run 52664539465), so ctest's default 1500 s can cut one
+    # off on a loaded runner.
+    if(T_PATH MATCHES "^tests/lake/tests/remoteExecLazyReaderMatrix/s[0-9]+/")
       set_tests_properties("${T_PATH}" PROPERTIES TIMEOUT 7200)
     endif()
   endif()

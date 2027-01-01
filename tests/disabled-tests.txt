@@ -5,41 +5,4 @@
 # reclient cutover (7cea6b308e) Lake starts reclient's programs instead. The tests reach the service through the
 # stand-ins of lake/tests/remoteExecPromotedReplay/client.py, and each one still fails where it reads a part of the
 # removed client, named on its line. The tests of Lake with real reclient programs are lake/reclient (run.sh).
-tests/lake/tests/remoteExec/test.sh groups base, probe and session drive the removed client process (its hello, its exit, wrapper clients), group lines expects a local compile while the service does not answer, and groups native and digests read the request's mnemonic, which rewrapper does not send (cases/digests.sh:209)
-tests/lake/tests/remoteExecLazyBatch/test.sh expects one materialize request for 12 files, but Lake downloads each file with its own remotetool call
-tests/lake/tests/remoteExecLazyCacheEntry/test.sh sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses
-tests/lake/tests/remoteExecLazyCutoff/test.sh finds a fetched file by the path of its materialize request, but Lake downloads to a private file and renames it
-tests/lake/tests/remoteExecLazyFromTraceTimeout/test.sh reads the request's mnemonic, which rewrapper does not send
-tests/lake/tests/remoteExecLazyHandHash/test.sh reads the request's mnemonic, which rewrapper does not send
-tests/lake/tests/remoteExecLazyHashOutage/test.sh reads the request's mnemonic, which rewrapper does not send
-tests/lake/tests/remoteExecLazyLibRoot/test.sh reads the request's mnemonic, which rewrapper does not send
-tests/lake/tests/remoteExecLazyLinkRace/test.sh races Lake's hard link of a fetched file, but Lake renames its private download instead, so no race occurs
-tests/lake/tests/remoteExecLazyLocalFallback/test.sh sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses
-tests/lake/tests/remoteExecLazyLostSetup/test.sh reads the request's mnemonic, which rewrapper does not send
-tests/lake/tests/remoteExecLazyPresentDiffers/test.sh sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses
-tests/lake/tests/remoteExecLazyReaderMatrix/s1/test.sh compares its cells with the removed client's `run <mnemonic>` requests and sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses. With the stand-in it ran past ctest's 1500 s
-tests/lake/tests/remoteExecLazyReaderMatrix/s2/test.sh compares its cells with the removed client's `run <mnemonic>` requests and sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses. With the stand-in it failed (exit 1, 584 s) at `lake cache push`, but s2's result may be unreliable because an earlier cleanup removed files from its work directory while it ran
-tests/lake/tests/remoteExecLazyReaderMatrix/s3/test.sh compares its cells with the removed client's `run <mnemonic>` requests and sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses. With the stand-in every cell it ran failed (exit 1, 695 s)
-tests/lake/tests/remoteExecLazyReaderMatrix/s4/test.sh compares its cells with the removed client's `run <mnemonic>` requests and sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses. With the stand-in every cell it ran failed (exit 1, 697 s)
-tests/lake/tests/remoteExecLazyReaderMatrix/s5/test.sh compares its cells with the removed client's `run <mnemonic>` requests and sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses. With the stand-in every cell it ran failed (exit 1, 604 s)
-tests/lake/tests/remoteExecLazyReaderMatrix/s6/test.sh compares its cells with the removed client's `run <mnemonic>` requests and sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses. With the stand-in every cell it ran failed (exit 1, 585 s)
-tests/lake/tests/remoteExecLazyReaderMatrix/s7/test.sh compares its cells with the removed client's `run <mnemonic>` requests and sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses. With the stand-in it failed (exit 1, 457 s) at `lake cache push` like s2, while the same cleanup ran, so this result may be unreliable too
-tests/lake/tests/remoteExecLazyReaderMatrix/s8/test.sh compares its cells with the removed client's `run <mnemonic>` requests and sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses. With the stand-in it was stopped for disk at about 12 minutes, result unknown
-tests/lake/tests/remoteExecLazyReaderMatrix/s9/test.sh compares its cells with the removed client's `run <mnemonic>` requests and sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses. With the stand-in it was stopped for disk at about 12 minutes, result unknown
-tests/lake/tests/remoteExecLazyReaderMatrix/s10/test.sh compares its cells with the removed client's `run <mnemonic>` requests and sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses. With the stand-in it ran past ctest's 1500 s
-tests/lake/tests/remoteExecLazyReaderMatrix/s11/test.sh compares its cells with the removed client's `run <mnemonic>` requests and sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses. With the stand-in it ran past ctest's 1500 s
-tests/lake/tests/remoteExecLazyReaderMatrix/s12/test.sh compares its cells with the removed client's `run <mnemonic>` requests and sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses. With the stand-in it ran past ctest's 1500 s
-tests/lake/tests/remoteExecLazyReaderMatrix/s13/test.sh compares its cells with the removed client's `run <mnemonic>` requests and sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses. With the stand-in it ran past ctest's 1500 s
-tests/lake/tests/remoteExecLazyReaderMatrix/s14/test.sh compares its cells with the removed client's `run <mnemonic>` requests and sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses. With the stand-in it ran past ctest's 1500 s
-tests/lake/tests/remoteExecLazyReaderReplay/test.sh reads the request's mnemonic, which rewrapper does not send, and runs past ctest's 1500 s
-tests/lake/tests/remoteExecLazyRefetchLost/test.sh loses a blob through a wrapper of the removed client (fake_wrap.py) and sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses
-tests/lake/tests/remoteExecLazyRejectSticky/test.sh reads the request's mnemonic, which rewrapper does not send, and runs past ctest's 1500 s
-tests/lake/tests/remoteExecLazyReplayOutage/test.sh reads the request's mnemonic, which rewrapper does not send
-tests/lake/tests/remoteExecLazySetting/test.sh finds a fetched file by the path of its materialize request, but Lake downloads to a private file and renames it
-tests/lake/tests/remoteExecLazySharedFetch/test.sh finds a fetched file by the path of its materialize request, but Lake downloads to a private file and renames it
-tests/lake/tests/remoteExecLazyWrongHash/test.sh reads the request's mnemonic, which rewrapper does not send
-tests/lake/tests/remoteExecMemory/test.sh measures a build of 512 modules on the removed client, reads its in-flight download counter, which the stand-in does not keep, and runs past ctest's 1500 s
-tests/lake/tests/remoteExecRestore/test.sh expects a request to take an input by its path in the checkout, but Lake sends a copy from its private input root
-tests/lake/tests/remoteExecRestorePrecompiled/test.sh expects a request to take an input by its path in the checkout, but Lake sends a copy from its private input root
-tests/lake/tests/remoteExecRestoreRace/test.sh expects a request to take an input by its path in the checkout, but Lake sends a copy from its private input root
-tests/lake/tests/usageBodyUnpromotable/test.sh sets LAKE_REMOTE_EXEC_FALLBACK=local, which Lake refuses
+tests/lake/tests/remoteExecMemory/test.sh has no timeout sized for it yet: the timed builds of its views and kept cases alone took 870 to 1226 s on CI runners, against ctest's default of 1500 s, and the runs measured so far are of a Lake whose reclient waits held two threads each and failed (e), (b) and (f) (run 52664733102). It is enabled with a timeout taken from runs of a Lake whose waits hold no thread, INFRA-9385

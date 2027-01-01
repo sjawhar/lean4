@@ -7,7 +7,9 @@ message (a) and the faults' traces in the fake's log (e). Paths of the matrix's 
 replaced by `<tree>`, `<cache>` and `<cas>` wherever bytes are compared, so that copies of one start compare equal."""
 
 from collections import Counter
+from contextlib import redirect_stdout
 import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -21,6 +23,7 @@ import tempfile
 W = os.environ['W']
 ROOTS = sorted({W, os.path.realpath(W)}, key=len, reverse=True)
 OUTPUT_EXTS = ('olean.server', 'olean.private', 'olean', 'ilean', 'ir.sig', 'ir', 'c', 'bc', 'usage', 'resolved')
+SERVICE_LOCK_DIR = 'cache/locks/service-outputs/'
 
 
 def sha(data):
@@ -102,13 +105,12 @@ def listing(tree, cache):
         if not base.exists():
             continue
         for p in sorted(base.rglob('*')):
-            if p.is_symlink():
-                out[prefix + str(p.relative_to(base))] = {'sha': 'link:' + norm_text(os.readlink(p)), 'raw': None,
-                                                         'mode': None}
-                continue
-            if not p.is_file() or p.name.endswith('.lock'):
-                continue
             rel = prefix + str(p.relative_to(base))
+            if p.is_symlink():
+                out[rel] = {'sha': 'link:' + norm_text(os.readlink(p)), 'raw': None, 'mode': None}
+                continue
+            if not p.is_file() or (p.name.endswith('.lock') and not rel.startswith(SERVICE_LOCK_DIR)):
+                continue
             data = p.read_bytes()
             mode = oct(stat.S_IMODE(p.stat().st_mode))
             if p.name.endswith('.stamps'):
@@ -206,15 +208,114 @@ def cmd_absent(listing_file, *paths):
     sys.exit(1 if present else 0)
 
 
-def cmd_check_b(on_before, on_after, on_log, off_before, off_after, off_log, records, *opts):
-    """(b): the setting-on run's changes are the setting-off run's (`-` for none: the change of no command), plus only
-    fetched files with the record's digest, their `.hash` files, cache artifacts with a record's digest and stamp-store
-    entries of the modules fetched; and its log lines beyond the setting-off run's have no `local` and no `executed`
-    result (a line of the setting off alone, such as an eager replay's `stamp`, is no write of the command). A path that
-    one run adds and the other changes or keeps counts as the same change when both runs end with the same bytes and mode
-    there (`same_end`). With `--fails` (a command expected to fail where the setting off may succeed) a change of the
-    setting off alone is no difference. With `--archive` (`lake pack` or `lake upload` with no setting-off run) the
-    archive that the command writes in `.lake` is allowed too."""
+EMPTY_SHA = sha(b'')
+
+
+def service_output_path(path):
+    """Module and native service outputs in a matrix tree, and entries in its artifact cache."""
+    return (module_ext(path) is not None
+            or (path.startswith('.lake/build/ir/') and path.endswith(('.c.o.export', '.c.o.noexport')))
+            or (path.startswith('.lake/build/lib/') and path.endswith(('.so', '.dylib', '.dll')))
+            or re.fullmatch(r'cache/artifacts/[0-9a-f]{16}(?:\.[^/]+)?', path) is not None)
+
+
+def requested_or_placed_digests(requests, writes):
+    """Count materialize requests even when they fail, and files this command placed even on a cache hit."""
+    digests = {
+        f['digest'].split('/')[0]
+        for row in requests if row.get('method') == 'materialize'
+        for f in row['params']['files']
+    }
+    digests.update(c['raw'] for path, c in writes.items()
+                   if c['kind'] in ('added', 'changed') and not c.get('stamp') and service_output_path(path))
+    return digests
+
+
+def service_lock(path, c, digests):
+    """Whether this is an empty lock file added for a digest the command requested or placed."""
+    if not path.startswith(SERVICE_LOCK_DIR) or c['kind'] != 'added' or c['raw'] != EMPTY_SHA:
+        return False
+    digest = path[len(SERVICE_LOCK_DIR):]
+    return digest in digests and re.fullmatch(r'[0-9a-f]{64}', digest) is not None
+
+
+def cmd_service_lock_selftest():
+    """Only a request or an output written by the command can account for its new empty service lock."""
+    requested, placed, cached, unused_record, native, sidecar = (
+        'ab' * 32, 'cd' * 32, 'ef' * 32, '01' * 32, '45' * 32, '67' * 32)
+    added = {'kind': 'added', 'raw': EMPTY_SHA}
+    requests = [
+        {'method': 'materialize', 'params': {'files': [{'digest': requested + '/123'}]}},
+        {'answer': 'materialize', 'error': {'code': 'NOT_FOUND'}},
+    ]
+    writes = {
+        '.lake/build/lib/lean/T/B.ilean': dict(added, raw=placed),
+        'cache/artifacts/234567890abcdef1.olean': dict(added, raw=cached, kind='changed'),
+        '.lake/build/ir/T/A.c.o.export': dict(added, raw=native),
+        '.lake/build/lib/lean/T/B.olean.hash': dict(added, raw=sidecar, kind='changed'),
+    }
+    digests = requested_or_placed_digests(requests, writes)
+    bad = []
+    for name, path, c, want in [
+            ('the lock of a failed request', f'{SERVICE_LOCK_DIR}{requested}', added, True),
+            ('the lock of an output placed in the tree', f'{SERVICE_LOCK_DIR}{placed}', added, True),
+            ('the lock of an output repaired in the cache', f'{SERVICE_LOCK_DIR}{cached}', added, True),
+            ('the lock of a native object placed in the tree', f'{SERVICE_LOCK_DIR}{native}', added, True),
+            ('the lock of a digest found only in a changed hash sidecar', f'{SERVICE_LOCK_DIR}{sidecar}', added, False),
+            ('the lock of the unrequested and unwritten T.C.c in a serve record',
+             f'{SERVICE_LOCK_DIR}{unused_record}', added, False),
+            ('the lock of a digest no record names', f'{SERVICE_LOCK_DIR}{"23" * 32}', added, False),
+            ('a lock file with bytes', f'{SERVICE_LOCK_DIR}{requested}', dict(added, raw=sha(b'x')), False),
+            ('a changed lock file', f'{SERVICE_LOCK_DIR}{requested}', dict(added, kind='changed'), False),
+            ('an input lock', f'cache/locks/T/{requested}', added, False),
+            ('a lock file whose name is not a digest', f'{SERVICE_LOCK_DIR}{requested[:16]}', added, False)]:
+        allowed = service_lock(path, c, digests)
+        ok = allowed == want
+        print(f'service lock control: {name}: {"allowed" if allowed else "refused"}{"" if ok else " (wrong)"}')
+        if not ok:
+            bad.append(name)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        fixture_requests = root / 'requests'
+        fixture_requests.write_text(''.join(json.dumps(row) + '\n' for row in requests))
+        records = root / 'records.json'
+        records.write_text(json.dumps({'T.B': {'outputs': {'ilean': requested + '/123'}},
+                                       'T.C': {'outputs': {'c': unused_record + '/456'}}}))
+        fetched_lock, extra_lock = (SERVICE_LOCK_DIR + d for d in (requested, unused_record))
+        malformed_lock = fetched_lock + '.lock'
+        (root / Path(fetched_lock).parent).mkdir(parents=True)
+        for path in (fetched_lock, extra_lock, malformed_lock):
+            (root / path).touch()
+        after = root / 'after.json'
+        cmd_list(root / 'tree', root / 'cache', after)
+        out = StringIO()
+        try:
+            with redirect_stdout(out):
+                cmd_check_b('-', after, root / 'no-log', fixture_requests, '-', '-', '-', '-', records)
+        except SystemExit as e:
+            log = out.getvalue()
+            ok = (e.code == 1 and f'allowed: {fetched_lock} ' in log
+                  and f'(b) on: unexpected {extra_lock} ' in log
+                  and f'(b) on: unexpected {malformed_lock} ' in log)
+        else:
+            ok = False
+        print(f'service lock control: check-b on a serve record: {"refused T.C.c" if ok else "wrong result"}')
+        if not ok:
+            print(out.getvalue(), end='')
+            bad.append('check-b on a serve record')
+    sys.exit(1 if bad else 0)
+
+
+def cmd_check_b(on_before, on_after, on_log, on_requests, off_before, off_after, off_log, off_requests, records, *opts):
+    """(b): each run can add empty locks for its own requested or placed outputs. The setting-on run's other changes
+    are the setting-off run's (`-` for none), plus only fetched files with the record's digest, their `.hash` files,
+    cache artifacts with a record's digest and stamp-store entries of the modules fetched. The setting-on run's extra
+    log lines have no `local` and no `executed` result. A line of the setting-off run alone, such as an eager replay's
+    `stamp`, is no write of the command. A path that one run adds and the other changes or keeps counts as the
+    same change when both runs end with the same bytes and mode there (`same_end`). With `--fails` (a command expected
+    to fail where the setting off may succeed) a change of the setting off alone is no difference. With `--archive`
+    (`lake pack` or `lake upload` with no setting-off run) the archive that the command writes in `.lake` is allowed
+    too."""
     fails = '--fails' in opts
     archive = '--archive' in opts
     load = lambda p: {} if p == '-' else json.loads(Path(p).read_text())
@@ -245,7 +346,17 @@ def cmd_check_b(on_before, on_after, on_log, off_before, off_after, off_log, rec
         m = re.fullmatch(r'\.lake/build/outputs\.stamps#(.+)', path)
         if m and m.group(1) in fetched_mods and path not in allowed:
             allowed[path] = 'stamp of a fetched module'
-    rest = {p: c for p, c in on.items() if p not in allowed}
+    lock_paths = {p for p in on.keys() | off.keys() if p.startswith(SERVICE_LOCK_DIR)}
+    if lock_paths:
+        for side, writes, requests in (('on', on, on_requests), ('off', off, off_requests)):
+            evidence = requested_or_placed_digests(rows(requests) if requests != '-' else (), writes)
+            for path in sorted(lock_paths & writes.keys()):
+                if not service_lock(path, writes[path], evidence):
+                    bad.append(f'{side}: unexpected {describe(path, writes[path])}')
+                elif side == 'on':
+                    allowed[path] = 'lock of a requested or placed service output'
+    rest = {p: c for p, c in on.items() if p not in allowed and p not in lock_paths}
+    off = {p: c for p, c in off.items() if p not in lock_paths}
     for path in sorted(rest.keys() | off.keys()):
         x, y = rest.get(path), off.get(path)
         if x and y and same_change(x, y, path):
@@ -334,29 +445,6 @@ def cmd_reader_facet(out, *modules):
     print(f'+{found[0]}:{found[1]}' if found else '')
 
 
-def cmd_integrity_message(out, module, *causes):
-    """(a): OUT holds the integrity message of a file of MODULE; with CAUSES, a reader message of MODULE follows it and
-    gives one of them."""
-    lines = norm_text(Path(out).read_text(errors='replace')).splitlines()
-    stem = '<tree>/.lake/build/lib/lean/' + module.replace('.', '/') + '.'
-    i = next((n for n, line in enumerate(lines)
-              if stem in line and "the build service's bytes do not match" in line and module in line), None)
-    if i is None:
-        print(f'(a) no integrity message for {module}')
-        sys.exit(1)
-    print(f'integrity message: {lines[i].strip()}')
-    if not causes:
-        return
-    found = find_reader_message('\n'.join(lines[i + 1:]), [module], [])
-    if not found:
-        print(f'(a) no reader message of {module} after the integrity message')
-        sys.exit(1)
-    print(f'reader message: {found[2].strip()}')
-    if not any(c in found[2] for c in causes):
-        print(f'(a) the reader message after the integrity message gives none of the causes: {" | ".join(causes)}')
-        sys.exit(1)
-
-
 VERDICT = re.compile(r'^(?:[✔✖ℹ⚠] )?(?:\[\d+/\d+\] )?([A-Z][a-z]+) (T\.[A-Za-z0-9_.]+)(?=\s|$|:)')
 
 
@@ -420,9 +508,45 @@ def cmd_compare(what, ref, got, *fields):
     sys.exit(1 if bad else 0)
 
 
+# The rows of the fake's log that each fault check of (e) reads. A check whose rows the log lacks has read nothing, and
+# fails saying so: an assertion over no answer and one over the answers that show no fault are different results.
+FAULT_READS = {'down': ('answer', 'hello'), 'mismatch': ('answer', 'hello'), 'refused': ('answer', 'hello'),
+               'back': ('answer', 'hello'), 'timeout': ('answer', 'materialize'), 'lost': ('answer', 'materialize'),
+               'fetched': ('answer', 'materialize'), 'no-fetch': ('method', 'hello'),
+               'retried-download': ('answer', 'materialize'),
+               'no-usage-fetch': ('method', 'hello'), 'hello-only': ('method', 'hello')}
+
+
+def unread(kind, requests, rs, args=()):
+    """Why the fault check KIND could not read the log REQUESTS (rows RS), or None: the log is missing, or it holds no
+    row of what the check reads (`FAULT_READS`), so that any verdict over it would rest on nothing. `no-fetch` (plain
+    shake stopped at its checkNoBuild, which may stop before any request) takes the setting off's log as ARGS[0]: a log
+    that holds no row counts as read when that run sent no request either."""
+    if kind not in FAULT_READS:
+        return None
+    key, value = FAULT_READS[kind]
+    if not rs and kind == 'no-fetch' and args:
+        off = rows(args[0])
+        if not off:
+            return None
+        return (f'the fake\'s log {requests} holds no row, where the setting off\'s {args[0]} holds {len(off)}, so the '
+                'command did not reach the fake\'s log')
+    if not Path(requests).is_file():
+        return f'the fake\'s log {requests} does not exist'
+    if not any(r.get(key) == value for r in rs):
+        seen = sorted({f'{k} {r[k]}' for r in rs for k in ('method', 'answer') if k in r})
+        return (f'the fake\'s log {requests} holds no `{key}: {value}` row, so there is nothing to judge '
+                f'({len(rs)} rows: {", ".join(seen) or "none"})')
+    return None
+
+
 def cmd_fault(kind, requests, *args):
     """(e): the fake's log shows the fault."""
     rs = rows(requests)
+    why = unread(kind, requests, rs, args)
+    if why:
+        print(f'(e) cannot judge {kind}: {why}')
+        sys.exit(1)
     answers = [r for r in rs if r.get('answer') == 'materialize']
     hellos = [r for r in rs if r.get('answer') == 'hello']
     ok = False
@@ -432,6 +556,19 @@ def cmd_fault(kind, requests, *args):
         i = next((n for n, r in enumerate(rs) if r.get('answer') == 'hello' and r.get('reachable') is False), None)
         ok = i is not None and any((r.get('answer') == 'hello' and r.get('reachable')) or
                                    (r.get('answer') == 'materialize' and 'result' in r) for r in rs[i + 1:])
+    elif kind == 'retried-download':
+        requested = {r['pid']: f['digest'] for r in rs if r.get('method') == 'materialize' and 'pid' in r
+                     for f in r['params']['files'] if (f.get('path') or '').endswith(args[0])}
+        unavailable = set()
+        for answer in answers:
+            digest = requested.get(answer.get('pid'))
+            if digest is None:
+                continue
+            if (answer.get('error') or {}).get('code') == 'UNAVAILABLE':
+                unavailable.add(digest)
+            elif digest in unavailable and (answer.get('result') or {}).get('written', 0) > 0:
+                ok = True
+                break
     elif kind == 'timeout':
         ok = any((a.get('error') or {}).get('code') == 'TIMEOUT' for a in answers)
     elif kind == 'lost':
@@ -471,10 +608,17 @@ def cmd_fault(kind, requests, *args):
     print(f'fault shown: {kind}')
 
 
-def baseline_error(line):
+def baseline_error(line, wrapped=False):
     """An error line of a `--no-build` row with its digests, and the module of the chain it names, left out: which held
-    file a fetch of several fails on first depends on the order in which they are fetched."""
-    return re.sub(r'\bT\.[ABC]\b', 'T.?', re.sub(r'[0-9a-f]{64}/\d+', '<digest>', line.strip()))
+    file a fetch of several fails on first depends on the order in which they are fetched. With WRAPPED (an F4 row, whose
+    service error reaches Lake through `remotetool`, which the record at c180a1e4 predates) also the one
+    `rpc error: code = <code> desc = ` that `remotetool` puts at the start of a materialize's error; the record holds the
+    error alone."""
+    line = line.strip()
+    if wrapped:
+        line = re.sub(r'^(error: materializing T\.[ABC] from the build service failed: )rpc error: code = [A-Za-z]+ desc = ',
+                      r'\1', line, count=1)
+    return re.sub(r'\bT\.[ABC]\b', 'T.?', re.sub(r'[0-9a-f]{64}/\d+', '<digest>', line))
 
 
 def baseline_writes(ch, full=False, names=None):
@@ -542,8 +686,11 @@ def cmd_baseline(cell, baseline_file, status, out, requests, on_before, on_after
     full = '--full' in opts
     names = artifact_names([opts[i + 1] for i, o in enumerate(opts) if o == '--names'])
     text = norm_text(Path(out).read_text(errors='replace'))
-    errors = sorted({baseline_error(l) for l in text.splitlines() if l.startswith('error:')})
+    errors = sorted({baseline_error(l, ':F4:' in cell) for l in text.splitlines() if l.startswith('error:')})
     ch = changes(json.loads(Path(on_before).read_text()), json.loads(Path(on_after).read_text()))
+    if any(p.startswith(SERVICE_LOCK_DIR) for p in ch):
+        digests = requested_or_placed_digests(rows(requests), ch)
+        ch = {p: c for p, c in ch.items() if not service_lock(p, c, digests)}
     got = {'cell': cell, 'exit': int(Path(status).read_text().strip()), 'errors': errors,
            'writes': baseline_writes(ch, full, names)}
     if full:
@@ -612,6 +759,18 @@ def cmd_baseline_selftest():
               f'{"" if ok else " (wrong)"}')
         if not ok:
             bad.append(name)
+    failed, wrap = 'error: materializing T.B from the build service failed: ', 'rpc error: code = Internal desc = '
+    for name, line, wrapped, record, same in [
+            ('an F4 error under remotetool\'s wrapper', failed + wrap + 'fake: x', True, failed + 'fake: x', True),
+            ('another F4 error under the wrapper', failed + wrap + 'fake: y', True, failed + 'fake: x', False),
+            ('an F4 error under two wrappers', failed + wrap + wrap + 'fake: x', True, failed + 'fake: x', False),
+            ('a wrapper inside an F4 error', failed + 'fake: ' + wrap + 'x', True, failed + 'fake: x', False),
+            ('the wrapper in a row other than F4', failed + wrap + 'fake: x', False, failed + 'fake: x', False),
+            ('the wrapper in another error line', 'error: T.B: ' + wrap + 'x', True, 'error: T.B: x', False)]:
+        ok = (baseline_error(line, wrapped) == baseline_error(record)) == same
+        print(f'baseline control: {name}: {"matches" if same == ok else "differs"}{"" if ok else " (wrong)"}')
+        if not ok:
+            bad.append(name)
     sys.exit(1 if bad else 0)
 
 
@@ -627,6 +786,20 @@ def saved_trace(tree, module):
         return None
 
 
+def cmd_retired_checked_trace(before_path, after_path):
+    """The retired trace keeps the checked outputs and log, with no input or service record."""
+    before = json.loads(Path(before_path).read_text())
+    after = json.loads(Path(after_path).read_text())
+    if not before.get('remote') or not before.get('outputs', {}).get('kf'):
+        sys.exit('the original trace must record a service result and checked outputs')
+    if 'checked-output-log' not in json.dumps(before.get('log')):
+        sys.exit('the original trace lacks the checked module’s diagnostic')
+    if after.get('remote') or after.get('depHash') != '00000000000006bb' or after.get('inputs'):
+        sys.exit('the retired trace still names a service record or build inputs')
+    if after.get('outputs') != before['outputs'] or after.get('log') != before.get('log'):
+        sys.exit('the retired trace changed the checked outputs or build log')
+
+
 def trace_descrs(trace):
     """Each output's descriptor in a saved trace (`<hash>.<ext>`, the entry's path under the Lake cache's `artifacts`)."""
     outs = (trace or {}).get('outputs')
@@ -640,6 +813,16 @@ def trace_descrs(trace):
         if isinstance(v, str):
             found[ext] = v
     return found
+
+
+def cmd_drop_entry(tree, cache, module, ext):
+    descr = trace_descrs(saved_trace(tree, module)).get(ext)
+    if not descr or not re.fullmatch(r'[0-9a-f]{16}\.' + re.escape(ext), descr):
+        sys.exit(f'{module}:{ext}: no artifact cache entry is described by the fixture trace')
+    entry = Path(cache) / 'artifacts' / descr
+    if not entry.is_file():
+        sys.exit(f'{module}:{ext}: the fixture did not populate {entry}')
+    entry.unlink()
 
 
 def artifact_names(trees):
@@ -1000,6 +1183,21 @@ def cmd_restored(entry_file):
     sys.exit(1 if bad else 0)
 
 
+def cmd_kept_cache_entry(entry_file, requests, *options):
+    """Check that the recorded file came from the verified cache entry without a download."""
+    info = json.loads(Path(entry_file).read_text())
+    rs = rows(requests)
+    if options == ('--no-probe',):
+        if rs:
+            sys.exit('setup-file queried the service despite having all its imports')
+    elif not any(r.get('method') == 'hello' for r in rs):
+        sys.exit('the fake logged no worker probe')
+    if any(f.get('digest') == info['digest'] for r in rs if r.get('method') == 'materialize'
+           for f in r['params']['files']):
+        sys.exit(f"the fake logged a download of the cached digest {info['digest']}")
+    cmd_restored(entry_file)
+
+
 def cmd_own_files(label, tree, cache, module, *entry_files):
     """Lists, after the command LABEL, MODULE's files in TREE's build directory, its entries in the Lake cache CACHE (those
     that its saved trace describes now or did in ENTRY_FILES) and the cache's quarantine, with SHA-256 and link count."""
@@ -1063,14 +1261,17 @@ def cmd_facets(tree, *exclude):
 COMMANDS = {
     'list': cmd_list, 'records': cmd_records, 'check-b': cmd_check_b, 'check-c': cmd_check_c,
     'reader-message': cmd_reader_message, 'reader-facet': cmd_reader_facet,
-    'integrity-message': cmd_integrity_message, 'facts': cmd_facts, 'final': cmd_final, 'compare': cmd_compare,
+    'facts': cmd_facts, 'final': cmd_final, 'compare': cmd_compare,
     'fault': cmd_fault, 'baseline': cmd_baseline, 'facets': cmd_facets,
     'run-keys': cmd_run_keys, 'absent': cmd_absent, 'record-has': cmd_record_has, 'own-entry': cmd_own_entry,
     'restored': cmd_restored, 'own-files': cmd_own_files, 'runs': cmd_runs, 'change-byte': cmd_change_byte,
     'no-bytes': cmd_no_bytes, 'baseline-selftest': cmd_baseline_selftest, 'dep-hash': cmd_dep_hash,
     'cache-mapping': cmd_cache_mapping, 'shared-mapping': cmd_shared_mapping, 'rc-rekey': cmd_rc_rekey,
     'drop-module': cmd_drop_module, 'shared-only': cmd_shared_only, 'shared-restore': cmd_shared_restore,
+    'retired-checked-trace': cmd_retired_checked_trace,
+    'drop-entry': cmd_drop_entry, 'kept-cache-entry': cmd_kept_cache_entry,
     'mapping-read': cmd_mapping_read, 'mock-only': cmd_mock_only, 'mapping-read-selftest': cmd_mapping_read_selftest,
+    'service-lock-selftest': cmd_service_lock_selftest,
 }
 
 if __name__ == '__main__':
